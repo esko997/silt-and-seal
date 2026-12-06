@@ -1,0 +1,204 @@
+use crate::graph::EntityGraph;
+use crate::truth::{EpistemicLedger, TruthRegistry};
+use policy_dsl::{CompiledPolicy, PolicyCooldowns};
+use protocol::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// Per-seed randomized black-box ecology & weird-physics couplings.
+/// Hidden from agents so they must discover causal laws empirically.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorldPhysicsProfile {
+    /// Which field treatment tag neutralizes alkali soil crust in this world.
+    pub alkali_remedy: String,
+    /// Which field treatment tag worsens alkali crust (trap!).
+    pub alkali_aggravant: String,
+    /// Which treatment turns spore haze into harvestable resin vs. triggering blight.
+    pub spore_stabilizer: String,
+    pub spore_blight_trigger: String,
+    /// Sluice pressure tolerance threshold before wear/failure accelerates.
+    pub sluice_stress_threshold: f64,
+    /// Sensitivity of crops to soil salinity in this world.
+    pub salinity_yield_penalty: f64,
+}
+
+impl WorldPhysicsProfile {
+    pub fn from_seed(seed: u64) -> Self {
+        let remedies = ["mix_ash", "reed_fallow", "silt_leach", "gypsum_dust"];
+        let r_idx = (seed as usize) % remedies.len();
+        let a_idx = (r_idx + 1 + ((seed >> 8) as usize % (remedies.len() - 1))) % remedies.len();
+
+        let spore_acts = ["brine_mist", "smoke_cure", "chalk_ring", "cool_shade"];
+        let s_idx = ((seed >> 16) as usize) % spore_acts.len();
+        let b_idx = (s_idx + 1) % spore_acts.len();
+
+        Self {
+            alkali_remedy: remedies[r_idx].to_string(),
+            alkali_aggravant: remedies[a_idx].to_string(),
+            spore_stabilizer: spore_acts[s_idx].to_string(),
+            spore_blight_trigger: spore_acts[b_idx].to_string(),
+            sluice_stress_threshold: 0.65 + ((seed >> 24) % 20) as f64 * 0.01,
+            salinity_yield_penalty: 0.70 + ((seed >> 32) % 25) as f64 * 0.01,
+        }
+    }
+}
+
+/// Concrete incentive-driven deception intent emitted by a simulation module.
+/// Epistemic dispatch NEVER fabricates a lie unless a matching `DeceptionIntent` exists.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeceptionIntent {
+    pub tick: u64,
+    pub target_actor_id: ActorId,
+    pub entity_id: EntityId,
+    pub field: String,
+    pub perpetrator: EntityId,
+    pub motive: DeceptionMotive,
+    pub delta_add: Option<f64>,
+    pub override_value: Option<FieldValue>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EventBus {
+    pub next_seq: u64,
+    pub current_tick_events: Vec<WorldEvent>,
+    pub previous_tick_events: Vec<WorldEvent>,
+    pub history: Vec<WorldEvent>,
+    pub deception_intents: Vec<DeceptionIntent>,
+}
+
+impl EventBus {
+    pub fn begin_tick(&mut self) {
+        self.previous_tick_events = std::mem::take(&mut self.current_tick_events);
+        self.deception_intents.clear();
+    }
+
+    pub fn emit(
+        &mut self,
+        tick: u64,
+        source_module: impl Into<String>,
+        kind: EventKind,
+        primary_entity: EntityId,
+        secondary_entities: Vec<EntityId>,
+        payload: serde_json::Value,
+        chronicle_tier: ChronicleTier,
+    ) -> u64 {
+        self.next_seq += 1;
+        let ev = WorldEvent {
+            seq: self.next_seq,
+            tick,
+            source_module: source_module.into(),
+            kind,
+            primary_entity,
+            secondary_entities,
+            payload,
+            chronicle_tier,
+        };
+        self.current_tick_events.push(ev.clone());
+        self.history.push(ev);
+        self.next_seq
+    }
+
+    pub fn push_deception(&mut self, intent: DeceptionIntent) {
+        self.deception_intents.push(intent);
+    }
+
+    pub fn events_of_kind(&self, kind: EventKind) -> impl Iterator<Item = &WorldEvent> {
+        self.current_tick_events
+            .iter()
+            .chain(self.previous_tick_events.iter())
+            .filter(move |e| e.kind == kind)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldState {
+    pub world_id: String,
+    pub seed: u64,
+    pub tick: u64,
+    pub physics: WorldPhysicsProfile,
+    pub graph: EntityGraph,
+    pub truth: TruthRegistry,
+    pub ledgers: BTreeMap<ActorId, EpistemicLedger>,
+    pub policies: BTreeMap<ActorId, Vec<CompiledPolicy>>,
+    pub policy_cooldowns: PolicyCooldowns,
+    pub pending_orders: Vec<Order>,
+    pub next_order_id: u64,
+    /// Per-actor report dispatch interval (ticks), configurable by Policy DSL.
+    pub report_intervals: BTreeMap<RegionId, u64>,
+    /// Per-region ration multiplier (0.4..1.2), set by Policy DSL.
+    pub region_rations: BTreeMap<RegionId, f64>,
+    /// Per-region tax rate (0.05..0.50), set by Policy DSL.
+    pub region_taxes: BTreeMap<RegionId, f64>,
+    /// Per-route tariff rate by resource.
+    #[serde(with = "protocol::vec_map")]
+    pub route_tariffs: BTreeMap<(RouteId, ResourceKind), f64>,
+    /// Per-route border courier inspection probability (0.0..1.0).
+    pub route_inspections: BTreeMap<RouteId, f64>,
+    /// Per-region literacy (0.0..1.0), tied to archives & bureaucratic capacity.
+    pub region_literacy: BTreeMap<RegionId, f64>,
+    /// Number of officials purged/executed by each actor (drives Tyrant's Dilemma `HideFailure`!).
+    pub actor_purge_count: BTreeMap<ActorId, u32>,
+    /// Active treatments applied by policy/experiments in regions.
+    pub region_treatments: BTreeMap<RegionId, Vec<String>>,
+    /// Regions with halted exports for specific resources.
+    pub halted_exports: BTreeMap<RegionId, Vec<ResourceKind>>,
+}
+
+impl WorldState {
+    pub fn new(world_id: impl Into<String>, seed: u64) -> Self {
+        Self {
+            world_id: world_id.into(),
+            seed,
+            tick: 0,
+            physics: WorldPhysicsProfile::from_seed(seed),
+            graph: EntityGraph::default(),
+            truth: TruthRegistry::default(),
+            ledgers: BTreeMap::new(),
+            policies: BTreeMap::new(),
+            policy_cooldowns: PolicyCooldowns::default(),
+            pending_orders: Vec::new(),
+            next_order_id: 1,
+            report_intervals: BTreeMap::new(),
+            region_rations: BTreeMap::new(),
+            region_taxes: BTreeMap::new(),
+            route_tariffs: BTreeMap::new(),
+            route_inspections: BTreeMap::new(),
+            region_literacy: BTreeMap::new(),
+            actor_purge_count: BTreeMap::new(),
+            region_treatments: BTreeMap::new(),
+            halted_exports: BTreeMap::new(),
+        }
+    }
+
+    pub fn season(&self) -> Season {
+        Season::for_tick(self.tick)
+    }
+
+    pub fn actor_avg_literacy(&self, actor_id: ActorId) -> f64 {
+        let regs = self.graph.actor_regions(actor_id);
+        if regs.is_empty() {
+            return 0.25;
+        }
+        let sum: f64 = regs
+            .iter()
+            .map(|rid| self.region_literacy.get(rid).copied().unwrap_or(0.30))
+            .sum();
+        (sum / regs.len() as f64).clamp(0.0, 1.0)
+    }
+
+    pub fn bureaucratic_capacity(&self, actor_id: ActorId) -> usize {
+        6 + (self.actor_avg_literacy(actor_id) * 8.0).floor() as usize
+    }
+
+    /// Deterministic SHA-256 hash of canonical JSON state (for replay parity tests).
+    pub fn canonical_hash(&self, module_states: &BTreeMap<String, serde_json::Value>) -> String {
+        let mut hasher = Sha256::new();
+        let wbytes = serde_json::to_vec(self).expect("WorldState must serialize");
+        let mbytes = serde_json::to_vec(module_states).expect("module_states must serialize");
+        hasher.update(&wbytes);
+        hasher.update(&mbytes);
+        hex::encode(hasher.finalize())
+    }
+}

@@ -1,0 +1,339 @@
+use policy_dsl::PolicyAction;
+use protocol::*;
+use serde::{Deserialize, Serialize};
+use sim_core::*;
+use std::collections::BTreeMap;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct ArchivesV1 {
+    pub scribal_stipend: BTreeMap<RegionId, i64>,
+}
+
+impl SimModule for ArchivesV1 {
+    fn schema(&self) -> ModuleSchema {
+        ModuleSchema {
+            id: "archives.v1".to_string(),
+            slot: Some("archives".to_string()),
+            phase: TickPhase::SocietyAndPolitics,
+            depends_on: vec!["politics.v1".into()],
+            metrics: vec![
+                MetricDescriptor {
+                    key: "literacy".into(),
+                    entity_kind: EntityKind::Region,
+                    visibility: MetricVisibility::Measured,
+                    unit: "ratio".into(),
+                    policy_readable: true,
+                },
+                MetricDescriptor {
+                    key: "archive_clarity".into(),
+                    entity_kind: EntityKind::Archive,
+                    visibility: MetricVisibility::Measured,
+                    unit: "ratio".into(),
+                    policy_readable: true,
+                },
+            ],
+            symptoms: vec![],
+            order_verbs: vec![
+                OrderVerbSpec {
+                    verb: "archive_write".into(),
+                    summary: "Write treatise/dossier entry into an owned Archive site".into(),
+                },
+                OrderVerbSpec {
+                    verb: "archive_copy".into(),
+                    summary: "Copy an Archive entry to a second Archive site via physical courier".into(),
+                },
+            ],
+            policy_predicates: vec![],
+            policy_actions: vec![
+                ActionSpec { name: "fund_scribes".into(), arity: 1, summary: "Fund scribal upkeep in region".into() },
+                ActionSpec { name: "recopy_archive".into(), arity: 0, summary: "Recopy entries to slow institutional decay".into() },
+            ],
+        }
+    }
+
+    fn init_legends(&mut self, _ctx: &mut LegendsCtx) {}
+
+    fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
+        match order.verb.as_str() {
+            "archive_write" => {
+                let Some(site_id) = order.params.get("site").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected { reason: "missing archive site id".into() });
+                };
+                if ctx.world.graph.site_controller.get(&site_id).copied().flatten() != Some(order.actor_id) {
+                    return Some(OrderOutcome::Rejected { reason: "actor does not control archive site".into() });
+                }
+                let entry_id = order
+                    .params
+                    .get("entry_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("entry")
+                    .to_string();
+                let title = order
+                    .params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Untitled")
+                    .chars()
+                    .take(48)
+                    .collect::<String>();
+                let body = order
+                    .params
+                    .get("body")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(512)
+                    .collect::<String>();
+                let tags: Vec<String> = order
+                    .params
+                    .get("tags")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.split(',').take(4).map(|x| x.trim().to_string()).collect())
+                    .unwrap_or_default();
+
+                let Some(arc) = ctx.world.graph.archives.values_mut().find(|a| a.site_id == site_id) else {
+                    return Some(OrderOutcome::Rejected { reason: "site has no archive".into() });
+                };
+                if !arc.entries.contains_key(&entry_id) && arc.entries.len() >= arc.capacity_slots as usize {
+                    return Some(OrderOutcome::Rejected { reason: "archive capacity full".into() });
+                }
+                let aid = arc.id;
+                arc.entries.insert(
+                    entry_id.clone(),
+                    ArchiveEntry {
+                        entry_id: entry_id.clone(),
+                        kind: EntryKind::Treatise,
+                        tags,
+                        title,
+                        body,
+                        authored_tick: ctx.tick,
+                        last_recopied_tick: ctx.tick,
+                        clarity: 1.0,
+                        provenance: EntryProvenance::Authored,
+                    },
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "archives.v1",
+                    EventKind::ArchiveEntryWritten,
+                    aid,
+                    vec![order.actor_id, site_id],
+                    serde_json::json!({ "entry_id": entry_id }),
+                    ChronicleTier::Minor,
+                );
+                Some(OrderOutcome::Accepted { note: format!("wrote {entry_id} to archive {aid}") })
+            }
+            "archive_copy" => {
+                let Some(entry_id) = order.params.get("entry_id").and_then(|v| v.as_str()) else {
+                    return Some(OrderOutcome::Rejected { reason: "missing entry_id".into() });
+                };
+                let Some(to_site) = order.params.get("to_site").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected { reason: "missing to_site".into() });
+                };
+                let found = ctx
+                    .world
+                    .graph
+                    .archives
+                    .values()
+                    .find(|a| {
+                        ctx.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(order.actor_id)
+                            && a.entries.contains_key(entry_id)
+                    })
+                    .and_then(|a| a.entries.get(entry_id).cloned());
+                let Some(mut entry) = found else {
+                    return Some(OrderOutcome::Rejected { reason: "entry not found in actor archives".into() });
+                };
+                let Some(dest_arc) = ctx.world.graph.archives.values_mut().find(|a| a.site_id == to_site) else {
+                    return Some(OrderOutcome::Rejected { reason: "destination site has no archive".into() });
+                };
+                if dest_arc.entries.len() >= dest_arc.capacity_slots as usize {
+                    return Some(OrderOutcome::Rejected { reason: "destination archive full".into() });
+                }
+                entry.provenance = EntryProvenance::Copied;
+                entry.last_recopied_tick = ctx.tick;
+                dest_arc.entries.insert(entry.entry_id.clone(), entry);
+                Some(OrderOutcome::Accepted { note: format!("copied {entry_id} to site {to_site}") })
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_policy_action(&mut self, action: &PolicyAction, ctx: &mut PolicyCtx) -> bool {
+        match action.action_name.as_str() {
+            "fund_scribes" => {
+                let amt = action.arg_i64(0, "amount").unwrap_or(20);
+                *self.scribal_stipend.entry(action.target_entity).or_insert(0) += amt;
+                for est in ctx.world.graph.estates.values_mut() {
+                    if est.region_id == action.target_entity && est.estate_kind == EstateKind::Scribes {
+                        est.loyalty = (est.loyalty + 0.08).min(1.0);
+                        est.wealth += amt;
+                    }
+                }
+                true
+            }
+            "recopy_archive" => {
+                if let Some(arc) = ctx.world.graph.archives.get_mut(&action.target_entity) {
+                    for e in arc.entries.values_mut() {
+                        e.last_recopied_tick = ctx.tick;
+                        e.clarity = (e.clarity + 0.12).min(1.0);
+                    }
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    fn tick(&mut self, ctx: &mut TickCtx) {
+        // 1. Capture or burn archives on RegionCaptured
+        let captures: Vec<(RegionId, Option<ActorId>)> = ctx
+            .bus
+            .current_tick_events
+            .iter()
+            .filter(|e| e.kind == EventKind::RegionCaptured)
+            .map(|e| {
+                let new_owner = e.payload["new_owner"].as_u64().map(EntityId);
+                (e.primary_entity, new_owner)
+            })
+            .collect();
+        for (rid, new_owner) in captures {
+            let aids: Vec<ArchiveId> = ctx
+                .world
+                .graph
+                .archives
+                .values()
+                .filter(|a| a.region_id == rid)
+                .map(|a| a.id)
+                .collect();
+            for aid in aids {
+                ctx.bus.emit(
+                    ctx.tick,
+                    "archives.v1",
+                    EventKind::ArchiveCaptured,
+                    aid,
+                    vec![rid],
+                    serde_json::json!({ "new_owner": new_owner, "region": rid }),
+                    ChronicleTier::Historic,
+                );
+            }
+        }
+
+        // 2. Seasonal literacy update, institutional clarity decay, and zealot burning
+        if ctx.tick % 30 != 0 {
+            return;
+        }
+
+        let rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
+        for rid in rids {
+            let stipend = self.scribal_stipend.remove(&rid).unwrap_or(0);
+            let scribes = ctx
+                .world
+                .graph
+                .estates
+                .values()
+                .find(|e| e.region_id == rid && e.estate_kind == EstateKind::Scribes)
+                .cloned();
+            let clergy_unrest = ctx
+                .world
+                .graph
+                .estates
+                .values()
+                .find(|e| e.region_id == rid && e.estate_kind == EstateKind::SporeClergy)
+                .map(|e| e.unrest)
+                .unwrap_or(0.0);
+
+            let lit = ctx.world.region_literacy.entry(rid).or_insert(0.35);
+            if let Some(s) = &scribes {
+                if stipend > 0 || s.loyalty > 0.65 {
+                    *lit = (*lit + 0.02).min(0.95);
+                } else if s.loyalty < 0.48 || s.unrest > 0.55 {
+                    *lit = (*lit - 0.03).max(0.08);
+                }
+            }
+
+            // Decay entries in poorly funded / unstable archives
+            let poor_upkeep = stipend == 0 && scribes.as_ref().map(|s| s.loyalty < 0.58).unwrap_or(true);
+            let aids: Vec<ArchiveId> = ctx
+                .world
+                .graph
+                .archives
+                .values()
+                .filter(|a| a.region_id == rid)
+                .map(|a| a.id)
+                .collect();
+            for aid in aids {
+                if let Some(arc) = ctx.world.graph.archives.get_mut(&aid) {
+                    if poor_upkeep {
+                        for entry in arc.entries.values_mut() {
+                            if ctx.tick.saturating_sub(entry.last_recopied_tick) >= 30 {
+                                entry.clarity = (entry.clarity - 0.10).max(0.10);
+                                ctx.bus.emit(
+                                    ctx.tick,
+                                    "archives.v1",
+                                    EventKind::ArchiveEntryDecayed,
+                                    aid,
+                                    vec![rid],
+                                    serde_json::json!({ "entry_id": entry.entry_id, "clarity": entry.clarity }),
+                                    ChronicleTier::Minor,
+                                );
+                            }
+                        }
+                    }
+
+                    // Extreme clerical unrest burns an unguarded treatise!
+                    if clergy_unrest > 0.72 && arc.entries.len() > 1 {
+                        if let Some(victim_key) = arc
+                            .entries
+                            .keys()
+                            .find(|k| !k.starts_with("charter_"))
+                            .cloned()
+                        {
+                            arc.entries.remove(&victim_key);
+                            ctx.bus.emit(
+                                ctx.tick,
+                                "archives.v1",
+                                EventKind::ArchiveBurned,
+                                aid,
+                                vec![rid],
+                                serde_json::json!({ "entry_id": victim_key, "reason": "zealot_purge" }),
+                                ChronicleTier::Historic,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn publish_truth(&self, world: &mut WorldState) {
+        for (&rid, &lit) in &world.region_literacy {
+            world.truth.set_measured(rid, "literacy", FieldValue::Float(lit));
+        }
+        let archives: Vec<(ArchiveId, f64)> = world
+            .graph
+            .archives
+            .values()
+            .map(|a| {
+                let avg = if a.entries.is_empty() {
+                    1.0
+                } else {
+                    a.entries.values().map(|e| e.clarity).sum::<f64>() / a.entries.len() as f64
+                };
+                (a.id, avg)
+            })
+            .collect();
+        for (aid, clarity) in archives {
+            world.truth.set_measured(aid, "archive_clarity", FieldValue::Float(clarity));
+        }
+    }
+
+    fn save_state(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap()
+    }
+
+    fn load_state(&mut self, value: serde_json::Value) -> Result<(), String> {
+        *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}

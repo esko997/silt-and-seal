@@ -1,0 +1,112 @@
+use crate::engine::SimEngine;
+use protocol::WorldEvent;
+use rusqlite::{params, Connection};
+use std::path::Path;
+
+pub struct SqliteStore {
+    conn: Connection,
+}
+
+impl SqliteStore {
+    pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> rusqlite::Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> rusqlite::Result<()> {
+        self.conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS world_meta (
+                world_id TEXT PRIMARY KEY,
+                seed INTEGER NOT NULL,
+                current_tick INTEGER NOT NULL,
+                state_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS snapshots (
+                tick INTEGER PRIMARY KEY,
+                world_json TEXT NOT NULL,
+                modules_json TEXT NOT NULL,
+                state_hash TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY,
+                tick INTEGER NOT NULL,
+                source_module TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                chronicle_tier TEXT NOT NULL,
+                primary_entity INTEGER NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_events_tick ON events(tick);
+            CREATE TABLE IF NOT EXISTS agent_thoughts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tick INTEGER NOT NULL,
+                actor_id INTEGER NOT NULL,
+                body TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS gm_actions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tick INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                payload_json TEXT NOT NULL
+            );
+            "#,
+        )?;
+        Ok(())
+    }
+
+    pub fn save_snapshot(&self, engine: &SimEngine) -> rusqlite::Result<()> {
+        let mstates = engine.module_states();
+        let hash = engine.world.canonical_hash(&mstates);
+        let world_json = serde_json::to_string(&engine.world).unwrap();
+        let modules_json = serde_json::to_string(&mstates).unwrap();
+
+        self.conn.execute(
+            "INSERT OR REPLACE INTO world_meta (world_id, seed, current_tick, state_hash) VALUES (?1, ?2, ?3, ?4)",
+            params![engine.world.world_id, engine.world.seed as i64, engine.world.tick as i64, hash],
+        )?;
+        self.conn.execute(
+            "INSERT OR REPLACE INTO snapshots (tick, world_json, modules_json, state_hash) VALUES (?1, ?2, ?3, ?4)",
+            params![engine.world.tick as i64, world_json, modules_json, hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn append_events(&mut self, events: &[WorldEvent]) -> rusqlite::Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO events (seq, tick, source_module, kind, chronicle_tier, primary_entity, payload_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for ev in events {
+                stmt.execute(params![
+                    ev.seq as i64,
+                    ev.tick as i64,
+                    ev.source_module,
+                    serde_json::to_string(&ev.kind).unwrap(),
+                    serde_json::to_string(&ev.chronicle_tier).unwrap(),
+                    ev.primary_entity.0 as i64,
+                    ev.payload.to_string(),
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn event_count(&self) -> rusqlite::Result<i64> {
+        self.conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+    }
+}
