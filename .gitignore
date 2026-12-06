@@ -1,0 +1,29 @@
+# Rust / Cargo
+/target
+**/*.rs.bk
+*.pdb
+
+# Databases & runtime data
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+/data/
+/runs/
+
+# Web frontend
+web/node_modules/
+web/dist/
+web/.vite/
+
+# Local secrets & env
+.env
+.env.local
+*.token
+
+# OS / Editor
+.DS_Store
+.vscode/
+.idea/
+*.swp
