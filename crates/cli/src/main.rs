@@ -12,15 +12,19 @@ enum OutputFormat {
 }
 
 #[derive(Parser, Debug)]
-#[command(name = "silt", about = "Silt & Seal BYOA CLI for AI agents and operators")]
+#[command(
+    name = "silt",
+    about = "Silt & Seal BYOA CLI for AI agents and operators",
+    disable_help_subcommand = true
+)]
 struct Cli {
-    #[arg(long, env = "SILT_SERVER", default_value = "http://127.0.0.1:7840")]
+    #[arg(long, global = true, env = "SILT_SERVER", default_value = "http://127.0.0.1:7840")]
     server: String,
 
-    #[arg(long, env = "SILT_TOKEN", default_value = "")]
+    #[arg(long, global = true, env = "SILT_TOKEN", default_value = "")]
     token: String,
 
-    #[arg(long, env = "SILT_FORMAT", value_enum, default_value_t = OutputFormat::Yaml)]
+    #[arg(long, global = true, env = "SILT_FORMAT", value_enum, default_value_t = OutputFormat::Yaml)]
     format: OutputFormat,
 
     #[command(subcommand)]
@@ -475,6 +479,8 @@ fn run(cli: Cli) -> Result<(), u8> {
                 emit(
                     cli.format,
                     &serde_json::json!({
+                        "syntax": "POLICY <name> PRIORITY <int> COOLDOWN <int> SCOPE own.regions|border.routes WHERE <cond> DO <action>, alert(HIGH, \"tag\")",
+                        "example": "POLICY drought_watch PRIORITY 20 COOLDOWN 10 SCOPE own.regions WHERE reported_food_days < 20 OR has_symptom(\"soil_crust_white\") DO set_ration(0.7), alert(HIGH, \"drought\")",
                         "predicates": s.policy_predicates,
                         "actions": s.policy_actions,
                         "metrics": s.metrics,
@@ -543,11 +549,17 @@ fn run(cli: Cli) -> Result<(), u8> {
         Cmd::Help { topic } => {
             let s: SchemaHelpResponse = client.get_json("/v1/actor/schema")?;
             match topic.as_deref() {
-                Some("sym") | Some("symptoms") => emit(cli.format, &s.symptoms),
-                Some("orders") => emit(cli.format, &s.order_verbs),
-                Some("policy") => emit(
+                Some("sym") | Some("symptoms") | Some("symptom") => emit(cli.format, &s.symptoms),
+                Some("orders") | Some("order") | Some("verbs") => emit(cli.format, &s.order_verbs),
+                Some("policy") | Some("policies") | Some("dsl") => emit(
                     cli.format,
-                    &serde_json::json!({ "predicates": s.policy_predicates, "actions": s.policy_actions }),
+                    &serde_json::json!({
+                        "syntax": "POLICY <name> PRIORITY <int> COOLDOWN <int> SCOPE own.regions|border.routes WHERE <cond> DO <action>, alert(HIGH, \"tag\")",
+                        "example": "POLICY audit_gap PRIORITY 25 COOLDOWN 30 SCOPE own.regions WHERE report_age > 24 OR manifest_gap > 0.15 DO dispatch_auditor(), alert(HIGH, \"audit\")",
+                        "predicates": s.policy_predicates,
+                        "actions": s.policy_actions,
+                        "metrics": s.metrics,
+                    }),
                 ),
                 _ => emit(cli.format, &s),
             }

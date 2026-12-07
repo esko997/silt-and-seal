@@ -65,10 +65,14 @@ TOOLS = [
 
 
 def exec_silt(silt_bin: str, server: str, token: str, arg_str: str) -> tuple[int, str]:
-    argv = [silt_bin, "--server", server, "--token", token, "--format", "yaml"]
+    argv = [silt_bin]
     argv.extend(shlex.split(arg_str))
+    env = os.environ.copy()
+    env["SILT_SERVER"] = server
+    env["SILT_TOKEN"] = token
+    env.setdefault("SILT_FORMAT", "yaml")
     try:
-        proc = subprocess.run(argv, capture_output=True, text=True, timeout=45)
+        proc = subprocess.run(argv, capture_output=True, text=True, timeout=45, env=env)
     except Exception as exc:
         return 5, f"runner error executing silt: {exc}"
     out = proc.stdout.strip()
@@ -106,12 +110,17 @@ def chat_completion(
 
 def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> None:
     _, status_out = exec_silt(args.silt_bin, args.server, args.token, "status")
+    _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
     _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
     _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
+
+    persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
+    system_prompt = primer + persona_block
 
     boot_brief = (
         f"WAKE TRIGGER:\n{wake_note}\n\n"
         f"=== silt status ===\n{status_out}\n\n"
+        f"=== silt map regions --format tsv ===\n{map_out}\n\n"
         f"=== silt courier inbox --unread ===\n{inbox_out}\n\n"
         f"=== silt archive list ===\n{archive_out}\n"
     )
@@ -121,7 +130,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
         return
 
     messages: list[dict] = [
-        {"role": "system", "content": primer},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": boot_brief},
     ]
 
@@ -131,7 +140,8 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
         messages.append(choice)
         tool_calls = choice.get("tool_calls") or []
         if not tool_calls:
-            print(f"[step {step}] assistant ended turn without tool call: {(choice.get('content') or '')[:160]}")
+            content = (choice.get("content") or "").strip()
+            print(f"[step {step}] assistant reply (no tool call): {content[:240]}")
             break
 
         finished = False
@@ -154,7 +164,8 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
                 if cli_args.startswith("silt "):
                     cli_args = cli_args[5:].strip()
                 rc, output = exec_silt(args.silt_bin, args.server, args.token, cli_args)
-                print(f"[step {step}] silt {cli_args} -> rc={rc}")
+                preview = output.replace("\n", " | ")[:180]
+                print(f"[step {step}] silt {cli_args} -> rc={rc} :: {preview}")
                 messages.append(
                     {
                         "role": "tool",
@@ -186,8 +197,9 @@ def main() -> int:
         help="OpenAI-compatible LLM endpoint (default: Chungus2 Ollama)",
     )
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
-    ap.add_argument("--model", default=os.environ.get("SILT_MODEL", "qwen3.8:27b-unsloth"))
-    ap.add_argument("--temperature", type=float, default=0.4)
+    ap.add_argument("--model", default=os.environ.get("SILT_MODEL", "qwen3.8:27b-orcarouter"))
+    ap.add_argument("--persona", default="", help="Optional 1-2 sentence ruler temperament")
+    ap.add_argument("--temperature", type=float, default=0.45)
     ap.add_argument("--max-steps", type=int, default=8)
     ap.add_argument("--wait-timeout", type=int, default=30)
     ap.add_argument("--once", action="store_true", help="Run a single wake-up immediately and exit")

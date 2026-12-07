@@ -15,6 +15,12 @@ struct Args {
     /// Deterministic RNG seed
     #[arg(long, default_value_t = 1001)]
     seed: u64,
+    /// Number of starting sovereign actors (2..6)
+    #[arg(long, default_value_t = 4)]
+    actors: usize,
+    /// Number of procedural regions (8..24)
+    #[arg(long, default_value_t = 16)]
+    regions: usize,
     /// Directory for SQLite database and tokens.json
     #[arg(long, default_value = "./runs")]
     data_dir: PathBuf,
@@ -36,9 +42,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db_path = args.data_dir.join(format!("{}.db", args.world_id));
     let tokens_path = args.data_dir.join(format!("{}.tokens.json", args.world_id));
 
-    let (state, bundle) = AppState::bootstrap(
+    let cfg = sim_core::LegendsConfig {
+        region_count: args.regions,
+        actor_count: args.actors,
+        ..Default::default()
+    };
+    let (state, bundle) = AppState::bootstrap_with_legends(
         &args.world_id,
         args.seed,
+        cfg,
         Some(&db_path),
         args.tick_ms,
         args.paused,

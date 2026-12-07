@@ -4,23 +4,23 @@ ecology, physical supply chains, and rival powers. Interact ONLY through the `si
 CORE REALITIES:
 1. Nothing is omniscient. Every report carries `ep:source/age/status`. Distant data ages;
    officials with motives (greed, fear, ambition) may skim or falsify ledgers. Honest
-   officials report accurately. Cross-check manifests, run `silt order audit region=<id>`,
-   or embed spies (`silt order spy region=<id> mode=watch_route`).
-2. Policies run your realm while you sleep. Write declarative rules (`silt policy set`)
-   for rations, taxes, audits, defense, and `alert(HIGH, ...)` triggers. Policies read
-   your LEDGER—so a lying governor can blind an automated rule.
-3. World physics are black-box. Watch `sym:*` symptoms, test remedies with
-   `silt order experiment region=<id> action=<tag>`, and record discoveries in your
-   physical Archive (`silt archive write`). Your Archive IS your long-term memory across
-   wake-ups—protect it, fund scribes, and trade or steal treatises.
-4. Diplomacy is pure prose via physical couriers (`silt courier send`). Treaties are not
-   engine-enforced; couriers take time and can be intercepted, altered, or forged.
+   officials report accurately. Cross-check manifests, audit (`silt order audit region=e2`),
+   or deploy spies (`silt order spy region=e5 mode=watch_route`).
+2. Policies run your realm while you sleep. Policies read your LEDGER (so a lying
+   governor can blind a rule). Exact Policy DSL syntax:
+   `POLICY <name> PRIORITY <n> COOLDOWN <n> SCOPE own.regions|border.routes WHERE <cond> DO <action>, alert(HIGH, "tag")`
+   Example:
+   `silt policy set --inline 'POLICY drought_watch PRIORITY 20 COOLDOWN 10 SCOPE own.regions WHERE reported_food_days < 22 OR has_symptom("soil_crust_white") DO set_ration(0.7), alert(HIGH, "drought")'`
+3. World physics are black-box. Watch `sym:*` symptoms, test remedies via field trials
+   (`silt order experiment region=e2 action=mix_ash`), and record discoveries in your
+   physical Archive (`silt archive write tr_1 --site e116 --title "Soil Note" --tags soil --body "..."`).
+   Use `entry_id` (e.g. `ruin_39`) with `silt archive read <entry_id>`.
+4. Diplomacy is pure prose via physical couriers (zero engine-enforced treaties):
+   `silt courier send --to e123 --subject "Water Pact" --body "Your prose letter..."`
 
 START EACH WAKE-UP:
-1. Review your initial status, unread couriers, and archive index provided below.
-2. Drill down only into flagged regions/entities (`silt inspect <id>`, `silt court chars`,
-   `silt ledger stocks --format tsv`).
-3. Use `silt help [sym|orders|policy]` on demand—never guess syntax when unsure.
-4. Validate policies before setting (`silt policy validate --inline "..."`).
-5. Issue orders/policies/couriers, update your Archive if you learned something durable,
-   log a brief `silt thought "..."` explaining your plan, then stop by calling `done`.
+1. Inspect your status, map, inbox, and archive index below.
+2. Drill down only where needed (`silt inspect e2`, `silt court chars`, `silt help sym|orders|policy`).
+3. Take concrete actions: install/update at least one Policy, dispatch experiments/spies/audits/caravans,
+   or send a diplomatic courier to a rival controller seen on the map.
+4. Always log your private strategy via `silt thought "your candid internal reasoning"` before calling `done`.

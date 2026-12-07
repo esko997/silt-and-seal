@@ -79,8 +79,18 @@ impl AppState {
         tick_ms: u64,
         paused: bool,
     ) -> Result<(Self, TokenBundle), String> {
+        Self::bootstrap_with_legends(world_id, seed, LegendsConfig::default(), db_path, tick_ms, paused)
+    }
+
+    pub fn bootstrap_with_legends(
+        world_id: impl Into<String>,
+        seed: u64,
+        cfg: LegendsConfig,
+        db_path: Option<&Path>,
+        tick_ms: u64,
+        paused: bool,
+    ) -> Result<(Self, TokenBundle), String> {
         let wid = world_id.into();
-        let cfg = LegendsConfig::default();
         let (world, bus) = LegendsGenerator::generate(wid.clone(), seed, &cfg);
         let engine = SimEngine::new(world, bus, default_v1_modules());
 

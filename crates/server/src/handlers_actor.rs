@@ -445,12 +445,24 @@ pub async fn get_archive_read(
             continue;
         }
         if let Some(entry) = arc.entries.get(&entry_id) {
+            let rendered = entry.rendered_body();
+            let mut redacted_entry = entry.clone();
+            redacted_entry.body = rendered.clone();
             return Ok(Json(ArchiveReadResponse {
                 archive_id: arc.id,
                 site_id: arc.site_id,
-                rendered_body: entry.rendered_body(),
-                entry: entry.clone(),
+                rendered_body: rendered,
+                entry: redacted_entry,
             }));
+        }
+    }
+
+    // Helpful hint if agent passed an archive_id or site_id instead of an entry_id
+    let mut hint = String::new();
+    if let Some(eid) = parse_entity_id(&entry_id) {
+        if let Some(arc) = w.graph.archives.values().find(|a| a.id == eid || a.site_id == eid) {
+            let keys: Vec<&str> = arc.entries.keys().map(|k| k.as_str()).collect();
+            hint = format!(" (pass an entry_id like: {})", keys.join(", "));
         }
     }
 
@@ -458,7 +470,7 @@ pub async fn get_archive_read(
         StatusCode::NOT_FOUND,
         Json(ApiErrorBody {
             code: "not_found".into(),
-            message: format!("archive entry '{entry_id}' not found in controlled archives"),
+            message: format!("archive entry '{entry_id}' not found in controlled archives{hint}"),
         }),
     ))
 }
@@ -470,15 +482,9 @@ pub async fn post_archive_write(
 ) -> Result<Json<OrderSubmitResponse>, (StatusCode, Json<ApiErrorBody>)> {
     let aid = auth_actor(&state, &headers).await?;
     let mut rt = state.inner.write().await;
-    let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ApiErrorBody {
-                code: "decree_budget_exceeded".into(),
-                message: format!("decree bandwidth exhausted this season ({u}/{l})"),
-            }),
-        )
-    })?;
+    // Archive writes are bounded by physical archive capacity_slots, not military/economic decree cap.
+    let used = rt.wake_trackers.get(&aid).map(|t| t.decrees_used_season).unwrap_or(0);
+    let limit = rt.wakeup_cfg.decree_bandwidth_per_season;
     let mut params = BTreeMap::new();
     params.insert("site".into(), FieldValue::Entity(req.site_id));
     params.insert("entry_id".into(), FieldValue::Text(req.entry_id));
@@ -546,7 +552,10 @@ pub async fn post_policy_validate(
         })),
         Err(parse_err) => Ok(Json(PolicyValidateResponse {
             valid: false,
-            errors: vec![parse_err],
+            errors: vec![
+                parse_err,
+                "hint: syntax is `POLICY <name> PRIORITY 15 COOLDOWN 10 SCOPE own.regions WHERE <cond> DO <action>, alert(HIGH, \"tag\")`".into(),
+            ],
             warnings: vec![],
             bureaucratic_load: load,
             bureaucratic_capacity: cap,
@@ -737,15 +746,9 @@ pub async fn post_courier_send(
 ) -> Result<Json<OrderSubmitResponse>, (StatusCode, Json<ApiErrorBody>)> {
     let aid = auth_actor(&state, &headers).await?;
     let mut rt = state.inner.write().await;
-    let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            Json(ApiErrorBody {
-                code: "decree_budget_exceeded".into(),
-                message: format!("decree bandwidth exhausted this season ({u}/{l})"),
-            }),
-        )
-    })?;
+    // Diplomatic correspondence never gets blocked by the physical order decree cap.
+    let used = rt.wake_trackers.get(&aid).map(|t| t.decrees_used_season).unwrap_or(0);
+    let limit = rt.wakeup_cfg.decree_bandwidth_per_season;
     let mut params = BTreeMap::new();
     params.insert("to_actor".into(), FieldValue::Entity(req.to_actor));
     params.insert("subject".into(), FieldValue::Text(req.subject));

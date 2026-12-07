@@ -547,14 +547,23 @@ impl<'a> EpistemicEvalContext for WorldEpistemicCtx<'a> {
                 ledger.get_field(entity_id, field).is_none()
             }
             "border_with" => {
-                let target_name = args.first().and_then(|a| a.value.as_str()).unwrap_or("");
-                let target_actor = self
-                    .world
-                    .graph
-                    .actors
-                    .values()
-                    .find(|a| a.name.eq_ignore_ascii_case(target_name))
-                    .map(|a| a.id);
+                let target_actor = args.first().and_then(|a| match &a.value {
+                    policy_dsl::ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    policy_dsl::ValueLit::Str(s) | policy_dsl::ValueLit::Ident(s) => {
+                        let stripped = s.trim().strip_prefix('e').unwrap_or(s.trim());
+                        if let Ok(id) = stripped.parse::<u64>() {
+                            Some(EntityId(id))
+                        } else {
+                            self.world
+                                .graph
+                                .actors
+                                .values()
+                                .find(|act| act.name.eq_ignore_ascii_case(s))
+                                .map(|act| act.id)
+                        }
+                    }
+                    _ => None,
+                });
                 let Some(ta) = target_actor else {
                     return false;
                 };
