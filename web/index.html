@@ -42,6 +42,7 @@
     </div>
 
     <div class="top-right">
+      <button id="btn-open-finder" class="tbtn finder-topbtn" title="World Finder (Ctrl+K)">[🔍 FIND]</button>
       <button id="btn-open-tale" class="tbtn tale-topbtn" data-tip="valley_tale" title="Open Illustrated Valley Chronicle Storybook &amp; HTML Export">[📖 TALE]</button>
       <button id="btn-open-tour" class="tbtn" title="Start 5-step interactive guided tour">[? TOUR]</button>
       <button id="btn-open-guide" class="tbtn" title="Open Illustrated Pixel Field Guide &amp; shortcuts">[? GUIDE]</button>
@@ -105,7 +106,8 @@
     <section class="center-stage">
       <div class="map-toolbar">
         <div class="toolbar-group">
-          <button class="chip active" data-view="iso">[ISO]</button>
+          <button id="btn-view-world" class="chip active" data-view="world">[WORLD 256×256]</button>
+          <button class="chip" data-view="iso">[ISO]</button>
           <button class="chip" data-view="df">[ASCII]</button>
           <button class="chip" data-view="matrix">[MATRIX]</button>
           <button class="chip" data-view="svg">[SVG]</button>
@@ -146,7 +148,26 @@
       </div>
 
       <div class="stage-wrap">
-        <div class="iso-stage active" id="view-iso">
+        <div class="worldmap-stage active" id="worldmap-stage">
+          <div class="worldmap-hud" id="worldmap-hud">
+            <span class="wm-tier-pill" id="wm-tier-pill">TIER 1 · CONTINENT 256×256</span>
+            <span class="wm-coords" id="wm-coords">(128, 128) · 0.22×</span>
+            <div class="wm-hud-actions">
+              <button type="button" class="tbtn" id="btn-wm-geology" title="Toggle Geology &amp; Mineral Seams Overlay [G]">[G: GEOLOGY]</button>
+              <button type="button" class="tbtn" id="btn-wm-ecology" title="Toggle Ecology &amp; Herds Overlay [E]">[E: ECOLOGY]</button>
+              <button type="button" class="tbtn" id="btn-wm-zoom-in" title="Zoom In">[+]</button>
+              <button type="button" class="tbtn" id="btn-wm-zoom-out" title="Zoom Out">[-]</button>
+              <button type="button" class="tbtn accent" id="btn-wm-reset" title="Reset to Full 256×256 Continent View [R]">[R: FULL WORLD]</button>
+            </div>
+          </div>
+          <div class="worldmap-canvas-wrap">
+            <canvas id="worldmap-canvas"></canvas>
+            <div class="worldmap-legend hidden" id="worldmap-legend"></div>
+            <div class="worldmap-hover-card hidden" id="worldmap-hover-card"></div>
+          </div>
+          <div class="hover-bar" id="worldmap-hover">Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [R] Full World.</div>
+        </div>
+        <div class="iso-stage" id="view-iso">
           <div class="iso-breadcrumb" id="iso-breadcrumb">
             <span class="crumb-root" id="iso-crumb-world">BASIN ATLAS</span>
             <span class="crumb-sep hidden" id="iso-crumb-sep">›</span>
@@ -253,7 +274,35 @@
     </div>
   </div>
 
+  <div id="finder-modal" class="modal-backdrop finder-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="finder-modal-title">
+    <div class="finder-sheet">
+      <div class="finder-head">
+        <div class="finder-head-left">
+          <span class="finder-glyph">🔍</span>
+          <h2 id="finder-modal-title" class="finder-title">WORLD FINDER · 256×256</h2>
+          <span class="finder-kbd">Ctrl+K</span>
+        </div>
+        <button type="button" id="btn-finder-close" class="tbtn" title="Close World Finder [Esc]">[✕ ESC]</button>
+      </div>
+      <div class="finder-search-row">
+        <span class="finder-prompt">&gt;</span>
+        <input id="finder-input" type="text" placeholder="Search settlements, citizens, mineral seams, herds, factions…" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="finder-categories" id="finder-categories" role="tablist" aria-label="Finder Categories">
+        <button type="button" class="chip active" data-finder-cat="all">[ALL]</button>
+        <button type="button" class="chip" data-finder-cat="settlement">[SETTLEMENTS]</button>
+        <button type="button" class="chip" data-finder-cat="citizen">[CITIZENS]</button>
+        <button type="button" class="chip" data-finder-cat="seam">[SEAMS]</button>
+        <button type="button" class="chip" data-finder-cat="herd">[HERDS]</button>
+        <button type="button" class="chip" data-finder-cat="faction">[FACTIONS]</button>
+      </div>
+      <div class="finder-status" id="finder-status">Searching 256×256 world…</div>
+      <div class="finder-results" id="finder-results" role="listbox" aria-label="Search Results"></div>
+    </div>
+  </div>
+
   <script src="/tale.js"></script>
+  <script src="/finder.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

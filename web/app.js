@@ -6,6 +6,7 @@ import {
   hideTooltip,
 } from "./tooltips.js";
 import { IsoViewport } from "./iso/renderer.js";
+import { ContiguousWorldViewport } from "/iso/worldmap.js";
 import { getCoinDataUrl } from "./iso/sprites.js";
 import { getFactionHeraldry, registerWorldActors } from "./iso/heraldry.js";
 import { getPortraitDataUrl } from "/iso/portraits.js";
@@ -28,10 +29,18 @@ const FACTION_PALETTE = [
   "#a28ede",
 ];
 
+const DEFAULT_VIEW = "world";
+
 const state = {
   token: localStorage.getItem("silt_gm_token") || "",
   accessMode: null, // "gm" | "spectator" | null
   world: null,
+  worldOverview: null, // latest /v1/spectator/worldmap/overview
+  worldOverlay: "none", // "none" | "geology" | "ecology"
+  worldFeatureCard: null, // pinned seam/herd inspection card in [WORLD 256×256]
+  worldOverviewLastFetchMs: 0,
+  worldOverviewLastTick: -1,
+  worldOverviewInFlight: false,
   asciiMap: null,
   asciiSite: null,
   townDetail: null, // latest /v1/spectator/town response when zoomed into a living town
@@ -43,7 +52,7 @@ const state = {
   snapshotTicks: [],
   replayTick: null, // null = LIVE
   lens: "god", // "god" or "e137"
-  view: "iso", // "iso" | "df" | "matrix" | "svg"
+  view: DEFAULT_VIEW, // "world" | "iso" | "df" | "matrix" | "svg"
   overlay: "terrain", // "terrain" | "salinity" | "water" | "unrest" | "market" | "creed" | "belief"
   selectedRegionId: null,
   zoomedRegionId: null, // null = Macro World Map, number = Local District / 72x28 Zoom
@@ -78,6 +87,7 @@ const state = {
 };
 
 let isoViewport = null;
+let worldViewport = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -922,13 +932,114 @@ async function fetchTownDetail(regionId) {
       ? `?region=e${regionId}&tick=${state.replayTick}`
       : `?region=e${regionId}`;
     const data = await apiGet(`/v1/spectator/town${qs}`);
-    if (state.zoomedRegionId === regionId) {
+    if (state.zoomedRegionId === regionId || (state.view === "world" && state.selectedRegionId === regionId)) {
       state.townDetail = data;
       isoViewport?.setTownDetail(data);
     }
     return data;
   } catch {
     return null;
+  }
+}
+
+async function fetchWorldOverview(force = false) {
+  const now = performance.now();
+  const currentTick = Number(state.world?.tick ?? -1);
+  if (state.worldOverviewInFlight) return state.worldOverview;
+  if (
+    !force &&
+    state.worldOverview &&
+    currentTick >= 0 &&
+    currentTick === state.worldOverviewLastTick &&
+    now - state.worldOverviewLastFetchMs < 4000
+  ) {
+    return state.worldOverview;
+  }
+  if (!force && state.worldOverview && now - state.worldOverviewLastFetchMs < 2400) {
+    return state.worldOverview;
+  }
+  state.worldOverviewInFlight = true;
+  try {
+    const qs = state.replayTick != null ? `?tick=${state.replayTick}` : "";
+    const ov = await apiGet(`/v1/spectator/worldmap/overview${qs}`);
+    if (ov && typeof ov === "object") {
+      state.worldOverview = ov;
+      state.worldOverviewLastFetchMs = performance.now();
+      state.worldOverviewLastTick = Number(ov.tick ?? currentTick);
+      worldViewport?.setOverview(ov, state.world);
+    }
+    return ov;
+  } catch {
+    return state.worldOverview;
+  } finally {
+    state.worldOverviewInFlight = false;
+  }
+}
+
+async function selectWorldCitizen(regionId, personId) {
+  const pid = Number(personId);
+  if (!Number.isFinite(pid)) return;
+  const rid = regionId ?? state.selectedRegionId ?? state.world?.regions?.[0]?.id ?? null;
+  if (rid != null) {
+    state.selectedRegionId = rid;
+  }
+  state.selectedPersonId = pid;
+  state.selectedCourierId = null;
+  state.selectedDistrictHotspot = null;
+  worldViewport?.setSelectedRegion(rid);
+  worldViewport?.setSelectedPerson(pid);
+  switchTab("inspect");
+  renderInspectTab();
+
+  if (rid != null) {
+    let town = state.townDetail && state.townDetail.region_id === rid ? state.townDetail : null;
+    if (!town || !(town.people || []).some((p) => p && p.id === pid)) {
+      town = await fetchTownDetail(rid);
+    }
+    if (state.selectedPersonId === pid) {
+      renderInspectTab();
+      const insp = $("tab-inspect");
+      if (insp) insp.scrollTop = 0;
+    }
+  }
+}
+
+async function flyToWorld(x, y, zoom = 1.35, label = "", regionId = null, personId = null) {
+  if (state.view !== "world") {
+    state.view = "world";
+    updateChips();
+    updateZoomBreadcrumb();
+  }
+  const vp = ensureWorldViewport();
+  renderStage();
+  if (!state.worldOverview) {
+    fetchWorldOverview(true);
+  }
+
+  const targetZoom =
+    zoom != null && Number.isFinite(Number(zoom))
+      ? Number(zoom)
+      : personId != null
+      ? 2.15
+      : regionId != null
+      ? 1.05
+      : 1.35;
+
+  if (vp) {
+    vp.resize();
+    vp.flyTo(x, y, targetZoom, label || "");
+  }
+
+  if (personId != null) {
+    await selectWorldCitizen(regionId, personId);
+  } else if (regionId != null) {
+    state.selectedRegionId = regionId;
+    state.selectedPersonId = null;
+    state.selectedCourierId = null;
+    vp?.setSelectedRegion(regionId);
+    vp?.setSelectedPerson(null);
+    switchTab("inspect");
+    renderInspectTab();
   }
 }
 
@@ -1080,7 +1191,13 @@ function jumpToRegion(regionId, { zoom = false, openInspect = true } = {}) {
     enterSiteZoom(regionId);
   } else {
     renderStage();
-    if (state.view === "iso" && isoViewport) {
+    if (state.view === "world" && worldViewport) {
+      worldViewport.setSelectedRegion(regionId);
+      const st = (state.worldOverview?.settlements || []).find((s) => s.region_id === regionId);
+      if (st && st.x != null && st.y != null) {
+        worldViewport.flyTo(st.x, st.y, Math.max(1.05, worldViewport.cam.zoom), st.name || regionName(regionId));
+      }
+    } else if (state.view === "iso" && isoViewport) {
       isoViewport.centerOnRegion(regionId);
     }
     renderInspectTab();
@@ -1470,6 +1587,7 @@ async function refreshAll() {
     updateZoomBreadcrumb();
     renderTimeline();
     renderStage();
+    fetchWorldOverview(firstConnect || state.replayTick != null);
     renderDramaSpotlight();
     renderActiveTabs();
 
@@ -1863,7 +1981,13 @@ function renderFactionRail() {
         state.selectedActorId = state.selectedActorId === aid ? null : aid;
         renderFactionRail();
         renderStage();
-        if (state.view === "iso" && state.selectedActorId != null && state.zoomedRegionId == null && isoViewport) {
+        if (state.view === "world" && worldViewport) {
+          worldViewport.setSelectedActor(state.selectedActorId);
+          if (state.selectedActorId != null) {
+            const st = (state.worldOverview?.settlements || []).find((s) => s.controller_actor === state.selectedActorId);
+            if (st) worldViewport.flyTo(st.x, st.y, Math.max(0.75, worldViewport.cam.zoom), st.name || "");
+          }
+        } else if (state.view === "iso" && state.selectedActorId != null && state.zoomedRegionId == null && isoViewport) {
           const firstReg = (state.world?.regions || []).find((r) => r.controller === state.selectedActorId);
           if (firstReg) isoViewport.centerOnRegion(firstReg.id);
         }
@@ -2320,20 +2444,284 @@ function activeDfGrid() {
   return state.zoomedRegionId != null ? state.asciiSite : state.asciiMap;
 }
 
+function updateWorldHud(camInfo) {
+  const tierEl = $("wm-tier-pill");
+  const coordsEl = $("wm-coords");
+  const geoBtn = $("btn-wm-geology");
+  const ecoBtn = $("btn-wm-ecology");
+
+  const tier = camInfo?.tier ?? worldViewport?.getTier?.() ?? 1;
+  const zoom = camInfo?.zoom ?? worldViewport?.cam?.zoom ?? 0.22;
+  const overlay = camInfo?.overlay ?? state.worldOverlay ?? "none";
+  state.worldOverlay = overlay;
+
+  if (tierEl) {
+    tierEl.textContent =
+      tier === 3
+        ? "TIER 3 · STREET & CITIZENS"
+        : tier === 2
+        ? "TIER 2 · TOWN QUARTER"
+        : "TIER 1 · CONTINENT 256×256";
+    tierEl.classList.toggle("tier-2", tier === 2);
+    tierEl.classList.toggle("tier-3", tier === 3);
+  }
+  if (coordsEl) {
+    const hx = camInfo?.hoverX ?? 128;
+    const hy = camInfo?.hoverY ?? 128;
+    coordsEl.textContent = `(${hx}, ${hy}) · ${zoom.toFixed(2)}×`;
+  }
+  if (geoBtn) {
+    geoBtn.classList.toggle("wm-overlay-on", overlay === "geology");
+    geoBtn.textContent = overlay === "geology" ? "[G: GEOLOGY ON]" : "[G: GEOLOGY]";
+  }
+  if (ecoBtn) {
+    ecoBtn.classList.toggle("wm-overlay-on", overlay === "ecology");
+    ecoBtn.textContent = overlay === "ecology" ? "[E: ECOLOGY ON]" : "[E: ECOLOGY]";
+  }
+  renderWorldLegend();
+}
+
+function renderWorldLegend() {
+  const el = $("worldmap-legend");
+  if (!el) return;
+  const ov = state.worldOverlay;
+  if (ov === "geology") {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="wm-leg-head">◆ GEOLOGY · MINERAL SEAMS</div>
+      <div class="wm-leg-items">
+        <span><i class="wm-swatch" style="background:#e86f3a"></i>Iron Ore</span>
+        <span><i class="wm-swatch" style="background:#3ce0c2"></i>Copper Ore</span>
+        <span><i class="wm-swatch" style="background:#f09b46"></i>Coal Seam</span>
+        <span><i class="wm-swatch" style="background:#9d6bf0"></i>Crude Oil Seep</span>
+        <span><i class="wm-swatch" style="background:#f2c649"></i>Ancient Salvage</span>
+      </div>`;
+  } else if (ov === "ecology") {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="wm-leg-head">🌿 ECOLOGY · BIOSPHERE &amp; HERDS</div>
+      <div class="wm-leg-items">
+        <span><i class="wm-swatch" style="background:#46c9d8"></i>Rivers &amp; Canals</span>
+        <span><i class="wm-swatch" style="background:#6ad184"></i>Fertile Soil</span>
+        <span><i class="wm-swatch" style="background:#e8dca8"></i>Salinity Crust</span>
+        <span><i class="wm-swatch" style="background:#c98b48"></i>Draft Oxen</span>
+        <span><i class="wm-swatch" style="background:#f2ebd8"></i>Wool Goats</span>
+        <span><i class="wm-swatch" style="background:#6be8e0"></i>Marsh Waterfowl</span>
+      </div>`;
+  } else {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+  }
+}
+
+function renderWorldHoverCard(feature, transient = false) {
+  const el = $("worldmap-hover-card");
+  if (!el) return;
+  if (!feature) {
+    el.classList.add("hidden");
+    el.innerHTML = "";
+    return;
+  }
+  el.classList.remove("hidden");
+  el.classList.toggle("is-pinned", !transient);
+
+  if (feature.kind === "seam") {
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:${esc(feature.color || "#f0c451")}"></span>
+        <span class="wm-fc-title">${esc(feature.title)}</span>
+        <span class="wm-fc-tag">SEAM</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>${esc(feature.subtitle || "Mineral Deposit")} · <b>(${Math.round(feature.x)}, ${Math.round(feature.y)})</b></div>
+        <div>Tiles: <b>${fmtInt(feature.tiles ?? 0)}</b> · Richness: <b>${fmtInt(feature.richness ?? 0)}</b>${feature.nearestRegionName ? ` · Near <b>${esc(feature.nearestRegionName)}</b>` : ""}</div>
+      </div>`;
+  } else if (feature.kind === "herd") {
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:${esc(feature.color || "#c98b48")}"></span>
+        <span class="wm-fc-title">${esc(feature.title)}</span>
+        <span class="wm-fc-tag">HERD</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>${esc(feature.subtitle || "Livestock Herd")} · <b>(${Math.round(feature.x)}, ${Math.round(feature.y)})</b></div>
+        <div>Count: <b>${fmtInt(feature.count ?? 0)}</b>${feature.domesticatedBy != null ? ` · Keeper: <b>${esc(actorShortName(feature.domesticatedBy))}</b>` : ""}</div>
+      </div>`;
+  } else if (feature.kind === "person" && feature.person) {
+    const p = feature.person;
+    const fsm = String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
+    const carry = p.carrying && String(p.carrying).toLowerCase() !== "none" ? ` · Carrying: ${p.carrying}` : "";
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:#f0c451"></span>
+        <span class="wm-fc-title">👤 ${esc(p.name || `Citizen #${p.id}`)}</span>
+        <span class="wm-fc-tag">${esc(String(p.role || "citizen").toUpperCase())}</span>
+      </div>
+      <div class="wm-fc-body">
+        <div>State: <b>${esc(fsm)}</b>${esc(carry)}</div>
+        <div>Click to open Citizen Life Card &amp; Diary</div>
+      </div>`;
+  }
+
+  const closeBtn = $("btn-wm-fc-close");
+  if (closeBtn) {
+    closeBtn.onclick = () => {
+      state.worldFeatureCard = null;
+      if (worldViewport) worldViewport.selectedFeature = null;
+      renderWorldHoverCard(null);
+    };
+  }
+}
+
+function ensureWorldViewport() {
+  if (worldViewport) return worldViewport;
+  const canvas = $("worldmap-canvas");
+  if (!canvas) return null;
+
+  worldViewport = new ContiguousWorldViewport(canvas, {
+    getApiHeaders: () => {
+      const headers = {};
+      if (state.token) headers.Authorization = `Bearer ${state.token}`;
+      return headers;
+    },
+    getActorColor: actorColor,
+    onSelectRegion: (regionId) => {
+      state.selectedRegionId = regionId;
+      state.selectedPersonId = null;
+      state.selectedCourierId = null;
+      state.worldFeatureCard = null;
+      renderWorldHoverCard(null);
+      worldViewport?.setSelectedRegion(regionId);
+      worldViewport?.setSelectedPerson(null);
+      switchTab("inspect");
+      renderInspectTab();
+    },
+    onSelectCitizen: (regionId, personId) => {
+      state.worldFeatureCard = null;
+      renderWorldHoverCard(null);
+      selectWorldCitizen(regionId, personId);
+    },
+    onSelectFeature: (feature) => {
+      state.worldFeatureCard = feature;
+      renderWorldHoverCard(feature, false);
+    },
+    onHover: (info) => {
+      const bar = $("worldmap-hover");
+      const coordsEl = $("wm-coords");
+      if (coordsEl && info?.valid && worldViewport) {
+        coordsEl.textContent = `(${info.x}, ${info.y}) · ${worldViewport.cam.zoom.toFixed(2)}×`;
+      }
+      if (!info || !info.valid) {
+        if (!state.worldFeatureCard) renderWorldHoverCard(null);
+        if (bar) {
+          bar.textContent =
+            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [R] Full World.";
+        }
+        return;
+      }
+
+      const hit = info.hit;
+      if (hit?.kind === "person" && hit.person) {
+        const p = hit.person;
+        const fsm = String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
+        if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "person", person: p }, true);
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">👤 ${esc(p.name || `Citizen #${p.id}`)}</span>` +
+            ` · ${esc(p.role || "citizen")} · <b>${esc(fsm)}</b>` +
+            `<span style="color:var(--dim)"> · click for Citizen Life Card</span>`;
+        }
+        return;
+      }
+
+      if (!state.worldFeatureCard) renderWorldHoverCard(null);
+
+      if (hit?.kind === "settlement" && hit.settlement) {
+        const st = hit.settlement;
+        const r = regionById(st.region_id);
+        if (bar) {
+          bar.innerHTML = r
+            ? formatRegionHoverHtml(r, " · click to inspect · scroll to zoom streets")
+            : `<span class="hb-name">⌂ ${esc(st.name)}</span> · ${esc(st.controller_name || "Unclaimed")} · ${fmtInt(st.pop_total ?? 0)} pop · (${Math.round(st.x)}, ${Math.round(st.y)})`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "seam" && hit.seam) {
+        const sm = hit.seam;
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">◆ ${esc(sm.name || sm.kind_name || "Mineral Seam")}</span>` +
+            ` · ${esc(sm.kind_name || "")} · ${fmtInt(sm.tiles ?? 0)} tiles · richness ${fmtInt(sm.richness_total ?? 0)}` +
+            `<span style="color:var(--dim)"> · click to pin</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "herd" && hit.herd) {
+        const h = hit.herd;
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">🐂 ${esc(h.species_name || "Herd")}</span>` +
+            ` · ×${fmtInt(h.count ?? 0)} · (${Math.round(h.x)}, ${Math.round(h.y)})` +
+            `<span style="color:var(--dim)"> · click to pin</span>`;
+        }
+        return;
+      }
+
+      if (bar && info.tile) {
+        const t = info.tile;
+        const bits = [`(${t.x}, ${t.y})`, t.biome || "Basin"];
+        if (t.structure) bits.push(`Structure: ${t.structure}`);
+        if (t.deposit) bits.push(`Deposit: ${t.deposit}`);
+        if (t.vegetation) bits.push(`Flora: ${t.vegetation}`);
+        if (t.ownerActor != null) bits.push(`Realm: ${actorShortName(t.ownerActor)}`);
+        bar.textContent = bits.join(" · ");
+      }
+    },
+    onCameraChange: (camInfo) => updateWorldHud(camInfo),
+  });
+
+  if (state.worldOverview) {
+    worldViewport.setOverview(state.worldOverview, state.world);
+  }
+  worldViewport.setSelectedRegion(state.selectedRegionId);
+  worldViewport.setSelectedPerson(state.selectedPersonId);
+  worldViewport.setSelectedActor(state.selectedActorId);
+  updateWorldHud({ tier: worldViewport.getTier(), zoom: worldViewport.cam.zoom, overlay: worldViewport.overlay, hoverX: 128, hoverY: 128 });
+  return worldViewport;
+}
+
 function renderStage() {
+  const wmStage = $("worldmap-stage");
+  if (wmStage) wmStage.classList.toggle("active", state.view === "world");
   for (const v of ["iso", "df", "matrix", "svg"]) {
     const el = $(`view-${v}`);
     if (el) el.classList.toggle("active", state.view === v);
   }
-  if (state.view === "iso") {
-    syncIsoState();
-    isoViewport?.resize();
-  } else if (state.view === "df") {
-    renderDfCanvas(performance.now());
-  } else if (state.view === "matrix") {
-    renderMatrixView();
+  if (state.view === "world") {
+    const vp = ensureWorldViewport();
+    if (vp) {
+      vp.setSelectedRegion(state.selectedRegionId);
+      vp.setSelectedPerson(state.selectedPersonId);
+      vp.setSelectedActor(state.selectedActorId);
+      vp.resize();
+      vp.start();
+    }
   } else {
-    renderSvgMap();
+    worldViewport?.stop();
+    if (state.view === "iso") {
+      syncIsoState();
+      isoViewport?.resize();
+    } else if (state.view === "df") {
+      renderDfCanvas(performance.now());
+    } else if (state.view === "matrix") {
+      renderMatrixView();
+    } else {
+      renderSvgMap();
+    }
   }
 }
 
@@ -5170,7 +5558,8 @@ $("df-canvas").ondblclick = (ev) => {
 };
 
 window.addEventListener("resize", () => {
-  if (state.view === "iso") isoViewport?.resize();
+  if (state.view === "world") worldViewport?.resize();
+  else if (state.view === "iso") isoViewport?.resize();
   else if (state.view === "df") renderDfCanvas();
 });
 
@@ -5179,11 +5568,21 @@ window.addEventListener("keydown", (ev) => {
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (ev.key === "Escape") {
+    if (window.SiltFinder?.isOpen?.()) {
+      window.SiltFinder.close();
+      return;
+    }
     if (window.SiltTale?.isOpen?.()) {
       window.SiltTale.close();
       return;
     }
     if (closeOnboardingOverlays()) {
+      return;
+    }
+    if (state.worldFeatureCard) {
+      state.worldFeatureCard = null;
+      if (worldViewport) worldViewport.selectedFeature = null;
+      renderWorldHoverCard(null);
       return;
     }
     if (state.gmArmedTool) {
@@ -5200,6 +5599,23 @@ window.addEventListener("keydown", (ev) => {
   }
 
   if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+  if (state.view === "world") {
+    const vp = ensureWorldViewport();
+    if (!vp) return;
+    if (ev.key === "g" || ev.key === "G") {
+      vp.toggleOverlay("geology");
+    } else if (ev.key === "e" || ev.key === "E") {
+      vp.toggleOverlay("ecology");
+    } else if (ev.key === "r" || ev.key === "R") {
+      vp.resetCamera(true);
+    } else if (ev.key === "+" || ev.key === "=") {
+      vp.zoomBy(1.42);
+    } else if (ev.key === "-" || ev.key === "_") {
+      vp.zoomBy(1 / 1.42);
+    }
+    return;
+  }
 
   if ((ev.key === "b" || ev.key === "B") && state.view === "iso") {
     toggleIsoBioLayer();
@@ -5324,6 +5740,21 @@ $("btn-iso-underground").onclick = () => {
     updateZoomBreadcrumb();
   }
 };
+if ($("btn-wm-geology")) {
+  $("btn-wm-geology").onclick = () => ensureWorldViewport()?.toggleOverlay("geology");
+}
+if ($("btn-wm-ecology")) {
+  $("btn-wm-ecology").onclick = () => ensureWorldViewport()?.toggleOverlay("ecology");
+}
+if ($("btn-wm-zoom-in")) {
+  $("btn-wm-zoom-in").onclick = () => ensureWorldViewport()?.zoomBy(1.45);
+}
+if ($("btn-wm-zoom-out")) {
+  $("btn-wm-zoom-out").onclick = () => ensureWorldViewport()?.zoomBy(1 / 1.45);
+}
+if ($("btn-wm-reset")) {
+  $("btn-wm-reset").onclick = () => ensureWorldViewport()?.resetCamera(true);
+}
 if ($("btn-cinema-follow")) {
   $("btn-cinema-follow").onclick = () => toggleCinemaFollow();
 }
@@ -5411,7 +5842,9 @@ $("scrub-range").oninput = (e) => {
 for (const c of document.querySelectorAll(".chip[data-view]")) {
   c.onclick = async () => {
     state.view = c.dataset.view;
-    if (state.view === "iso" && state.zoomedRegionId != null) {
+    if (state.view === "world" && !state.worldOverview) {
+      fetchWorldOverview(true);
+    } else if (state.view === "iso" && state.zoomedRegionId != null) {
       ensureIsoViewport();
       syncIsoState();
       isoViewport.setMode("district", state.zoomedRegionId);
@@ -5483,6 +5916,7 @@ window.__SILT_STATE__ = state;
 window.SiltApp = {
   visitCitizen: (regionId, personId) => visitCitizen(regionId, personId),
   jumpToRegion: (regionId, opts) => jumpToRegion(regionId, opts),
+  flyToWorld: (x, y, zoom, label, regionId, personId) => flyToWorld(x, y, zoom, label, regionId, personId),
   getApiHeaders: () => {
     const headers = {};
     if (state.token) {
@@ -5501,7 +5935,10 @@ window.SiltApp = {
 };
 
 // === Boot ===
+ensureWorldViewport();
 ensureIsoViewport();
+updateChips();
+renderStage();
 const qsToken = new URLSearchParams(location.search).get("token");
 if (qsToken) {
   state.token = qsToken;

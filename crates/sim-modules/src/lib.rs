@@ -9,6 +9,7 @@ pub mod nonstate_v1;
 pub mod people_v1;
 pub mod politics_v1;
 pub mod pops_v1;
+pub mod worldmap_v2;
 
 use sim_core::SimModule;
 
@@ -17,6 +18,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
     vec![
         Box::new(ecology_v1::EcologyV1::default()),
         Box::new(biosphere_ca_v1::BiosphereCaV1::default()),
+        Box::new(worldmap_v2::WorldmapV2Module),
         Box::new(logistics_v1::LogisticsV1::default()),
         Box::new(economy_v1::EconomyV1::default()),
         Box::new(city_v1::CityV1::default()),
@@ -2236,5 +2238,226 @@ mod tests {
                 && !line.contains(&engine.world.physics.alkali_remedy),
             "unknown exp() feedback must not leak exact hidden remedy tags: {line}"
         );
+    }
+
+    #[test]
+    fn contiguous_worldmap_256x256_generates_multi_biome_seams_roads_and_herds() {
+        let cfg = LegendsConfig::default();
+        let (w, _b) = LegendsGenerator::generate("wm_gen_test", 4242, &cfg);
+        let wm = &w.worldmap;
+
+        assert!(wm.is_initialized(), "expected contiguous worldmap initialized");
+        assert_eq!(wm.width, 256);
+        assert_eq!(wm.height, 256);
+        assert_eq!(wm.chunk_size, WORLD_CHUNK_SIZE);
+        assert_eq!(wm.chunks_x, DEFAULT_WORLD_CHUNKS_X);
+        assert_eq!(wm.chunks_y, DEFAULT_WORLD_CHUNKS_Y);
+        assert_eq!(wm.chunks.len(), 256);
+
+        let mut biome_counts = [0usize; 8];
+        let mut road_or_bridge_tiles = 0usize;
+        for ch in &wm.chunks {
+            assert_eq!(ch.biome.len(), CHUNK_TILE_COUNT);
+            assert_eq!(ch.owner_actor.len(), CHUNK_TILE_COUNT);
+            for &b in &ch.biome {
+                if (b as usize) < biome_counts.len() {
+                    biome_counts[b as usize] += 1;
+                }
+            }
+            for &st in &ch.structure {
+                if matches!(
+                    st,
+                    STRUCT_PAVED_ROAD | STRUCT_DIRT_PATH | STRUCT_BRIDGE | STRUCT_CANAL
+                ) {
+                    road_or_bridge_tiles += 1;
+                }
+            }
+        }
+
+        let distinct_biomes = biome_counts.iter().filter(|&&c| c > 0).count();
+        assert!(
+            distinct_biomes >= 6,
+            "expected multi-biome earth (>=6 biomes), got {distinct_biomes}: {biome_counts:?}"
+        );
+        assert!(
+            biome_counts[BIOME_RIVER_WATER as usize] > 200,
+            "expected meandering rivers"
+        );
+        assert!(
+            biome_counts[BIOME_HIGHLAND_STONE as usize] > 400,
+            "expected northern highlands"
+        );
+        assert!(
+            biome_counts[BIOME_ARID_OIL_BASIN as usize] > 400,
+            "expected SE arid oil basin"
+        );
+        assert!(
+            biome_counts[BIOME_COASTAL_MARSH as usize] > 400,
+            "expected southern coastal marsh"
+        );
+
+        assert!(
+            (24..=36).contains(&wm.seams.len()),
+            "expected 24..=36 resource seams, got {}",
+            wm.seams.len()
+        );
+        assert!(wm
+            .seams
+            .iter()
+            .all(|s| !s.name.is_empty() && s.tiles > 0 && s.nearest_region.is_some()));
+
+        assert_eq!(wm.settlements.len(), w.graph.regions.len());
+        for (i, s) in wm.settlements.iter().enumerate() {
+            assert!((24..=232).contains(&s.x) && (24..=232).contains(&s.y));
+            assert_ne!(wm.get_biome(s.x, s.y), BIOME_RIVER_WATER);
+            assert_eq!(wm.get_structure(s.x, s.y), STRUCT_SETTLEMENT_HALL);
+            for other in &wm.settlements[i + 1..] {
+                let dx = s.x as i32 - other.x as i32;
+                let dy = s.y as i32 - other.y as i32;
+                assert!(
+                    dx * dx + dy * dy >= 32 * 32,
+                    "settlements {} and {} too close",
+                    s.name,
+                    other.name
+                );
+            }
+        }
+
+        assert_eq!(wm.corridors.len(), w.graph.routes.len());
+        assert!(wm.corridors.iter().all(|c| !c.tiles.is_empty() && c.length > 0));
+        assert!(road_or_bridge_tiles > 200, "expected stamped road corridors");
+
+        assert!(
+            (24..=32).contains(&wm.herds.len()),
+            "expected 24..=32 livestock herds, got {}",
+            wm.herds.len()
+        );
+        assert!(wm.herds.iter().any(|h| h.species == HERD_DRAFT_OXEN));
+        assert!(wm.herds.iter().any(|h| h.species == HERD_WOOL_GOATS));
+        assert!(wm.herds.iter().any(|h| h.species == HERD_MARSH_WATERFOWL));
+    }
+
+    #[test]
+    fn contiguous_worldmap_tick_updates_herds_ecology_and_stays_deterministic() {
+        let cfg = LegendsConfig::default();
+        let (w1, b1) = LegendsGenerator::generate("wm_tick_test", 7331, &cfg);
+        let init_herds: Vec<(u32, f32, f32)> = w1
+            .worldmap
+            .herds
+            .iter()
+            .map(|h| (h.id, h.x, h.y))
+            .collect();
+        let init_structs: usize = w1
+            .worldmap
+            .chunks
+            .iter()
+            .map(|c| c.structure.iter().filter(|&&s| s != STRUCT_NONE).count())
+            .sum();
+
+        let mut e1 = SimEngine::new(w1, b1, default_v1_modules());
+        e1.step_n(64);
+
+        let (w2, b2) = LegendsGenerator::generate("wm_tick_test", 7331, &cfg);
+        let mut e2 = SimEngine::new(w2, b2, default_v1_modules());
+        e2.step_n(64);
+
+        assert_eq!(e1.state_hash(), e2.state_hash());
+        assert_eq!(e1.world.worldmap, e2.world.worldmap);
+
+        let moved_herds = e1
+            .world
+            .worldmap
+            .herds
+            .iter()
+            .zip(init_herds.iter())
+            .filter(|(now, prev)| {
+                now.id == prev.0 && ((now.x - prev.1).abs() > 0.01 || (now.y - prev.2).abs() > 0.01)
+            })
+            .count();
+        assert!(moved_herds >= 5, "expected roaming livestock herds to move, moved={moved_herds}");
+
+        let after_structs: usize = e1
+            .world
+            .worldmap
+            .chunks
+            .iter()
+            .map(|c| c.structure.iter().filter(|&&s| s != STRUCT_NONE).count())
+            .sum();
+        assert!(
+            after_structs > init_structs,
+            "expected organic settlement sprawl after 64 ticks ({init_structs} -> {after_structs})"
+        );
+        assert!(
+            e1.world.worldmap.chunks.iter().any(|c| c.dirty),
+            "expected strided ecology/sprawl to mark updated chunks dirty"
+        );
+
+        // Verify controller sync repaints territory when a region changes owner
+        let target_rid = e1.world.worldmap.settlements[0].region_id;
+        let new_actor = *e1.world.graph.actors.keys().last().unwrap();
+        e1.world
+            .graph
+            .region_controller
+            .insert(target_rid, Some(new_actor));
+        e1.step_n(1);
+        let anchor = e1
+            .world
+            .worldmap
+            .settlement_anchor(target_rid)
+            .expect("expected anchor");
+        assert_eq!(anchor.controller_actor, Some(new_actor));
+        assert_eq!(
+            e1.world.worldmap.get_owner_actor(anchor.x, anchor.y),
+            new_actor.0 as u16
+        );
+    }
+
+    #[test]
+    fn contiguous_worldmap_overview_and_person_world_pos() {
+        let cfg = LegendsConfig::default();
+        let (w, _b) = LegendsGenerator::generate("wm_overview_test", 9191, &cfg);
+        let wm = &w.worldmap;
+
+        let ov = wm.overview_downsampled(4);
+        assert_eq!(ov.width, 256);
+        assert_eq!(ov.height, 256);
+        assert_eq!(ov.grid_w, 64);
+        assert_eq!(ov.grid_h, 64);
+        assert_eq!(ov.step, 4);
+        assert_eq!(ov.biome.len(), 64 * 64);
+        assert_eq!(ov.elevation.len(), 64 * 64);
+        assert_eq!(ov.water.len(), 64 * 64);
+        assert_eq!(ov.structure.len(), 64 * 64);
+        assert_eq!(ov.deposit_kind.len(), 64 * 64);
+        assert_eq!(ov.owner_actor.len(), 64 * 64);
+
+        assert!(
+            ov.biome.iter().any(|&b| b == BIOME_RIVER_WATER),
+            "expected overview to preserve rivers"
+        );
+        assert!(
+            ov.structure.iter().any(|&s| s == STRUCT_SETTLEMENT_HALL),
+            "expected overview to prioritize settlement halls"
+        );
+        assert!(
+            ov.deposit_kind.iter().any(|&d| d != DEPOSIT_NONE),
+            "expected overview to surface resource seams"
+        );
+        assert!(
+            ov.owner_actor.iter().any(|&a| a != 0),
+            "expected overview to include actor territory"
+        );
+
+        let anchor = &wm.settlements[0];
+        let p_center = wm.person_world_pos(anchor.region_id, 16, 16);
+        assert_eq!(p_center, (anchor.x as f32, anchor.y as f32));
+        let p_nw = wm.person_world_pos(anchor.region_id, 0, 0);
+        assert_eq!(
+            p_nw,
+            (anchor.x.saturating_sub(8) as f32, anchor.y.saturating_sub(8) as f32)
+        );
+        let p_se = wm.person_world_pos(anchor.region_id, 31, 31);
+        assert!(p_se.0 >= p_center.0 && p_se.0 <= 255.0);
+        assert!(p_se.1 >= p_center.1 && p_se.1 <= 255.0);
     }
 }

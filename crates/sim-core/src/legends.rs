@@ -1112,6 +1112,9 @@ impl LegendsGenerator {
         );
         world.ledgers.insert(cult_id, EpistemicLedger::new(cult_id));
 
+        // 8. Generate contiguous 256x256 Far-Future Living Earth world map
+        crate::worldmap_gen::generate_contiguous_worldmap(&mut world);
+
         (world, bus)
     }
 }

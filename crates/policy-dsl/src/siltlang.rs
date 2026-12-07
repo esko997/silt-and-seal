@@ -29,6 +29,8 @@ pub enum Collection {
     Districts, // @d
     Fsms,      // @fsm
     Biosphere, // @bio
+    Seams,     // @seam
+    Herds,     // @herd
 }
 
 impl Collection {
@@ -49,6 +51,8 @@ impl Collection {
             "d" | "dist" | "district" | "districts" | "city" | "cities" => Some(Self::Districts),
             "fsm" | "fsms" | "automaton" | "automata" => Some(Self::Fsms),
             "bio" | "biosphere" | "valley" | "ecology" => Some(Self::Biosphere),
+            "seam" | "seams" => Some(Self::Seams),
+            "herd" | "herds" => Some(Self::Herds),
             _ => None,
         }
     }
@@ -70,6 +74,8 @@ impl Collection {
             Self::Districts => "@d",
             Self::Fsms => "@fsm",
             Self::Biosphere => "@bio",
+            Self::Seams => "@seam",
+            Self::Herds => "@herd",
         }
     }
 }
@@ -1536,13 +1542,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd)"
                 ),
             });
         };
@@ -1993,7 +1999,9 @@ fn compile_selector_to_policy(
         | Collection::Currency
         | Collection::Districts
         | Collection::Fsms
-        | Collection::Biosphere => {
+        | Collection::Biosphere
+        | Collection::Seams
+        | Collection::Herds => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -2763,6 +2771,70 @@ mod tests {
                 }
                 other => panic!("expected @fsm filtered Query at idx {idx}, got {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn parses_seam_and_herd_collections() {
+        let prog = concat!(
+            "@seam[own]{id,name,kind,x,y,richness,region}; ",
+            "@seams[kind=iron]{id,name,tiles}; ",
+            "@seam[id=1]{id,name}; ",
+            "@herd{id,species,count,x,y}; ",
+            "@herds[own]{id,species,count,owner}"
+        );
+        let stmts = parse_siltlang(prog).expect("@seam and @herd queries should parse");
+        assert_eq!(stmts.len(), 5);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Seams);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(
+                    fields,
+                    &["id", "name", "kind", "x", "y", "richness", "region"]
+                );
+            }
+            other => panic!("expected @seam[own] Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Seams);
+                assert_eq!(
+                    selector.filter,
+                    Some(FilterExpr::Compare {
+                        metric: "kind".into(),
+                        op: CompOp::Eq,
+                        value: ValueLit::Ident("iron".into()),
+                    })
+                );
+                assert_eq!(fields, &["id", "name", "tiles"]);
+            }
+            other => panic!("expected @seams[kind=iron] Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Seams);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(fields, &["id", "name"]);
+            }
+            other => panic!("expected @seam[id=1] Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Herds);
+                assert_eq!(selector.filter, None);
+                assert_eq!(fields, &["id", "species", "count", "x", "y"]);
+            }
+            other => panic!("expected @herd Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Herds);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["id", "species", "count", "owner"]);
+            }
+            other => panic!("expected @herds[own] Query, got {other:?}"),
         }
     }
 }

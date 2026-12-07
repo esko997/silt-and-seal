@@ -7,6 +7,7 @@ pub mod module;
 pub mod persistence;
 pub mod truth;
 pub mod world;
+pub mod worldmap_gen;
 
 pub use ascii_map::*;
 pub use ascii_site::*;
@@ -17,3 +18,4 @@ pub use module::*;
 pub use persistence::*;
 pub use truth::*;
 pub use world::*;
+pub use worldmap_gen::*;

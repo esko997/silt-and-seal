@@ -210,6 +210,9 @@ pub struct WorldState {
     pub people: Vec<Person>,
     #[serde(default)]
     pub next_person_id: u32,
+    /// Contiguous 256x256 (16x16 chunk) Far-Future Living Earth world map.
+    #[serde(default)]
+    pub worldmap: ContiguousWorldMap,
 }
 
 impl WorldState {
@@ -255,6 +258,7 @@ impl WorldState {
             next_strain_id: 1,
             people: Vec::new(),
             next_person_id: 1,
+            worldmap: ContiguousWorldMap::default(),
         }
     }
 
@@ -285,6 +289,11 @@ impl WorldState {
         let mbytes = serde_json::to_vec(module_states).expect("module_states must serialize");
         hasher.update(&wbytes);
         hasher.update(&mbytes);
+        // Compact contiguous worldmap summary & active-chunk checksum for rock-solid parity
+        hasher.update((self.worldmap.settlements.len() as u64).to_le_bytes());
+        hasher.update((self.worldmap.seams.len() as u64).to_le_bytes());
+        hasher.update((self.worldmap.herds.len() as u64).to_le_bytes());
+        hasher.update(self.worldmap.compact_checksum().to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

@@ -551,6 +551,8 @@ enum RowRef {
     Entity(EntityId),
     Pop { site_id: SiteId, idx: usize },
     Fsm { actor_id: ActorId, idx: usize },
+    Seam { id: u32, idx: usize },
+    Herd { id: u32, idx: usize },
 }
 
 impl RowRef {
@@ -559,6 +561,8 @@ impl RowRef {
             RowRef::Entity(id) => id,
             RowRef::Pop { site_id, .. } => site_id,
             RowRef::Fsm { actor_id, .. } => actor_id,
+            RowRef::Seam { id, .. } => EntityId(id as u64),
+            RowRef::Herd { id, .. } => EntityId(id as u64),
         }
     }
 
@@ -572,6 +576,18 @@ impl RowRef {
                 .map(|c| c.region_id)
                 .unwrap_or(site_id),
             RowRef::Fsm { actor_id, .. } => actor_id,
+            RowRef::Seam { id, idx } => w
+                .worldmap
+                .seams
+                .get(idx)
+                .and_then(|s| s.nearest_region)
+                .unwrap_or(EntityId(id as u64)),
+            RowRef::Herd { id, idx } => w
+                .worldmap
+                .herds
+                .get(idx)
+                .and_then(|h| h.domesticated_by)
+                .unwrap_or(EntityId(id as u64)),
         }
     }
 }
@@ -716,6 +732,20 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
                 .map(RowRef::Entity)
                 .collect()
         }
+        Collection::Seams => w
+            .worldmap
+            .seams
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| RowRef::Seam { id: s.id, idx })
+            .collect(),
+        Collection::Herds => w
+            .worldmap
+            .herds
+            .iter()
+            .enumerate()
+            .map(|(idx, h)| RowRef::Herd { id: h.id, idx })
+            .collect(),
     }
 }
 
@@ -747,6 +777,8 @@ fn eval_filter(
                         .unwrap_or(false)
             }
             RowRef::Fsm { actor_id, .. } => actor_id == *target,
+            RowRef::Seam { id, .. } => target.0 == id as u64,
+            RowRef::Herd { id, .. } => target.0 == id as u64,
             RowRef::Entity(id) => {
                 id == *target
                     || (matches!(
@@ -791,6 +823,25 @@ fn eval_filter(
             | Collection::Archives
             | Collection::Currency
             | Collection::Fsms => true,
+            Collection::Seams => match row {
+                RowRef::Seam { idx, .. } => w
+                    .worldmap
+                    .seams
+                    .get(idx)
+                    .and_then(|s| s.nearest_region)
+                    .and_then(|rid| w.graph.region_controller.get(&rid).copied().flatten())
+                    == Some(aid),
+                _ => false,
+            },
+            Collection::Herds => match row {
+                RowRef::Herd { idx, .. } => w
+                    .worldmap
+                    .herds
+                    .get(idx)
+                    .and_then(|h| h.domesticated_by)
+                    == Some(aid),
+                _ => false,
+            },
         },
         FilterExpr::BorderAny => match col {
             Collection::Routes => {
@@ -970,6 +1021,8 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "sick",
             "mood",
         ],
+        Collection::Seams => &["id", "name", "kind", "x", "y", "tiles", "richness", "region"],
+        Collection::Herds => &["id", "species", "count", "x", "y", "owner"],
     }
 }
 
@@ -1589,6 +1642,44 @@ fn get_field_value(
                 _ => ledger
                     .and_then(|l| l.get_field(eid, &canonical_metric(&f)))
                     .map(|r| r.value.clone()),
+            }
+        }
+        Collection::Seams => {
+            let RowRef::Seam { idx, .. } = row else {
+                return None;
+            };
+            let s = w.worldmap.seams.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(s.id as i64)),
+                "name" => Some(FieldValue::Text(s.name.clone())),
+                "kind" | "kind_name" => Some(FieldValue::Text(s.kind_name().to_string())),
+                "kind_id" => Some(FieldValue::Int(s.kind as i64)),
+                "x" => Some(FieldValue::Int(s.x as i64)),
+                "y" => Some(FieldValue::Int(s.y as i64)),
+                "tiles" => Some(FieldValue::Int(s.tiles as i64)),
+                "richness" | "richness_total" => Some(FieldValue::Int(s.richness_total as i64)),
+                "region" | "region_id" | "nearest_region" => {
+                    s.nearest_region.map(FieldValue::Entity)
+                }
+                _ => None,
+            }
+        }
+        Collection::Herds => {
+            let RowRef::Herd { idx, .. } = row else {
+                return None;
+            };
+            let h = w.worldmap.herds.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(h.id as i64)),
+                "species" | "species_name" => Some(FieldValue::Text(h.species_name().to_string())),
+                "species_id" => Some(FieldValue::Int(h.species as i64)),
+                "count" => Some(FieldValue::Int(h.count as i64)),
+                "x" => Some(FieldValue::Float(h.x as f64)),
+                "y" => Some(FieldValue::Float(h.y as f64)),
+                "home_x" => Some(FieldValue::Int(h.home_x as i64)),
+                "home_y" => Some(FieldValue::Int(h.home_y as i64)),
+                "owner" | "domesticated_by" => h.domesticated_by.map(FieldValue::Entity),
+                _ => None,
             }
         }
     }
@@ -2948,6 +3039,96 @@ mod tests {
         assert!(
             q_out.contains("steward\tCALM"),
             "expected filtered @fsm row, got:\n{q_out}"
+        );
+    }
+
+    #[test]
+    fn siltlang_exec_seam_and_herd_queries() {
+        let (state, bundle) =
+            AppState::bootstrap("seam_herd_unit", 42, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+
+        assert!(
+            !rt.engine.world.worldmap.seams.is_empty(),
+            "expected bootstrapped worldmap to contain resource seams"
+        );
+        assert!(
+            !rt.engine.world.worldmap.herds.is_empty(),
+            "expected bootstrapped worldmap to contain livestock herds"
+        );
+
+        // Ensure at least one seam is attached to an owned region and one herd is domesticated by aid
+        let own_set: BTreeSet<RegionId> = rt.engine.world.graph.actor_regions(aid).into_iter().collect();
+        if !rt
+            .engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .any(|s| s.nearest_region.map(|r| own_set.contains(&r)).unwrap_or(false))
+        {
+            rt.engine.world.worldmap.seams[0].nearest_region = Some(own_rid);
+        }
+        if !rt
+            .engine
+            .world
+            .worldmap
+            .herds
+            .iter()
+            .any(|h| h.domesticated_by == Some(aid))
+        {
+            rt.engine.world.worldmap.herds[0].domesticated_by = Some(aid);
+        }
+
+        let first_seam_id = rt.engine.world.worldmap.seams[0].id;
+        let first_seam_kind = rt.engine.world.worldmap.seams[0].kind_name().to_string();
+        let first_seam_name = rt.engine.world.worldmap.seams[0].name.clone();
+
+        // 1. Default @seam query returns full TSV header and rows
+        let seam_all = parse_siltlang_stmt("@seam").expect("parse @seam");
+        let seam_all_out = exec_stmt(&mut rt, aid, seam_all).expect("exec @seam");
+        assert_eq!(
+            seam_all_out.lines().next().unwrap_or(""),
+            "id\tname\tkind\tx\ty\ttiles\trichness\tregion"
+        );
+        assert!(seam_all_out.contains(&first_seam_name));
+
+        // 2. Filtered @seam[own], @seam[id=...], and @seam[kind=...]
+        let seam_own =
+            parse_siltlang_stmt("@seam[own]{id,name,kind,x,y,richness,region}").expect("parse @seam[own]");
+        let seam_own_out = exec_stmt(&mut rt, aid, seam_own).expect("exec @seam[own]");
+        assert!(!seam_own_out.contains("(0 rows)"), "expected own seams:\n{seam_own_out}");
+
+        let seam_by_id =
+            parse_siltlang_stmt(&format!("@seam[id={first_seam_id}]{{id,name,kind}}"))
+                .expect("parse @seam[id=...]");
+        let seam_by_id_out = exec_stmt(&mut rt, aid, seam_by_id).expect("exec @seam[id=...]");
+        assert_eq!(seam_by_id_out.lines().count(), 2);
+        assert!(seam_by_id_out.contains(&first_seam_name));
+
+        let seam_by_kind =
+            parse_siltlang_stmt(&format!("@seam[kind=\"{first_seam_kind}\"]{{id,kind}}"))
+                .expect("parse @seam[kind=...]");
+        let seam_by_kind_out =
+            exec_stmt(&mut rt, aid, seam_by_kind).expect("exec @seam[kind=...]");
+        assert!(seam_by_kind_out.contains(&first_seam_kind));
+
+        // 3. Default @herd and @herd[own] queries
+        let herd_all = parse_siltlang_stmt("@herd{id,species,count,x,y,owner}").expect("parse @herd");
+        let herd_all_out = exec_stmt(&mut rt, aid, herd_all).expect("exec @herd");
+        assert_eq!(
+            herd_all_out.lines().next().unwrap_or(""),
+            "id\tspecies\tcount\tx\ty\towner"
+        );
+        assert!(!herd_all_out.contains("(0 rows)"));
+
+        let herd_own = parse_siltlang_stmt("@herd[own]{id,species,count,owner}").expect("parse @herd[own]");
+        let herd_own_out = exec_stmt(&mut rt, aid, herd_own).expect("exec @herd[own]");
+        assert!(
+            herd_own_out.contains(&aid.to_string()),
+            "expected domesticated herd owned by {aid}:\n{herd_own_out}"
         );
     }
 }

@@ -8,6 +8,7 @@ pub mod ids;
 pub mod living;
 pub mod schema;
 pub mod vec_map;
+pub mod worldmap;
 
 pub use api::*;
 pub use archive::*;
@@ -18,3 +19,4 @@ pub use events::*;
 pub use ids::*;
 pub use living::*;
 pub use schema::*;
+pub use worldmap::*;

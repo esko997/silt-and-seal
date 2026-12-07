@@ -5023,6 +5023,785 @@ pub async fn get_chronicle_export(
     })))
 }
 
+#[derive(Deserialize)]
+pub struct WorldmapChunksQuery {
+    pub cx0: Option<u16>,
+    pub cy0: Option<u16>,
+    pub cx1: Option<u16>,
+    pub cy1: Option<u16>,
+    pub tick: Option<u64>,
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct FinderQuery {
+    pub q: Option<String>,
+    pub category: Option<String>,
+    pub limit: Option<usize>,
+    pub token: Option<String>,
+}
+
+#[derive(Serialize)]
+struct FinderItem {
+    category: &'static str,
+    id: String,
+    title: String,
+    subtitle: String,
+    x: f32,
+    y: f32,
+    zoom: f32,
+    region_id: Option<RegionId>,
+    person_id: Option<u32>,
+}
+
+/// Downsampled contiguous worldmap overview (`GET /v1/spectator/worldmap/overview`).
+pub async fn get_worldmap_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorldQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    let ov = w.worldmap.overview_downsampled(4);
+
+    let mut pop_by_region: std::collections::HashMap<RegionId, usize> =
+        std::collections::HashMap::new();
+    for p in w.people.iter().filter(|p| p.alive) {
+        *pop_by_region.entry(p.region_id).or_insert(0) += 1;
+    }
+
+    let settlements: Vec<serde_json::Value> = w
+        .worldmap
+        .settlements
+        .iter()
+        .map(|s| {
+            let pop_total = pop_by_region.get(&s.region_id).copied().unwrap_or(0);
+            let controller_name = s.controller_actor.map(|aid| resolve_actor_name(w, aid));
+            serde_json::json!({
+                "region_id": s.region_id,
+                "name": s.name,
+                "x": s.x,
+                "y": s.y,
+                "radius": s.radius,
+                "biome": s.biome,
+                "biome_name": protocol::worldmap::biome_name(s.biome),
+                "controller_actor": s.controller_actor,
+                "controller_name": controller_name,
+                "pop_total": pop_total,
+            })
+        })
+        .collect();
+
+    let seams: Vec<serde_json::Value> = w
+        .worldmap
+        .seams
+        .iter()
+        .map(|seam| {
+            let nearest_region_name = seam.nearest_region.map(|rid| resolve_region_name(w, rid));
+            serde_json::json!({
+                "id": seam.id,
+                "name": seam.name,
+                "kind": seam.kind,
+                "kind_name": seam.kind_name(),
+                "x": seam.x,
+                "y": seam.y,
+                "tiles": seam.tiles,
+                "richness_total": seam.richness_total,
+                "nearest_region": seam.nearest_region,
+                "nearest_region_name": nearest_region_name,
+            })
+        })
+        .collect();
+
+    let herds: Vec<serde_json::Value> = w
+        .worldmap
+        .herds
+        .iter()
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "species": h.species,
+                "species_name": h.species_name(),
+                "x": h.x,
+                "y": h.y,
+                "count": h.count,
+                "domesticated_by": h.domesticated_by,
+            })
+        })
+        .collect();
+
+    let corridors: Vec<serde_json::Value> = w
+        .worldmap
+        .corridors
+        .iter()
+        .map(|c| {
+            let n = c.tiles.len();
+            let mut points: Vec<[u16; 2]> = Vec::with_capacity((n / 4) + 2);
+            for (idx, &(tx, ty)) in c.tiles.iter().enumerate() {
+                if idx == 0 || idx + 1 == n || idx % 4 == 0 {
+                    points.push([tx, ty]);
+                }
+            }
+            serde_json::json!({
+                "from_region": c.from_region,
+                "to_region": c.to_region,
+                "length": c.length,
+                "points": points,
+            })
+        })
+        .collect();
+
+    let total_tiles = (w.worldmap.width as usize) * (w.worldmap.height as usize);
+    let developed_tiles: usize = w
+        .worldmap
+        .chunks
+        .iter()
+        .flat_map(|ch| ch.structure.iter())
+        .filter(|&&st| st > 0)
+        .count();
+    let total_livestock: usize = w.worldmap.herds.iter().map(|h| h.count as usize).sum();
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "season": w.season(),
+        "width": ov.width,
+        "height": ov.height,
+        "chunk_size": ov.chunk_size,
+        "chunks_x": ov.chunks_x,
+        "chunks_y": ov.chunks_y,
+        "grid_w": ov.grid_w,
+        "grid_h": ov.grid_h,
+        "step": ov.step,
+        "biome": ov.biome,
+        "elevation": ov.elevation,
+        "water": ov.water,
+        "structure": ov.structure,
+        "deposit_kind": ov.deposit_kind,
+        "owner_actor": ov.owner_actor,
+        "settlements": settlements,
+        "seams": seams,
+        "herds": herds,
+        "corridors": corridors,
+        "stats": {
+            "total_tiles": total_tiles,
+            "developed_tiles": developed_tiles,
+            "seams_count": w.worldmap.seams.len(),
+            "herds_count": w.worldmap.herds.len(),
+            "total_livestock": total_livestock,
+        },
+    })))
+}
+
+/// Stream viewport worldmap chunks, citizens, and herds (`GET /v1/spectator/worldmap/chunks`).
+pub async fn get_worldmap_chunks(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorldmapChunksQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    let chunk_size = if w.worldmap.chunk_size > 0 {
+        w.worldmap.chunk_size
+    } else {
+        protocol::worldmap::WORLD_CHUNK_SIZE
+    };
+
+    if !w.worldmap.is_initialized() || w.worldmap.chunks_x == 0 || w.worldmap.chunks_y == 0 {
+        return Ok(Json(serde_json::json!({
+            "tick": w.tick,
+            "season": w.season(),
+            "chunk_size": chunk_size,
+            "cx0": 0u16,
+            "cy0": 0u16,
+            "cx1": 0u16,
+            "cy1": 0u16,
+            "chunks": Vec::<serde_json::Value>::new(),
+            "people": Vec::<serde_json::Value>::new(),
+            "herds": Vec::<serde_json::Value>::new(),
+        })));
+    }
+
+    let max_cx = w.worldmap.chunks_x - 1;
+    let max_cy = w.worldmap.chunks_y - 1;
+    let mut cx0 = q.cx0.unwrap_or(0).min(max_cx);
+    let mut cy0 = q.cy0.unwrap_or(0).min(max_cy);
+    let mut cx1 = q.cx1.unwrap_or(3).min(max_cx);
+    let mut cy1 = q.cy1.unwrap_or(3).min(max_cy);
+    if cx1 < cx0 {
+        std::mem::swap(&mut cx0, &mut cx1);
+    }
+    if cy1 < cy0 {
+        std::mem::swap(&mut cy0, &mut cy1);
+    }
+    while ((cx1 - cx0) as usize + 1) * ((cy1 - cy0) as usize + 1) > 36 {
+        if (cx1 - cx0) >= (cy1 - cy0) && cx1 > cx0 {
+            cx1 -= 1;
+        } else if cy1 > cy0 {
+            cy1 -= 1;
+        } else {
+            break;
+        }
+    }
+
+    let mut chunks: Vec<serde_json::Value> =
+        Vec::with_capacity(((cx1 - cx0) as usize + 1) * ((cy1 - cy0) as usize + 1));
+    for cy in cy0..=cy1 {
+        for cx in cx0..=cx1 {
+            if let Some(ch) = w.worldmap.chunk(cx, cy) {
+                chunks.push(serde_json::json!({
+                    "cx": ch.cx,
+                    "cy": ch.cy,
+                    "elevation": ch.elevation,
+                    "biome": ch.biome,
+                    "water": ch.water,
+                    "fertility": ch.fertility,
+                    "salinity": ch.salinity,
+                    "vegetation": ch.vegetation,
+                    "deposit_kind": ch.deposit_kind,
+                    "deposit_richness": ch.deposit_richness,
+                    "structure": ch.structure,
+                    "owner_actor": ch.owner_actor,
+                    "controller_region": ch.controller_region,
+                }));
+            }
+        }
+    }
+
+    let min_x = (cx0 as f32) * (chunk_size as f32);
+    let max_x = ((cx1 as f32) + 1.0) * (chunk_size as f32);
+    let min_y = (cy0 as f32) * (chunk_size as f32);
+    let max_y = ((cy1 as f32) + 1.0) * (chunk_size as f32);
+
+    let mut people: Vec<serde_json::Value> = Vec::new();
+    for p in w.people.iter().filter(|p| p.alive) {
+        let (wx, wy) = w.worldmap.person_world_pos(p.region_id, p.x, p.y);
+        if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
+            people.push(serde_json::json!({
+                "id": p.id,
+                "name": p.name,
+                "region_id": p.region_id,
+                "x": wx,
+                "y": wy,
+                "role": p.role,
+                "fsm_state": p.fsm_state,
+                "mood": p.mood,
+                "health": p.health,
+                "infection_strain": p.infection_strain,
+                "carrying": p.carrying,
+            }));
+            if people.len() >= 1200 {
+                break;
+            }
+        }
+    }
+
+    let herds: Vec<serde_json::Value> = w
+        .worldmap
+        .herds
+        .iter()
+        .filter(|h| h.x >= min_x && h.x <= max_x && h.y >= min_y && h.y <= max_y)
+        .map(|h| {
+            serde_json::json!({
+                "id": h.id,
+                "species": h.species,
+                "species_name": h.species_name(),
+                "x": h.x,
+                "y": h.y,
+                "count": h.count,
+                "home_x": h.home_x,
+                "home_y": h.home_y,
+                "domesticated_by": h.domesticated_by,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "season": w.season(),
+        "chunk_size": chunk_size,
+        "cx0": cx0,
+        "cy0": cy0,
+        "cx1": cx1,
+        "cy1": cy1,
+        "chunks": chunks,
+        "people": people,
+        "herds": herds,
+    })))
+}
+
+/// Universal Ctrl+K world finder across settlements, seams, herds, citizens, and factions (`GET /v1/spectator/finder`).
+pub async fn get_world_finder(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<FinderQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+
+    let raw_q = q.q.as_deref().unwrap_or("").trim();
+    let q_lower = raw_q.to_ascii_lowercase();
+    let limit = q.limit.unwrap_or(24).clamp(1, 50);
+    let cat_filter: Option<String> = q
+        .category
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"))
+        .map(|s| s.to_ascii_lowercase());
+    let allow_cat = |cat: &str| -> bool {
+        match cat_filter.as_deref() {
+            None => true,
+            Some(f) => f == cat || f.trim_end_matches('s') == cat,
+        }
+    };
+
+    let mut pop_by_region: std::collections::HashMap<RegionId, usize> =
+        std::collections::HashMap::new();
+    for p in w.people.iter().filter(|p| p.alive) {
+        *pop_by_region.entry(p.region_id).or_insert(0) += 1;
+    }
+
+    let mut governor_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut official_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for c in w.graph.characters.values().filter(|c| c.alive) {
+        if let Some(pid) = c.person_id {
+            official_pids.insert(pid);
+            if c.office == OfficeKind::Governor {
+                governor_pids.insert(pid);
+            }
+        }
+    }
+
+    let mut results: Vec<FinderItem> = Vec::with_capacity(limit);
+
+    if q_lower.is_empty() {
+        // Curated Ctrl+K highlights: all settlements, top 6 richest seams, top 4 largest herds,
+        // linked governors / notable citizens, and active factions when space or category requests them.
+        if allow_cat("settlement") {
+            for s in &w.worldmap.settlements {
+                let biome_name = protocol::worldmap::biome_name(s.biome);
+                let ctrl_name = s.controller_actor.map(|aid| resolve_actor_name(w, aid));
+                let pop = pop_by_region.get(&s.region_id).copied().unwrap_or(0);
+                let subtitle = match &ctrl_name {
+                    Some(c) => format!("{biome_name} · {c} · {pop} citizens"),
+                    None => format!("{biome_name} · Unclaimed · {pop} citizens"),
+                };
+                results.push(FinderItem {
+                    category: "settlement",
+                    id: s.region_id.to_string(),
+                    title: s.name.clone(),
+                    subtitle,
+                    x: s.x as f32,
+                    y: s.y as f32,
+                    zoom: 1.05,
+                    region_id: Some(s.region_id),
+                    person_id: None,
+                });
+            }
+        }
+
+        if allow_cat("seam") {
+            let mut sorted_seams: Vec<_> = w.worldmap.seams.iter().collect();
+            sorted_seams.sort_by(|a, b| {
+                b.richness_total
+                    .cmp(&a.richness_total)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let take_n = if cat_filter.is_some() { limit } else { 6 };
+            for seam in sorted_seams.into_iter().take(take_n) {
+                let near = seam
+                    .nearest_region
+                    .map(|rid| format!(" · near {}", resolve_region_name(w, rid)))
+                    .unwrap_or_default();
+                results.push(FinderItem {
+                    category: "seam",
+                    id: format!("seam:{}", seam.id),
+                    title: seam.name.clone(),
+                    subtitle: format!(
+                        "{} · {} tiles · richness {}{}",
+                        seam.kind_name(),
+                        seam.tiles,
+                        seam.richness_total,
+                        near
+                    ),
+                    x: seam.x as f32,
+                    y: seam.y as f32,
+                    zoom: 1.25,
+                    region_id: seam.nearest_region,
+                    person_id: None,
+                });
+            }
+        }
+
+        if allow_cat("herd") {
+            let mut sorted_herds: Vec<_> = w.worldmap.herds.iter().collect();
+            sorted_herds.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.id.cmp(&b.id)));
+            let take_n = if cat_filter.is_some() { limit } else { 4 };
+            for h in sorted_herds.into_iter().take(take_n) {
+                let subtitle = match h.domesticated_by {
+                    Some(aid) => {
+                        format!("{} head · {}", h.count, resolve_actor_name(w, aid))
+                    }
+                    None => format!("{} head · wild herd", h.count),
+                };
+                results.push(FinderItem {
+                    category: "herd",
+                    id: format!("herd:{}", h.id),
+                    title: format!("{} Herd #{}", h.species_name(), h.id),
+                    subtitle,
+                    x: h.x,
+                    y: h.y,
+                    zoom: 1.35,
+                    region_id: None,
+                    person_id: None,
+                });
+            }
+        }
+
+        if allow_cat("citizen") {
+            let mut scored_people: Vec<(i64, &Person)> = w
+                .people
+                .iter()
+                .filter(|p| p.alive)
+                .map(|p| {
+                    let mut score: i64 = 0;
+                    if governor_pids.contains(&p.id) {
+                        score += 500;
+                    } else if official_pids.contains(&p.id) {
+                        score += 350;
+                    }
+                    score += (p.journal.len().min(4) as i64) * 50;
+                    if matches!(
+                        p.role,
+                        HumanRole::Healer | HumanRole::Builder | HumanRole::Scribe | HumanRole::Elder
+                    ) {
+                        score += 60;
+                    }
+                    score += (p.skill as i64) / 2;
+                    (score, p)
+                })
+                .collect();
+            scored_people.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+            let take_n = if cat_filter.is_some() { limit } else { 8 };
+            for (_, p) in scored_people.into_iter().take(take_n) {
+                let (wx, wy) = w.worldmap.person_world_pos(p.region_id, p.x, p.y);
+                let gov_tag = if governor_pids.contains(&p.id) {
+                    "Governor · "
+                } else {
+                    ""
+                };
+                results.push(FinderItem {
+                    category: "citizen",
+                    id: format!("person:{}", p.id),
+                    title: p.name.clone(),
+                    subtitle: format!(
+                        "{}{} · {} · {}",
+                        gov_tag,
+                        p.role.as_str(),
+                        p.fsm_state.as_str(),
+                        resolve_region_name(w, p.region_id)
+                    ),
+                    x: wx,
+                    y: wy,
+                    zoom: 1.85,
+                    region_id: Some(p.region_id),
+                    person_id: Some(p.id),
+                });
+            }
+        }
+
+        if allow_cat("faction") {
+            for a in w.graph.actors.values().filter(|a| a.active) {
+                let cap_rid = w.graph.actor_capital_region(a.id);
+                let anchor = cap_rid
+                    .and_then(|rid| w.worldmap.settlement_anchor(rid))
+                    .or_else(|| {
+                        w.worldmap
+                            .settlements
+                            .iter()
+                            .find(|s| s.controller_actor == Some(a.id))
+                    });
+                let Some(anc) = anchor else {
+                    continue;
+                };
+                let region_cnt = w.graph.actor_regions(a.id).len();
+                results.push(FinderItem {
+                    category: "faction",
+                    id: a.id.to_string(),
+                    title: a.name.clone(),
+                    subtitle: format!(
+                        "{:?} · {} regions · capital {}",
+                        a.actor_kind, region_cnt, anc.name
+                    ),
+                    x: anc.x as f32,
+                    y: anc.y as f32,
+                    zoom: 0.65,
+                    region_id: Some(anc.region_id),
+                    person_id: None,
+                });
+            }
+        }
+
+        results.truncate(limit);
+    } else {
+        // Scored substring search across all enabled categories.
+        let mut ranked: Vec<(u8, FinderItem)> = Vec::new();
+
+        if allow_cat("settlement") {
+            for s in &w.worldmap.settlements {
+                let biome_name = protocol::worldmap::biome_name(s.biome);
+                let ctrl_name = s.controller_actor.map(|aid| resolve_actor_name(w, aid));
+                let name_l = s.name.to_ascii_lowercase();
+                let biome_l = biome_name.to_ascii_lowercase();
+                let ctrl_l = ctrl_name
+                    .as_deref()
+                    .map(|n| n.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if name_l.contains(&q_lower)
+                    || biome_l.contains(&q_lower)
+                    || (!ctrl_l.is_empty() && ctrl_l.contains(&q_lower))
+                    || s.region_id.to_string().to_ascii_lowercase().contains(&q_lower)
+                {
+                    let prio = if name_l.starts_with(&q_lower) {
+                        0
+                    } else if name_l.contains(&q_lower) {
+                        1
+                    } else {
+                        2
+                    };
+                    let pop = pop_by_region.get(&s.region_id).copied().unwrap_or(0);
+                    let subtitle = match &ctrl_name {
+                        Some(c) => format!("{biome_name} · {c} · {pop} citizens"),
+                        None => format!("{biome_name} · Unclaimed · {pop} citizens"),
+                    };
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "settlement",
+                            id: s.region_id.to_string(),
+                            title: s.name.clone(),
+                            subtitle,
+                            x: s.x as f32,
+                            y: s.y as f32,
+                            zoom: 1.05,
+                            region_id: Some(s.region_id),
+                            person_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("faction") {
+            let fallback_x = (w.worldmap.width as f32) * 0.5;
+            let fallback_y = (w.worldmap.height as f32) * 0.5;
+            for a in w.graph.actors.values() {
+                let name_l = a.name.to_ascii_lowercase();
+                let kind_l = format!("{:?}", a.actor_kind).to_ascii_lowercase();
+                if name_l.contains(&q_lower)
+                    || kind_l.contains(&q_lower)
+                    || a.id.to_string().to_ascii_lowercase().contains(&q_lower)
+                {
+                    let cap_rid = w.graph.actor_capital_region(a.id);
+                    let anchor = cap_rid
+                        .and_then(|rid| w.worldmap.settlement_anchor(rid))
+                        .or_else(|| {
+                            w.worldmap
+                                .settlements
+                                .iter()
+                                .find(|s| s.controller_actor == Some(a.id))
+                        });
+                    let (ax, ay, reg_id, cap_label) = match anchor {
+                        Some(anc) => (
+                            anc.x as f32,
+                            anc.y as f32,
+                            Some(anc.region_id),
+                            format!(" · capital {}", anc.name),
+                        ),
+                        None => (fallback_x, fallback_y, cap_rid, String::new()),
+                    };
+                    let prio = if name_l.starts_with(&q_lower) { 0 } else { 1 };
+                    let region_cnt = w.graph.actor_regions(a.id).len();
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "faction",
+                            id: a.id.to_string(),
+                            title: a.name.clone(),
+                            subtitle: format!(
+                                "{:?} · {} regions{}",
+                                a.actor_kind, region_cnt, cap_label
+                            ),
+                            x: ax,
+                            y: ay,
+                            zoom: 0.65,
+                            region_id: reg_id,
+                            person_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("seam") {
+            for seam in &w.worldmap.seams {
+                let name_l = seam.name.to_ascii_lowercase();
+                let kind_l = seam.kind_name().to_ascii_lowercase();
+                if name_l.contains(&q_lower) || kind_l.contains(&q_lower) {
+                    let prio = if name_l.starts_with(&q_lower) || kind_l.starts_with(&q_lower) {
+                        1
+                    } else {
+                        2
+                    };
+                    let near = seam
+                        .nearest_region
+                        .map(|rid| format!(" · near {}", resolve_region_name(w, rid)))
+                        .unwrap_or_default();
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "seam",
+                            id: format!("seam:{}", seam.id),
+                            title: seam.name.clone(),
+                            subtitle: format!(
+                                "{} · {} tiles · richness {}{}",
+                                seam.kind_name(),
+                                seam.tiles,
+                                seam.richness_total,
+                                near
+                            ),
+                            x: seam.x as f32,
+                            y: seam.y as f32,
+                            zoom: 1.25,
+                            region_id: seam.nearest_region,
+                            person_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("herd") {
+            for h in &w.worldmap.herds {
+                let sp_l = h.species_name().to_ascii_lowercase();
+                let owner_name = h.domesticated_by.map(|aid| resolve_actor_name(w, aid));
+                let owner_l = owner_name
+                    .as_deref()
+                    .map(|n| n.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if sp_l.contains(&q_lower) || (!owner_l.is_empty() && owner_l.contains(&q_lower)) {
+                    let prio = if sp_l.starts_with(&q_lower) { 1 } else { 2 };
+                    let subtitle = match &owner_name {
+                        Some(owner) => format!("{} head · {}", h.count, owner),
+                        None => format!("{} head · wild herd", h.count),
+                    };
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "herd",
+                            id: format!("herd:{}", h.id),
+                            title: format!("{} Herd #{}", h.species_name(), h.id),
+                            subtitle,
+                            x: h.x,
+                            y: h.y,
+                            zoom: 1.35,
+                            region_id: None,
+                            person_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("citizen") {
+            let mut citizen_hits: Vec<(u8, &Person)> = Vec::new();
+            for p in w.people.iter().filter(|p| p.alive) {
+                let name_l = p.name.to_ascii_lowercase();
+                let role_l = p.role.as_str().to_ascii_lowercase();
+                let state_l = p.fsm_state.as_str().to_ascii_lowercase();
+                if name_l.contains(&q_lower)
+                    || role_l.contains(&q_lower)
+                    || state_l.contains(&q_lower)
+                {
+                    let prio = if name_l.starts_with(&q_lower) {
+                        0
+                    } else if name_l.contains(&q_lower) {
+                        2
+                    } else {
+                        3
+                    };
+                    citizen_hits.push((prio, p));
+                }
+            }
+            citizen_hits.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| {
+                        governor_pids
+                            .contains(&b.1.id)
+                            .cmp(&governor_pids.contains(&a.1.id))
+                    })
+                    .then_with(|| b.1.skill.cmp(&a.1.skill))
+                    .then_with(|| a.1.id.cmp(&b.1.id))
+            });
+            for (prio, p) in citizen_hits.into_iter().take(limit) {
+                let (wx, wy) = w.worldmap.person_world_pos(p.region_id, p.x, p.y);
+                let gov_tag = if governor_pids.contains(&p.id) {
+                    "Governor · "
+                } else {
+                    ""
+                };
+                ranked.push((
+                    prio,
+                    FinderItem {
+                        category: "citizen",
+                        id: format!("person:{}", p.id),
+                        title: p.name.clone(),
+                        subtitle: format!(
+                            "{}{} · {} · {}",
+                            gov_tag,
+                            p.role.as_str(),
+                            p.fsm_state.as_str(),
+                            resolve_region_name(w, p.region_id)
+                        ),
+                        x: wx,
+                        y: wy,
+                        zoom: 1.85,
+                        region_id: Some(p.region_id),
+                        person_id: Some(p.id),
+                    },
+                ));
+            }
+        }
+
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.title.cmp(&b.1.title)));
+        results = ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, item)| item)
+            .collect();
+    }
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "query": raw_q,
+        "category": cat_filter,
+        "total": results.len(),
+        "results": results,
+    })))
+}
+
 pub async fn post_gm_clock(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5454,6 +6233,170 @@ mod tests {
                         "pathogen_strains entry missing key '{skey}'"
                     );
                 }
+            }
+        });
+
+        handle.await.unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn worldmap_and_finder_endpoints_work_under_public_spectator_mode() {
+        let (state, _bundle) =
+            AppState::bootstrap("worldmap_finder_unit", 42, None, 1000, true).unwrap();
+        state.set_public_spectator(true).await;
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+
+            // 1. /v1/spectator/worldmap/overview
+            let mut ov_resp = client
+                .get(&format!("{base}/v1/spectator/worldmap/overview"))
+                .call()
+                .unwrap();
+            assert_eq!(ov_resp.status().as_u16(), 200);
+            let ov: serde_json::Value = ov_resp.body_mut().read_json().unwrap();
+            for key in [
+                "tick",
+                "season",
+                "width",
+                "height",
+                "chunk_size",
+                "chunks_x",
+                "chunks_y",
+                "grid_w",
+                "grid_h",
+                "step",
+                "biome",
+                "elevation",
+                "water",
+                "structure",
+                "deposit_kind",
+                "owner_actor",
+                "settlements",
+                "seams",
+                "herds",
+                "corridors",
+                "stats",
+            ] {
+                assert!(
+                    ov.get(key).is_some(),
+                    "missing key '{key}' in /v1/spectator/worldmap/overview"
+                );
+            }
+            let settlements = ov["settlements"].as_array().unwrap();
+            assert!(!settlements.is_empty(), "expected settlements in overview");
+            assert!(settlements[0].get("pop_total").is_some());
+            assert!(settlements[0].get("biome_name").is_some());
+            assert!(ov["stats"]["total_tiles"].as_u64().unwrap_or(0) > 0);
+
+            // 2. /v1/spectator/worldmap/chunks?cx0=0&cy0=0&cx1=2&cy1=2
+            let mut ch_resp = client
+                .get(&format!(
+                    "{base}/v1/spectator/worldmap/chunks?cx0=0&cy0=0&cx1=2&cy1=2"
+                ))
+                .call()
+                .unwrap();
+            assert_eq!(ch_resp.status().as_u16(), 200);
+            let ch: serde_json::Value = ch_resp.body_mut().read_json().unwrap();
+            for key in [
+                "tick",
+                "season",
+                "chunk_size",
+                "cx0",
+                "cy0",
+                "cx1",
+                "cy1",
+                "chunks",
+                "people",
+                "herds",
+            ] {
+                assert!(
+                    ch.get(key).is_some(),
+                    "missing key '{key}' in /v1/spectator/worldmap/chunks"
+                );
+            }
+            let chunks_arr = ch["chunks"].as_array().unwrap();
+            assert_eq!(chunks_arr.len(), 9, "expected 3x3=9 chunks for 0..=2 x 0..=2");
+            assert!(chunks_arr[0].get("elevation").is_some());
+            assert!(chunks_arr[0].get("owner_actor").is_some());
+
+            // Verify 36-chunk area clamp when requesting a huge window
+            let mut big_resp = client
+                .get(&format!(
+                    "{base}/v1/spectator/worldmap/chunks?cx0=0&cy0=0&cx1=15&cy1=15"
+                ))
+                .call()
+                .unwrap();
+            assert_eq!(big_resp.status().as_u16(), 200);
+            let big: serde_json::Value = big_resp.body_mut().read_json().unwrap();
+            assert!(
+                big["chunks"].as_array().unwrap().len() <= 36,
+                "chunks endpoint must clamp viewport to <= 36 chunks"
+            );
+
+            // 3. /v1/spectator/finder?q= (curated highlights) and filtered query
+            let mut f_resp = client
+                .get(&format!("{base}/v1/spectator/finder?q="))
+                .call()
+                .unwrap();
+            assert_eq!(f_resp.status().as_u16(), 200);
+            let finder: serde_json::Value = f_resp.body_mut().read_json().unwrap();
+            let results = finder["results"].as_array().unwrap();
+            assert!(!results.is_empty(), "expected curated highlights for empty q=");
+            for key in [
+                "category",
+                "id",
+                "title",
+                "subtitle",
+                "x",
+                "y",
+                "zoom",
+                "region_id",
+                "person_id",
+            ] {
+                assert!(
+                    results[0].as_object().unwrap().contains_key(key),
+                    "finder item missing key '{key}'"
+                );
+            }
+            assert!(
+                results.iter().any(|r| r["category"] == "settlement"),
+                "expected at least one settlement highlight"
+            );
+
+            // Search for the first alphanumeric token of the first settlement's name
+            let first_name = settlements[0]["name"].as_str().unwrap_or("");
+            let token: String = first_name
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !token.is_empty() {
+                let mut q_resp = client
+                    .get(&format!(
+                        "{base}/v1/spectator/finder?q={token}&category=settlement"
+                    ))
+                    .call()
+                    .unwrap();
+                assert_eq!(q_resp.status().as_u16(), 200);
+                let q_json: serde_json::Value = q_resp.body_mut().read_json().unwrap();
+                let q_res = q_json["results"].as_array().unwrap();
+                assert!(
+                    q_res.iter().any(|r| r["title"].as_str() == Some(first_name)),
+                    "expected settlement '{first_name}' when searching '{token}'"
+                );
             }
         });
 

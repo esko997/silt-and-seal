@@ -1,0 +1,2959 @@
+// Smooth 3-Tier Zoom SimCity 2000 Contiguous 256×256 World Viewport for Silt & Seal v2
+// Tier 1 (zoom < 0.50): Pre-rendered 64×64 Continent Diamond, Road Corridors, Seams, Settlement Banners
+// Tier 2 (zoom >= 0.50): Chunk-Cached 16×16 Micro-Tile Dioramas (LRU 64), Auto-Tiled Roads/Canals/Bridges, Buildings, Herds, Smoke/Shimmer
+// Tier 3 (zoom >= 1.15): Street-Scale Living Citizens with Role Colors, Carrying Pips, Hover Tooltips & Click-to-Inspect
+
+import { getFactionHeraldry, registerWorldActors } from "./heraldry.js";
+
+const WORLD_W = 256;
+const WORLD_H = 256;
+const CHUNK_SIZE = 16;
+const CHUNKS_X = 16;
+const CHUNKS_Y = 16;
+
+// Base isometric tile dimensions (zoom = 0.18..0.24 fits the entire 256×256 diamond continent)
+const TILE_W = 24;
+const TILE_H = 12;
+const HALF_W = TILE_W * 0.5; // 12
+const HALF_H = TILE_H * 0.5; // 6
+const ELEV_SCALE = 18;
+
+const MIN_ZOOM = 0.18;
+const MAX_ZOOM = 3.0;
+const TIER2_ZOOM = 0.50;
+const TIER3_ZOOM = 1.15;
+const MAX_CHUNK_CACHE = 64;
+const MAX_CHUNK_BOX = 6;
+
+const CHUNK_CANVAS_W = CHUNK_SIZE * TILE_W + 24; // 408
+const CHUNK_CANVAS_H = CHUNK_SIZE * TILE_H + 68; // 260
+const CHUNK_ORIGIN_X = CHUNK_CANVAS_W * 0.5;     // 204
+const CHUNK_ORIGIN_Y = 46;
+
+const BIOME_PALETTES = {
+  river:    { name: "River",          top: [34, 134, 148], hi: [74, 194, 206], left: [22, 92, 104], right: [16, 70, 82] },
+  alluvial: { name: "Alluvial Plain", top: [110, 140, 74], hi: [132, 164, 90], left: [84, 94, 54],  right: [64, 72, 42] },
+  forest:   { name: "Hardwood Forest",top: [62, 94, 52],   hi: [78, 114, 64],  left: [48, 68, 40],  right: [36, 52, 30] },
+  grassland:{ name: "Grassland",      top: [148, 156, 78], hi: [170, 178, 92], left: [110, 108, 56],right: [84, 82, 42] },
+  highland: { name: "Highland Ridge", top: [126, 122, 114],hi: [152, 146, 136],left: [92, 88, 82],  right: [68, 64, 60] },
+  arid:     { name: "Arid Oil Basin", top: [182, 142, 84], hi: [206, 166, 102],left: [138, 102, 58],right: [104, 76, 42] },
+  marsh:    { name: "Coastal Marsh",  top: [74, 116, 102], hi: [92, 140, 124], left: [54, 84, 74],  right: [40, 64, 56] },
+  ruin:     { name: "Ruin Field",     top: [104, 92, 112], hi: [128, 114, 138],left: [76, 66, 84],  right: [56, 48, 62] },
+  salt:     { name: "Salt Flat",      top: [198, 186, 154],hi: [222, 212, 182],left: [146, 134, 108],right: [112, 102, 82] },
+};
+
+const DEFAULT_BIOME_CODES = [
+  "river",      // 0: BIOME_RIVER_WATER
+  "alluvial",   // 1: BIOME_ALLUVIAL_PLAIN
+  "forest",     // 2: BIOME_HARDWOOD_FOREST
+  "grassland",  // 3: BIOME_GRASSLAND_PASTURE
+  "highland",   // 4: BIOME_HIGHLAND_STONE
+  "arid",       // 5: BIOME_ARID_OIL_BASIN
+  "marsh",      // 6: BIOME_COASTAL_MARSH
+  "ruin",       // 7: BIOME_ANCIENT_RUIN_FIELD
+  "salt",       // 8: fallback salt flat
+];
+
+const DEPOSIT_META = {
+  limestone: { name: "Limestone",       color: "#c8c2b2", glow: "#f0ebdc", rgb: [200, 194, 178] },
+  clay:      { name: "River Clay",      color: "#c47452", glow: "#eda17e", rgb: [196, 116, 82] },
+  iron:      { name: "Iron Ore",        color: "#e86f3a", glow: "#ffad78", rgb: [232, 111, 58] },
+  copper:    { name: "Copper Ore",      color: "#3ce0c2", glow: "#9effec", rgb: [60, 224, 194] },
+  coal:      { name: "Coal Seam",       color: "#8f7e6a", glow: "#f09b46", rgb: [143, 126, 106] },
+  oil:       { name: "Crude Oil Seep",  color: "#9d6bf0", glow: "#64e8dc", rgb: [157, 107, 240] },
+  salt:      { name: "Brine Salt",      color: "#e6dec4", glow: "#ffffff", rgb: [230, 222, 196] },
+  silica:    { name: "Silica Sand",     color: "#e0c97e", glow: "#fff0b5", rgb: [224, 201, 126] },
+  salvage:   { name: "Ancient Salvage", color: "#f2c649", glow: "#fff0a8", rgb: [242, 198, 73] },
+};
+
+const DEFAULT_DEPOSIT_CODES = [
+  "none",       // 0: DEPOSIT_NONE
+  "limestone",  // 1: DEPOSIT_LIMESTONE
+  "clay",       // 2: DEPOSIT_CLAY
+  "iron",       // 3: DEPOSIT_IRON_ORE
+  "copper",     // 4: DEPOSIT_COPPER_ORE
+  "coal",       // 5: DEPOSIT_COAL_SEAM
+  "oil",        // 6: DEPOSIT_CRUDE_OIL_SEEP
+  "salt",       // 7: DEPOSIT_BRINE_SALT
+  "silica",     // 8: DEPOSIT_SILICA_SAND
+  "salvage",    // 9: DEPOSIT_ANCIENT_SALVAGE
+];
+
+const DEFAULT_STRUCTURE_CODES = [
+  "none",
+  "dirt_path",
+  "paved_road",
+  "canal",
+  "bridge",
+  "settlement_hall",
+  "house",
+  "granary",
+  "farm_plot",
+  "pasture_pen",
+  "mine_shaft",
+  "quarry_pit",
+  "sawmill",
+  "kiln",
+  "workshop",
+  "bazaar",
+  "well_pump",
+  "ruin_site",
+  "oil_derrick",
+  "power_pole",
+];
+
+const DEFAULT_VEGETATION_CODES = [
+  "none",       // 0: VEG_NONE
+  "wild_grass", // 1: VEG_WILD_GRASS
+  "timber",     // 2: VEG_HARDWOOD_TIMBER
+  "grain",      // 3: VEG_GRAIN_CROP
+  "reed",       // 4: VEG_SALT_REED
+  "mycelia",    // 5: VEG_AMBER_MYCELIA
+  "hemp",       // 6: VEG_FIBER_HEMP
+  "orchard",    // 7: VEG_ORCHARD
+];
+
+const DEFAULT_HERD_CODES = [
+  "oxen",
+  "goats",
+  "waterfowl",
+];
+
+const PERSON_ROLE_COLORS = {
+  farmer: "#a8b848",
+  waterbearer: "#48d1e8",
+  stonecutter: "#d47a44",
+  builder: "#d47a44",
+  miner: "#e88948",
+  baker: "#f2e2bc",
+  trader: "#f2e2bc",
+  merchant: "#f2c649",
+  healer: "#3ee888",
+  scribe: "#b47cf0",
+  guard: "#6fa4eb",
+  soldier: "#6fa4eb",
+  elder: "#f2c649",
+  herder: "#c9b468",
+  forester: "#64b868",
+  artisan: "#e09a3e",
+};
+
+const PERSON_SKIN_TONES = [
+  "#e2b586",
+  "#c99564",
+  "#d6bfa1",
+  "#b26f48",
+  "#a99166",
+  "#966c52",
+];
+
+function clamp(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function rgbCss(r, g, b, a = 1) {
+  const rr = clamp(Math.round(r), 0, 255);
+  const gg = clamp(Math.round(g), 0, 255);
+  const bb = clamp(Math.round(b), 0, 255);
+  return a >= 0.999 ? `rgb(${rr},${gg},${bb})` : `rgba(${rr},${gg},${bb},${a.toFixed(3)})`;
+}
+
+function hexToRgb(hex) {
+  const s = String(hex || "#e09a3e").replace("#", "").trim();
+  if (s.length !== 6) return [224, 154, 62];
+  return [
+    parseInt(s.slice(0, 2), 16) || 0,
+    parseInt(s.slice(2, 4), 16) || 0,
+    parseInt(s.slice(4, 6), 16) || 0,
+  ];
+}
+
+function tileHash(x, y) {
+  let h = Math.imul(x | 0, 374761393) ^ Math.imul(y | 0, 668265263);
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+
+function detectArrayScale(arr) {
+  if (!arr || !arr.length) return 1 / 255;
+  const step = Math.max(1, Math.floor(arr.length / 64));
+  let maxV = 0;
+  for (let i = 0; i < arr.length; i += step) {
+    const v = Number(arr[i]);
+    if (Number.isFinite(v) && v > maxV) maxV = v;
+  }
+  return maxV > 1.5 ? 1 / 255 : 1;
+}
+
+function normalizeBiomeName(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (!s) return "alluvial";
+  if (s.includes("river") || s.includes("water") || s.includes("ocean") || s.includes("lake") || s.includes("sea") || s.includes("channel")) return "river";
+  if (s.includes("forest") || s.includes("timber") || s.includes("wood") || s.includes("grove")) return "forest";
+  if (s.includes("marsh") || s.includes("wetland") || s.includes("coastal") || s.includes("swamp") || s.includes("delta") || s.includes("bog") || s.includes("estuary")) return "marsh";
+  if (s.includes("highland") || s.includes("ridge") || s.includes("mount") || s.includes("mesa") || s.includes("cliff") || s.includes("rock") || s.includes("crag")) return "highland";
+  if (s.includes("ruin") || s.includes("glass") || s.includes("slag") || s.includes("relic") || s.includes("crater") || s.includes("ash")) return "ruin";
+  if (s.includes("salt") || s.includes("alkali") || s.includes("pan")) return "salt";
+  if (s.includes("arid") || s.includes("oil") || s.includes("desert") || s.includes("badland") || s.includes("dune") || s.includes("basin")) return "arid";
+  if (s.includes("grass") || s.includes("pasture") || s.includes("steppe") || s.includes("meadow") || s.includes("savanna")) return "grassland";
+  if (s.includes("alluv") || s.includes("plain") || s.includes("flood") || s.includes("valley") || s.includes("fertile")) return "alluvial";
+  return "alluvial";
+}
+
+function normalizeDepositName(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (!s || s === "none" || s === "0") return "none";
+  if (s.includes("limestone") || s.includes("stone")) return "limestone";
+  if (s.includes("clay")) return "clay";
+  if (s.includes("iron")) return "iron";
+  if (s.includes("copper")) return "copper";
+  if (s.includes("coal")) return "coal";
+  if (s.includes("oil") || s.includes("crude") || s.includes("petrol") || s.includes("tar")) return "oil";
+  if (s.includes("salt") || s.includes("brine")) return "salt";
+  if (s.includes("silica") || s.includes("sand")) return "silica";
+  if (s.includes("salvage") || s.includes("ancient") || s.includes("relic")) return "salvage";
+  return "none";
+}
+
+function normalizeStructureName(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (!s || s === "none" || s === "0") return "none";
+  if (s.includes("dirt") || s === "path" || s === "trail") return "dirt_path";
+  if (s.includes("paved") || s === "road" || s.includes("highway")) return "paved_road";
+  if (s.includes("canal") || s.includes("aqueduct") || s.includes("sluice")) return "canal";
+  if (s.includes("bridge")) return "bridge";
+  if (s.includes("settlementhall") || s.includes("citadel") || s.includes("keep") || s === "hall") return "settlement_hall";
+  if (s.includes("house") || s.includes("home") || s.includes("dwelling") || s.includes("hut")) return "house";
+  if (s.includes("granary") || s.includes("silo") || s.includes("storehouse")) return "granary";
+  if (s.includes("farm")) return "farm_plot";
+  if (s.includes("pasture") || s.includes("pen") || s.includes("corral")) return "pasture_pen";
+  if (s.includes("mine")) return "mine_shaft";
+  if (s.includes("quarry")) return "quarry_pit";
+  if (s.includes("sawmill") || s.includes("lumber")) return "sawmill";
+  if (s.includes("kiln") || s.includes("smelter") || s.includes("furnace")) return "kiln";
+  if (s.includes("workshop") || s.includes("smithy") || s.includes("forge")) return "workshop";
+  if (s.includes("bazaar") || s.includes("market")) return "bazaar";
+  if (s.includes("well") || s.includes("pump") || s.includes("cistern")) return "well_pump";
+  if (s.includes("ruin")) return "ruin_site";
+  if (s.includes("derrick") || s.includes("oil")) return "oil_derrick";
+  if (s.includes("power") || s.includes("pole") || s.includes("pylon")) return "power_pole";
+  return "none";
+}
+
+function normalizeVegetationName(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (!s || s === "none" || s === "0") return "none";
+  if (s.includes("wildgrass") || s === "grass") return "wild_grass";
+  if (s.includes("timber") || s.includes("hardwood") || s.includes("tree") || s.includes("forest")) return "timber";
+  if (s.includes("grain") || s.includes("crop") || s.includes("wheat")) return "grain";
+  if (s.includes("reed") || s.includes("marsh") || s.includes("rush")) return "reed";
+  if (s.includes("mycel") || s.includes("spore")) return "mycelia";
+  if (s.includes("hemp") || s.includes("fiber")) return "hemp";
+  if (s.includes("orchard") || s.includes("fruit")) return "orchard";
+  return "none";
+}
+
+function normalizeHerdSpecies(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (s.includes("ox") || s.includes("cattle") || s.includes("draft")) return "oxen";
+  if (s.includes("goat") || s.includes("wool") || s.includes("sheep")) return "goats";
+  if (s.includes("fowl") || s.includes("bird") || s.includes("duck") || s.includes("marsh")) return "waterfowl";
+  return "oxen";
+}
+
+function personRoleColor(role) {
+  const k = String(role || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (PERSON_ROLE_COLORS[k]) return PERSON_ROLE_COLORS[k];
+  if (k.includes("water")) return "#48d1e8";
+  if (k.includes("stone") || k.includes("build")) return "#d47a44";
+  if (k.includes("mine")) return "#e88948";
+  if (k.includes("bak") || k.includes("trad") || k.includes("merch")) return "#f2e2bc";
+  if (k.includes("heal")) return "#3ee888";
+  if (k.includes("scrib")) return "#b47cf0";
+  if (k.includes("guard") || k.includes("sold")) return "#6fa4eb";
+  if (k.includes("eld")) return "#f2c649";
+  if (k.includes("herd") || k.includes("shep")) return "#c9b468";
+  if (k.includes("farm")) return "#a8b848";
+  return "#e09a3e";
+}
+
+function carryingPipColor(carrying) {
+  if (!carrying) return null;
+  const s = String(carrying).toLowerCase().trim();
+  if (!s || s === "none" || s === "nothing") return null;
+  if (s.includes("grain") || s.includes("food") || s.includes("bread") || s.includes("wheat")) return "#ffd84d";
+  if (s.includes("water") || s.includes("jar") || s.includes("jug")) return "#5ceeff";
+  if (s.includes("ore") || s.includes("iron") || s.includes("copper")) return "#ff8a4c";
+  if (s.includes("coal") || s.includes("oil")) return "#b88cff";
+  if (s.includes("wood") || s.includes("timber") || s.includes("log")) return "#8ec06c";
+  if (s.includes("stone") || s.includes("salvage") || s.includes("brick")) return "#c8c2b6";
+  return "#f5d362";
+}
+
+function fmtCompact(n) {
+  const v = Number(n ?? 0);
+  if (!Number.isFinite(v)) return "0";
+  if (Math.abs(v) >= 1000) return `${(v / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return String(Math.round(v));
+}
+
+function isRoadLike(st) {
+  return st === "dirt_path" || st === "paved_road" || st === "bridge" || st === "settlement_hall" || st === "bazaar";
+}
+
+function isAnimatedBuilding(st) {
+  return st === "kiln" || st === "workshop" || st === "oil_derrick" || st === "mine_shaft";
+}
+
+export class ContiguousWorldViewport {
+  constructor(canvas, opts = {}) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext("2d", { alpha: false });
+    this.opts = opts;
+
+    this.getApiHeaders = opts.getApiHeaders || (() => ({}));
+    this.getActorColor = opts.getActorColor || ((actorId) => getFactionHeraldry(actorId).primary);
+    this.onSelectRegion = opts.onSelectRegion || (() => {});
+    this.onSelectCitizen = opts.onSelectCitizen || (() => {});
+    this.onSelectFeature = opts.onSelectFeature || (() => {});
+    this.onHover = opts.onHover || (() => {});
+    this.onCameraChange = opts.onCameraChange || (() => {});
+
+    this.viewW = 900;
+    this.viewH = 640;
+    this.dpr = window.devicePixelRatio || 1;
+
+    // Camera state in world-isometric pixels; center of 256×256 diamond is (0, 1536)
+    this.cam = {
+      camX: 0,
+      camY: WORLD_W * HALF_H,
+      zoom: 0.22,
+      targetCamX: 0,
+      targetCamY: WORLD_W * HALF_H,
+      targetZoom: 0.22,
+    };
+
+    this.overview = null;
+    this.worldState = null;
+    this.overlay = "none"; // "none" | "geology" | "ecology"
+    this.selectedRegionId = null;
+    this.selectedPersonId = null;
+    this.selectedActorId = null;
+    this.selectedFeature = null;
+
+    // Dynamic enum tables learned from overview settlements/seams/herds
+    this.biomeCodeMap = new Map(DEFAULT_BIOME_CODES.map((k, i) => [i, k]));
+    this.depositCodeMap = new Map(DEFAULT_DEPOSIT_CODES.map((k, i) => [i, k]));
+    this.herdCodeMap = new Map(DEFAULT_HERD_CODES.map((k, i) => [i, k]));
+
+    // Pre-rendered Tier 1 Continent offscreen canvas
+    this._continentCanvas = null;
+    this._continentOriginX = 0;
+    this._continentOriginY = 0;
+    this._continentStep = 4;
+    this._continentDirty = true;
+    this._lastOverviewTick = -1;
+
+    // Tier 2 Chunk LRU cache (max 64 entries)
+    this.chunkCache = new Map(); // "cx,cy" -> { cx, cy, tick, overlay, data, canvas, animatedTiles, riverTiles, lastUsed }
+    this._lruSeq = 0;
+    this._chunkFetchTimer = null;
+    this._chunkInFlight = false;
+    this._chunkPendingBox = null;
+    this._chunkAbort = null;
+    this._lastFetchedBoxKey = "";
+    this._lastFetchedTick = -1;
+
+    // Live Tier 2/3 dynamic entities
+    this.visiblePeople = [];
+    this.chunkHerds = [];
+
+    // Fly-to golden reticle
+    this._reticle = null;
+
+    // Hover & screen-space hit targets populated each frame
+    this.hoverWorld = { x: 128, y: 128, valid: false };
+    this.hoverHit = null;
+    this._hitPeople = [];
+    this._hitSettlements = [];
+    this._hitSeams = [];
+    this._hitHerds = [];
+
+    // Pointer / drag / touch pinch state
+    this._dragging = false;
+    this._dragStartX = 0;
+    this._dragStartY = 0;
+    this._dragLastX = 0;
+    this._dragLastY = 0;
+    this._dragDist = 0;
+    this._activeTouches = new Map();
+    this._pinchLastDist = 0;
+    this._pinchLastCenter = null;
+
+    // Animation loop state
+    this._rafId = null;
+    this._running = false;
+    this._lastFrameMs = 0;
+    this._lastHudEmitMs = 0;
+    this._hasInitializedCamera = false;
+
+    this._bindEvents();
+    this.resize();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Coordinate Projection
+  // ---------------------------------------------------------------------------
+  worldToIso(wx, wy, elevNorm = 0) {
+    return {
+      x: (wx - wy) * HALF_W,
+      y: (wx + wy) * HALF_H - elevNorm * ELEV_SCALE,
+    };
+  }
+
+  isoToWorld(ix, iy) {
+    const a = ix / HALF_W;
+    const b = iy / HALF_H;
+    return {
+      x: (a + b) * 0.5,
+      y: (b - a) * 0.5,
+    };
+  }
+
+  worldToScreen(wx, wy, elevNorm = 0) {
+    const iso = this.worldToIso(wx, wy, elevNorm);
+    return {
+      x: (iso.x - this.cam.camX) * this.cam.zoom + this.viewW * 0.5,
+      y: (iso.y - this.cam.camY) * this.cam.zoom + this.viewH * 0.5,
+    };
+  }
+
+  screenToWorld(sx, sy) {
+    const ix = (sx - this.viewW * 0.5) / this.cam.zoom + this.cam.camX;
+    const iy = (sy - this.viewH * 0.5) / this.cam.zoom + this.cam.camY;
+    return this.isoToWorld(ix, iy);
+  }
+
+  computeFitZoom() {
+    const diamondW = WORLD_W * TILE_W; // 6144
+    const diamondH = WORLD_H * TILE_H + 96; // 3168
+    const zW = (this.viewW * 0.94) / diamondW;
+    const zH = (this.viewH * 0.90) / diamondH;
+    return clamp(Math.min(zW, zH), MIN_ZOOM, 0.44);
+  }
+
+  getTier(z = this.cam.zoom) {
+    if (z >= TIER3_ZOOM) return 3;
+    if (z >= TIER2_ZOOM) return 2;
+    return 1;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Public API
+  // ---------------------------------------------------------------------------
+  setOverview(overview, worldState = null) {
+    if (worldState) {
+      this.worldState = worldState;
+      if (Array.isArray(worldState.actors)) {
+        registerWorldActors(worldState.actors);
+      }
+    }
+    if (!overview) return;
+
+    const prevTick = this._lastOverviewTick;
+    this.overview = overview;
+    this._learnCodesFromOverview(overview);
+
+    const newTick = Number(overview.tick ?? 0);
+    if (newTick !== prevTick || !this._continentCanvas) {
+      this._lastOverviewTick = newTick;
+      this._continentDirty = true;
+      // Trigger gentle background refresh of visible chunks when simulation advances
+      if (this.cam.zoom >= TIER2_ZOOM - 0.04) {
+        this._scheduleChunkFetch(160, true);
+      }
+    }
+    this._rebuildContinentCanvasIfNeeded();
+  }
+
+  setSelectedRegion(regionId) {
+    this.selectedRegionId = regionId ?? null;
+  }
+
+  setSelectedPerson(personId) {
+    this.selectedPersonId = personId ?? null;
+  }
+
+  setSelectedActor(actorId) {
+    this.selectedActorId = actorId ?? null;
+    this._continentDirty = true;
+  }
+
+  setOverlay(mode) {
+    const next = mode === "geology" || mode === "ecology" ? mode : "none";
+    if (this.overlay === next) return this.overlay;
+    this.overlay = next;
+    this._continentDirty = true;
+    // Mark cached chunk canvases dirty so they re-render locally without network refetch
+    for (const entry of this.chunkCache.values()) {
+      entry.canvas = null;
+    }
+    this._emitCameraChange(true);
+    return this.overlay;
+  }
+
+  toggleOverlay(mode) {
+    return this.setOverlay(this.overlay === mode ? "none" : mode);
+  }
+
+  flyTo(worldX, worldY, zoom = 1.35, highlightLabel = "") {
+    const wx = clamp(Number(worldX) || 128, 0, WORLD_W - 1);
+    const wy = clamp(Number(worldY) || 128, 0, WORLD_H - 1);
+    const elev = this._sampleElevation(wx, wy);
+    const iso = this.worldToIso(wx, wy, elev);
+
+    this.cam.targetCamX = iso.x;
+    this.cam.targetCamY = iso.y;
+    this.cam.targetZoom = clamp(Number(zoom) || 1.35, MIN_ZOOM, MAX_ZOOM);
+
+    this._reticle = {
+      wx,
+      wy,
+      label: String(highlightLabel || "").trim(),
+      startedAt: performance.now(),
+      durationMs: 6500,
+    };
+
+    if (this.cam.targetZoom >= TIER2_ZOOM - 0.05) {
+      this._fetchChunksAround(wx, wy, this.cam.targetZoom);
+    }
+    this._emitCameraChange(true);
+  }
+
+  zoomBy(factor, anchorX = this.viewW * 0.5, anchorY = this.viewH * 0.5) {
+    const nextZoom = clamp(this.cam.targetZoom * factor, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(nextZoom - this.cam.targetZoom) < 1e-4) return;
+
+    // Anchor zoom on screen coordinate using target camera state
+    const ix = (anchorX - this.viewW * 0.5) / this.cam.targetZoom + this.cam.targetCamX;
+    const iy = (anchorY - this.viewH * 0.5) / this.cam.targetZoom + this.cam.targetCamY;
+
+    this.cam.targetZoom = nextZoom;
+    this.cam.targetCamX = clamp(ix - (anchorX - this.viewW * 0.5) / nextZoom, -3400, 3400);
+    this.cam.targetCamY = clamp(iy - (anchorY - this.viewH * 0.5) / nextZoom, -260, 3420);
+
+    if (nextZoom >= TIER2_ZOOM - 0.05) {
+      this._scheduleChunkFetch(95, false);
+    }
+    this._emitCameraChange(true);
+  }
+
+  resetCamera(animate = true) {
+    const fitZ = this.computeFitZoom();
+    const cx = 0;
+    const cy = WORLD_W * HALF_H;
+    this.cam.targetCamX = cx;
+    this.cam.targetCamY = cy;
+    this.cam.targetZoom = fitZ;
+    if (!animate) {
+      this.cam.camX = cx;
+      this.cam.camY = cy;
+      this.cam.zoom = fitZ;
+    }
+    this._reticle = null;
+    this._emitCameraChange(true);
+  }
+
+  resize() {
+    if (!this.canvas) return;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width < 16 || rect.height < 16) return;
+    this.dpr = window.devicePixelRatio || 1;
+    this.viewW = Math.floor(rect.width);
+    this.viewH = Math.floor(rect.height);
+    const backingW = Math.floor(this.viewW * this.dpr);
+    const backingH = Math.floor(this.viewH * this.dpr);
+    if (this.canvas.width !== backingW || this.canvas.height !== backingH) {
+      this.canvas.width = backingW;
+      this.canvas.height = backingH;
+    }
+    if (!this._hasInitializedCamera) {
+      this._hasInitializedCamera = true;
+      this.resetCamera(false);
+    }
+  }
+
+  start() {
+    if (this._running) return;
+    this._running = true;
+    this._lastFrameMs = performance.now();
+    const loop = (now) => {
+      if (!this._running) return;
+      this._tickAndDraw(now);
+      this._rafId = requestAnimationFrame(loop);
+    };
+    this._rafId = requestAnimationFrame(loop);
+  }
+
+  stop() {
+    this._running = false;
+    if (this._rafId != null) {
+      cancelAnimationFrame(this._rafId);
+      this._rafId = null;
+    }
+  }
+
+  destroy() {
+    this.stop();
+    if (this._chunkFetchTimer) {
+      clearTimeout(this._chunkFetchTimer);
+      this._chunkFetchTimer = null;
+    }
+    if (this._chunkAbort) {
+      this._chunkAbort.abort();
+      this._chunkAbort = null;
+    }
+    this._unbindEvents();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Enum Decoding & Elevation Sampling
+  // ---------------------------------------------------------------------------
+  _learnCodesFromOverview(ov) {
+    if (Array.isArray(ov.settlements)) {
+      for (const s of ov.settlements) {
+        if (s && s.biome != null && s.biome_name && typeof s.biome === "number") {
+          this.biomeCodeMap.set(s.biome, normalizeBiomeName(s.biome_name));
+        }
+      }
+    }
+    if (Array.isArray(ov.seams)) {
+      for (const sm of ov.seams) {
+        if (sm && sm.kind != null && sm.kind_name && typeof sm.kind === "number") {
+          this.depositCodeMap.set(sm.kind, normalizeDepositName(sm.kind_name));
+        }
+      }
+    }
+    if (Array.isArray(ov.herds)) {
+      for (const h of ov.herds) {
+        if (h && h.species != null && h.species_name && typeof h.species === "number") {
+          this.herdCodeMap.set(h.species, normalizeHerdSpecies(h.species_name));
+        }
+      }
+    }
+  }
+
+  _decodeBiome(raw) {
+    if (typeof raw === "number") {
+      return this.biomeCodeMap.get(raw) || DEFAULT_BIOME_CODES[raw] || "alluvial";
+    }
+    return normalizeBiomeName(raw);
+  }
+
+  _decodeDeposit(raw) {
+    if (typeof raw === "number") {
+      return this.depositCodeMap.get(raw) || DEFAULT_DEPOSIT_CODES[raw] || "none";
+    }
+    return normalizeDepositName(raw);
+  }
+
+  _decodeStructure(raw) {
+    if (typeof raw === "number") {
+      return DEFAULT_STRUCTURE_CODES[raw] || "none";
+    }
+    return normalizeStructureName(raw);
+  }
+
+  _decodeVegetation(raw) {
+    if (typeof raw === "number") {
+      return DEFAULT_VEGETATION_CODES[raw] || "none";
+    }
+    return normalizeVegetationName(raw);
+  }
+
+  _decodeHerdSpecies(raw, speciesName) {
+    if (speciesName) return normalizeHerdSpecies(speciesName);
+    if (typeof raw === "number") {
+      return this.herdCodeMap.get(raw) || DEFAULT_HERD_CODES[raw] || "oxen";
+    }
+    return normalizeHerdSpecies(raw);
+  }
+
+  _sampleElevation(wx, wy) {
+    const ix = clamp(Math.floor(wx), 0, WORLD_W - 1);
+    const iy = clamp(Math.floor(wy), 0, WORLD_H - 1);
+    const cx = Math.floor(ix / CHUNK_SIZE);
+    const cy = Math.floor(iy / CHUNK_SIZE);
+    const entry = this.chunkCache.get(`${cx},${cy}`);
+    if (entry && entry.data && Array.isArray(entry.data.elevation)) {
+      const lx = ix - cx * CHUNK_SIZE;
+      const ly = iy - cy * CHUNK_SIZE;
+      const idx = ly * CHUNK_SIZE + lx;
+      const scale = entry.elevScale ?? detectArrayScale(entry.data.elevation);
+      const raw = Number(entry.data.elevation[idx] ?? 0);
+      return clamp(raw * scale, 0, 1);
+    }
+    const ov = this.overview;
+    if (ov && Array.isArray(ov.elevation)) {
+      const gw = ov.grid_w || 64;
+      const gh = ov.grid_h || 64;
+      const step = ov.step || 4;
+      const gx = clamp(Math.floor(ix / step), 0, gw - 1);
+      const gy = clamp(Math.floor(iy / step), 0, gh - 1);
+      const scale = this._ovElevScale ?? detectArrayScale(ov.elevation);
+      return clamp(Number(ov.elevation[gy * gw + gx] ?? 0) * scale, 0, 1);
+    }
+    return 0.25;
+  }
+
+  _inspectTileAt(wx, wy) {
+    const ix = Math.floor(wx);
+    const iy = Math.floor(wy);
+    if (ix < 0 || iy < 0 || ix >= WORLD_W || iy >= WORLD_H) return null;
+
+    const cx = Math.floor(ix / CHUNK_SIZE);
+    const cy = Math.floor(iy / CHUNK_SIZE);
+    const entry = this.chunkCache.get(`${cx},${cy}`);
+    if (entry && entry.data) {
+      const lx = ix - cx * CHUNK_SIZE;
+      const ly = iy - cy * CHUNK_SIZE;
+      const idx = ly * CHUNK_SIZE + lx;
+      const d = entry.data;
+      const waterNorm = Number(d.water?.[idx] ?? 0) * (entry.waterScale ?? 1 / 255);
+      const biomeKey = this._decodeBiome(d.biome?.[idx]);
+      const depKey = this._decodeDeposit(d.deposit_kind?.[idx]);
+      const structKey = this._decodeStructure(d.structure?.[idx]);
+      const vegKey = this._decodeVegetation(d.vegetation?.[idx]);
+      const elev = Number(d.elevation?.[idx] ?? 0) * (entry.elevScale ?? 1 / 255);
+      const fert = Number(d.fertility?.[idx] ?? 0) * (entry.fertScale ?? 1 / 255);
+      const sal = Number(d.salinity?.[idx] ?? 0) * (entry.salScale ?? 1 / 255);
+      const owner = d.owner_actor?.[idx] ?? null;
+      return {
+        x: ix,
+        y: iy,
+        biome: BIOME_PALETTES[biomeKey]?.name || biomeKey,
+        deposit: depKey !== "none" ? (DEPOSIT_META[depKey]?.name || depKey) : null,
+        structure: structKey !== "none" ? structKey.replaceAll("_", " ") : null,
+        vegetation: vegKey !== "none" ? vegKey : null,
+        elevation: elev,
+        fertility: fert,
+        salinity: sal,
+        ownerActor: owner && owner > 0 ? owner : null,
+      };
+    }
+
+    const ov = this.overview;
+    if (ov && Array.isArray(ov.biome)) {
+      const gw = ov.grid_w || 64;
+      const gh = ov.grid_h || 64;
+      const step = ov.step || 4;
+      const gx = clamp(Math.floor(ix / step), 0, gw - 1);
+      const gy = clamp(Math.floor(iy / step), 0, gh - 1);
+      const idx = gy * gw + gx;
+      const waterNorm = Number(ov.water?.[idx] ?? 0) * (this._ovWaterScale ?? 1 / 255);
+      const biomeKey = this._decodeBiome(ov.biome[idx]);
+      const depKey = this._decodeDeposit(ov.deposit_kind?.[idx]);
+      const structKey = this._decodeStructure(ov.structure?.[idx]);
+      const elev = Number(ov.elevation?.[idx] ?? 0) * (this._ovElevScale ?? 1 / 255);
+      const owner = ov.owner_actor?.[idx] ?? null;
+      return {
+        x: ix,
+        y: iy,
+        biome: BIOME_PALETTES[biomeKey]?.name || biomeKey,
+        deposit: depKey !== "none" ? (DEPOSIT_META[depKey]?.name || depKey) : null,
+        structure: structKey !== "none" ? structKey.replaceAll("_", " ") : null,
+        vegetation: null,
+        elevation: elev,
+        ownerActor: owner && owner > 0 ? owner : null,
+      };
+    }
+    return { x: ix, y: iy, biome: "Uncharted Basin" };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tier 1: Pre-Rendered 64×64 SC2K Isometric Continent Offscreen Canvas
+  // ---------------------------------------------------------------------------
+  _rebuildContinentCanvasIfNeeded() {
+    if (!this._continentDirty || !this.overview) return;
+    this._continentDirty = false;
+
+    const ov = this.overview;
+    const gw = ov.grid_w || 64;
+    const gh = ov.grid_h || 64;
+    const step = ov.step || Math.max(1, Math.round((ov.width || WORLD_W) / gw));
+    this._continentStep = step;
+
+    const elevArr = ov.elevation || [];
+    const biomeArr = ov.biome || [];
+    const waterArr = ov.water || [];
+    const structArr = ov.structure || [];
+    const depArr = ov.deposit_kind || [];
+    const ownerArr = ov.owner_actor || [];
+
+    const elevScale = detectArrayScale(elevArr);
+    const waterScale = detectArrayScale(waterArr);
+    this._ovElevScale = elevScale;
+    this._ovWaterScale = waterScale;
+
+    const cw = gw * TILE_W + 40;
+    const ch = gh * TILE_H + 92;
+    const originX = cw * 0.5;
+    const originY = 44;
+    this._continentOriginX = originX;
+    this._continentOriginY = originY;
+
+    if (!this._continentCanvas) {
+      this._continentCanvas = document.createElement("canvas");
+    }
+    this._continentCanvas.width = cw;
+    this._continentCanvas.height = ch;
+
+    const ctx = this._continentCanvas.getContext("2d");
+    ctx.clearRect(0, 0, cw, ch);
+
+    const elevLift = ELEV_SCALE / step; // matches exact world-iso vertical elevation!
+    const skirtBase = 14;
+
+    const getElev = (gx, gy) => {
+      if (gx < 0 || gy < 0 || gx >= gw || gy >= gh) return 0;
+      return clamp(Number(elevArr[gy * gw + gx] ?? 0) * elevScale, 0, 1);
+    };
+
+    // Painter's order: (gx + gy) ascending
+    for (let sum = 0; sum <= (gw - 1) + (gh - 1); sum++) {
+      const gxMin = Math.max(0, sum - (gh - 1));
+      const gxMax = Math.min(gw - 1, sum);
+      for (let gx = gxMin; gx <= gxMax; gx++) {
+        const gy = sum - gx;
+        const idx = gy * gw + gx;
+
+        const elev = getElev(gx, gy);
+        const water = clamp(Number(waterArr[idx] ?? 0) * waterScale, 0, 1);
+        const biomeKey = this._decodeBiome(biomeArr[idx]);
+        const isRiver = biomeKey === "river";
+        const pal = BIOME_PALETTES[biomeKey] || BIOME_PALETTES.alluvial;
+
+        // Directional relief shading from NW sun
+        const eW = getElev(gx - 1, gy);
+        const eN = getElev(gx, gy - 1);
+        const slope = (elev - eW) * 0.9 + (elev - eN) * 0.9;
+        const shade = clamp(1.0 + slope * 0.72 + (tileHash(gx, gy) - 0.5) * 0.08, 0.72, 1.26);
+
+        let r = pal.top[0] * shade;
+        let g = pal.top[1] * shade;
+        let b = pal.top[2] * shade;
+
+        // Water brightness modulation
+        if (isRiver) {
+          const depth = clamp((water - 0.35) / 0.65, 0, 1);
+          r = 46 - depth * 22;
+          g = 166 - depth * 48;
+          b = 178 - depth * 36;
+        }
+
+        // Subtle faction territory wash
+        const owner = ownerArr[idx];
+        if (owner != null && owner > 0 && !isRiver) {
+          const fRgb = hexToRgb(this.getActorColor(owner));
+          const highlightSelected = this.selectedActorId != null && this.selectedActorId === owner;
+          const blend = highlightSelected ? 0.42 : 0.20;
+          r = r * (1 - blend) + fRgb[0] * blend;
+          g = g * (1 - blend) + fRgb[1] * blend;
+          b = b * (1 - blend) + fRgb[2] * blend;
+        }
+
+        // Overlay adjustments
+        const depKey = this._decodeDeposit(depArr[idx]);
+        if (this.overlay === "geology") {
+          r *= 0.48;
+          g *= 0.48;
+          b *= 0.54;
+          if (depKey !== "none" && DEPOSIT_META[depKey]) {
+            const dr = DEPOSIT_META[depKey].rgb;
+            r = r * 0.25 + dr[0] * 0.75;
+            g = g * 0.25 + dr[1] * 0.75;
+            b = b * 0.25 + dr[2] * 0.75;
+          }
+        } else if (this.overlay === "ecology") {
+          if (isRiver) {
+            r = 38; g = 188; b = 214;
+          } else if (biomeKey === "forest" || biomeKey === "alluvial" || biomeKey === "marsh") {
+            r *= 0.78; g = Math.min(240, g * 1.32); b *= 0.88;
+          } else if (biomeKey === "arid" || biomeKey === "salt" || biomeKey === "ruin") {
+            r *= 0.75; g *= 0.68; b *= 0.62;
+          }
+        }
+
+        const ox = originX + (gx - gy) * HALF_W;
+        const oy = originY + (gx + gy) * HALF_H - (isRiver ? elev * elevLift * 0.45 : elev * elevLift);
+
+        // Draw terraced earthen cliff skirt on outer edges or sharp elevation drops
+        const eS = gy + 1 < gh ? getElev(gx, gy + 1) : -0.5;
+        const eE = gx + 1 < gw ? getElev(gx + 1, gy) : -0.5;
+        const isEdge = gx === gw - 1 || gy === gh - 1;
+        const dropS = isEdge ? skirtBase + elev * elevLift : Math.max(0, (elev - eS) * elevLift);
+        const dropE = isEdge ? skirtBase + elev * elevLift : Math.max(0, (elev - eE) * elevLift);
+
+        if (dropS > 1.0) {
+          ctx.fillStyle = isEdge
+            ? rgbCss(58, 46, 36)
+            : rgbCss(pal.left[0] * 0.82, pal.left[1] * 0.82, pal.left[2] * 0.82);
+          ctx.beginPath();
+          ctx.moveTo(ox - HALF_W, oy + HALF_H);
+          ctx.lineTo(ox, oy + TILE_H);
+          ctx.lineTo(ox, oy + TILE_H + dropS);
+          ctx.lineTo(ox - HALF_W, oy + HALF_H + dropS);
+          ctx.closePath();
+          ctx.fill();
+        }
+        if (dropE > 1.0) {
+          ctx.fillStyle = isEdge
+            ? rgbCss(38, 30, 24)
+            : rgbCss(pal.right[0] * 0.76, pal.right[1] * 0.76, pal.right[2] * 0.76);
+          ctx.beginPath();
+          ctx.moveTo(ox, oy + TILE_H);
+          ctx.lineTo(ox + HALF_W, oy + HALF_H);
+          ctx.lineTo(ox + HALF_W, oy + HALF_H + dropE);
+          ctx.lineTo(ox, oy + TILE_H + dropE);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // Top isometric diamond
+        ctx.fillStyle = rgbCss(r, g, b);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox + HALF_W + 0.4, oy + HALF_H);
+        ctx.lineTo(ox, oy + TILE_H + 0.4);
+        ctx.lineTo(ox - HALF_W - 0.4, oy + HALF_H);
+        ctx.closePath();
+        ctx.fill();
+
+        // Crisp faction territory border strokes between differing owners
+        if (owner != null && owner > 0) {
+          const fCol = this.getActorColor(owner);
+          const oN = gy > 0 ? ownerArr[(gy - 1) * gw + gx] : null;
+          const oW = gx > 0 ? ownerArr[gy * gw + (gx - 1)] : null;
+          if (oN !== owner || oW !== owner) {
+            ctx.strokeStyle = fCol;
+            ctx.lineWidth = 1.25;
+            ctx.beginPath();
+            if (oN !== owner) {
+              ctx.moveTo(ox, oy);
+              ctx.lineTo(ox + HALF_W, oy + HALF_H);
+            }
+            if (oW !== owner) {
+              ctx.moveTo(ox, oy);
+              ctx.lineTo(ox - HALF_W, oy + HALF_H);
+            }
+            ctx.stroke();
+          }
+        }
+
+        // Tiny glowing city/infrastructure specks on overview cells with structures
+        const structKey = this._decodeStructure(structArr[idx]);
+        if (structKey !== "none" && !isRiver) {
+          if (structKey === "paved_road" || structKey === "dirt_path") {
+            ctx.fillStyle = structKey === "paved_road" ? "#dfd6c4" : "#c79f68";
+            ctx.fillRect(ox - 1.5, oy + HALF_H - 1, 3, 2);
+          } else {
+            ctx.fillStyle = "#ffe08a";
+            ctx.fillRect(ox - 2.5, oy + HALF_H - 2, 5, 3.5);
+            ctx.fillStyle = "#5c3b1a";
+            ctx.fillRect(ox - 2.5, oy + HALF_H + 1.5, 5, 1);
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tier 2: Visible Chunk Fetching & 64-Entry LRU Offscreen Rendering
+  // ---------------------------------------------------------------------------
+  _computeVisibleChunkBox(zoom = this.cam.zoom, camX = this.cam.camX, camY = this.cam.camY) {
+    const corners = [
+      [0, 0],
+      [this.viewW, 0],
+      [0, this.viewH],
+      [this.viewW, this.viewH],
+    ];
+    let minWx = WORLD_W;
+    let maxWx = 0;
+    let minWy = WORLD_H;
+    let maxWy = 0;
+    for (const [sx, sy] of corners) {
+      const ix = (sx - this.viewW * 0.5) / zoom + camX;
+      const iy = (sy - this.viewH * 0.5) / zoom + camY;
+      const w = this.isoToWorld(ix, iy);
+      if (w.x < minWx) minWx = w.x;
+      if (w.x > maxWx) maxWx = w.x;
+      if (w.y < minWy) minWy = w.y;
+      if (w.y > maxWy) maxWy = w.y;
+    }
+
+    let cx0 = clamp(Math.floor(minWx / CHUNK_SIZE), 0, CHUNKS_X - 1);
+    let cx1 = clamp(Math.floor(maxWx / CHUNK_SIZE), 0, CHUNKS_X - 1);
+    let cy0 = clamp(Math.floor(minWy / CHUNK_SIZE), 0, CHUNKS_Y - 1);
+    let cy1 = clamp(Math.floor(maxWy / CHUNK_SIZE), 0, CHUNKS_Y - 1);
+
+    // Clamp box size to max 6×6 centered on camera world position
+    const center = this.isoToWorld(camX, camY);
+    const midCx = clamp(Math.floor(center.x / CHUNK_SIZE), 0, CHUNKS_X - 1);
+    const midCy = clamp(Math.floor(center.y / CHUNK_SIZE), 0, CHUNKS_Y - 1);
+
+    if (cx1 - cx0 + 1 > MAX_CHUNK_BOX) {
+      cx0 = clamp(midCx - 2, 0, CHUNKS_X - MAX_CHUNK_BOX);
+      cx1 = Math.min(CHUNKS_X - 1, cx0 + MAX_CHUNK_BOX - 1);
+    }
+    if (cy1 - cy0 + 1 > MAX_CHUNK_BOX) {
+      cy0 = clamp(midCy - 2, 0, CHUNKS_Y - MAX_CHUNK_BOX);
+      cy1 = Math.min(CHUNKS_Y - 1, cy0 + MAX_CHUNK_BOX - 1);
+    }
+
+    return { cx0, cy0, cx1, cy1 };
+  }
+
+  _fetchChunksAround(wx, wy, zoom) {
+    const iso = this.worldToIso(wx, wy, 0);
+    const box = this._computeVisibleChunkBox(zoom, iso.x, iso.y);
+    this._chunkPendingBox = box;
+    this._scheduleChunkFetch(20, true);
+  }
+
+  _scheduleChunkFetch(delayMs = 90, force = false) {
+    if (this._chunkFetchTimer) {
+      clearTimeout(this._chunkFetchTimer);
+    }
+    this._chunkFetchTimer = setTimeout(() => {
+      this._chunkFetchTimer = null;
+      this._runChunkFetch(force);
+    }, delayMs);
+  }
+
+  async _runChunkFetch(force = false) {
+    const z = Math.max(this.cam.zoom, this.cam.targetZoom);
+    if (z < TIER2_ZOOM - 0.05) return;
+
+    const box = this._chunkPendingBox || this._computeVisibleChunkBox(this.cam.targetZoom, this.cam.targetCamX, this.cam.targetCamY);
+    this._chunkPendingBox = null;
+
+    const boxKey = `${box.cx0},${box.cy0},${box.cx1},${box.cy1}`;
+    const targetTick = this._lastOverviewTick;
+
+    // Check if every chunk in box is already cached at the current tick
+    let needsFetch = force || boxKey !== this._lastFetchedBoxKey || targetTick > this._lastFetchedTick;
+    if (!needsFetch) {
+      for (let cy = box.cy0; cy <= box.cy1 && !needsFetch; cy++) {
+        for (let cx = box.cx0; cx <= box.cx1; cx++) {
+          const entry = this.chunkCache.get(`${cx},${cy}`);
+          if (!entry || (targetTick >= 0 && entry.tick < targetTick)) {
+            needsFetch = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!needsFetch) return;
+
+    if (this._chunkInFlight) {
+      this._chunkPendingBox = box;
+      return;
+    }
+
+    this._chunkInFlight = true;
+    const ctrl = new AbortController();
+    this._chunkAbort = ctrl;
+
+    try {
+      const url = `/v1/spectator/worldmap/chunks?cx0=${box.cx0}&cy0=${box.cy0}&cx1=${box.cx1}&cy1=${box.cy1}`;
+      const res = await fetch(url, {
+        headers: this.getApiHeaders(),
+        signal: ctrl.signal,
+      });
+      if (!res.ok) return;
+      const payload = await res.json();
+      if (!payload || !Array.isArray(payload.chunks)) return;
+
+      const respTick = Number(payload.tick ?? this._lastOverviewTick ?? 0);
+      this._lastFetchedBoxKey = boxKey;
+      this._lastFetchedTick = respTick;
+
+      if (Array.isArray(payload.people)) {
+        this.visiblePeople = payload.people;
+      }
+      if (Array.isArray(payload.herds)) {
+        this.chunkHerds = payload.herds;
+      }
+
+      for (const ch of payload.chunks) {
+        if (ch == null || ch.cx == null || ch.cy == null) continue;
+        const key = `${ch.cx},${ch.cy}`;
+        const prev = this.chunkCache.get(key);
+        const unchanged = prev && prev.tick === respTick && prev.overlay === this.overlay && prev.canvas;
+        this.chunkCache.set(key, {
+          cx: ch.cx,
+          cy: ch.cy,
+          tick: respTick,
+          overlay: this.overlay,
+          data: ch,
+          elevScale: detectArrayScale(ch.elevation),
+          waterScale: detectArrayScale(ch.water),
+          fertScale: detectArrayScale(ch.fertility),
+          salScale: detectArrayScale(ch.salinity),
+          richScale: detectArrayScale(ch.deposit_richness),
+          canvas: unchanged ? prev.canvas : null,
+          animatedTiles: unchanged ? prev.animatedTiles : [],
+          riverTiles: unchanged ? prev.riverTiles : [],
+          lastUsed: ++this._lruSeq,
+        });
+      }
+
+      // Evict LRU entries beyond MAX_CHUNK_CACHE (64)
+      if (this.chunkCache.size > MAX_CHUNK_CACHE) {
+        const sorted = [...this.chunkCache.entries()].sort((a, b) => a[1].lastUsed - b[1].lastUsed);
+        const dropCount = this.chunkCache.size - MAX_CHUNK_CACHE;
+        for (let i = 0; i < dropCount; i++) {
+          this.chunkCache.delete(sorted[i][0]);
+        }
+      }
+    } catch {
+      // Aborted or offline — keep displaying cached chunks & Tier 1 fallback
+    } finally {
+      this._chunkInFlight = false;
+      if (this._chunkAbort === ctrl) this._chunkAbort = null;
+      if (this._chunkPendingBox) {
+        this._scheduleChunkFetch(40, false);
+      }
+    }
+  }
+
+  _getNeighborStruct(cx, cy, lx, ly) {
+    let ncx = cx;
+    let ncy = cy;
+    let nlx = lx;
+    let nly = ly;
+    if (nlx < 0) { ncx--; nlx += CHUNK_SIZE; }
+    else if (nlx >= CHUNK_SIZE) { ncx++; nlx -= CHUNK_SIZE; }
+    if (nly < 0) { ncy--; nly += CHUNK_SIZE; }
+    else if (nly >= CHUNK_SIZE) { ncy++; nly -= CHUNK_SIZE; }
+    const entry = this.chunkCache.get(`${ncx},${ncy}`);
+    if (!entry || !entry.data) return { struct: "none", water: 0, biome: "alluvial" };
+    const idx = nly * CHUNK_SIZE + nlx;
+    return {
+      struct: this._decodeStructure(entry.data.structure?.[idx]),
+      water: Number(entry.data.water?.[idx] ?? 0) * (entry.waterScale ?? 1 / 255),
+      biome: this._decodeBiome(entry.data.biome?.[idx]),
+    };
+  }
+
+  _renderChunkOffscreen(entry) {
+    const ch = entry.data;
+    const canvas = document.createElement("canvas");
+    canvas.width = CHUNK_CANVAS_W;
+    canvas.height = CHUNK_CANVAS_H;
+    const ctx = canvas.getContext("2d");
+
+    const elevArr = ch.elevation || [];
+    const biomeArr = ch.biome || [];
+    const waterArr = ch.water || [];
+    const fertArr = ch.fertility || [];
+    const salArr = ch.salinity || [];
+    const vegArr = ch.vegetation || [];
+    const depArr = ch.deposit_kind || [];
+    const richArr = ch.deposit_richness || [];
+    const structArr = ch.structure || [];
+    const ownerArr = ch.owner_actor || [];
+
+    const elevScale = entry.elevScale ?? 1 / 255;
+    const waterScale = entry.waterScale ?? 1 / 255;
+    const fertScale = entry.fertScale ?? 1 / 255;
+    const salScale = entry.salScale ?? 1 / 255;
+    const richScale = entry.richScale ?? 1 / 255;
+
+    const animTiles = [];
+    const riverTiles = [];
+
+    const getLocalElev = (lx, ly) => {
+      if (lx < 0 || ly < 0 || lx >= CHUNK_SIZE || ly >= CHUNK_SIZE) return 0.25;
+      return clamp(Number(elevArr[ly * CHUNK_SIZE + lx] ?? 0) * elevScale, 0, 1);
+    };
+
+    for (let sum = 0; sum <= (CHUNK_SIZE - 1) * 2; sum++) {
+      const lxMin = Math.max(0, sum - (CHUNK_SIZE - 1));
+      const lxMax = Math.min(CHUNK_SIZE - 1, sum);
+      for (let lx = lxMin; lx <= lxMax; lx++) {
+        const ly = sum - lx;
+        const idx = ly * CHUNK_SIZE + lx;
+        const wx = entry.cx * CHUNK_SIZE + lx;
+        const wy = entry.cy * CHUNK_SIZE + ly;
+
+        const elev = getLocalElev(lx, ly);
+        const water = clamp(Number(waterArr[idx] ?? 0) * waterScale, 0, 1);
+        const biomeKey = this._decodeBiome(biomeArr[idx]);
+        const isWater = biomeKey === "river";
+        const pal = BIOME_PALETTES[biomeKey] || BIOME_PALETTES.alluvial;
+        const structKey = this._decodeStructure(structArr[idx]);
+        const vegKey = this._decodeVegetation(vegArr[idx]);
+        const depKey = this._decodeDeposit(depArr[idx]);
+        const rich = clamp(Number(richArr[idx] ?? 0) * richScale, 0, 1);
+        const fert = clamp(Number(fertArr[idx] ?? 0) * fertScale, 0, 1);
+        const sal = clamp(Number(salArr[idx] ?? 0) * salScale, 0, 1);
+        const owner = ownerArr[idx];
+
+        const eW = getLocalElev(lx - 1, ly);
+        const eN = getLocalElev(lx, ly - 1);
+        const slope = (elev - eW) * 0.9 + (elev - eN) * 0.9;
+        const grain = (tileHash(wx, wy) - 0.5) * 0.11;
+        const shade = clamp(1.0 + slope * 0.78 + grain, 0.70, 1.28);
+
+        let r = pal.top[0] * shade;
+        let g = pal.top[1] * shade;
+        let b = pal.top[2] * shade;
+
+        if (isWater) {
+          const depth = clamp((water - 0.35) / 0.65, 0, 1);
+          r = 44 - depth * 22;
+          g = 164 - depth * 46;
+          b = 178 - depth * 36;
+          if ((wx + wy) % 3 === 0) {
+            riverTiles.push({ wx, wy, elev: elev * 0.45 });
+          }
+        } else {
+          // Subtle fertility & salinity tinting on natural ground
+          if (fert > 0.55 && this.overlay === "none") {
+            g = Math.min(235, g + (fert - 0.55) * 32);
+          }
+          if (sal > 0.55 && this.overlay === "none") {
+            const sf = (sal - 0.55) * 0.6;
+            r = r * (1 - sf) + 218 * sf;
+            g = g * (1 - sf) + 210 * sf;
+            b = b * (1 - sf) + 186 * sf;
+          }
+          if (owner != null && owner > 0) {
+            const fRgb = hexToRgb(this.getActorColor(owner));
+            const blend = this.selectedActorId === owner ? 0.28 : 0.10;
+            r = r * (1 - blend) + fRgb[0] * blend;
+            g = g * (1 - blend) + fRgb[1] * blend;
+            b = b * (1 - blend) + fRgb[2] * blend;
+          }
+        }
+
+        if (this.overlay === "geology") {
+          r *= 0.48;
+          g *= 0.48;
+          b *= 0.55;
+          if (depKey !== "none" && DEPOSIT_META[depKey]) {
+            const dr = DEPOSIT_META[depKey].rgb;
+            const rf = 0.45 + rich * 0.45;
+            r = r * (1 - rf) + dr[0] * rf;
+            g = g * (1 - rf) + dr[1] * rf;
+            b = b * (1 - rf) + dr[2] * rf;
+          }
+        } else if (this.overlay === "ecology") {
+          if (isWater) {
+            r = 42; g = 196; b = 224;
+          } else {
+            r = r * 0.42 + sal * 215 * 0.58;
+            g = g * 0.42 + fert * 208 * 0.58 + sal * 160 * 0.2;
+            b = b * 0.42 + (1 - sal) * fert * 96 * 0.35;
+          }
+        }
+
+        const elevPx = (isWater ? elev * 0.45 : elev) * ELEV_SCALE;
+        const ox = CHUNK_ORIGIN_X + (lx - ly) * HALF_W;
+        const oy = CHUNK_ORIGIN_Y + (lx + ly) * HALF_H - elevPx;
+
+        // Elevation cliff skirts
+        const skirtH = Math.max(3, Math.round(elev * 8) + 2);
+        ctx.fillStyle = rgbCss(pal.left[0] * 0.85, pal.left[1] * 0.85, pal.left[2] * 0.85);
+        ctx.beginPath();
+        ctx.moveTo(ox - HALF_W, oy + HALF_H);
+        ctx.lineTo(ox, oy + TILE_H);
+        ctx.lineTo(ox, oy + TILE_H + skirtH);
+        ctx.lineTo(ox - HALF_W, oy + HALF_H + skirtH);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = rgbCss(pal.right[0] * 0.78, pal.right[1] * 0.78, pal.right[2] * 0.78);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + TILE_H);
+        ctx.lineTo(ox + HALF_W, oy + HALF_H);
+        ctx.lineTo(ox + HALF_W, oy + HALF_H + skirtH);
+        ctx.lineTo(ox, oy + TILE_H + skirtH);
+        ctx.closePath();
+        ctx.fill();
+
+        // Isometric tile diamond
+        ctx.fillStyle = rgbCss(r, g, b);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox + HALF_W + 0.35, oy + HALF_H);
+        ctx.lineTo(ox, oy + TILE_H + 0.35);
+        ctx.lineTo(ox - HALF_W - 0.35, oy + HALF_H);
+        ctx.closePath();
+        ctx.fill();
+
+        // Crisp subtle SC2K grid bevel on land
+        ctx.strokeStyle = isWater ? "rgba(130, 232, 240, 0.16)" : "rgba(18, 14, 10, 0.18)";
+        ctx.lineWidth = 0.6;
+        ctx.stroke();
+
+        // Auto-tiled roads, canals, and bridges
+        if (structKey === "dirt_path" || structKey === "paved_road") {
+          this._drawAutoRoad(ctx, ox, oy, structKey, entry.cx, entry.cy, lx, ly);
+        } else if (structKey === "canal") {
+          this._drawAutoCanal(ctx, ox, oy, entry.cx, entry.cy, lx, ly);
+          riverTiles.push({ wx, wy, elev: elev * 0.85 });
+        } else if (structKey === "bridge") {
+          this._drawBridge(ctx, ox, oy, entry.cx, entry.cy, lx, ly);
+        }
+
+        // Mineral outcrops (always visible on unbuilt tiles, extra glowing in geology mode)
+        if (depKey !== "none" && (structKey === "none" || this.overlay === "geology")) {
+          this._drawMineralOutcrop(ctx, ox, oy, depKey, rich, this.overlay === "geology");
+        }
+
+        // Vegetation on unbuilt dry/marsh tiles
+        if (vegKey !== "none" && structKey === "none" && !isWater) {
+          this._drawVegetation(ctx, ox, oy, vegKey, wx, wy, this.overlay === "geology" ? 0.55 : 1.0);
+        }
+
+        // Distinct SC2K Isometric Buildings
+        if (
+          structKey !== "none" &&
+          structKey !== "dirt_path" &&
+          structKey !== "paved_road" &&
+          structKey !== "canal" &&
+          structKey !== "bridge"
+        ) {
+          const factionCol = owner != null && owner > 0 ? this.getActorColor(owner) : "#e09a3e";
+          this._drawBuilding(ctx, ox, oy, structKey, factionCol, wx, wy);
+          if (isAnimatedBuilding(structKey)) {
+            animTiles.push({ wx, wy, elev, kind: structKey });
+          }
+        }
+      }
+    }
+
+    entry.canvas = canvas;
+    entry.overlay = this.overlay;
+    entry.animatedTiles = animTiles;
+    entry.riverTiles = riverTiles;
+  }
+
+  _drawAutoRoad(ctx, ox, oy, kind, cx, cy, lx, ly) {
+    const nN = isRoadLike(this._getNeighborStruct(cx, cy, lx, ly - 1).struct);
+    const nS = isRoadLike(this._getNeighborStruct(cx, cy, lx, ly + 1).struct);
+    const nW = isRoadLike(this._getNeighborStruct(cx, cy, lx - 1, ly).struct);
+    const nE = isRoadLike(this._getNeighborStruct(cx, cy, lx + 1, ly).struct);
+
+    const cx0 = ox;
+    const cy0 = oy + HALF_H;
+    const isPaved = kind === "paved_road";
+    const roadW = isPaved ? 5.2 : 3.8;
+
+    ctx.lineCap = "round";
+    // Curb / dusty edge
+    ctx.strokeStyle = isPaved ? "#4b463f" : "#6b5030";
+    ctx.lineWidth = roadW + 1.8;
+    ctx.beginPath();
+    if (nN) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox + HALF_W * 0.5, oy + HALF_H * 0.5); }
+    if (nS) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox - HALF_W * 0.5, oy + HALF_H * 1.5); }
+    if (nE) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox + HALF_W * 0.5, oy + HALF_H * 1.5); }
+    if (nW) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox - HALF_W * 0.5, oy + HALF_H * 0.5); }
+    if (!nN && !nS && !nE && !nW) {
+      ctx.moveTo(cx0 - 2, cy0);
+      ctx.lineTo(cx0 + 2, cy0);
+    }
+    ctx.stroke();
+
+    // Inner road surface
+    ctx.strokeStyle = isPaved ? "#c8c0b2" : "#bc925b";
+    ctx.lineWidth = roadW;
+    ctx.stroke();
+
+    if (isPaved) {
+      ctx.fillStyle = "#ece4d3";
+      ctx.fillRect(cx0 - 1, cy0 - 0.8, 2, 1.6);
+    }
+  }
+
+  _drawAutoCanal(ctx, ox, oy, cx, cy, lx, ly) {
+    const isWet = (dx, dy) => {
+      const nb = this._getNeighborStruct(cx, cy, lx + dx, ly + dy);
+      return nb.struct === "canal" || nb.struct === "bridge" || nb.biome === "river";
+    };
+    const nN = isWet(0, -1);
+    const nS = isWet(0, 1);
+    const nW = isWet(-1, 0);
+    const nE = isWet(1, 0);
+
+    const cx0 = ox;
+    const cy0 = oy + HALF_H;
+
+    // Stone channel wall
+    ctx.lineCap = "round";
+    ctx.strokeStyle = "#8a8276";
+    ctx.lineWidth = 7.4;
+    ctx.beginPath();
+    if (nN) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox + HALF_W * 0.5, oy + HALF_H * 0.5); }
+    if (nS) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox - HALF_W * 0.5, oy + HALF_H * 1.5); }
+    if (nE) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox + HALF_W * 0.5, oy + HALF_H * 1.5); }
+    if (nW) { ctx.moveTo(cx0, cy0); ctx.lineTo(ox - HALF_W * 0.5, oy + HALF_H * 0.5); }
+    if (!nN && !nS && !nE && !nW) {
+      ctx.moveTo(cx0 - 3, cy0);
+      ctx.lineTo(cx0 + 3, cy0);
+    }
+    ctx.stroke();
+
+    // Flowing canal water
+    ctx.strokeStyle = "#2ca4b5";
+    ctx.lineWidth = 4.6;
+    ctx.stroke();
+
+    ctx.fillStyle = "#8af2fc";
+    ctx.fillRect(cx0 - 1.5, cy0 - 0.6, 3, 1.2);
+  }
+
+  _drawBridge(ctx, ox, oy, cx, cy, lx, ly) {
+    const nW = isRoadLike(this._getNeighborStruct(cx, cy, lx - 1, ly).struct);
+    const nE = isRoadLike(this._getNeighborStruct(cx, cy, lx + 1, ly).struct);
+    const ew = nW || nE;
+
+    // Arch shadow over river water
+    ctx.fillStyle = "rgba(8, 22, 28, 0.55)";
+    ctx.beginPath();
+    ctx.ellipse(ox, oy + HALF_H + 1.5, 6.5, 3, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Stone bridge span
+    ctx.strokeStyle = "#5c5042";
+    ctx.lineWidth = 7;
+    ctx.lineCap = "butt";
+    ctx.beginPath();
+    if (ew) {
+      ctx.moveTo(ox - HALF_W * 0.65, oy + HALF_H * 0.35 - 1.5);
+      ctx.quadraticCurveTo(ox, oy + HALF_H - 4.5, ox + HALF_W * 0.65, oy + HALF_H * 1.65 - 1.5);
+    } else {
+      ctx.moveTo(ox + HALF_W * 0.65, oy + HALF_H * 0.35 - 1.5);
+      ctx.quadraticCurveTo(ox, oy + HALF_H - 4.5, ox - HALF_W * 0.65, oy + HALF_H * 1.65 - 1.5);
+    }
+    ctx.stroke();
+
+    ctx.strokeStyle = "#dfd4be";
+    ctx.lineWidth = 4.4;
+    ctx.stroke();
+
+    // Parapet highlight dots
+    ctx.fillStyle = "#fff4dc";
+    ctx.fillRect(ox - 1.5, oy + HALF_H - 3.8, 3, 1.4);
+  }
+
+  _drawMineralOutcrop(ctx, ox, oy, depKey, rich, boosted) {
+    const meta = DEPOSIT_META[depKey];
+    if (!meta) return;
+    const cy = oy + HALF_H;
+
+    if (depKey === "oil") {
+      // Iridescent dark tar seep pool
+      ctx.fillStyle = "#1c1528";
+      ctx.beginPath();
+      ctx.ellipse(ox, cy, 5.5, 2.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = boosted ? meta.glow : meta.color;
+      ctx.beginPath();
+      ctx.ellipse(ox - 1, cy - 0.5, 3.2, 1.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+      return;
+    }
+
+    // Rock base
+    ctx.fillStyle = "#3a3530";
+    ctx.beginPath();
+    ctx.moveTo(ox - 4.5, cy + 1.5);
+    ctx.lineTo(ox - 1.5, cy - 3.5);
+    ctx.lineTo(ox + 3, cy - 2.5);
+    ctx.lineTo(ox + 5, cy + 1.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Glowing mineral crystal facets
+    ctx.fillStyle = meta.color;
+    ctx.beginPath();
+    ctx.moveTo(ox - 2.5, cy);
+    ctx.lineTo(ox - 0.5, cy - (boosted ? 6.5 : 4.8) - rich * 2);
+    ctx.lineTo(ox + 1.5, cy);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.fillStyle = meta.glow;
+    ctx.fillRect(ox - 1, cy - (boosted ? 5.5 : 4), 1.6, 2.2);
+    ctx.fillRect(ox + 1.8, cy - 2.2, 1.5, 1.5);
+  }
+
+  _drawVegetation(ctx, ox, oy, vegKey, wx, wy, alpha = 1) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    const cy = oy + HALF_H;
+    const h = tileHash(wx, wy);
+
+    if (vegKey === "timber") {
+      // 2-3 layered pixel-crisp hardwood trees
+      const trees = [
+        { dx: -3.2 + h * 1.4, dy: -0.6, s: 1.0 },
+        { dx: 2.8 - h * 1.1, dy: 0.6, s: 0.88 },
+      ];
+      for (const t of trees) {
+        const tx = ox + t.dx;
+        const ty = cy + t.dy;
+        // Shadow
+        ctx.fillStyle = "rgba(12, 16, 10, 0.35)";
+        ctx.fillRect(tx - 2.5, ty, 5.5, 1.8);
+        // Trunk
+        ctx.fillStyle = "#5c3f26";
+        ctx.fillRect(tx - 0.7, ty - 3.5 * t.s, 1.5, 4 * t.s);
+        // Layered olive-emerald canopy
+        ctx.fillStyle = "#2b4a24";
+        ctx.beginPath();
+        ctx.arc(tx, ty - 5.2 * t.s, 3.6 * t.s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#4d7c3a";
+        ctx.beginPath();
+        ctx.arc(tx - 0.8, ty - 6.2 * t.s, 2.6 * t.s, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#76a852";
+        ctx.fillRect(tx - 1.6, ty - 7.5 * t.s, 2.2, 1.5);
+      }
+    } else if (vegKey === "grain") {
+      // Neat diagonal golden-green crop furrows
+      ctx.strokeStyle = "#8eb844";
+      ctx.lineWidth = 1.2;
+      for (let i = -2; i <= 2; i++) {
+        ctx.beginPath();
+        ctx.moveTo(ox - 5 + i * 1.5, cy - 1 + i * 0.8);
+        ctx.lineTo(ox + 1 + i * 1.5, cy - 4 + i * 0.8);
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#e6c456";
+      ctx.fillRect(ox - 2.5, cy - 2.5, 1.4, 1.4);
+      ctx.fillRect(ox + 1.2, cy - 1.2, 1.4, 1.4);
+    } else if (vegKey === "reed") {
+      // Slender teal-jade salt reeds
+      ctx.strokeStyle = "#46b8a4";
+      ctx.lineWidth = 1.1;
+      for (const dx of [-3.5, -1.2, 1.4, 3.4]) {
+        const rh = 4.5 + ((wx + wy + dx) % 2);
+        ctx.beginPath();
+        ctx.moveTo(ox + dx, cy + 1);
+        ctx.lineTo(ox + dx + 0.5, cy - rh);
+        ctx.stroke();
+      }
+    } else if (vegKey === "mycelia") {
+      ctx.fillStyle = "#e8a840";
+      ctx.beginPath();
+      ctx.arc(ox - 1.5, cy - 1.5, 2.2, Math.PI, 0);
+      ctx.fill();
+      ctx.fillStyle = "#c974e8";
+      ctx.beginPath();
+      ctx.arc(ox + 2.2, cy - 0.5, 1.8, Math.PI, 0);
+      ctx.fill();
+    } else if (vegKey === "wild_grass") {
+      ctx.strokeStyle = "#9db552";
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.moveTo(ox - 2.5, cy + 0.5);
+      ctx.lineTo(ox - 3.2, cy - 2.2);
+      ctx.moveTo(ox + 1.5, cy + 1.0);
+      ctx.lineTo(ox + 2.2, cy - 1.8);
+      ctx.stroke();
+    } else if (vegKey === "hemp") {
+      ctx.strokeStyle = "#76a85c";
+      ctx.lineWidth = 1.0;
+      for (const dx of [-2.4, 0, 2.4]) {
+        ctx.beginPath();
+        ctx.moveTo(ox + dx, cy + 1);
+        ctx.lineTo(ox + dx, cy - 3.6);
+        ctx.stroke();
+      }
+    } else if (vegKey === "orchard") {
+      for (const dx of [-3.2, 2.6]) {
+        ctx.fillStyle = "#5c3f26";
+        ctx.fillRect(ox + dx - 0.5, cy - 3, 1.2, 3.2);
+        ctx.fillStyle = "#4d8a3a";
+        ctx.beginPath();
+        ctx.arc(ox + dx, cy - 4.8, 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#f2a449";
+        ctx.fillRect(ox + dx - 1, cy - 5.4, 1.2, 1.2);
+        ctx.fillRect(ox + dx + 0.8, cy - 4.2, 1.2, 1.2);
+      }
+    }
+    ctx.restore();
+  }
+
+  _drawIsoBox(ctx, cx, baseY, hw, hh, h, topCol, leftCol, rightCol) {
+    // Left face
+    ctx.fillStyle = leftCol;
+    ctx.beginPath();
+    ctx.moveTo(cx - hw, baseY);
+    ctx.lineTo(cx, baseY + hh);
+    ctx.lineTo(cx, baseY + hh - h);
+    ctx.lineTo(cx - hw, baseY - h);
+    ctx.closePath();
+    ctx.fill();
+
+    // Right face
+    ctx.fillStyle = rightCol;
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY + hh);
+    ctx.lineTo(cx + hw, baseY);
+    ctx.lineTo(cx + hw, baseY - h);
+    ctx.lineTo(cx, baseY + hh - h);
+    ctx.closePath();
+    ctx.fill();
+
+    // Top face
+    ctx.fillStyle = topCol;
+    ctx.beginPath();
+    ctx.moveTo(cx, baseY - hh - h);
+    ctx.lineTo(cx + hw, baseY - h);
+    ctx.lineTo(cx, baseY + hh - h);
+    ctx.lineTo(cx - hw, baseY - h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  _drawBuilding(ctx, ox, oy, kind, factionCol, wx, wy) {
+    const cy = oy + HALF_H;
+
+    // Ground cast shadow
+    ctx.fillStyle = "rgba(10, 8, 6, 0.36)";
+    ctx.beginPath();
+    ctx.ellipse(ox + 1.5, cy + 1.2, 7.5, 3.6, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    switch (kind) {
+      case "settlement_hall": {
+        // Grand two-tier sandstone citadel + faction roof & pennant
+        this._drawIsoBox(ctx, ox, cy + 1, 9, 4.5, 8, "#e6d2a8", "#bfa57a", "#8f7956");
+        this._drawIsoBox(ctx, ox, cy - 6, 5.5, 2.8, 7, factionCol, "#a6895c", "#786240");
+        // Flagpole & fluttering faction banner
+        ctx.strokeStyle = "#f4e6c4";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(ox, cy - 15);
+        ctx.lineTo(ox, cy - 23);
+        ctx.stroke();
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(ox + 0.5, cy - 23, 6, 3.5);
+        // Warm arched gate
+        ctx.fillStyle = "#ffe084";
+        ctx.fillRect(ox - 1.5, cy - 2, 3, 3.5);
+        break;
+      }
+
+      case "house": {
+        this._drawIsoBox(ctx, ox, cy + 1, 6.2, 3.1, 6, "#d9b88a", "#b89568", "#876b48");
+        // Pitched terracotta gable roof
+        ctx.fillStyle = "#c96244";
+        ctx.beginPath();
+        ctx.moveTo(ox, cy - 10.5);
+        ctx.lineTo(ox + 6.8, cy - 5);
+        ctx.lineTo(ox, cy - 1.8);
+        ctx.lineTo(ox - 6.8, cy - 5);
+        ctx.closePath();
+        ctx.fill();
+        // Warm window
+        ctx.fillStyle = "#ffd972";
+        ctx.fillRect(ox + 1.5, cy - 2.5, 2, 2);
+        break;
+      }
+
+      case "granary": {
+        // Domed cylindrical grain silo
+        ctx.fillStyle = "#c4a36a";
+        ctx.fillRect(ox - 5, cy - 8, 10, 9);
+        ctx.fillStyle = "#94794a";
+        ctx.fillRect(ox, cy - 8, 5, 9);
+        // Bronze hoop
+        ctx.fillStyle = "#e8b44c";
+        ctx.fillRect(ox - 5.2, cy - 4, 10.4, 1.5);
+        // Domed top
+        ctx.fillStyle = "#edd098";
+        ctx.beginPath();
+        ctx.arc(ox, cy - 8, 5, Math.PI, 0);
+        ctx.fill();
+        break;
+      }
+
+      case "farm_plot": {
+        // Irrigated crop terrace + low fence
+        ctx.fillStyle = "#5c4a2e";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + 1.5);
+        ctx.lineTo(ox + 8.5, cy);
+        ctx.lineTo(ox, oy + TILE_H - 1.5);
+        ctx.lineTo(ox - 8.5, cy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.strokeStyle = "#88c94e";
+        ctx.lineWidth = 1.4;
+        for (let i = -2; i <= 2; i++) {
+          ctx.beginPath();
+          ctx.moveTo(ox - 4.5 + i * 1.4, cy + i * 0.7);
+          ctx.lineTo(ox + 2.5 + i * 1.4, cy - 3 + i * 0.7);
+          ctx.stroke();
+        }
+        // Tiny water ditch
+        ctx.strokeStyle = "#48c9d8";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(ox - 5, cy + 1);
+        ctx.lineTo(ox + 1, cy + 4);
+        ctx.stroke();
+        break;
+      }
+
+      case "pasture_pen": {
+        // Split-rail fenced paddock + golden hay trough
+        ctx.strokeStyle = "#a67c46";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + 1.5);
+        ctx.lineTo(ox + 8, cy);
+        ctx.lineTo(ox, oy + TILE_H - 1.5);
+        ctx.lineTo(ox - 8, cy);
+        ctx.closePath();
+        ctx.stroke();
+        // Hay bale
+        ctx.fillStyle = "#e8c454";
+        ctx.fillRect(ox - 2.5, cy - 2.5, 4.5, 2.8);
+        ctx.fillStyle = "#b89432";
+        ctx.fillRect(ox - 2.5, cy, 4.5, 1.2);
+        break;
+      }
+
+      case "mine_shaft": {
+        // Dark shaft pit + timber A-frame headframe + ore pile
+        ctx.fillStyle = "#161310";
+        ctx.beginPath();
+        ctx.ellipse(ox, cy + 0.5, 5, 2.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#9c6d3e";
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(ox - 4.5, cy + 1);
+        ctx.lineTo(ox, cy - 13);
+        ctx.lineTo(ox + 4.5, cy + 1);
+        ctx.moveTo(ox - 2.6, cy - 5);
+        ctx.lineTo(ox + 2.6, cy - 5);
+        ctx.stroke();
+        // Pulley wheel
+        ctx.strokeStyle = "#d4d0c8";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(ox, cy - 11.5, 2.1, 0, Math.PI * 2);
+        ctx.stroke();
+        // Ore pile
+        ctx.fillStyle = "#e87842";
+        ctx.fillRect(ox + 3, cy - 1, 3.2, 2.2);
+        break;
+      }
+
+      case "quarry_pit": {
+        // Stepped recessed limestone excavation
+        ctx.fillStyle = "#9c968a";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + 1);
+        ctx.lineTo(ox + 8.5, cy);
+        ctx.lineTo(ox, oy + TILE_H - 1);
+        ctx.lineTo(ox - 8.5, cy);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#686258";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + 3);
+        ctx.lineTo(ox + 5.5, cy);
+        ctx.lineTo(ox, oy + TILE_H - 3);
+        ctx.lineTo(ox - 5.5, cy);
+        ctx.closePath();
+        ctx.fill();
+        // Wooden crane jib
+        ctx.strokeStyle = "#c49454";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(ox - 4, cy);
+        ctx.lineTo(ox - 4, cy - 8);
+        ctx.lineTo(ox + 2.5, cy - 6);
+        ctx.stroke();
+        break;
+      }
+
+      case "sawmill": {
+        this._drawIsoBox(ctx, ox - 1, cy, 5.5, 2.8, 5.5, "#b3844e", "#8f6538", "#694826");
+        // Stacked logs beside shed
+        ctx.fillStyle = "#7a522a";
+        ctx.fillRect(ox + 2.5, cy - 1.5, 4.5, 1.5);
+        ctx.fillRect(ox + 3, cy - 3.2, 4, 1.5);
+        ctx.fillStyle = "#d9b07a";
+        ctx.fillRect(ox + 2.5, cy - 1.5, 1.2, 1.5);
+        ctx.fillRect(ox + 3, cy - 3.2, 1.2, 1.5);
+        break;
+      }
+
+      case "kiln": {
+        // Beehive brick kiln with glowing firebox
+        ctx.fillStyle = "#b5523b";
+        ctx.beginPath();
+        ctx.arc(ox, cy - 2, 5.5, Math.PI, 0);
+        ctx.lineTo(ox + 5.5, cy + 2);
+        ctx.lineTo(ox - 5.5, cy + 2);
+        ctx.closePath();
+        ctx.fill();
+        // Chimney flue
+        ctx.fillStyle = "#753425";
+        ctx.fillRect(ox - 1.5, cy - 10, 3, 3.5);
+        // Glowing firebox mouth
+        ctx.fillStyle = "#ffae38";
+        ctx.beginPath();
+        ctx.arc(ox, cy + 1.2, 2.1, Math.PI, 0);
+        ctx.fill();
+        break;
+      }
+
+      case "workshop": {
+        this._drawIsoBox(ctx, ox, cy + 1, 7, 3.5, 6.5, "#8a8278", "#6e665c", "#524c44");
+        // Copper awning
+        ctx.fillStyle = "#48bfb0";
+        ctx.fillRect(ox - 5.5, cy - 3.5, 5, 1.8);
+        // Tall brick smokestack
+        ctx.fillStyle = "#9e4d3a";
+        ctx.fillRect(ox + 2.5, cy - 14.5, 2.8, 9);
+        ctx.fillStyle = "#3a2e28";
+        ctx.fillRect(ox + 2.5, cy - 15.2, 2.8, 1.2);
+        break;
+      }
+
+      case "bazaar": {
+        // Colorful striped awnings around market plaza
+        ctx.fillStyle = "#b8a382";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + 1.5);
+        ctx.lineTo(ox + 8.5, cy);
+        ctx.lineTo(ox, oy + TILE_H - 1.5);
+        ctx.lineTo(ox - 8.5, cy);
+        ctx.closePath();
+        ctx.fill();
+        // Left ochre-cream tent
+        ctx.fillStyle = "#e09a3e";
+        ctx.fillRect(ox - 6.5, cy - 5.5, 5.5, 3.2);
+        ctx.fillStyle = "#fff1c9";
+        ctx.fillRect(ox - 4.5, cy - 5.5, 1.6, 3.2);
+        // Right teal-crimson tent
+        ctx.fillStyle = "#48bfb0";
+        ctx.fillRect(ox + 1, cy - 4.8, 5.5, 3.2);
+        ctx.fillStyle = "#e2584f";
+        ctx.fillRect(ox + 3, cy - 4.8, 1.6, 3.2);
+        break;
+      }
+
+      case "well_pump": {
+        // Circular stone cistern + wooden pulley frame
+        ctx.fillStyle = "#948e82";
+        ctx.beginPath();
+        ctx.ellipse(ox, cy, 4.8, 2.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#38c6d8";
+        ctx.beginPath();
+        ctx.ellipse(ox, cy - 0.6, 3.2, 1.5, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#8f6538";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(ox - 3.5, cy);
+        ctx.lineTo(ox - 3.5, cy - 7.5);
+        ctx.lineTo(ox + 3.5, cy - 7.5);
+        ctx.lineTo(ox + 3.5, cy);
+        ctx.stroke();
+        break;
+      }
+
+      case "ruin_site": {
+        // Ancient violet-slate monolith pillars & broken arch
+        ctx.fillStyle = "#5c506b";
+        ctx.fillRect(ox - 5, cy - 10, 2.6, 11);
+        ctx.fillRect(ox + 2.2, cy - 7.5, 2.6, 8.5);
+        ctx.fillStyle = "#8a789e";
+        ctx.fillRect(ox - 5.5, cy - 11.2, 6, 1.8);
+        // Faint golden salvage glint
+        ctx.fillStyle = "#f2c649";
+        ctx.fillRect(ox - 1, cy - 2, 1.8, 1.8);
+        break;
+      }
+
+      case "oil_derrick": {
+        // Tall dark-steel lattice derrick tower + tar sump
+        ctx.fillStyle = "#1a1624";
+        ctx.beginPath();
+        ctx.ellipse(ox, cy + 1, 5.5, 2.6, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#5b626e";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(ox - 4.2, cy + 1);
+        ctx.lineTo(ox - 1.2, cy - 18);
+        ctx.lineTo(ox + 1.2, cy - 18);
+        ctx.lineTo(ox + 4.2, cy + 1);
+        ctx.moveTo(ox - 3.2, cy - 5);
+        ctx.lineTo(ox + 3.2, cy - 5);
+        ctx.moveTo(ox - 2.2, cy - 11);
+        ctx.lineTo(ox + 2.2, cy - 11);
+        ctx.stroke();
+        // Crown beacon
+        ctx.fillStyle = "#e87838";
+        ctx.fillRect(ox - 1, cy - 19.5, 2, 2);
+        break;
+      }
+
+      case "power_pole": {
+        // Brass-copper lattice pylon + glowing cyan insulators
+        ctx.strokeStyle = "#c49b46";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(ox - 2.4, cy + 1);
+        ctx.lineTo(ox, cy - 16);
+        ctx.lineTo(ox + 2.4, cy + 1);
+        ctx.moveTo(ox - 5.5, cy - 13);
+        ctx.lineTo(ox + 5.5, cy - 13);
+        ctx.stroke();
+        ctx.fillStyle = "#6bf7ec";
+        ctx.fillRect(ox - 5.8, cy - 13.8, 1.8, 1.8);
+        ctx.fillRect(ox + 4.0, cy - 13.8, 1.8, 1.8);
+        break;
+      }
+
+      default: {
+        // Generic fallback structure block
+        this._drawIsoBox(ctx, ox, cy, 5.5, 2.8, 5, "#c4ab82", "#9c8560", "#736044");
+        break;
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Main 60 FPS Frame Render Pipeline
+  // ---------------------------------------------------------------------------
+  _tickAndDraw(now) {
+    const dt = Math.min(0.05, Math.max(0.001, (now - this._lastFrameMs) / 1000));
+    this._lastFrameMs = now;
+
+    // Smooth camera lerp
+    const smooth = 1 - Math.exp(-dt * 12);
+    const prevZ = this.cam.zoom;
+    this.cam.camX += (this.cam.targetCamX - this.cam.camX) * smooth;
+    this.cam.camY += (this.cam.targetCamY - this.cam.camY) * smooth;
+    this.cam.zoom += (this.cam.targetZoom - this.cam.zoom) * smooth;
+
+    if (Math.abs(this.cam.targetCamX - this.cam.camX) < 0.05) this.cam.camX = this.cam.targetCamX;
+    if (Math.abs(this.cam.targetCamY - this.cam.camY) < 0.05) this.cam.camY = this.cam.targetCamY;
+    if (Math.abs(this.cam.targetZoom - this.cam.zoom) < 0.0005) this.cam.zoom = this.cam.targetZoom;
+
+    // Trigger chunk fetch when entering Tier 2+
+    if (this.cam.zoom >= TIER2_ZOOM - 0.04 && prevZ < TIER2_ZOOM - 0.04) {
+      this._scheduleChunkFetch(40, false);
+    }
+
+    this._rebuildContinentCanvasIfNeeded();
+
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+
+    // Deep Dying-Earth obsidian backdrop with subtle radial warmth
+    ctx.fillStyle = "#0b0a08";
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+    // Subtle atmospheric vignette behind the continent
+    const grad = ctx.createRadialGradient(
+      this.viewW * 0.5,
+      this.viewH * 0.5,
+      40,
+      this.viewW * 0.5,
+      this.viewH * 0.5,
+      Math.max(this.viewW, this.viewH) * 0.65
+    );
+    grad.addColorStop(0, "rgba(44, 34, 22, 0.28)");
+    grad.addColorStop(1, "rgba(8, 7, 6, 0)");
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, this.viewW, this.viewH);
+
+    // Reset per-frame hit registries
+    this._hitPeople = [];
+    this._hitSettlements = [];
+    this._hitSeams = [];
+    this._hitHerds = [];
+
+    if (!this.overview) {
+      this._drawLoadingPlaceholder(ctx, now);
+      ctx.restore();
+      return;
+    }
+
+    const z = this.cam.zoom;
+    const tier = this.getTier(z);
+
+    // 1) Always draw Tier 1 Continent offscreen diamond as the seamless base
+    this._drawContinentLayer(ctx);
+
+    // 2) Draw inter-city road corridors in Tier 1 (and gently faded in Tier 2)
+    if (z < 1.1) {
+      this._drawCorridors(ctx, z < TIER2_ZOOM ? 0.82 : clamp(1 - (z - TIER2_ZOOM) / 0.6, 0.15, 0.82));
+    }
+
+    // 3) Tier 2+: Blit cached 16×16 chunks in strict isometric painter's order + smoke/shimmer
+    if (z >= TIER2_ZOOM) {
+      this._drawChunkLayer(ctx, now);
+    }
+
+    // 4) Mineral Seam Gems (subtle always, vivid & labeled in geology overlay)
+    this._drawSeamsLayer(ctx, now, tier);
+
+    // 5) Livestock Herds (multi-sprite pixel clusters in Tier 2+, grazing dots in Tier 1)
+    this._drawHerdsLayer(ctx, now, tier);
+
+    // 6) Tier 3: Living Citizens with Role Colors, Carrying Pips & Hover
+    if (z >= TIER3_ZOOM) {
+      this._drawPeopleLayer(ctx, now);
+    }
+
+    // 7) Settlement Banners (crisp heraldry plates)
+    this._drawSettlementBanners(ctx, now, tier);
+
+    // 8) Fly-To Golden Target Reticle
+    if (this._reticle) {
+      this._drawReticle(ctx, now);
+    }
+
+    ctx.restore();
+
+    if (now - this._lastHudEmitMs > 120) {
+      this._lastHudEmitMs = now;
+      this._emitCameraChange(false);
+    }
+  }
+
+  _drawLoadingPlaceholder(ctx, now) {
+    const pulse = 0.55 + 0.45 * Math.sin(now / 360);
+    ctx.fillStyle = `rgba(224, 154, 62, ${pulse.toFixed(2)})`;
+    ctx.font = '700 13px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("◈ SURVEYING 256×256 CONTIGUOUS WORLD…", this.viewW * 0.5, this.viewH * 0.5);
+  }
+
+  _drawContinentLayer(ctx) {
+    if (!this._continentCanvas) return;
+    const step = this._continentStep;
+    const z = this.cam.zoom;
+    const destX = (-this._continentOriginX * step - this.cam.camX) * z + this.viewW * 0.5;
+    const destY = (-this._continentOriginY * step - this.cam.camY) * z + this.viewH * 0.5;
+    const destW = this._continentCanvas.width * step * z;
+    const destH = this._continentCanvas.height * step * z;
+
+    ctx.imageSmoothingEnabled = z < 0.7;
+    ctx.drawImage(this._continentCanvas, destX, destY, destW, destH);
+    ctx.imageSmoothingEnabled = false;
+  }
+
+  _drawCorridors(ctx, alpha) {
+    const corridors = this.overview?.corridors;
+    if (!Array.isArray(corridors) || !corridors.length) return;
+
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    for (const cor of corridors) {
+      const pts = cor?.points;
+      if (!Array.isArray(pts) || pts.length < 2) continue;
+
+      // Dark sandstone road bed
+      ctx.beginPath();
+      for (let i = 0; i < pts.length; i++) {
+        const pt = pts[i];
+        const wx = Array.isArray(pt) ? pt[0] : pt.x;
+        const wy = Array.isArray(pt) ? pt[1] : pt.y;
+        const s = this.worldToScreen(wx, wy, this._sampleElevation(wx, wy));
+        if (i === 0) ctx.moveTo(s.x, s.y);
+        else ctx.lineTo(s.x, s.y);
+      }
+      ctx.strokeStyle = "rgba(42, 28, 14, 0.8)";
+      ctx.lineWidth = Math.max(2.6, 5.2 * this.cam.zoom);
+      ctx.stroke();
+
+      // Golden-sandstone trade track
+      ctx.strokeStyle = "#e8c474";
+      ctx.lineWidth = Math.max(1.2, 2.5 * this.cam.zoom);
+      ctx.setLineDash([5, 3]);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    ctx.restore();
+  }
+
+  _drawChunkLayer(ctx, now) {
+    const box = this._computeVisibleChunkBox();
+    let missingAny = false;
+    let builtThisFrame = 0;
+    const visibleAnimated = [];
+    const visibleRivers = [];
+    const z = this.cam.zoom;
+
+    // Blit chunks in strict isometric painter's order: (cx + cy) ascending
+    const minSum = box.cx0 + box.cy0;
+    const maxSum = box.cx1 + box.cy1;
+    for (let sum = minSum; sum <= maxSum; sum++) {
+      const cxStart = Math.max(box.cx0, sum - box.cy1);
+      const cxEnd = Math.min(box.cx1, sum - box.cy0);
+      for (let cx = cxStart; cx <= cxEnd; cx++) {
+        const cy = sum - cx;
+        const entry = this.chunkCache.get(`${cx},${cy}`);
+        if (!entry) {
+          missingAny = true;
+          continue;
+        }
+        entry.lastUsed = ++this._lruSeq;
+        if (!entry.canvas || entry.overlay !== this.overlay) {
+          if (builtThisFrame < 4) {
+            this._renderChunkOffscreen(entry);
+            builtThisFrame++;
+          } else {
+            continue;
+          }
+        }
+        const chunkIso = this.worldToIso(cx * CHUNK_SIZE, cy * CHUNK_SIZE, 0);
+        const dx = (chunkIso.x - CHUNK_ORIGIN_X - this.cam.camX) * z + this.viewW * 0.5;
+        const dy = (chunkIso.y - CHUNK_ORIGIN_Y - this.cam.camY) * z + this.viewH * 0.5;
+        const dw = CHUNK_CANVAS_W * z;
+        const dh = CHUNK_CANVAS_H * z;
+
+        ctx.imageSmoothingEnabled = false;
+        ctx.drawImage(entry.canvas, dx, dy, dw, dh);
+
+        if (entry.animatedTiles?.length) visibleAnimated.push(...entry.animatedTiles);
+        if (entry.riverTiles?.length) visibleRivers.push(...entry.riverTiles);
+      }
+    }
+
+    if (missingAny && !this._chunkFetchTimer && !this._chunkInFlight) {
+      this._scheduleChunkFetch(50, false);
+    }
+
+    // River shimmer sparkles (60 FPS lightweight pass)
+    if (visibleRivers.length) {
+      const t = now * 0.003;
+      ctx.fillStyle = "rgba(190, 252, 255, 0.65)";
+      const stride = visibleRivers.length > 260 ? 2 : 1;
+      for (let i = 0; i < visibleRivers.length; i += stride) {
+        const rt = visibleRivers[i];
+        const phase = Math.sin(t + rt.wx * 0.9 + rt.wy * 1.3);
+        if (phase < 0.55) continue;
+        const s = this.worldToScreen(rt.wx + 0.5, rt.wy + 0.5, rt.elev);
+        if (s.x < -10 || s.y < -10 || s.x > this.viewW + 10 || s.y > this.viewH + 10) continue;
+        const w = Math.max(2, 4.5 * z);
+        ctx.fillRect(s.x - w * 0.5, s.y, w, Math.max(1, 1.3 * z));
+      }
+    }
+
+    // Subtle rising kiln / workshop / derrick smoke puffs
+    if (visibleAnimated.length) {
+      const t = now * 0.001;
+      for (const a of visibleAnimated) {
+        const s = this.worldToScreen(a.wx + 0.5, a.wy + 0.5, a.elev);
+        if (s.x < -30 || s.y < -30 || s.x > this.viewW + 30 || s.y > this.viewH + 30) continue;
+        const baseOffY = a.kind === "oil_derrick" ? -19 * z : a.kind === "workshop" ? -16 * z : -11 * z;
+        const baseOffX = a.kind === "workshop" ? 3 * z : 0;
+        for (let p = 0; p < 3; p++) {
+          const cycle = (t * 0.55 + p * 0.33 + tileHash(a.wx, a.wy)) % 1;
+          const px = s.x + baseOffX + Math.sin(cycle * 5 + a.wx) * 4 * z + cycle * 6 * z;
+          const py = s.y + baseOffY - cycle * 22 * z;
+          const rad = (2.2 + cycle * 4.2) * z;
+          const alpha = (1 - cycle) * 0.36;
+          ctx.fillStyle = a.kind === "oil_derrick"
+            ? `rgba(110, 102, 128, ${alpha.toFixed(3)})`
+            : `rgba(225, 212, 190, ${alpha.toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(px, py, rad, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+  }
+
+  _drawSeamsLayer(ctx, now, tier) {
+    const seams = this.overview?.seams;
+    if (!Array.isArray(seams) || !seams.length) return;
+
+    const geoMode = this.overlay === "geology";
+    if (!geoMode && tier === 1 && seams.length > 48) return; // keep Tier 1 calm unless geology toggled
+
+    const pulse = 0.65 + 0.35 * Math.sin(now * 0.0055);
+    const z = this.cam.zoom;
+
+    for (const sm of seams) {
+      if (sm == null || sm.x == null || sm.y == null) continue;
+      const depKey = this._decodeDeposit(sm.kind_name || sm.kind);
+      const meta = DEPOSIT_META[depKey] || DEPOSIT_META.iron;
+      const s = this.worldToScreen(sm.x, sm.y, this._sampleElevation(sm.x, sm.y));
+      if (s.x < -60 || s.y < -40 || s.x > this.viewW + 60 || s.y > this.viewH + 40) continue;
+
+      const rad = geoMode ? (5.5 + pulse * 2.2) : (3.4 + pulse * 0.8);
+
+      // Pulsing outer halo in geology mode
+      if (geoMode) {
+        ctx.strokeStyle = meta.glow;
+        ctx.globalAlpha = 0.35 + pulse * 0.35;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, rad + 4.5 * pulse, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.globalAlpha = 1;
+      }
+
+      // Faceted diamond mineral gem
+      ctx.fillStyle = "#100d0a";
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - rad - 1.5);
+      ctx.lineTo(s.x + rad + 1.5, s.y);
+      ctx.lineTo(s.x, s.y + rad + 1.5);
+      ctx.lineTo(s.x - rad - 1.5, s.y);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = meta.color;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - rad);
+      ctx.lineTo(s.x + rad, s.y);
+      ctx.lineTo(s.x, s.y + rad);
+      ctx.lineTo(s.x - rad, s.y);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = meta.glow;
+      ctx.fillRect(s.x - 1.2, s.y - rad * 0.45, 2.4, 2.4);
+
+      if (geoMode && (z >= 0.25 || seams.length <= 24)) {
+        const lbl = `${sm.name || meta.name}`;
+        ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(lbl).width;
+        ctx.fillStyle = "rgba(14, 11, 9, 0.86)";
+        ctx.fillRect(s.x - tw * 0.5 - 4, s.y + rad + 3, tw + 8, 13);
+        ctx.strokeStyle = meta.color;
+        ctx.lineWidth = 0.9;
+        ctx.strokeRect(s.x - tw * 0.5 - 4, s.y + rad + 3, tw + 8, 13);
+        ctx.fillStyle = meta.glow;
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(lbl, s.x, s.y + rad + 9.5);
+      }
+
+      this._hitSeams.push({
+        kind: "seam",
+        seam: sm,
+        depKey,
+        meta,
+        sx: s.x,
+        sy: s.y,
+        r: Math.max(11, rad + 5),
+      });
+    }
+  }
+
+  _drawHerdsLayer(ctx, now, tier) {
+    const herds = (tier >= 2 && this.chunkHerds.length) ? this.chunkHerds : (this.overview?.herds || []);
+    if (!Array.isArray(herds) || !herds.length) return;
+
+    const ecoMode = this.overlay === "ecology";
+    const t = now * 0.004;
+    const z = this.cam.zoom;
+
+    for (const h of herds) {
+      if (h == null || h.x == null || h.y == null) continue;
+      const sp = this._decodeHerdSpecies(h.species, h.species_name);
+      const s = this.worldToScreen(h.x, h.y, this._sampleElevation(h.x, h.y));
+      if (s.x < -40 || s.y < -40 || s.x > this.viewW + 40 || s.y > this.viewH + 40) continue;
+
+      if (tier === 1) {
+        // Compact pastoral herd pip in Tier 1 (highlighted in ecology mode)
+        const r = ecoMode ? 4.4 : 2.6;
+        ctx.fillStyle = sp === "oxen" ? "#c98b48" : sp === "goats" ? "#f2ebd8" : "#6be8e0";
+        ctx.strokeStyle = "#16120e";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(s.x, s.y, r, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        if (ecoMode) {
+          ctx.font = '700 9px "JetBrains Mono", ui-monospace, monospace';
+          ctx.fillStyle = "#d8f5d2";
+          ctx.textAlign = "center";
+          ctx.fillText(`${h.species_name || sp} ×${h.count ?? 1}`, s.x, s.y - 8);
+        }
+      } else {
+        // Cute multi-sprite pixel clusters in Tier 2 & Tier 3!
+        const spriteCount = clamp(Math.round(Math.sqrt(Number(h.count ?? 6))), 3, 6);
+        const scale = clamp(z * 1.15, 0.85, 2.4);
+
+        for (let i = 0; i < spriteCount; i++) {
+          const ang = (i / spriteCount) * Math.PI * 2 + (h.id ?? 0) * 0.7;
+          const dist = (i === 0 ? 0 : 7.5 + (i % 2) * 3.5) * scale;
+          const bob = Math.abs(Math.sin(t + i * 1.7 + (h.id ?? 0))) * 1.4 * scale;
+          const ax = s.x + Math.cos(ang) * dist;
+          const ay = s.y + Math.sin(ang) * dist * 0.55 - bob;
+
+          // Shadow
+          ctx.fillStyle = "rgba(8, 6, 4, 0.42)";
+          ctx.fillRect(ax - 3 * scale, ay + 1.8 * scale + bob, 6 * scale, 1.8 * scale);
+
+          if (sp === "oxen") {
+            // DraftOxen: sturdy brown-ochre body + horns
+            ctx.fillStyle = "#7a4b26";
+            ctx.fillRect(ax - 3.2 * scale, ay - 2.6 * scale, 6.4 * scale, 3.6 * scale);
+            ctx.fillStyle = "#543218";
+            ctx.fillRect(ax - 2.8 * scale, ay + 0.8 * scale, 1.2 * scale, 1.8 * scale);
+            ctx.fillRect(ax + 1.6 * scale, ay + 0.8 * scale, 1.2 * scale, 1.8 * scale);
+            // Head & pale curved horns
+            ctx.fillStyle = "#663c1d";
+            ctx.fillRect(ax + 2.4 * scale, ay - 3.2 * scale, 2.2 * scale, 2.4 * scale);
+            ctx.fillStyle = "#f2e4c4";
+            ctx.fillRect(ax + 3.2 * scale, ay - 4.4 * scale, 1.8 * scale, 1.0 * scale);
+          } else if (sp === "goats") {
+            // WoolGoats: fluffy cream wool body + dark hooves & horns
+            ctx.fillStyle = "#efe6d0";
+            ctx.fillRect(ax - 2.6 * scale, ay - 2.4 * scale, 5.2 * scale, 3.0 * scale);
+            ctx.fillStyle = "#d9ccb0";
+            ctx.fillRect(ax - 2.2 * scale, ay - 2.8 * scale, 4.4 * scale, 1.2 * scale);
+            ctx.fillStyle = "#40362c";
+            ctx.fillRect(ax - 2.0 * scale, ay + 0.6 * scale, 0.9 * scale, 1.6 * scale);
+            ctx.fillRect(ax + 1.2 * scale, ay + 0.6 * scale, 0.9 * scale, 1.6 * scale);
+            ctx.fillStyle = "#8a7a64";
+            ctx.fillRect(ax + 2.2 * scale, ay - 3.6 * scale, 1.4 * scale, 1.6 * scale);
+          } else {
+            // MarshWaterfowl: sleek white/teal birds with fluttering wing
+            const wing = Math.sin(t * 2.4 + i * 2) > 0 ? -1.4 : 0.4;
+            ctx.fillStyle = "#e8f4f2";
+            ctx.fillRect(ax - 2.2 * scale, ay - 1.6 * scale, 4.4 * scale, 2.2 * scale);
+            ctx.fillStyle = "#48bfb0";
+            ctx.fillRect(ax - 1.4 * scale, ay + (wing - 1.2) * scale, 2.6 * scale, 1.2 * scale);
+            ctx.fillStyle = "#e8a838";
+            ctx.fillRect(ax + 2.2 * scale, ay - 1.4 * scale, 1.4 * scale, 0.9 * scale);
+          }
+        }
+      }
+
+      this._hitHerds.push({
+        kind: "herd",
+        herd: h,
+        speciesKey: sp,
+        sx: s.x,
+        sy: s.y,
+        r: tier === 1 ? 10 : 18,
+      });
+    }
+  }
+
+  _drawPeopleLayer(ctx, now) {
+    if (!Array.isArray(this.visiblePeople) || !this.visiblePeople.length) return;
+
+    const t = now * 0.006;
+    const z = this.cam.zoom;
+    const scale = clamp(z * 0.85, 1.0, 2.4);
+
+    // Depth-sort people by (x + y) so foreground citizens overlap background cleanly
+    const sorted = this.visiblePeople
+      .filter((p) => p && p.x != null && p.y != null)
+      .slice()
+      .sort((a, b) => (a.x + a.y) - (b.x + b.y));
+
+    for (const p of sorted) {
+      const elev = this._sampleElevation(p.x, p.y);
+      const s = this.worldToScreen(p.x, p.y, elev);
+      if (s.x < -28 || s.y < -28 || s.x > this.viewW + 28 || s.y > this.viewH + 28) continue;
+
+      const fsmLow = String(p.fsm_state || "").toLowerCase();
+      const moving = !fsmLow.includes("idle") && !fsmLow.includes("sleep") && !fsmLow.includes("rest");
+      const bob = moving ? Math.abs(Math.sin(t + (p.id ?? 0) * 1.37)) * 2.0 * scale : 0;
+
+      const isSelected = this.selectedPersonId != null && p.id === this.selectedPersonId;
+      const isHovered = this.hoverHit?.kind === "person" && this.hoverHit.person?.id === p.id;
+      const isInfected = Number(p.infection_strain ?? 0) > 0;
+
+      // Ground shadow
+      ctx.fillStyle = "rgba(8, 6, 4, 0.48)";
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 1.2 * scale, 3.2 * scale, 1.5 * scale, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Infected crimson/violet ring
+      if (isInfected) {
+        const pRad = (5.2 + Math.sin(t * 1.4 + p.id) * 1.4) * scale;
+        ctx.strokeStyle = "#ff4b5c";
+        ctx.lineWidth = 1.4;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 0.8 * scale, pRad, pRad * 0.52, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Selected / hovered golden reticle ring
+      if (isSelected || isHovered) {
+        ctx.strokeStyle = isSelected ? "#ffe074" : "#f0c451";
+        ctx.lineWidth = isSelected ? 2.0 : 1.3;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 0.6 * scale, 6.2 * scale, 3.1 * scale, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      const px = s.x;
+      const py = s.y - bob;
+      const tunicCol = personRoleColor(p.role);
+      const skinCol = PERSON_SKIN_TONES[Math.abs(Number(p.id ?? 0)) % PERSON_SKIN_TONES.length];
+
+      // Dark pixel outline behind body
+      ctx.fillStyle = "#120e0a";
+      ctx.fillRect(px - 2.3 * scale, py - 8.2 * scale, 4.6 * scale, 8.8 * scale);
+
+      // Legs
+      ctx.fillStyle = "#362c24";
+      ctx.fillRect(px - 1.5 * scale, py - 2.2 * scale, 1.2 * scale, 2.4 * scale);
+      ctx.fillRect(px + 0.3 * scale, py - 2.2 * scale, 1.2 * scale, 2.4 * scale);
+
+      // Role-colored tunic
+      ctx.fillStyle = tunicCol;
+      ctx.fillRect(px - 1.8 * scale, py - 5.6 * scale, 3.6 * scale, 3.6 * scale);
+
+      // Head
+      ctx.fillStyle = skinCol;
+      ctx.fillRect(px - 1.4 * scale, py - 7.8 * scale, 2.8 * scale, 2.2 * scale);
+
+      // Carrying resource pip
+      const carryCol = carryingPipColor(p.carrying);
+      if (carryCol) {
+        ctx.fillStyle = "#14100c";
+        ctx.fillRect(px + 1.8 * scale, py - 5.2 * scale, 2.6 * scale, 2.6 * scale);
+        ctx.fillStyle = carryCol;
+        ctx.fillRect(px + 2.1 * scale, py - 4.9 * scale, 2.0 * scale, 2.0 * scale);
+      }
+
+      // Floating name tag on hover, selection, or deep street zoom
+      if (isSelected || isHovered || z >= 2.05) {
+        const label = p.name || `Citizen #${p.id}`;
+        ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(label).width;
+        const bx = px - tw * 0.5 - 4;
+        const by = py - 10.5 * scale - 14;
+        ctx.fillStyle = isSelected ? "rgba(42, 30, 12, 0.94)" : "rgba(14, 12, 9, 0.86)";
+        ctx.fillRect(bx, by, tw + 8, 13);
+        ctx.strokeStyle = isSelected ? "#f0c451" : tunicCol;
+        ctx.lineWidth = 0.9;
+        ctx.strokeRect(bx, by, tw + 8, 13);
+        ctx.fillStyle = "#f7ecd4";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, px, by + 6.5);
+      }
+
+      this._hitPeople.push({
+        kind: "person",
+        person: p,
+        sx: px,
+        sy: py - 4 * scale,
+        r: Math.max(12, 7.5 * scale),
+      });
+    }
+  }
+
+  _drawSettlementBanners(ctx, now, tier) {
+    const settlements = this.overview?.settlements;
+    if (!Array.isArray(settlements) || !settlements.length) return;
+
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.005);
+
+    for (const st of settlements) {
+      if (st == null || st.x == null || st.y == null) continue;
+      const elev = this._sampleElevation(st.x, st.y);
+      const s = this.worldToScreen(st.x, st.y, elev);
+      if (s.x < -120 || s.y < -50 || s.x > this.viewW + 120 || s.y > this.viewH + 50) continue;
+
+      const isSelected = this.selectedRegionId != null && st.region_id === this.selectedRegionId;
+      const isHovered = this.hoverHit?.kind === "settlement" && this.hoverHit.settlement?.region_id === st.region_id;
+      const heraldry = st.controller_actor != null
+        ? getFactionHeraldry(st.controller_actor, null, st.controller_name)
+        : getFactionHeraldry(null);
+      const pri = heraldry.primary;
+
+      // Subtle anchor diamond at settlement heart
+      if (tier <= 2) {
+        ctx.strokeStyle = isSelected ? "#ffe484" : pri;
+        ctx.lineWidth = isSelected ? 2 : 1.2;
+        const dr = isSelected ? 10 + pulse * 3 : 6.5;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y - dr * 0.5);
+        ctx.lineTo(s.x + dr, s.y);
+        ctx.lineTo(s.x, s.y + dr * 0.5);
+        ctx.lineTo(s.x - dr, s.y);
+        ctx.closePath();
+        ctx.stroke();
+      }
+
+      // Banner plate above settlement (compact/translucent in Tier 3 so streets stay clean)
+      const name = String(st.name || `Region e${st.region_id}`);
+      const popStr = fmtCompact(st.pop_total ?? 0);
+
+      ctx.save();
+      ctx.globalAlpha = tier === 3 && !isHovered && !isSelected ? 0.62 : 0.96;
+
+      ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
+      const nameW = ctx.measureText(name).width;
+      ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+      const popW = ctx.measureText(popStr).width;
+
+      const padL = 10;
+      const padR = 7;
+      const gap = 6;
+      const boxW = padL + nameW + gap + popW + padR + 6;
+      const boxH = 19;
+      const liftY = tier === 1 ? 18 : tier === 2 ? 26 : 36;
+      const bx = Math.round(s.x - boxW * 0.5);
+      const by = Math.round(s.y - liftY - boxH);
+
+      // Anchor stem
+      ctx.strokeStyle = isSelected ? "#f0c451" : pri;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - 4);
+      ctx.lineTo(s.x, by + boxH);
+      ctx.stroke();
+
+      // Plate body
+      ctx.fillStyle = isSelected ? "#261c0f" : isHovered ? "#1f1912" : "rgba(15, 13, 10, 0.92)";
+      ctx.fillRect(bx, by, boxW, boxH);
+
+      // Outer border
+      ctx.strokeStyle = isSelected ? "#ffe078" : isHovered ? "#e09a3e" : "#4d4132";
+      ctx.lineWidth = isSelected ? 1.5 : 1;
+      ctx.strokeRect(bx, by, boxW, boxH);
+
+      // Faction heraldry left bar
+      ctx.fillStyle = pri;
+      ctx.fillRect(bx + 1, by + 1, 4, boxH - 2);
+
+      // Settlement name
+      ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = isSelected ? "#fff5d6" : "#efe5cf";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(name, bx + padL, by + boxH * 0.5 + 0.5);
+
+      // Population pill
+      const pillX = bx + padL + nameW + gap;
+      ctx.fillStyle = "rgba(44, 36, 24, 0.9)";
+      ctx.fillRect(pillX, by + 3, popW + 6, boxH - 6);
+      ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = "#e8c474";
+      ctx.fillText(popStr, pillX + 3, by + boxH * 0.5 + 0.5);
+
+      ctx.restore();
+
+      this._hitSettlements.push({
+        kind: "settlement",
+        settlement: st,
+        bx,
+        by,
+        bw: boxW,
+        bh: boxH,
+        sx: s.x,
+        sy: s.y,
+      });
+    }
+  }
+
+  _drawReticle(ctx, now) {
+    const r = this._reticle;
+    if (!r) return;
+    const elapsed = now - r.startedAt;
+    if (elapsed > r.durationMs) {
+      this._reticle = null;
+      return;
+    }
+
+    const fade = elapsed > r.durationMs - 1000 ? (r.durationMs - elapsed) / 1000 : 1;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.009);
+    const s = this.worldToScreen(r.wx, r.wy, this._sampleElevation(r.wx, r.wy));
+
+    ctx.save();
+    ctx.globalAlpha = clamp(fade, 0, 1);
+
+    // Expanding golden diamond pulse
+    const d1 = 16 + pulse * 10;
+    ctx.strokeStyle = "#ffe066";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.y - d1 * 0.5);
+    ctx.lineTo(s.x + d1, s.y);
+    ctx.lineTo(s.x, s.y + d1 * 0.5);
+    ctx.lineTo(s.x - d1, s.y);
+    ctx.closePath();
+    ctx.stroke();
+
+    // Inner crisp target crosshair
+    const c = 12;
+    ctx.strokeStyle = "#fff4bd";
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.moveTo(s.x - c - 5, s.y); ctx.lineTo(s.x - 5, s.y);
+    ctx.moveTo(s.x + 5, s.y); ctx.lineTo(s.x + c + 5, s.y);
+    ctx.moveTo(s.x, s.y - c * 0.7 - 4); ctx.lineTo(s.x, s.y - 4);
+    ctx.moveTo(s.x, s.y + 4); ctx.lineTo(s.x, s.y + c * 0.7 + 4);
+    ctx.stroke();
+
+    if (r.label) {
+      ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
+      const txt = `⌖ ${r.label}`;
+      const tw = ctx.measureText(txt).width;
+      const bx = s.x - tw * 0.5 - 6;
+      const by = s.y + d1 * 0.5 + 8;
+      ctx.fillStyle = "rgba(32, 24, 10, 0.94)";
+      ctx.fillRect(bx, by, tw + 12, 18);
+      ctx.strokeStyle = "#f0c451";
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(bx, by, tw + 12, 18);
+      ctx.fillStyle = "#fff2ba";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(txt, s.x, by + 9);
+    }
+
+    ctx.restore();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Hit Testing & Event Handlers
+  // ---------------------------------------------------------------------------
+  _hitTest(mx, my) {
+    // 1. Priority: Tier 3 Living Citizens
+    if (this.cam.zoom >= TIER3_ZOOM) {
+      let best = null;
+      let bestD2 = Infinity;
+      for (const h of this._hitPeople) {
+        const dx = mx - h.sx;
+        const dy = my - h.sy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= h.r * h.r && d2 < bestD2) {
+          bestD2 = d2;
+          best = h;
+        }
+      }
+      if (best) return best;
+    }
+
+    // 2. Settlement banners
+    for (let i = this._hitSettlements.length - 1; i >= 0; i--) {
+      const h = this._hitSettlements[i];
+      if (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) {
+        return h;
+      }
+      const dx = mx - h.sx;
+      const dy = my - h.sy;
+      if (dx * dx + dy * dy <= 144) return h;
+    }
+
+    // 3. Mineral seams
+    for (const h of this._hitSeams) {
+      const dx = mx - h.sx;
+      const dy = my - h.sy;
+      if (dx * dx + dy * dy <= h.r * h.r) return h;
+    }
+
+    // 4. Livestock herds
+    for (const h of this._hitHerds) {
+      const dx = mx - h.sx;
+      const dy = my - h.sy;
+      if (dx * dx + dy * dy <= h.r * h.r) return h;
+    }
+
+    return null;
+  }
+
+  _emitCameraChange(immediate = false) {
+    this.onCameraChange({
+      tier: this.getTier(),
+      zoom: this.cam.zoom,
+      overlay: this.overlay,
+      hoverX: this.hoverWorld.valid ? this.hoverWorld.x : Math.round(clamp(this.isoToWorld(this.cam.camX, this.cam.camY).x, 0, WORLD_W - 1)),
+      hoverY: this.hoverWorld.valid ? this.hoverWorld.y : Math.round(clamp(this.isoToWorld(this.cam.camX, this.cam.camY).y, 0, WORLD_H - 1)),
+      immediate,
+    });
+  }
+
+  _bindEvents() {
+    const c = this.canvas;
+    if (!c) return;
+
+    this._onWheel = (ev) => {
+      ev.preventDefault();
+      const rect = c.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      const delta = clamp(ev.deltaY, -180, 180);
+      const factor = Math.exp(-delta * 0.0022);
+      this.zoomBy(factor, mx, my);
+    };
+
+    this._onMouseDown = (ev) => {
+      if (ev.button !== 0) return;
+      this._dragging = true;
+      this._dragStartX = ev.clientX;
+      this._dragStartY = ev.clientY;
+      this._dragLastX = ev.clientX;
+      this._dragLastY = ev.clientY;
+      this._dragDist = 0;
+      c.classList.add("grabbing");
+    };
+
+    this._onMouseMove = (ev) => {
+      const rect = c.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+
+      if (this._dragging) {
+        const dx = ev.clientX - this._dragLastX;
+        const dy = ev.clientY - this._dragLastY;
+        this._dragLastX = ev.clientX;
+        this._dragLastY = ev.clientY;
+        this._dragDist += Math.hypot(dx, dy);
+
+        this.cam.targetCamX = clamp(this.cam.targetCamX - dx / this.cam.zoom, -3400, 3400);
+        this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -260, 3420);
+        this.cam.camX = this.cam.targetCamX;
+        this.cam.camY = this.cam.targetCamY;
+
+        if (this.cam.zoom >= TIER2_ZOOM - 0.04) {
+          this._scheduleChunkFetch(95, false);
+        }
+        return;
+      }
+
+      const w = this.screenToWorld(mx, my);
+      const wx = Math.floor(w.x);
+      const wy = Math.floor(w.y);
+      const valid = wx >= 0 && wy >= 0 && wx < WORLD_W && wy < WORLD_H;
+      this.hoverWorld = { x: clamp(wx, 0, WORLD_W - 1), y: clamp(wy, 0, WORLD_H - 1), valid };
+
+      const hit = this._hitTest(mx, my);
+      this.hoverHit = hit;
+      c.style.cursor = hit ? "pointer" : "grab";
+
+      const tile = valid ? this._inspectTileAt(wx, wy) : null;
+      this.onHover({
+        hit,
+        tile,
+        x: this.hoverWorld.x,
+        y: this.hoverWorld.y,
+        valid,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      });
+    };
+
+    this._onMouseUp = (ev) => {
+      if (!this._dragging) return;
+      this._dragging = false;
+      c.classList.remove("grabbing");
+
+      if (this._dragDist < 5) {
+        const rect = c.getBoundingClientRect();
+        const mx = ev.clientX - rect.left;
+        const my = ev.clientY - rect.top;
+        this._handleClick(mx, my);
+      } else if (this.cam.zoom >= TIER2_ZOOM - 0.04) {
+        this._scheduleChunkFetch(40, false);
+      }
+    };
+
+    this._onMouseLeave = () => {
+      this._dragging = false;
+      c.classList.remove("grabbing");
+      this.hoverHit = null;
+      this.hoverWorld.valid = false;
+      this.onHover({ hit: null, tile: null, valid: false });
+    };
+
+    this._onDblClick = (ev) => {
+      const rect = c.getBoundingClientRect();
+      const mx = ev.clientX - rect.left;
+      const my = ev.clientY - rect.top;
+      const w = this.screenToWorld(mx, my);
+      if (w.x >= 0 && w.y >= 0 && w.x < WORLD_W && w.y < WORLD_H) {
+        const nextZ = this.cam.zoom < 0.65 ? 0.95 : this.cam.zoom < 1.5 ? 1.85 : 2.5;
+        this.flyTo(w.x, w.y, nextZ, "");
+      }
+    };
+
+    // Touch pan & 2-finger pinch zoom
+    this._onTouchStart = (ev) => {
+      ev.preventDefault();
+      for (const t of ev.changedTouches) {
+        this._activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+      }
+      if (this._activeTouches.size === 1) {
+        const t = ev.touches[0];
+        this._dragStartX = t.clientX;
+        this._dragStartY = t.clientY;
+        this._dragLastX = t.clientX;
+        this._dragLastY = t.clientY;
+        this._dragDist = 0;
+      } else if (this._activeTouches.size >= 2) {
+        const pts = [...this._activeTouches.values()];
+        this._pinchLastDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        this._pinchLastCenter = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+      }
+    };
+
+    this._onTouchMove = (ev) => {
+      ev.preventDefault();
+      for (const t of ev.changedTouches) {
+        this._activeTouches.set(t.identifier, { x: t.clientX, y: t.clientY });
+      }
+      if (this._activeTouches.size === 1) {
+        const t = ev.touches[0];
+        const dx = t.clientX - this._dragLastX;
+        const dy = t.clientY - this._dragLastY;
+        this._dragLastX = t.clientX;
+        this._dragLastY = t.clientY;
+        this._dragDist += Math.hypot(dx, dy);
+        this.cam.targetCamX = clamp(this.cam.targetCamX - dx / this.cam.zoom, -3400, 3400);
+        this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -260, 3420);
+        this.cam.camX = this.cam.targetCamX;
+        this.cam.camY = this.cam.targetCamY;
+      } else if (this._activeTouches.size >= 2) {
+        const pts = [...this._activeTouches.values()];
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+        const center = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+        if (this._pinchLastDist > 8) {
+          const rect = c.getBoundingClientRect();
+          const factor = clamp(dist / this._pinchLastDist, 0.7, 1.4);
+          this.zoomBy(factor, center.x - rect.left, center.y - rect.top);
+        }
+        if (this._pinchLastCenter) {
+          const dx = center.x - this._pinchLastCenter.x;
+          const dy = center.y - this._pinchLastCenter.y;
+          this.cam.targetCamX = clamp(this.cam.targetCamX - dx / this.cam.zoom, -3400, 3400);
+          this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -260, 3420);
+        }
+        this._pinchLastDist = dist;
+        this._pinchLastCenter = center;
+      }
+    };
+
+    this._onTouchEnd = (ev) => {
+      for (const t of ev.changedTouches) {
+        this._activeTouches.delete(t.identifier);
+      }
+      if (this._activeTouches.size === 0 && this._dragDist < 8 && ev.changedTouches.length === 1) {
+        const t = ev.changedTouches[0];
+        const rect = c.getBoundingClientRect();
+        this._handleClick(t.clientX - rect.left, t.clientY - rect.top);
+      }
+      if (this._activeTouches.size < 2) {
+        this._pinchLastDist = 0;
+        this._pinchLastCenter = null;
+      }
+      if (this.cam.zoom >= TIER2_ZOOM - 0.04) {
+        this._scheduleChunkFetch(50, false);
+      }
+    };
+
+    c.addEventListener("wheel", this._onWheel, { passive: false });
+    c.addEventListener("mousedown", this._onMouseDown);
+    window.addEventListener("mousemove", this._onMouseMove);
+    window.addEventListener("mouseup", this._onMouseUp);
+    c.addEventListener("mouseleave", this._onMouseLeave);
+    c.addEventListener("dblclick", this._onDblClick);
+    c.addEventListener("touchstart", this._onTouchStart, { passive: false });
+    c.addEventListener("touchmove", this._onTouchMove, { passive: false });
+    c.addEventListener("touchend", this._onTouchEnd);
+    c.addEventListener("touchcancel", this._onTouchEnd);
+  }
+
+  _unbindEvents() {
+    const c = this.canvas;
+    if (!c) return;
+    c.removeEventListener("wheel", this._onWheel);
+    c.removeEventListener("mousedown", this._onMouseDown);
+    window.removeEventListener("mousemove", this._onMouseMove);
+    window.removeEventListener("mouseup", this._onMouseUp);
+    c.removeEventListener("mouseleave", this._onMouseLeave);
+    c.removeEventListener("dblclick", this._onDblClick);
+    c.removeEventListener("touchstart", this._onTouchStart);
+    c.removeEventListener("touchmove", this._onTouchMove);
+    c.removeEventListener("touchend", this._onTouchEnd);
+    c.removeEventListener("touchcancel", this._onTouchEnd);
+  }
+
+  _handleClick(mx, my) {
+    const hit = this._hitTest(mx, my);
+    if (!hit) {
+      this.selectedFeature = null;
+      this.onSelectFeature(null);
+      return;
+    }
+
+    if (hit.kind === "person" && hit.person) {
+      this.selectedPersonId = hit.person.id;
+      this.selectedFeature = null;
+      this.onSelectFeature(null);
+      this.onSelectCitizen(hit.person.region_id, hit.person.id, hit.person);
+      return;
+    }
+
+    if (hit.kind === "settlement" && hit.settlement) {
+      this.selectedRegionId = hit.settlement.region_id;
+      this.selectedFeature = null;
+      this.onSelectFeature(null);
+      this.onSelectRegion(hit.settlement.region_id, hit.settlement);
+      return;
+    }
+
+    if (hit.kind === "seam" && hit.seam) {
+      this.selectedFeature = {
+        kind: "seam",
+        title: hit.seam.name || hit.meta.name,
+        subtitle: hit.seam.kind_name || hit.meta.name,
+        color: hit.meta.color,
+        x: hit.seam.x,
+        y: hit.seam.y,
+        tiles: hit.seam.tiles,
+        richness: hit.seam.richness_total,
+        nearestRegion: hit.seam.nearest_region,
+        nearestRegionName: hit.seam.nearest_region_name,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "herd" && hit.herd) {
+      this.selectedFeature = {
+        kind: "herd",
+        title: hit.herd.species_name || hit.speciesKey,
+        subtitle: hit.herd.domesticated_by != null ? "Domesticated Livestock" : "Wild Basin Herd",
+        color: hit.speciesKey === "oxen" ? "#c98b48" : hit.speciesKey === "goats" ? "#f2ebd8" : "#6be8e0",
+        x: hit.herd.x,
+        y: hit.herd.y,
+        count: hit.herd.count,
+        domesticatedBy: hit.herd.domesticated_by,
+      };
+      this.onSelectFeature(this.selectedFeature);
+    }
+  }
+}
