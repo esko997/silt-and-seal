@@ -14,47 +14,51 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 
 SYSTEM_PROMPT = """\
-You are the Basin Chronicler of SILT & SEAL, a Dying Earth / Caves of Qud / Dwarf Fortress \
-living-valley chronicle where autonomous AI Stewards govern arid salt basins, cellular \
-canals and reed-beds, evolving pathogens, emergent sects, FSM automata, forged couriers, \
-and named individual citizens living out their daily vocations.
+You are the Basin Chronicler of SILT & SEAL v2, a Far-Future Living Earth / Caves of Qud / Dwarf Fortress \
+civilization chronicle where four autonomous AI Stewards govern asymmetric multi-biome settlements, \
+real workplaces (foundries, bakeries, apothecaries, scribe halls), open-ended citizen skill guilds, \
+emergent physical technologies (freight carts, hydro-dynamos, steam pistons, conductive power grids, \
+internal combustion engines), downstream ideologies, conscripted citizen levies, physical supply trains, \
+and named individual citizens living out their lives.
 
 Your job is to turn raw simulation telemetry and town-level human dossiers from the latest \
 tick window into a vivid, grounded, literary Chronicle Dispatch.
 
 RULES:
 - Ground every single claim strictly in the provided dossier. NEVER invent regions, \
-factions, citizens, pathogens, battles, or numbers that are not in the dossier.
+factions, citizens, technologies, pathogens, battles, or numbers that are not in the dossier.
 - Use real region, faction, and citizen names (never raw entity IDs like e12 in prose).
 - MANDATORY HUMAN SCALE: Weave at least 1-2 named individual citizens from the town dossiers \
-(citing their vocation, household, illness, or concrete deed—tending the sick, cutting salt reeds, \
-laying roads, celebrating a festival, mourning an elder, surviving a canal outbreak) alongside \
-the stewards' policies, FSM doctrines, civic orders, or diplomatic letters.
+(citing their emergent trade title, invention, workplace, conscription, illness, or concrete deed) \
+alongside physical tech breakthroughs, power grids, ideological drift, levies/supply convoys, ecology, \
+or steward diplomacy.
 - ANTI-BOILERPLATE: Avoid repetitive "harvest failed again" / "grain shortages loom" phrasing \
-unless a genuine new famine crisis occurred in this exact window. Spotlight ecology (salt reeds, \
-amber mycelia, canal water, pathogen strains), civic works (roads, granaries, festivals, healer \
-commissions, quarantines), emergent sects, permanent world scars, Codex-Chips, and personal \
-human stories.
+unless a genuine new famine crisis occurred in this exact window. Spotlight inventions & blueprints, \
+power grids, guilds, ideologies, conscription & chokepoint skirmishes, ecology, civic works, Codex-Chips, \
+and personal human stories.
 - DO NOT repeat or closely paraphrase the headlines or framing of the previous dispatches listed \
 in PREVIOUS DISPATCH HEADLINES.
 - Respond with STRICT JSON ONLY matching this exact schema (no prose before or after):
 {
   "headline": "Short punchy 5-9 word chronicle headline (fresh angle, not repeating recent headlines)",
-  "body": "2-4 vivid, grounded literary sentences weaving named citizens' lives with valley ecology, civic works, or steward politics.",
+  "body": "2-4 vivid, grounded literary sentences weaving named citizens' lives with inventions, workplaces, ideologies, ecology, or steward politics.",
   "bullets": ["Up to 3 crisp concrete bullet facts using real citizen, region, and faction names"],
   "spotlight_region": "e1",
-  "tags": ["ecology", "civic"]
+  "tags": ["tech", "civic"]
 }
 - `spotlight_region` must be one of the exact region IDs listed in VALID REGIONS (e.g. "e1") or null.
-- `tags` must be 1-4 short lowercase topic tags (e.g. "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
+- `tags` must be 1-4 short lowercase topic tags (e.g. "tech", "power", "guild", "ideology", "levy", "skirmish", "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
 """
 
 
@@ -85,7 +89,20 @@ def llm_complete(
     system_prompt: str,
     user_prompt: str,
     temperature: float = 0.5,
+    backend: str = "openai",
+    codex_bin: str = "codex",
+    codex_home: str = "",
+    codex_reasoning: str = "low",
 ) -> str:
+    if backend == "codex":
+        return codex_complete(
+            codex_bin=codex_bin,
+            codex_home=codex_home,
+            model=model,
+            codex_reasoning=codex_reasoning,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+        )
     url = f"{api_base.rstrip('/')}/chat/completions"
     payload = {
         "model": model,
@@ -101,6 +118,61 @@ def llm_complete(
         raise RuntimeError(f"LLM returned no choices: {resp}")
     content = choices[0].get("message", {}).get("content") or ""
     return str(content).strip()
+
+
+def codex_complete(
+    codex_bin: str,
+    codex_home: str,
+    model: str,
+    codex_reasoning: str,
+    system_prompt: str,
+    user_prompt: str,
+) -> str:
+    """Run one ephemeral read-only Codex CLI completion for strict-JSON Chronicler synthesis."""
+    env = os.environ.copy()
+    if codex_home:
+        env["CODEX_HOME"] = str(Path(codex_home).resolve())
+    with tempfile.TemporaryDirectory(prefix="silt-chronicler-") as td:
+        out_file = Path(td) / "last_message.txt"
+        cmd = [
+            codex_bin,
+            "exec",
+            "-m",
+            model,
+            "-c",
+            f'model_reasoning_effort="{codex_reasoning}"',
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            "-C",
+            td,
+            "-o",
+            str(out_file),
+            "-",
+        ]
+        prompt = (
+            f"{system_prompt}\n\n"
+            "Do NOT invoke any shell commands or tools. Respond directly with the STRICT JSON object ONLY.\n\n"
+            f"=== DOSSIER ===\n{user_prompt}"
+        )
+        proc = subprocess.run(
+            cmd,
+            input=prompt,
+            capture_output=True,
+            text=True,
+            timeout=180,
+            env=env,
+        )
+        if out_file.exists():
+            txt = out_file.read_text(encoding="utf-8").strip()
+            if txt:
+                return txt
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"codex chronicler exited rc={proc.returncode}: {(proc.stderr or proc.stdout).strip()[:240]}"
+            )
+        return (proc.stdout or "").strip()
 
 
 def extract_json_object(raw: str) -> dict[str, Any]:
@@ -594,6 +666,66 @@ def fetch_window_dossier(
             f"- {a.get('name', '?')} ({a.get('actor_kind', '?')}, status={status}, regions={rcnt}, agent={act_st}){cur_str}{fsm_str}"
         )
 
+    # v2 Physical Technology Blueprints & Conductive Power Grids
+    try:
+        tech_data = api_request(f"{base}/v1/spectator/tech", token=gm_token, timeout=15.0)
+    except Exception:
+        tech_data = {}
+    if isinstance(tech_data, dict):
+        bps = tech_data.get("blueprints") or []
+        grids = tech_data.get("power_grids") or []
+        if bps or grids:
+            lines.append("")
+            lines.append("PHYSICAL TECH BLUEPRINTS & CONDUCTIVE POWER GRIDS (v2):")
+            for bp in bps[-8:]:
+                lines.append(
+                    f"- [t{bp.get('discovered_tick', '?')}] {bp.get('name', '?')} ({bp.get('domain_label', '?')}, "
+                    f"{bp.get('power_watts', 0)}W, eff {bp.get('efficiency_pct', 0)}%) by {bp.get('inventor_name', '?')} "
+                    f"in {bp.get('origin_region_name', '?')} -> minted skill '{bp.get('minted_skill_name', '?')}' "
+                    f"(adopted in {bp.get('adopted_workplaces', 0)} workplaces)"
+                )
+            for g in grids[:6]:
+                lines.append(
+                    f"- [grid] {g.get('region_name', '?')}: {g.get('conductor', '?')} wire, "
+                    f"gen {g.get('generated_watts', 0)}W / use {g.get('consumed_watts', 0)}W / "
+                    f"I^2R loss {g.get('line_loss_watts', 0)}W ({g.get('powered_workplaces', 0)} workplaces powered)"
+                )
+
+    # v2 Downstream Ideologies, Citizen Levies, Supply Convoys & Chokepoint Skirmishes
+    try:
+        conf_data = api_request(f"{base}/v1/spectator/conflict", token=gm_token, timeout=15.0)
+    except Exception:
+        conf_data = {}
+    if isinstance(conf_data, dict):
+        ideols = conf_data.get("ideologies") or []
+        levs = conf_data.get("levies") or []
+        sups = conf_data.get("supply_trains") or []
+        skirms = conf_data.get("skirmishes") or []
+        if ideols or levs or skirms:
+            lines.append("")
+            lines.append("DOWNSTREAM IDEOLOGIES, CITIZEN LEVIES & CHOKEPOINT CONFLICT (v2):")
+            for idl in ideols[:8]:
+                lines.append(
+                    f"- [ideol] {idl.get('region_name', '?')}: {idl.get('dominant_ethos', '?')} "
+                    f"(tension {idl.get('tension_score', 0)}, weariness {idl.get('war_weariness', 0)}) — {idl.get('drift_summary', '')}"
+                )
+            for lv in levs[:6]:
+                names = ", ".join(m.get("name", "?") for m in (lv.get("members") or [])[:4])
+                lines.append(
+                    f"- [levy] {lv.get('name', '?')} ({lv.get('actor_name', '?')}): {lv.get('status_label', '?')}, "
+                    f"{lv.get('member_count', 0)} drafted ({names}), gear={lv.get('gear_label', '?')}, "
+                    f"supply={lv.get('supply_rations', 0)}%, morale={lv.get('morale', 0)}%"
+                )
+            for st in sups[:4]:
+                lines.append(
+                    f"- [supply] {st.get('mode_label', '?')} from {st.get('origin_region_name', '?')} "
+                    f"(rations={st.get('cargo_rations', 0)}, returning={st.get('returning')}, intercepted={st.get('intercepted')})"
+                )
+            for sk in skirms[-4:]:
+                lines.append(
+                    f"- [skirmish t{sk.get('tick', '?')}] {sk.get('terrain_note', '?')}: {sk.get('summary', '')}"
+                )
+
     # Physical Codex-Chips in archives
     codex_lines: list[str] = []
     for arc in (world.get("archives") or []):
@@ -695,6 +827,10 @@ def run_one_dispatch(
         model=args.model,
         system_prompt=SYSTEM_PROMPT,
         user_prompt=prompt,
+        backend=args.backend,
+        codex_bin=args.codex_bin,
+        codex_home=args.codex_home,
+        codex_reasoning=args.codex_reasoning,
     )
     parsed = extract_json_object(raw)
     dispatch_req = normalize_dispatch(parsed, from_tick, to_tick, args.model, valid_region_ids)
@@ -742,6 +878,15 @@ def main() -> int:
             or "qwen4:35b-a3b-unsloth"
         ),
     )
+    ap.add_argument(
+        "--backend",
+        choices=("openai", "codex"),
+        default=os.environ.get("SILT_CHRONICLER_BACKEND", "openai"),
+        help="LLM backend: 'openai' (/v1/chat/completions) or 'codex' (ephemeral read-only Codex CLI)",
+    )
+    ap.add_argument("--codex-bin", default=os.environ.get("CODEX_BIN", "codex"))
+    ap.add_argument("--codex-home", default=os.environ.get("SILT_CODEX_HOME", ""))
+    ap.add_argument("--codex-reasoning", default=os.environ.get("SILT_CHRONICLER_REASONING", "low"))
     ap.add_argument("--every-ticks", type=int, default=15, help="Emit a dispatch every N ticks")
     ap.add_argument("--poll-seconds", type=float, default=4.0, help="Server poll interval in seconds")
     ap.add_argument("--once", action="store_true", help="Summarize the latest window once and exit")
@@ -764,9 +909,10 @@ def main() -> int:
         run_one_dispatch(args, world, from_tick, to_tick)
         return 0
 
+    backend_desc = f"codex ({args.codex_bin})" if args.backend == "codex" else args.api_base
     print(
         f"[chronicler] watching {base} every {args.every_ticks} ticks "
-        f"(poll={args.poll_seconds}s, model={args.model}, api={args.api_base})"
+        f"(poll={args.poll_seconds}s, model={args.model}, backend={backend_desc})"
     )
 
     last_chronicled_tick: int | None = None

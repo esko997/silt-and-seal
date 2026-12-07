@@ -15,6 +15,7 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.request
@@ -368,13 +369,13 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.token,
                 [
                     "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}",
                 ],
             )
             boot_brief = (
                 f"WAKE TRIGGER:\n{wake_note}\n\n"
                 f"=== silt status ===\n{status_out}\n\n"
-                f"=== silt x snapshot ===\n{brief_x}\n\n"
+                f"=== silt x v2 snapshot ===\n{brief_x}\n\n"
                 f"=== silt archive list ===\n{archive_out}\n"
             )
         else:
@@ -390,13 +391,14 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
     steward_hint = (
-        "\nSTEWARD CIVIC ORDERS (Living Valley & Biosphere):\n"
-        "Inspect `@bio[own]` each wake-up (crops, reeds, mycelia, pathogens, pop, sick, mood). "
-        "Grounded civic orders: `! plant_reeds(eN)` (filter canal salt/pathogens), "
-        "`! healers(eN)` (treat sick during outbreaks), `! quarantine(eN)` (contain contagion), "
-        "`! festival(eN)` (lift citizen mood in prosperous towns), "
-        "`@r[id=eN] ! repair(2)` (repair pre-collapse sluice/aquifer integrity on `sym:sluice_groan` instead of building duplicate sluices), "
-        "`! settle(eN)` (peacefully charter & incorporate an adjacent unclaimed frontier town for 100 coin).\n"
+        "\nSTEWARD V2 ORDERS (Living Earth, Guilds, Physical Tech & Levies):\n"
+        "Inspect `@bio[own]`, `@work[own]`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam{id,name,kind,x,y,richness}` to inspect local geology). "
+        "Grounded orders: `! plant_reeds(eN)`, `! healers(eN)`, `! quarantine(eN)`, `! festival(eN)`, "
+        "`@r[id=eN] ! repair(2)` (on `sym:sluice_groan`), `! settle(eN)` (100 coin frontier charter), "
+        "`! found_guild(code, Name, eN, wit|dexterity|strength|attunement|presence)` (mint a custom skill guild), "
+        "`! prototype(eN, freight_cart|watermill|hydro_dynamo|steam_piston|steam_dynamo|combustion_engine|electric_motor|blast_furnace)` "
+        "(or custom coupler chains like `heat_vessel:coal:iron, pressure_to_torque:steam:iron`), "
+        "`! adopt_blueprint(bp_id, eN)`, and when diplomacy fails `! raise_levy(eN, count, target_eM)` / `! demobilize(id)`.\n"
         if use_siltlang and not is_exile
         else ""
     )
@@ -413,6 +415,9 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
         print("=== DRY-RUN CONTEXT BRIEF ===")
         print(boot_brief)
         return metrics
+
+    if getattr(args, "backend", "openai") == "codex":
+        return _run_codex_wakeup_turn(args, system_prompt, boot_brief, is_exile, metrics)
 
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
@@ -605,6 +610,171 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
     return metrics
 
 
+def _run_codex_wakeup_turn(
+    args: argparse.Namespace,
+    system_prompt: str,
+    boot_brief: str,
+    is_exile: bool,
+    metrics: dict,
+) -> dict:
+    """Drive a Silt & Seal wake-up turn via a persistent Codex CLI thread (`codex exec` / `exec resume`)."""
+    t0 = time.monotonic()
+    workdir = Path(args.codex_workdir).resolve() if args.codex_workdir else Path(tempfile.gettempdir()) / "silt-codex-actor"
+    workdir.mkdir(parents=True, exist_ok=True)
+    thread_file = workdir / "thread_id"
+    existing_thread = thread_file.read_text(encoding="utf-8").strip() if thread_file.exists() else ""
+
+    silt_dir = str(Path(args.silt_bin).resolve().parent) if os.path.sep in args.silt_bin else ""
+    env = os.environ.copy()
+    env["SILT_SERVER"] = args.server
+    env["SILT_TOKEN"] = args.token
+    env["SILT_FORMAT"] = "yaml"
+    if silt_dir:
+        env["PATH"] = f"{silt_dir}:{env.get('PATH', '')}"
+    if args.codex_home:
+        env["CODEX_HOME"] = str(Path(args.codex_home).resolve())
+
+    codex_rules = (
+        "\nEXECUTION RULES FOR THIS TURN:\n"
+        "- You are interacting with the live Silt & Seal server exclusively via the `silt` CLI binary already on your PATH (`SILT_SERVER` and `SILT_TOKEN` are already set in your environment).\n"
+        "- Run `silt x \"<batched SiltLang statements>\"` and/or `silt courier send ...` / `silt archive write ...` / `silt thought \"...\"`.\n"
+        "- Do NOT inspect, list, or edit local files on disk; ONLY run `silt` commands.\n"
+        "- Keep each wake-up turn focused (1 to 4 `silt` commands total), log a candid `silt thought \"...\"`, update your Royal Agenda (`ag:`), and reply with a concise 1-sentence summary of what you enacted.\n"
+    )
+
+    def invoke_codex(resume_id: str | None) -> tuple[int, str, str]:
+        if resume_id:
+            cmd = [
+                args.codex_bin,
+                "exec",
+                "resume",
+                resume_id,
+                "-m",
+                args.model,
+                "-c",
+                f'model_reasoning_effort="{args.codex_reasoning}"',
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--json",
+                "-",
+            ]
+            prompt = (
+                "NEW SILT & SEAL WAKE-UP TURN (you are continuing your reign as this sovereign; "
+                "run `silt x` / `silt` commands only, then summarize in 1 sentence):\n\n"
+                + boot_brief
+            )
+        else:
+            cmd = [
+                args.codex_bin,
+                "exec",
+                "-m",
+                args.model,
+                "-c",
+                f'model_reasoning_effort="{args.codex_reasoning}"',
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--json",
+                "-C",
+                str(workdir),
+                "-",
+            ]
+            prompt = f"{system_prompt}\n{codex_rules}\n\n{boot_brief}"
+
+        think_state = "exiled" if is_exile else "thinking"
+        post_activity(args.server, args.token, think_state, f"codex ({args.model}) deliberating", 1, args.max_steps, args.model)
+
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            cwd=str(workdir),
+            env=env,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+        try:
+            proc.stdin.write(prompt)
+            proc.stdin.close()
+        except Exception:
+            pass
+
+        found_thread = resume_id or ""
+        last_msg = ""
+        step_num = 0
+        deadline = time.monotonic() + float(getattr(args, "codex_timeout", 240))
+
+        for raw_line in proc.stdout:
+            if time.monotonic() > deadline:
+                proc.kill()
+                raise TimeoutError(f"codex exec timed out after {getattr(args, 'codex_timeout', 240)}s")
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                ev = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            etype = ev.get("type", "")
+            if etype == "thread.started" and ev.get("thread_id"):
+                found_thread = str(ev["thread_id"])
+            elif etype in ("item.started", "item.completed"):
+                item = ev.get("item") or {}
+                itype = item.get("type", "")
+                if itype == "command_execution":
+                    cmd_str = str(item.get("command") or "")
+                    if etype == "item.started":
+                        step_num += 1
+                        metrics["cli_calls"] += 1
+                        post_activity(args.server, args.token, "tool", cmd_str[:110], step_num, args.max_steps, args.model)
+                    else:
+                        agg = str(item.get("aggregated_output") or "")
+                        metrics["valid_actions"] += _count_valid_actions_in_silt_x(agg)
+                        preview = agg.replace("\n", " | ")[:160]
+                        print(f"[codex step {step_num}] {cmd_str[:90]} -> rc={item.get('exit_code')} :: {preview}")
+                elif itype == "agent_message" and etype == "item.completed":
+                    text = str(item.get("text") or "").strip()
+                    if text:
+                        last_msg = text
+            elif etype == "turn.completed":
+                usage = ev.get("usage") or {}
+                metrics["prompt_tokens"] += int(usage.get("input_tokens") or 0)
+                metrics["completion_tokens"] += int(usage.get("output_tokens") or 0)
+                metrics["total_tokens"] = metrics["prompt_tokens"] + metrics["completion_tokens"]
+                metrics["llm_rounds"] += 1
+
+        stderr_txt = proc.stderr.read().strip()
+        rc = proc.wait(timeout=30)
+        return rc, found_thread, last_msg or stderr_txt[:240]
+
+    try:
+        rc, tid, summary = invoke_codex(existing_thread or None)
+        if rc != 0 and existing_thread:
+            print(f"[codex] resume {existing_thread} failed (rc={rc}: {summary[:120]}); starting fresh thread...")
+            rc, tid, summary = invoke_codex(None)
+        if tid:
+            thread_file.write_text(tid + "\n", encoding="utf-8")
+        if rc != 0:
+            post_activity(args.server, args.token, "error", f"codex rc={rc}: {summary[:80]}", None, None, args.model, error_count=1)
+            raise RuntimeError(f"codex exec exited rc={rc}: {summary[:200]}")
+        print(f"[codex done] thread={tid or '?'} actions={metrics['valid_actions']} summary={summary[:180]}")
+        metrics["finished"] = True
+    finally:
+        metrics["wall_seconds"] = round(time.monotonic() - t0, 2)
+
+    post_activity(
+        args.server,
+        args.token,
+        "sleeping",
+        "awaiting next wake ticket",
+        None,
+        None,
+        args.model,
+        error_count=0,
+    )
+    return metrics
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Silt & Seal reference local-LLM BYOA agent runner")
     ap.add_argument("--server", default=os.environ.get("SILT_SERVER", "http://127.0.0.1:7840"))
@@ -628,6 +798,17 @@ def main() -> int:
         action="store_true",
         help="Use SiltLang micro-language mode (PRIMER_SILTLANG.md + run_silt_x batch tool)",
     )
+    ap.add_argument(
+        "--backend",
+        choices=("openai", "codex"),
+        default=os.environ.get("SILT_BACKEND", "openai"),
+        help="LLM driver backend: 'openai' (/v1/chat/completions) or 'codex' (persistent Codex CLI thread)",
+    )
+    ap.add_argument("--codex-bin", default=os.environ.get("CODEX_BIN", "codex"))
+    ap.add_argument("--codex-home", default=os.environ.get("SILT_CODEX_HOME", ""))
+    ap.add_argument("--codex-workdir", default=os.environ.get("SILT_CODEX_WORKDIR", ""))
+    ap.add_argument("--codex-reasoning", default=os.environ.get("SILT_CODEX_REASONING", "medium"))
+    ap.add_argument("--codex-timeout", type=int, default=240)
     args = ap.parse_args()
 
     if not args.token:
@@ -641,7 +822,8 @@ def main() -> int:
         run_wakeup_turn(args, primer, "manual --once wake-up")
         return 0
 
-    print(f"local-agent watching {args.server} with model={args.model} via {args.api_base}")
+    backend_desc = f"codex ({args.codex_bin})" if args.backend == "codex" else args.api_base
+    print(f"local-agent watching {args.server} with model={args.model} via {backend_desc}")
     post_activity(
         args.server,
         args.token,
