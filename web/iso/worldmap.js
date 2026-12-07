@@ -100,6 +100,10 @@ const DEFAULT_STRUCTURE_CODES = [
   "ruin_site",
   "oil_derrick",
   "power_pole",
+  "bakery",
+  "apothecary",
+  "foundry",
+  "scribe_hall",
 ];
 
 const DEFAULT_VEGETATION_CODES = [
@@ -222,6 +226,10 @@ function normalizeStructureName(raw) {
   if (s.includes("paved") || s === "road" || s.includes("highway")) return "paved_road";
   if (s.includes("canal") || s.includes("aqueduct") || s.includes("sluice")) return "canal";
   if (s.includes("bridge")) return "bridge";
+  if (s.includes("bakery") || s.includes("bakehouse") || s.includes("oven")) return "bakery";
+  if (s.includes("apothecary") || s.includes("clinic") || s.includes("herbal") || s.includes("infirmary")) return "apothecary";
+  if (s.includes("foundry") || s.includes("ironworks") || s.includes("blastfurnace")) return "foundry";
+  if (s.includes("scribehall") || s.includes("scriptorium") || s.includes("scribe") || s.includes("archivehall")) return "scribe_hall";
   if (s.includes("settlementhall") || s.includes("citadel") || s.includes("keep") || s === "hall") return "settlement_hall";
   if (s.includes("house") || s.includes("home") || s.includes("dwelling") || s.includes("hut")) return "house";
   if (s.includes("granary") || s.includes("silo") || s.includes("storehouse")) return "granary";
@@ -277,17 +285,47 @@ function personRoleColor(role) {
   return "#e09a3e";
 }
 
-function carryingPipColor(carrying) {
+function carryingBundleMeta(carrying) {
   if (!carrying) return null;
   const s = String(carrying).toLowerCase().trim();
   if (!s || s === "none" || s === "nothing") return null;
-  if (s.includes("grain") || s.includes("food") || s.includes("bread") || s.includes("wheat")) return "#ffd84d";
-  if (s.includes("water") || s.includes("jar") || s.includes("jug")) return "#5ceeff";
-  if (s.includes("ore") || s.includes("iron") || s.includes("copper")) return "#ff8a4c";
-  if (s.includes("coal") || s.includes("oil")) return "#b88cff";
-  if (s.includes("wood") || s.includes("timber") || s.includes("log")) return "#8ec06c";
-  if (s.includes("stone") || s.includes("salvage") || s.includes("brick")) return "#c8c2b6";
-  return "#f5d362";
+  if (s.includes("grain") || s.includes("wheat") || s.includes("crop")) return { fill: "#f7cf45", hi: "#fff2a8" };
+  if (s.includes("bread") || s.includes("loaf") || s.includes("food") || s.includes("flour")) return { fill: "#e0a96d", hi: "#f7dcaf" };
+  if (s.includes("timber") || s.includes("wood") || s.includes("log") || s.includes("lumber")) return { fill: "#a86434", hi: "#d4925e" };
+  if (s.includes("iron") || s.includes("ingot") || s.includes("ore") || s.includes("copper")) return { fill: "#e87842", hi: "#b6bcc6" };
+  if (s.includes("stone") || s.includes("clay") || s.includes("brick") || s.includes("limestone")) return { fill: "#8b96a3", hi: "#c8d0da" };
+  if (s.includes("herbal") || s.includes("tonic") || s.includes("herb") || s.includes("medicine")) return { fill: "#38e388", hi: "#a8ffd2" };
+  if (s.includes("tool")) return { fill: "#52d8e8", hi: "#b8f6ff" };
+  if (s.includes("oil") || s.includes("coal") || s.includes("tar")) return { fill: "#864ce0", hi: "#caa8ff" };
+  if (s.includes("scroll") || s.includes("parchment") || s.includes("codex") || s.includes("book")) return { fill: "#efe1b8", hi: "#fff9e2" };
+  if (s.includes("water") || s.includes("jar") || s.includes("jug")) return { fill: "#54e8f5", hi: "#c4fbff" };
+  if (s.includes("salvage") || s.includes("relic")) return { fill: "#f2c649", hi: "#fff0b2" };
+  return { fill: "#f0c451", hi: "#fff0b2" };
+}
+
+function personActivityGlyph(p) {
+  if (!p) return null;
+  const act = String(p.activity_label || "").toLowerCase();
+  const fsm = String(p.fsm_state || "").toLowerCase();
+  const title = String(p.emergent_title || p.role || "").toLowerCase();
+  const carry = String(p.carrying || "").toLowerCase();
+
+  // Quiet idle/sleeping citizens show no busy activity pip unless they have an active work label
+  const isResting = !act && (fsm.includes("idle") || fsm.includes("sleep") || fsm.includes("rest"));
+  if (isResting) return null;
+  if (act && (act.includes("sleep") || act.includes("resting at home") || act.includes("idling"))) return null;
+
+  const text = `${act} ${fsm} ${title} ${carry}`;
+  if (/\b(bak|bread|oven|loaf|flour)/.test(text)) return "🍞";
+  if (/\b(smelt|foundry|furnace|kiln|molten|forge|blast)/.test(text)) return "🔥";
+  if (/\b(apothecar|heal|herb|tonic|clinic|remedy|brew|treat|medic)/.test(text)) return "🧪";
+  if (/\b(scrib|scroll|writ|scriptorium|archiv|codex|ink|copi)/.test(text)) return "📜";
+  if (/\b(farm|grain|crop|harvest|plow|sow|herd|pasture|orchard)/.test(text)) return "🌾";
+  if (/\b(water|well|canal|sluice|pump|irrigat|cistern)/.test(text)) return "💧";
+  if (/\b(market|bazaar|trade|shop|buy|sell|vend|merchant|barter|caravan)/.test(text)) return "🛒";
+  if (/\b(work|craft|mine|quarry|saw|timber|wood|build|stone|tool|repair|haul|commut|smith|iron)/.test(text)) return "⚒";
+  if (act || (fsm && !fsm.includes("idle") && !fsm.includes("rest"))) return "⚒";
+  return null;
 }
 
 function fmtCompact(n) {
@@ -302,7 +340,14 @@ function isRoadLike(st) {
 }
 
 function isAnimatedBuilding(st) {
-  return st === "kiln" || st === "workshop" || st === "oil_derrick" || st === "mine_shaft";
+  return (
+    st === "kiln" ||
+    st === "workshop" ||
+    st === "oil_derrick" ||
+    st === "mine_shaft" ||
+    st === "bakery" ||
+    st === "foundry"
+  );
 }
 
 export class ContiguousWorldViewport {
@@ -315,6 +360,7 @@ export class ContiguousWorldViewport {
     this.getActorColor = opts.getActorColor || ((actorId) => getFactionHeraldry(actorId).primary);
     this.onSelectRegion = opts.onSelectRegion || (() => {});
     this.onSelectCitizen = opts.onSelectCitizen || (() => {});
+    this.onSelectWorkplace = opts.onSelectWorkplace || (() => {});
     this.onSelectFeature = opts.onSelectFeature || (() => {});
     this.onHover = opts.onHover || (() => {});
     this.onCameraChange = opts.onCameraChange || (() => {});
@@ -338,6 +384,7 @@ export class ContiguousWorldViewport {
     this.overlay = "none"; // "none" | "geology" | "ecology"
     this.selectedRegionId = null;
     this.selectedPersonId = null;
+    this.selectedWorkplaceId = null;
     this.selectedActorId = null;
     this.selectedFeature = null;
 
@@ -367,6 +414,8 @@ export class ContiguousWorldViewport {
     // Live Tier 2/3 dynamic entities
     this.visiblePeople = [];
     this.chunkHerds = [];
+    this.chunkWorkplaces = [];
+    this._personInterp = new Map(); // personId -> { x, y }
 
     // Fly-to golden reticle
     this._reticle = null;
@@ -375,6 +424,7 @@ export class ContiguousWorldViewport {
     this.hoverWorld = { x: 128, y: 128, valid: false };
     this.hoverHit = null;
     this._hitPeople = [];
+    this._hitWorkplaces = [];
     this._hitSettlements = [];
     this._hitSeams = [];
     this._hitHerds = [];
@@ -482,6 +532,10 @@ export class ContiguousWorldViewport {
 
   setSelectedPerson(personId) {
     this.selectedPersonId = personId ?? null;
+  }
+
+  setSelectedWorkplace(workplaceId) {
+    this.selectedWorkplaceId = workplaceId ?? null;
   }
 
   setSelectedActor(actorId) {
@@ -1083,6 +1137,9 @@ export class ContiguousWorldViewport {
       }
       if (Array.isArray(payload.herds)) {
         this.chunkHerds = payload.herds;
+      }
+      if (Array.isArray(payload.workplaces)) {
+        this.chunkWorkplaces = payload.workplaces;
       }
 
       for (const ch of payload.chunks) {
@@ -1932,6 +1989,131 @@ export class ContiguousWorldViewport {
         break;
       }
 
+      case "bakery": {
+        // Warm terracotta-brick bakehouse with pitched ochre roof, chimney & arched hearth glow
+        this._drawIsoBox(ctx, ox, cy + 1, 7.2, 3.6, 6.2, "#de8a5a", "#c26a42", "#8f4a2c");
+        // Pitched terracotta-ochre gable roof
+        ctx.fillStyle = "#e09c52";
+        ctx.beginPath();
+        ctx.moveTo(ox, cy - 11.2);
+        ctx.lineTo(ox + 7.6, cy - 5.2);
+        ctx.lineTo(ox, cy - 1.8);
+        ctx.lineTo(ox - 7.6, cy - 5.2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#b86b35";
+        ctx.beginPath();
+        ctx.moveTo(ox, cy - 11.2);
+        ctx.lineTo(ox + 7.6, cy - 5.2);
+        ctx.lineTo(ox, cy - 1.8);
+        ctx.closePath();
+        ctx.fill();
+        // Stubby brick oven chimney (soft white puff rises from here)
+        ctx.fillStyle = "#9c4e32";
+        ctx.fillRect(ox + 2.6, cy - 13.4, 2.6, 5.2);
+        ctx.fillStyle = "#e8d8c0";
+        ctx.fillRect(ox + 2.4, cy - 14.0, 3.0, 1.0);
+        // Arched glowing hearth door on front-left facade
+        ctx.fillStyle = "#4a2212";
+        ctx.beginPath();
+        ctx.arc(ox - 2.6, cy - 1.1, 2.3, Math.PI, 0);
+        ctx.lineTo(ox - 0.3, cy + 1.2);
+        ctx.lineTo(ox - 4.9, cy + 1.2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#ffbe48";
+        ctx.beginPath();
+        ctx.arc(ox - 2.6, cy - 0.8, 1.6, Math.PI, 0);
+        ctx.lineTo(ox - 1.0, cy + 1.0);
+        ctx.lineTo(ox - 4.2, cy + 1.0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#fff2ad";
+        ctx.fillRect(ox - 3.3, cy - 0.8, 1.4, 1.2);
+        // Warm loaf counter window
+        ctx.fillStyle = "#f2d896";
+        ctx.fillRect(ox + 1.8, cy - 2.2, 2.4, 1.6);
+        break;
+      }
+
+      case "apothecary": {
+        // Pale sandstone clinic with verdigris teal herbal dome & emerald cross/leaf sign
+        this._drawIsoBox(ctx, ox, cy + 1, 7.0, 3.5, 6.2, "#ece2cb", "#cfc2a5", "#9f9277");
+        // Verdigris teal herbal dome
+        ctx.fillStyle = "#2b9488";
+        ctx.beginPath();
+        ctx.arc(ox, cy - 6.0, 4.9, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#52d1c0";
+        ctx.beginPath();
+        ctx.arc(ox - 1.1, cy - 6.8, 3.0, Math.PI, 0);
+        ctx.fill();
+        // Brass herbal finial
+        ctx.fillStyle = "#f0c451";
+        ctx.fillRect(ox - 0.7, cy - 12.6, 1.4, 2.2);
+        // Emerald apothecary cross/leaf emblem on facade
+        ctx.fillStyle = "#0e291d";
+        ctx.fillRect(ox - 4.4, cy - 3.9, 3.4, 3.4);
+        ctx.fillStyle = "#3ee888";
+        ctx.fillRect(ox - 3.1, cy - 3.5, 0.9, 2.6);
+        ctx.fillRect(ox - 4.0, cy - 2.6, 2.7, 0.9);
+        // Glowing herb jar window on right wall
+        ctx.fillStyle = "#8ff7be";
+        ctx.fillRect(ox + 2.0, cy - 2.4, 2.2, 1.8);
+        break;
+      }
+
+      case "foundry": {
+        // Dark iron-ribbed smelter with glowing molten-orange furnace slit & tall slag stack
+        this._drawIsoBox(ctx, ox, cy + 1.2, 7.8, 3.9, 7.6, "#58555d", "#3c3941", "#26242b");
+        // Heavy vertical iron ribs on walls
+        ctx.fillStyle = "#76737d";
+        ctx.fillRect(ox - 5.4, cy - 6.2, 1.0, 6.5);
+        ctx.fillRect(ox - 2.2, cy - 4.8, 1.0, 6.8);
+        ctx.fillRect(ox + 1.8, cy - 4.8, 1.0, 6.6);
+        ctx.fillRect(ox + 5.0, cy - 6.2, 1.0, 6.2);
+        // Tall dark-iron smokestack (ember smoke rises here)
+        ctx.fillStyle = "#2b2830";
+        ctx.fillRect(ox + 2.2, cy - 17.0, 3.2, 10.5);
+        ctx.fillStyle = "#e87838";
+        ctx.fillRect(ox + 2.2, cy - 17.5, 3.2, 1.2);
+        // Glowing molten-orange furnace slit
+        ctx.fillStyle = "#1a0b06";
+        ctx.fillRect(ox - 5.2, cy - 2.2, 4.4, 2.4);
+        ctx.fillStyle = "#ff681a";
+        ctx.fillRect(ox - 4.8, cy - 1.8, 3.6, 1.7);
+        ctx.fillStyle = "#ffe066";
+        ctx.fillRect(ox - 4.1, cy - 1.4, 2.2, 0.9);
+        // Slag vent glow on right facade
+        ctx.fillStyle = "#ff8533";
+        ctx.fillRect(ox + 1.4, cy - 1.5, 2.2, 1.1);
+        break;
+      }
+
+      case "scribe_hall": {
+        // Ochre-and-brass tiered scriptorium dome with slate roof & warm lantern glow
+        this._drawIsoBox(ctx, ox, cy + 1.2, 7.6, 3.8, 6.4, "#dfc07d", "#ba9553", "#8a6c38");
+        // Slate stepped roof tier
+        this._drawIsoBox(ctx, ox, cy - 5.0, 5.2, 2.6, 3.6, "#66778a", "#4a5869", "#343f4d");
+        // Brass scriptorium dome & spire
+        ctx.fillStyle = "#d9a63c";
+        ctx.beginPath();
+        ctx.arc(ox, cy - 9.4, 3.6, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#ffe68a";
+        ctx.fillRect(ox - 0.7, cy - 15.0, 1.4, 2.6);
+        ctx.fillRect(ox - 1.8, cy - 11.4, 1.4, 1.2);
+        // Warm lantern glow archway & clerestory windows
+        ctx.fillStyle = "#ffe078";
+        ctx.fillRect(ox - 3.6, cy - 2.4, 2.2, 2.4);
+        ctx.fillRect(ox + 1.6, cy - 2.4, 2.0, 1.8);
+        ctx.fillStyle = "#fff5c4";
+        ctx.fillRect(ox - 3.0, cy - 1.8, 1.0, 1.2);
+        break;
+      }
+
       default: {
         // Generic fallback structure block
         this._drawIsoBox(ctx, ox, cy, 5.5, 2.8, 5, "#c4ab82", "#9c8560", "#736044");
@@ -1989,9 +2171,32 @@ export class ContiguousWorldViewport {
 
     // Reset per-frame hit registries
     this._hitPeople = [];
+    this._hitWorkplaces = [];
     this._hitSettlements = [];
     this._hitSeams = [];
     this._hitHerds = [];
+
+    // Smoothly interpolate living citizen commute positions
+    if (Array.isArray(this.visiblePeople) && this.visiblePeople.length) {
+      const pSmooth = 1 - Math.exp(-dt * 6.5);
+      const activeIds = new Set();
+      for (const p of this.visiblePeople) {
+        if (!p || p.id == null || p.x == null || p.y == null) continue;
+        activeIds.add(p.id);
+        const cur = this._personInterp.get(p.id);
+        if (!cur || Math.hypot(p.x - cur.x, p.y - cur.y) > 24) {
+          this._personInterp.set(p.id, { x: p.x, y: p.y });
+        } else {
+          cur.x += (p.x - cur.x) * pSmooth;
+          cur.y += (p.y - cur.y) * pSmooth;
+        }
+      }
+      if (this._personInterp.size > activeIds.size + 64) {
+        for (const id of this._personInterp.keys()) {
+          if (!activeIds.has(id)) this._personInterp.delete(id);
+        }
+      }
+    }
 
     if (!this.overview) {
       this._drawLoadingPlaceholder(ctx, now);
@@ -2013,6 +2218,7 @@ export class ContiguousWorldViewport {
     // 3) Tier 2+: Blit cached 16×16 chunks in strict isometric painter's order + smoke/shimmer
     if (z >= TIER2_ZOOM) {
       this._drawChunkLayer(ctx, now);
+      this._drawWorkplacesLayer(ctx, now, tier);
     }
 
     // 4) Mineral Seam Gems (subtle always, vivid & labeled in geology overlay)
@@ -2021,15 +2227,20 @@ export class ContiguousWorldViewport {
     // 5) Livestock Herds (multi-sprite pixel clusters in Tier 2+, grazing dots in Tier 1)
     this._drawHerdsLayer(ctx, now, tier);
 
-    // 6) Tier 3: Living Citizens with Role Colors, Carrying Pips & Hover
-    if (z >= TIER3_ZOOM) {
-      this._drawPeopleLayer(ctx, now);
+    // 6) Tier 2 & Tier 3: Living Citizens with Role Colors, Carried Bundles, Activity Pips & Hover
+    if (z >= TIER2_ZOOM) {
+      this._drawPeopleLayer(ctx, now, tier);
     }
 
-    // 7) Settlement Banners (crisp heraldry plates)
+    // 7) X-Ray Home ↔ Workplace Commute Arcs (drawn ON TOP of buildings & citizens so never buried!)
+    if (z >= TIER2_ZOOM) {
+      this._drawCommuteArcs(ctx, now);
+    }
+
+    // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
 
-    // 8) Fly-To Golden Target Reticle
+    // 9) Fly-To Golden Target Reticle
     if (this._reticle) {
       this._drawReticle(ctx, now);
     }
@@ -2166,28 +2377,306 @@ export class ContiguousWorldViewport {
       }
     }
 
-    // Subtle rising kiln / workshop / derrick smoke puffs
+    // Subtle rising kiln / workshop / derrick / bakery / foundry smoke & ember puffs
     if (visibleAnimated.length) {
       const t = now * 0.001;
       for (const a of visibleAnimated) {
         const s = this.worldToScreen(a.wx + 0.5, a.wy + 0.5, a.elev);
         if (s.x < -30 || s.y < -30 || s.x > this.viewW + 30 || s.y > this.viewH + 30) continue;
-        const baseOffY = a.kind === "oil_derrick" ? -19 * z : a.kind === "workshop" ? -16 * z : -11 * z;
-        const baseOffX = a.kind === "workshop" ? 3 * z : 0;
+        const baseOffY =
+          a.kind === "oil_derrick" ? -19 * z :
+          a.kind === "foundry" ? -17.5 * z :
+          a.kind === "workshop" ? -16 * z :
+          a.kind === "bakery" ? -14 * z :
+          -11 * z;
+        const baseOffX =
+          a.kind === "workshop" || a.kind === "bakery" || a.kind === "foundry" ? 3.2 * z : 0;
         for (let p = 0; p < 3; p++) {
-          const cycle = (t * 0.55 + p * 0.33 + tileHash(a.wx, a.wy)) % 1;
+          const cycle = (t * (a.kind === "bakery" ? 0.42 : 0.55) + p * 0.33 + tileHash(a.wx, a.wy)) % 1;
           const px = s.x + baseOffX + Math.sin(cycle * 5 + a.wx) * 4 * z + cycle * 6 * z;
           const py = s.y + baseOffY - cycle * 22 * z;
-          const rad = (2.2 + cycle * 4.2) * z;
-          const alpha = (1 - cycle) * 0.36;
-          ctx.fillStyle = a.kind === "oil_derrick"
-            ? `rgba(110, 102, 128, ${alpha.toFixed(3)})`
-            : `rgba(225, 212, 190, ${alpha.toFixed(3)})`;
+          const rad = (2.1 + cycle * (a.kind === "bakery" ? 3.8 : 4.2)) * z;
+          const alpha = (1 - cycle) * (a.kind === "bakery" ? 0.44 : 0.36);
+          ctx.fillStyle =
+            a.kind === "oil_derrick"
+              ? `rgba(110, 102, 128, ${alpha.toFixed(3)})`
+              : a.kind === "bakery"
+              ? `rgba(250, 245, 236, ${alpha.toFixed(3)})`
+              : a.kind === "foundry"
+              ? `rgba(88, 74, 70, ${(alpha * 1.15).toFixed(3)})`
+              : `rgba(225, 212, 190, ${alpha.toFixed(3)})`;
           ctx.beginPath();
           ctx.arc(px, py, rad, 0, Math.PI * 2);
           ctx.fill();
+
+          // Rising molten ember sparks for active foundries
+          if (a.kind === "foundry") {
+            const eCycle = (t * 0.9 + p * 0.37 + tileHash(a.wy, a.wx)) % 1;
+            const ex = s.x + baseOffX + Math.sin(eCycle * 8 + p * 2.1) * 3.5 * z + eCycle * 3 * z;
+            const ey = s.y + baseOffY - eCycle * 18 * z;
+            const eAlpha = (1 - eCycle) * 0.92;
+            const eSize = Math.max(1.2, 1.7 * z * (1 - eCycle * 0.4));
+            ctx.fillStyle = p % 2 === 0
+              ? `rgba(255, 128, 36, ${eAlpha.toFixed(3)})`
+              : `rgba(255, 220, 88, ${eAlpha.toFixed(3)})`;
+            ctx.fillRect(ex - eSize * 0.5, ey - eSize * 0.5, eSize, eSize);
+          }
         }
       }
+    }
+  }
+
+  _drawWorkplacesLayer(ctx, now, tier) {
+    if (!Array.isArray(this.chunkWorkplaces) || !this.chunkWorkplaces.length) return;
+
+    const z = this.cam.zoom;
+    const pulse = 0.55 + 0.45 * Math.sin(now * 0.006);
+
+    for (const wp of this.chunkWorkplaces) {
+      if (!wp || wp.x == null || wp.y == null) continue;
+      const wx = Math.floor(wp.x);
+      const wy = Math.floor(wp.y);
+      const elev = this._sampleElevation(wx, wy);
+      const s = this.worldToScreen(wx + 0.5, wy + 0.5, elev);
+      if (s.x < -60 || s.y < -60 || s.x > this.viewW + 60 || s.y > this.viewH + 60) continue;
+
+      const isSelected = this.selectedWorkplaceId != null && wp.id === this.selectedWorkplaceId;
+      const isHovered = this.hoverHit?.kind === "workplace" && this.hoverHit.workplace?.id === wp.id;
+
+      // Register hitbox for Tier 2 & Tier 3 clickable workplaces
+      this._hitWorkplaces.push({
+        kind: "workplace",
+        workplace: wp,
+        sx: s.x,
+        sy: s.y - 3 * z,
+        r: Math.max(13, 11.5 * z),
+      });
+
+      if (isSelected || isHovered) {
+        // Crisp pulsing amber isometric tile footprint outline
+        const pTop = this.worldToScreen(wx, wy, elev);
+        const pRight = this.worldToScreen(wx + 1, wy, elev);
+        const pBot = this.worldToScreen(wx + 1, wy + 1, elev);
+        const pLeft = this.worldToScreen(wx, wy + 1, elev);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(pTop.x, pTop.y);
+        ctx.lineTo(pRight.x, pRight.y);
+        ctx.lineTo(pBot.x, pBot.y);
+        ctx.lineTo(pLeft.x, pLeft.y);
+        ctx.closePath();
+
+        ctx.fillStyle = isSelected
+          ? `rgba(240, 196, 81, ${(0.18 + pulse * 0.14).toFixed(3)})`
+          : "rgba(240, 196, 81, 0.16)";
+        ctx.fill();
+
+        ctx.strokeStyle = isSelected
+          ? `rgba(255, 224, 112, ${(0.75 + pulse * 0.25).toFixed(3)})`
+          : "#f0c451";
+        ctx.lineWidth = isSelected ? 2.2 : 1.6;
+        ctx.stroke();
+
+        // Floating workplace tag
+        const staff = `${wp.worker_count ?? 0}/${wp.max_workers ?? 0}`;
+        const label = `⚒ ${wp.name || wp.kind_label || "Workplace"} · ${staff}`;
+        ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(label).width;
+        const bx = Math.round(s.x - tw * 0.5 - 5);
+        const by = Math.round(s.y - 20 * z - 15);
+        ctx.fillStyle = isSelected ? "rgba(38, 27, 10, 0.95)" : "rgba(16, 13, 10, 0.90)";
+        ctx.fillRect(bx, by, tw + 10, 15);
+        ctx.strokeStyle = isSelected ? "#ffe078" : "#e09a3e";
+        ctx.lineWidth = 1.1;
+        ctx.strokeRect(bx, by, tw + 10, 15);
+        ctx.fillStyle = "#fff2cc";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, s.x, by + 7.5);
+        ctx.restore();
+      } else if (tier >= 3 && z >= 1.55) {
+        // Subtle tiny staff indicator pip at deep street zoom so buildings feel alive
+        const count = Number(wp.worker_count ?? 0);
+        if (count > 0) {
+          ctx.save();
+          const pip = `${count}`;
+          ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+          const pw = ctx.measureText(pip).width + 6;
+          const bx = Math.round(s.x - pw * 0.5);
+          const by = Math.round(s.y + 4 * z);
+          ctx.fillStyle = "rgba(20, 15, 9, 0.80)";
+          ctx.fillRect(bx, by, pw, 11);
+          ctx.strokeStyle = "rgba(224, 154, 62, 0.65)";
+          ctx.lineWidth = 0.8;
+          ctx.strokeRect(bx, by, pw, 11);
+          ctx.fillStyle = "#f5d376";
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(pip, s.x, by + 5.5);
+          ctx.restore();
+        }
+      }
+    }
+  }
+
+  _drawPinTag(ctx, x, y, text, borderCol, textCol, bgCol = "rgba(14, 12, 9, 0.92)") {
+    ctx.save();
+    // Anchor diamond
+    ctx.fillStyle = borderCol;
+    ctx.beginPath();
+    ctx.moveTo(x, y - 4);
+    ctx.lineTo(x + 4, y);
+    ctx.lineTo(x, y + 4);
+    ctx.lineTo(x - 4, y);
+    ctx.closePath();
+    ctx.fill();
+
+    // Label plate above anchor
+    ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+    const tw = ctx.measureText(text).width;
+    const bw = tw + 8;
+    const bh = 13;
+    const bx = Math.round(x - bw * 0.5);
+    const by = Math.round(y - bh - 6);
+    ctx.fillStyle = bgCol;
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = borderCol;
+    ctx.lineWidth = 1;
+    ctx.strokeRect(bx, by, bw, bh);
+    ctx.fillStyle = textCol;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, x, by + bh * 0.5 + 0.5);
+    ctx.restore();
+  }
+
+  _drawCommuteArcs(ctx, now) {
+    const dashOff = -(now * 0.025) % 14;
+
+    const drawPersonCommute = (p, isPrimary) => {
+      if (!p || p.x == null || p.y == null) return;
+      const interp = this._personInterp.get(p.id);
+      const px = interp ? interp.x : p.x;
+      const py = interp ? interp.y : p.y;
+      const pScreen = this.worldToScreen(px, py, this._sampleElevation(px, py));
+
+      const hasHome = p.home_wx != null && p.home_wy != null;
+      const wp = p.workplace_id != null
+        ? this.chunkWorkplaces.find((w) => w && w.id === p.workplace_id)
+        : null;
+
+      if (!hasHome && !wp) return;
+
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.setLineDash([5, 4]);
+      ctx.lineDashOffset = dashOff;
+
+      if (hasHome) {
+        const hx = Number(p.home_wx) + 0.5;
+        const hy = Number(p.home_wy) + 0.5;
+        const hScreen = this.worldToScreen(hx, hy, this._sampleElevation(hx, hy));
+        const mx = (hScreen.x + pScreen.x) * 0.5;
+        const my = (hScreen.y + pScreen.y) * 0.5 - Math.min(28, Math.hypot(pScreen.x - hScreen.x, pScreen.y - hScreen.y) * 0.16);
+
+        ctx.strokeStyle = isPrimary ? "rgba(245, 200, 92, 0.88)" : "rgba(245, 200, 92, 0.55)";
+        ctx.lineWidth = isPrimary ? 2.0 : 1.4;
+        ctx.beginPath();
+        ctx.moveTo(hScreen.x, hScreen.y);
+        ctx.quadraticCurveTo(mx, my, pScreen.x, pScreen.y);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        this._drawPinTag(ctx, hScreen.x, hScreen.y, "[HOME]", "#f0c451", "#fff2ba");
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = dashOff;
+      }
+
+      if (wp && wp.x != null && wp.y != null) {
+        const wx = Number(wp.x) + 0.5;
+        const wy = Number(wp.y) + 0.5;
+        const wScreen = this.worldToScreen(wx, wy, this._sampleElevation(wx, wy));
+        const mx = (pScreen.x + wScreen.x) * 0.5;
+        const my = (pScreen.y + wScreen.y) * 0.5 - Math.min(28, Math.hypot(wScreen.x - pScreen.x, wScreen.y - pScreen.y) * 0.16);
+
+        ctx.strokeStyle = isPrimary ? "rgba(78, 228, 214, 0.90)" : "rgba(78, 228, 214, 0.58)";
+        ctx.lineWidth = isPrimary ? 2.0 : 1.4;
+        ctx.beginPath();
+        ctx.moveTo(pScreen.x, pScreen.y);
+        ctx.quadraticCurveTo(mx, my, wScreen.x, wScreen.y);
+        ctx.stroke();
+
+        ctx.setLineDash([]);
+        this._drawPinTag(ctx, wScreen.x, wScreen.y, "[WORK]", "#52e0d2", "#c4fff8");
+      }
+
+      ctx.restore();
+    };
+
+    const drawWorkplaceThreads = (wp, isPrimary) => {
+      if (!wp || wp.x == null || wp.y == null) return;
+      const wx = Number(wp.x) + 0.5;
+      const wy = Number(wp.y) + 0.5;
+      const wScreen = this.worldToScreen(wx, wy, this._sampleElevation(wx, wy));
+      const workers = (this.visiblePeople || []).filter(
+        (p) => p && p.workplace_id === wp.id && p.x != null && p.y != null
+      );
+      if (!workers.length) return;
+
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.setLineDash([5, 4]);
+      ctx.lineDashOffset = dashOff;
+      ctx.strokeStyle = isPrimary ? "rgba(78, 228, 214, 0.86)" : "rgba(78, 228, 214, 0.56)";
+      ctx.lineWidth = isPrimary ? 1.8 : 1.3;
+
+      for (const p of workers) {
+        const interp = this._personInterp.get(p.id);
+        const px = interp ? interp.x : p.x;
+        const py = interp ? interp.y : p.y;
+        const pScreen = this.worldToScreen(px, py, this._sampleElevation(px, py));
+        const mx = (wScreen.x + pScreen.x) * 0.5;
+        const my = (wScreen.y + pScreen.y) * 0.5 - Math.min(26, Math.hypot(pScreen.x - wScreen.x, pScreen.y - wScreen.y) * 0.14);
+
+        ctx.beginPath();
+        ctx.moveTo(wScreen.x, wScreen.y);
+        ctx.quadraticCurveTo(mx, my, pScreen.x, pScreen.y);
+        ctx.stroke();
+
+        // Worker endpoint ring
+        ctx.save();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = "#78f5e8";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(pScreen.x, pScreen.y, 4.2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      ctx.setLineDash([]);
+      this._drawPinTag(ctx, wScreen.x, wScreen.y, "[WORK]", "#52e0d2", "#c4fff8");
+      ctx.restore();
+    };
+
+    // Draw selected citizen / workplace arcs first, then hovered on top
+    const hoveredPerson = this.hoverHit?.kind === "person" ? this.hoverHit.person : null;
+    const hoveredWp = this.hoverHit?.kind === "workplace" ? this.hoverHit.workplace : null;
+
+    if (this.selectedPersonId != null && hoveredPerson?.id !== this.selectedPersonId) {
+      const selP = (this.visiblePeople || []).find((p) => p && p.id === this.selectedPersonId);
+      if (selP) drawPersonCommute(selP, !hoveredPerson && !hoveredWp);
+    }
+    if (this.selectedWorkplaceId != null && hoveredWp?.id !== this.selectedWorkplaceId) {
+      const selW = (this.chunkWorkplaces || []).find((w) => w && w.id === this.selectedWorkplaceId);
+      if (selW) drawWorkplaceThreads(selW, !hoveredPerson && !hoveredWp);
+    }
+
+    if (hoveredPerson) {
+      drawPersonCommute(hoveredPerson, true);
+    } else if (hoveredWp) {
+      drawWorkplaceThreads(hoveredWp, true);
     }
   }
 
@@ -2363,12 +2852,12 @@ export class ContiguousWorldViewport {
     }
   }
 
-  _drawPeopleLayer(ctx, now) {
+  _drawPeopleLayer(ctx, now, tier = 3) {
     if (!Array.isArray(this.visiblePeople) || !this.visiblePeople.length) return;
 
     const t = now * 0.006;
     const z = this.cam.zoom;
-    const scale = clamp(z * 0.85, 1.0, 2.4);
+    const scale = tier >= 3 ? clamp(z * 0.85, 1.0, 2.4) : clamp(z * 0.92, 0.58, 1.0);
 
     // Depth-sort people by (x + y) so foreground citizens overlap background cleanly
     const sorted = this.visiblePeople
@@ -2377,8 +2866,11 @@ export class ContiguousWorldViewport {
       .sort((a, b) => (a.x + a.y) - (b.x + b.y));
 
     for (const p of sorted) {
-      const elev = this._sampleElevation(p.x, p.y);
-      const s = this.worldToScreen(p.x, p.y, elev);
+      const interp = this._personInterp.get(p.id);
+      const wx = interp ? interp.x : p.x;
+      const wy = interp ? interp.y : p.y;
+      const elev = this._sampleElevation(wx, wy);
+      const s = this.worldToScreen(wx, wy, elev);
       if (s.x < -28 || s.y < -28 || s.x > this.viewW + 28 || s.y > this.viewH + 28) continue;
 
       const fsmLow = String(p.fsm_state || "").toLowerCase();
@@ -2416,7 +2908,7 @@ export class ContiguousWorldViewport {
 
       const px = s.x;
       const py = s.y - bob;
-      const tunicCol = personRoleColor(p.role);
+      const tunicCol = personRoleColor(p.emergent_title || p.role);
       const skinCol = PERSON_SKIN_TONES[Math.abs(Number(p.id ?? 0)) % PERSON_SKIN_TONES.length];
 
       // Dark pixel outline behind body
@@ -2436,17 +2928,49 @@ export class ContiguousWorldViewport {
       ctx.fillStyle = skinCol;
       ctx.fillRect(px - 1.4 * scale, py - 7.8 * scale, 2.8 * scale, 2.2 * scale);
 
-      // Carrying resource pip
-      const carryCol = carryingPipColor(p.carrying);
-      if (carryCol) {
-        ctx.fillStyle = "#14100c";
-        ctx.fillRect(px + 1.8 * scale, py - 5.2 * scale, 2.6 * scale, 2.6 * scale);
-        ctx.fillStyle = carryCol;
-        ctx.fillRect(px + 2.1 * scale, py - 4.9 * scale, 2.0 * scale, 2.0 * scale);
+      // Crisp color-coded carried resource bundle / crate pixel
+      const bundle = carryingBundleMeta(p.carrying);
+      if (bundle) {
+        const bw = Math.max(2.6, 2.8 * scale);
+        const bh = Math.max(2.6, 2.8 * scale);
+        const bx = px + 1.8 * scale;
+        const by = py - 5.4 * scale;
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(bx - 0.6, by - 0.6, bw + 1.2, bh + 1.2);
+        ctx.fillStyle = bundle.fill;
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.fillStyle = bundle.hi;
+        ctx.fillRect(bx, by, Math.max(1.1, bw * 0.55), Math.max(1.0, bh * 0.42));
       }
 
-      // Floating name tag on hover, selection, or deep street zoom
-      if (isSelected || isHovered || z >= 2.05) {
+      // Tier 3 crisp activity badge: show for focused/hovered citizens, workers of the focused workplace,
+      // or deep street zoom (>= 2.25) so dense towns stay clean and breathable instead of overlapping boxes.
+      const focusWpId = this.hoverHit?.kind === "workplace"
+        ? this.hoverHit.workplace?.id
+        : this.selectedWorkplaceId;
+      const isFocusedWorker = focusWpId != null && p.workplace_id === focusWpId;
+      const showActivityBadge = isSelected || isHovered || isFocusedWorker || (z >= 2.25 && (p.id % 3 === 0));
+      if (showActivityBadge) {
+        const glyph = personActivityGlyph(p);
+        if (glyph) {
+          const badgeX = px + 4.4 * scale;
+          const badgeY = py - 9.0 * scale;
+          const bSize = Math.max(11, Math.min(14, 6.8 * scale));
+          ctx.fillStyle = isSelected || isFocusedWorker ? "rgba(22, 18, 10, 0.94)" : "rgba(14, 11, 8, 0.86)";
+          ctx.fillRect(badgeX - bSize * 0.5, badgeY - bSize * 0.5, bSize, bSize);
+          ctx.strokeStyle = isSelected || isHovered ? "#ffe078" : (isFocusedWorker ? "#52e0d2" : "rgba(224, 154, 62, 0.72)");
+          ctx.lineWidth = 0.9;
+          ctx.strokeRect(badgeX - bSize * 0.5, badgeY - bSize * 0.5, bSize, bSize);
+          ctx.font = `${Math.round(bSize * 0.70)}px sans-serif`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = "#fff6db";
+          ctx.fillText(glyph, badgeX, badgeY + 0.5);
+        }
+      }
+
+      // Floating name tag on hover or selection only (keeps dense street views crisp and readable!)
+      if (isSelected || isHovered) {
         const label = p.name || `Citizen #${p.id}`;
         ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
         const tw = ctx.measureText(label).width;
@@ -2468,7 +2992,7 @@ export class ContiguousWorldViewport {
         person: p,
         sx: px,
         sy: py - 4 * scale,
-        r: Math.max(12, 7.5 * scale),
+        r: Math.max(tier >= 3 ? 12 : 9, 7.5 * scale),
       });
     }
   }
@@ -2641,8 +3165,8 @@ export class ContiguousWorldViewport {
   // Hit Testing & Event Handlers
   // ---------------------------------------------------------------------------
   _hitTest(mx, my) {
-    // 1. Priority: Tier 3 Living Citizens
-    if (this.cam.zoom >= TIER3_ZOOM) {
+    // 1. Priority: Tier 2 & Tier 3 Living Citizens (always takes priority over workplaces)
+    if (this.cam.zoom >= TIER2_ZOOM) {
       let best = null;
       let bestD2 = Infinity;
       for (const h of this._hitPeople) {
@@ -2657,25 +3181,46 @@ export class ContiguousWorldViewport {
       if (best) return best;
     }
 
-    // 2. Settlement banners
+    // 2. Settlement banner plates (elevated above buildings)
     for (let i = this._hitSettlements.length - 1; i >= 0; i--) {
       const h = this._hitSettlements[i];
       if (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) {
         return h;
       }
+    }
+
+    // 3. Clickable Workplaces (Tier 2 & Tier 3)
+    if (this.cam.zoom >= TIER2_ZOOM && this._hitWorkplaces.length) {
+      let bestWp = null;
+      let bestWpD2 = Infinity;
+      for (const h of this._hitWorkplaces) {
+        const dx = mx - h.sx;
+        const dy = my - h.sy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 <= h.r * h.r && d2 < bestWpD2) {
+          bestWpD2 = d2;
+          bestWp = h;
+        }
+      }
+      if (bestWp) return bestWp;
+    }
+
+    // 4. Settlement ground center anchor
+    for (let i = this._hitSettlements.length - 1; i >= 0; i--) {
+      const h = this._hitSettlements[i];
       const dx = mx - h.sx;
       const dy = my - h.sy;
       if (dx * dx + dy * dy <= 144) return h;
     }
 
-    // 3. Mineral seams
+    // 5. Mineral seams
     for (const h of this._hitSeams) {
       const dx = mx - h.sx;
       const dy = my - h.sy;
       if (dx * dx + dy * dy <= h.r * h.r) return h;
     }
 
-    // 4. Livestock herds
+    // 6. Livestock herds
     for (const h of this._hitHerds) {
       const dx = mx - h.sx;
       const dy = my - h.sy;
@@ -2911,14 +3456,25 @@ export class ContiguousWorldViewport {
 
     if (hit.kind === "person" && hit.person) {
       this.selectedPersonId = hit.person.id;
+      this.selectedWorkplaceId = null;
       this.selectedFeature = null;
       this.onSelectFeature(null);
       this.onSelectCitizen(hit.person.region_id, hit.person.id, hit.person);
       return;
     }
 
+    if (hit.kind === "workplace" && hit.workplace) {
+      this.selectedWorkplaceId = hit.workplace.id;
+      this.selectedPersonId = null;
+      this.selectedFeature = null;
+      this.onSelectFeature(null);
+      this.onSelectWorkplace(hit.workplace);
+      return;
+    }
+
     if (hit.kind === "settlement" && hit.settlement) {
       this.selectedRegionId = hit.settlement.region_id;
+      this.selectedWorkplaceId = null;
       this.selectedFeature = null;
       this.onSelectFeature(null);
       this.onSelectRegion(hit.settlement.region_id, hit.settlement);

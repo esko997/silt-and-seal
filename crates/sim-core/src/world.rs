@@ -213,6 +213,12 @@ pub struct WorldState {
     /// Contiguous 256x256 (16x16 chunk) Far-Future Living Earth world map.
     #[serde(default)]
     pub worldmap: ContiguousWorldMap,
+    /// Open-ended registry of base crafts, material processes, tech blueprints, and guild doctrines.
+    #[serde(default)]
+    pub skill_registry: SkillRegistry,
+    /// Productive workplaces stamped on the 256x256 worldmap with rosters, wages, and I/O stocks.
+    #[serde(default)]
+    pub workplaces: Vec<Workplace>,
 }
 
 impl WorldState {
@@ -259,6 +265,8 @@ impl WorldState {
             people: Vec::new(),
             next_person_id: 1,
             worldmap: ContiguousWorldMap::default(),
+            skill_registry: SkillRegistry::default(),
+            workplaces: Vec::new(),
         }
     }
 
@@ -289,11 +297,13 @@ impl WorldState {
         let mbytes = serde_json::to_vec(module_states).expect("module_states must serialize");
         hasher.update(&wbytes);
         hasher.update(&mbytes);
-        // Compact contiguous worldmap summary & active-chunk checksum for rock-solid parity
+        // Compact contiguous worldmap, skills & workplaces summary for rock-solid parity
         hasher.update((self.worldmap.settlements.len() as u64).to_le_bytes());
         hasher.update((self.worldmap.seams.len() as u64).to_le_bytes());
         hasher.update((self.worldmap.herds.len() as u64).to_le_bytes());
         hasher.update(self.worldmap.compact_checksum().to_le_bytes());
+        hasher.update((self.skill_registry.skills.len() as u64).to_le_bytes());
+        hasher.update((self.workplaces.len() as u64).to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

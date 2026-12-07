@@ -5,6 +5,8 @@
 
   const CATEGORY_META = {
     settlement: { glyph: "⌂", label: "SETTLEMENT", cls: "fc-settlement", defaultZoom: 1.05 },
+    workplace:  { glyph: "⚒", label: "WORK",       cls: "fc-workplace",  defaultZoom: 1.75 },
+    skill:      { glyph: "✦", label: "SKILL",      cls: "fc-skill",      defaultZoom: 1.75 },
     citizen:    { glyph: "👤", label: "CITIZEN",    cls: "fc-citizen",    defaultZoom: 2.15 },
     seam:       { glyph: "◆", label: "SEAM",       cls: "fc-seam",       defaultZoom: 1.25 },
     herd:       { glyph: "🐂", label: "HERD",       cls: "fc-herd",       defaultZoom: 1.35 },
@@ -15,6 +17,8 @@
     const s = String(raw || "").toLowerCase().trim();
     if (!s || s === "all") return "all";
     if (s.startsWith("settle") || s === "region" || s === "regions" || s === "town") return "settlement";
+    if (s.startsWith("work") || s === "building" || s === "shop" || s === "foundry" || s === "bakery" || s === "apothecary" || s === "scribe_hall") return "workplace";
+    if (s.startsWith("skill") || s.startsWith("craft") || s.startsWith("trade")) return "skill";
     if (s.startsWith("citiz") || s.startsWith("person") || s === "people") return "citizen";
     if (s.startsWith("seam") || s.startsWith("deposit") || s.startsWith("mineral") || s.startsWith("ore")) return "seam";
     if (s.startsWith("herd") || s.startsWith("livestock") || s.startsWith("wildlife")) return "herd";
@@ -79,6 +83,28 @@
             zoom: 1.05,
             region_id: st.region_id,
             person_id: null,
+            workplace_id: null,
+          });
+        }
+      }
+    }
+
+    if (category === "all" || category === "workplace") {
+      const wps = window.SiltApp?.getChunkWorkplaces?.() || [];
+      for (const wp of wps) {
+        const sub = `${wp.kind_label || wp.kind || "Workplace"} · ${wp.worker_count ?? 0}/${wp.max_workers ?? 0} workers · ${wp.output_item || "goods"} (${wp.output_stock ?? 0})`;
+        if (matchText(wp.name) || matchText(sub) || matchText(wp.primary_skill_name)) {
+          out.push({
+            category: "workplace",
+            id: wp.id,
+            title: wp.name || wp.kind_label || `Workplace #${wp.id}`,
+            subtitle: sub,
+            x: wp.x,
+            y: wp.y,
+            zoom: 1.75,
+            region_id: wp.region_id ?? null,
+            person_id: null,
+            workplace_id: wp.id,
           });
         }
       }
@@ -257,8 +283,8 @@
     if (!state.results.length) {
       listEl.innerHTML = `<div class="finder-empty">${
         state.query
-          ? `No world features matched "${esc(state.query)}". Try another name, seam, herd, or switch category.`
-          : "Type a settlement, citizen, mineral seam, herd, or faction name to fly straight there."
+          ? `No world features matched "${esc(state.query)}". Try another settlement, workplace, skill, citizen, seam, herd, or switch category.`
+          : "Type a settlement, workplace, skill, citizen, mineral seam, herd, or faction name to fly straight there."
       }</div>`;
       return;
     }
@@ -336,7 +362,17 @@
     close();
 
     if (window.SiltApp && typeof window.SiltApp.flyToWorld === "function") {
-      window.SiltApp.flyToWorld(x, y, zoom, r.title || "", r.region_id ?? null, r.person_id ?? null);
+      window.SiltApp.flyToWorld(
+        x,
+        y,
+        zoom,
+        r.title || "",
+        r.region_id ?? null,
+        r.person_id ?? null,
+        r.workplace_id ?? null
+      );
+    } else if (r.workplace_id != null && window.SiltApp?.openWorkplace) {
+      window.SiltApp.openWorkplace(r.workplace_id);
     } else if (r.person_id != null && window.SiltApp?.visitCitizen) {
       window.SiltApp.visitCitizen(r.region_id, r.person_id);
     } else if (r.region_id != null && window.SiltApp?.jumpToRegion) {

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 pub mod handlers_actor;
 pub mod handlers_siltlang;
 pub mod handlers_spectator;
@@ -47,6 +49,7 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/spectator/worldmap/chunks", get(handlers_spectator::get_worldmap_chunks))
         .route("/v1/spectator/finder", get(handlers_spectator::get_world_finder))
         .route("/v1/spectator/town", get(handlers_spectator::get_town_detail))
+        .route("/v1/spectator/workplace", get(handlers_spectator::get_workplace_detail))
         .route("/v1/spectator/ascii-map", get(handlers_spectator::get_ascii_map))
         .route("/v1/spectator/ascii-site", get(handlers_spectator::get_ascii_site))
         .route("/v1/spectator/snapshots", get(handlers_spectator::get_snapshots))

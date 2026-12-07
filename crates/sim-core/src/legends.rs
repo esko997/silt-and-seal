@@ -982,6 +982,15 @@ impl LegendsGenerator {
                         ties: Vec::new(),
                         journal: vec![format!("t0: Settled with family in {} as {}", world.graph.regions[&rid].name, role.as_str())],
                         alive: true,
+                        aptitudes: Aptitudes::default(),
+                        skills: Vec::new(),
+                        workplace_id: None,
+                        world_x: 0.0,
+                        world_y: 0.0,
+                        home_wx: 0,
+                        home_wy: 0,
+                        emergent_title: String::new(),
+                        activity_label: String::new(),
                     });
                     spawned += 1;
                 }

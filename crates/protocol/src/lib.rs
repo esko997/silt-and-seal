@@ -7,6 +7,7 @@ pub mod events;
 pub mod ids;
 pub mod living;
 pub mod schema;
+pub mod skills;
 pub mod vec_map;
 pub mod worldmap;
 
@@ -19,4 +20,5 @@ pub use events::*;
 pub use ids::*;
 pub use living::*;
 pub use schema::*;
+pub use skills::*;
 pub use worldmap::*;

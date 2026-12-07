@@ -3266,6 +3266,22 @@ fn is_storybook_event(ev: &WorldEvent) -> bool {
     )
 }
 
+fn person_live_world_pos(w: &sim_core::WorldState, p: &Person) -> (f32, f32) {
+    if p.world_x > 0.0 || p.world_y > 0.0 {
+        (p.world_x, p.world_y)
+    } else {
+        w.worldmap.person_world_pos(p.region_id, p.x, p.y)
+    }
+}
+
+fn carry_item_name(carrying: Option<(CarryKind, u8)>) -> Option<String> {
+    let (kind, _) = carrying?;
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .or_else(|| Some(format!("{kind:?}")))
+}
+
 /// Live individual human & 32x32 cellular biosphere detail for a single settlement (`GET /v1/spectator/town?region=eN`).
 pub async fn get_town_detail(
     State(state): State<AppState>,
@@ -3343,6 +3359,11 @@ pub async fn get_town_detail(
         .iter()
         .map(|p| (p.id, p.name.as_str()))
         .collect();
+    let workplace_names: std::collections::HashMap<u32, &str> = w
+        .workplaces
+        .iter()
+        .map(|wp| (wp.id, wp.name.as_str()))
+        .collect();
 
     let mut people_json: Vec<serde_json::Value> = Vec::new();
     let mut population = 0usize;
@@ -3366,6 +3387,33 @@ pub async fn get_town_detail(
                 })
             })
             .collect();
+        let mut sorted_skills: Vec<(u8, u32, String, String)> = p
+            .skills
+            .iter()
+            .map(|&(sid, level)| {
+                if let Some(def) = w.skill_registry.get(sid) {
+                    (level, sid, def.code.clone(), def.name.clone())
+                } else {
+                    (level, sid, format!("skill_{sid}"), format!("Skill #{sid}"))
+                }
+            })
+            .collect();
+        sorted_skills.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let skills_json: Vec<serde_json::Value> = sorted_skills
+            .into_iter()
+            .map(|(level, id, code, name)| {
+                serde_json::json!({
+                    "id": id,
+                    "code": code,
+                    "name": name,
+                    "level": level,
+                })
+            })
+            .collect();
+        let workplace_name = p
+            .workplace_id
+            .and_then(|wid| workplace_names.get(&wid).copied());
+        let (world_x, world_y) = person_live_world_pos(w, p);
         people_json.push(serde_json::json!({
             "id": p.id,
             "name": p.name,
@@ -3375,11 +3423,19 @@ pub async fn get_town_detail(
             "y": p.y,
             "home_x": p.home_x,
             "home_y": p.home_y,
+            "home_wx": p.home_wx,
+            "home_wy": p.home_wy,
+            "world_x": world_x,
+            "world_y": world_y,
             "work_x": p.work_x,
             "work_y": p.work_y,
             "target_x": p.target_x,
             "target_y": p.target_y,
             "role": p.role,
+            "emergent_title": p.emergent_title,
+            "activity_label": p.activity_label,
+            "workplace_id": p.workplace_id,
+            "workplace_name": workplace_name,
             "creed": p.creed,
             "fsm_state": p.fsm_state,
             "hunger": p.hunger,
@@ -3392,8 +3448,16 @@ pub async fn get_town_detail(
             "diligence": p.diligence,
             "sociability": p.sociability,
             "skill": p.skill,
+            "aptitudes": {
+                "strength": p.aptitudes.strength,
+                "dexterity": p.aptitudes.dexterity,
+                "wit": p.aptitudes.wit,
+                "attunement": p.aptitudes.attunement,
+                "presence": p.aptitudes.presence,
+            },
+            "skills": skills_json,
             "coin": p.coin,
-            "carrying": p.carrying,
+            "carrying": carry_item_name(p.carrying),
             "infection_strain": p.infection_strain,
             "infection_stage": p.infection_stage,
             "immune_strains": p.immune_strains,
@@ -3428,6 +3492,37 @@ pub async fn get_town_detail(
         .values()
         .map(|s| pathogen_strain_json(w, s))
         .collect();
+    let region_workplaces: Vec<serde_json::Value> = w
+        .workplaces
+        .iter()
+        .filter(|wp| wp.region_id == rid)
+        .map(|wp| {
+            let primary_skill_name = w
+                .skill_registry
+                .get(wp.primary_skill_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Unknown");
+            serde_json::json!({
+                "id": wp.id,
+                "name": wp.name,
+                "kind": wp.kind,
+                "kind_label": wp.kind.label(),
+                "region_id": wp.region_id,
+                "x": wp.x,
+                "y": wp.y,
+                "worker_count": wp.worker_ids.len(),
+                "max_workers": wp.max_workers,
+                "wage_offer": wp.wage_offer,
+                "input_item": wp.input_item,
+                "input_stock": wp.input_stock,
+                "output_item": wp.output_item,
+                "output_stock": wp.output_stock,
+                "total_produced": wp.total_produced,
+                "primary_skill_id": wp.primary_skill_id,
+                "primary_skill_name": primary_skill_name,
+            })
+        })
+        .collect();
 
     Ok(Json(serde_json::json!({
         "access_mode": mode.as_str(),
@@ -3448,6 +3543,8 @@ pub async fn get_town_detail(
             "pathogen_load": pathogen_load,
         },
         "people": people_json,
+        "workplaces": region_workplaces,
+        "skill_registry_count": w.skill_registry.skills.len(),
         "pathogen_strains": pathogen_strains,
         "summary": {
             "population": population,
@@ -3456,6 +3553,126 @@ pub async fn get_town_detail(
             "building_count": building_count,
             "festivals_ready": festivals_ready,
         },
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct WorkplaceQuery {
+    pub id: Option<u32>,
+    pub x: Option<u16>,
+    pub y: Option<u16>,
+    pub token: Option<String>,
+}
+
+/// Live workplace inspection by id or exact `(x, y)` world tile (`GET /v1/spectator/workplace`).
+pub async fn get_workplace_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorkplaceQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+
+    let wp = if let Some(id) = q.id {
+        w.workplaces.iter().find(|wp| wp.id == id)
+    } else if let (Some(x), Some(y)) = (q.x, q.y) {
+        w.workplaces.iter().find(|wp| wp.x == x && wp.y == y)
+    } else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "bad_query".into(),
+                message: "provide either ?id=<workplace_id> or ?x=<x>&y=<y>".into(),
+            }),
+        ));
+    };
+
+    let Some(wp) = wp else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                code: "not_found".into(),
+                message: "workplace not found".into(),
+            }),
+        ));
+    };
+
+    let primary_skill = w.skill_registry.get(wp.primary_skill_id);
+    let primary_skill_code = primary_skill.map(|s| s.code.as_str()).unwrap_or("");
+    let primary_skill_name = primary_skill.map(|s| s.name.as_str()).unwrap_or("Unknown");
+    let primary_aptitude = primary_skill
+        .map(|s| protocol::skills::aptitude_name(s.primary_aptitude))
+        .unwrap_or("wit");
+
+    let worker_set: std::collections::BTreeSet<u32> = wp.worker_ids.iter().copied().collect();
+    let mut workers: Vec<serde_json::Value> = Vec::new();
+    let mut skill_sum: u64 = 0;
+    for p in w
+        .people
+        .iter()
+        .filter(|p| p.alive && (worker_set.contains(&p.id) || p.workplace_id == Some(wp.id)))
+    {
+        let skill_level = p
+            .skills
+            .iter()
+            .find(|(sid, _)| *sid == wp.primary_skill_id)
+            .map(|(_, lvl)| *lvl)
+            .unwrap_or(p.skill);
+        skill_sum += skill_level as u64;
+        let (wx, wy) = person_live_world_pos(w, p);
+        workers.push(serde_json::json!({
+            "id": p.id,
+            "name": p.name,
+            "emergent_title": p.emergent_title,
+            "activity_label": p.activity_label,
+            "skill_level": skill_level,
+            "health": p.health,
+            "mood": p.mood,
+            "x": wx,
+            "y": wy,
+            "home_wx": p.home_wx,
+            "home_wy": p.home_wy,
+            "carrying": carry_item_name(p.carrying),
+        }));
+    }
+
+    let worker_count = workers.len();
+    let avg_skill = if worker_count > 0 {
+        ((skill_sum as f64 / worker_count as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let owner_name = wp.owner_actor.map(|aid| resolve_actor_name(w, aid));
+
+    Ok(Json(serde_json::json!({
+        "id": wp.id,
+        "name": wp.name,
+        "kind": wp.kind,
+        "kind_label": wp.kind.label(),
+        "region_id": wp.region_id,
+        "region_name": resolve_region_name(w, wp.region_id),
+        "x": wp.x,
+        "y": wp.y,
+        "owner_actor": wp.owner_actor,
+        "owner_name": owner_name,
+        "primary_skill_id": wp.primary_skill_id,
+        "primary_skill_code": primary_skill_code,
+        "primary_skill_name": primary_skill_name,
+        "primary_aptitude": primary_aptitude,
+        "max_workers": wp.max_workers,
+        "worker_count": worker_count,
+        "wage_offer": wp.wage_offer,
+        "avg_skill": avg_skill,
+        "input_item": wp.input_item,
+        "input_stock": wp.input_stock,
+        "output_item": wp.output_item,
+        "output_stock": wp.output_stock,
+        "output_per_shift": wp.output_per_shift,
+        "total_produced": wp.total_produced,
+        "active_tech_name": wp.active_tech_name,
+        "recent_log": wp.recent_log,
+        "workers": workers,
     })))
 }
 
@@ -5052,6 +5269,7 @@ struct FinderItem {
     zoom: f32,
     region_id: Option<RegionId>,
     person_id: Option<u32>,
+    workplace_id: Option<u32>,
 }
 
 /// Downsampled contiguous worldmap overview (`GET /v1/spectator/worldmap/overview`).
@@ -5230,6 +5448,7 @@ pub async fn get_worldmap_chunks(
             "chunks": Vec::<serde_json::Value>::new(),
             "people": Vec::<serde_json::Value>::new(),
             "herds": Vec::<serde_json::Value>::new(),
+            "workplaces": Vec::<serde_json::Value>::new(),
         })));
     }
 
@@ -5286,7 +5505,7 @@ pub async fn get_worldmap_chunks(
 
     let mut people: Vec<serde_json::Value> = Vec::new();
     for p in w.people.iter().filter(|p| p.alive) {
-        let (wx, wy) = w.worldmap.person_world_pos(p.region_id, p.x, p.y);
+        let (wx, wy) = person_live_world_pos(w, p);
         if wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y {
             people.push(serde_json::json!({
                 "id": p.id,
@@ -5294,12 +5513,17 @@ pub async fn get_worldmap_chunks(
                 "region_id": p.region_id,
                 "x": wx,
                 "y": wy,
+                "home_wx": p.home_wx,
+                "home_wy": p.home_wy,
+                "workplace_id": p.workplace_id,
+                "emergent_title": p.emergent_title,
+                "activity_label": p.activity_label,
                 "role": p.role,
                 "fsm_state": p.fsm_state,
                 "mood": p.mood,
                 "health": p.health,
                 "infection_strain": p.infection_strain,
-                "carrying": p.carrying,
+                "carrying": carry_item_name(p.carrying),
             }));
             if people.len() >= 1200 {
                 break;
@@ -5327,6 +5551,39 @@ pub async fn get_worldmap_chunks(
         })
         .collect();
 
+    let workplaces: Vec<serde_json::Value> = w
+        .workplaces
+        .iter()
+        .filter(|wp| {
+            let wx = wp.x as f32;
+            let wy = wp.y as f32;
+            wx >= min_x && wx <= max_x && wy >= min_y && wy <= max_y
+        })
+        .map(|wp| {
+            let primary_skill_name = w
+                .skill_registry
+                .get(wp.primary_skill_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or("Unknown");
+            serde_json::json!({
+                "id": wp.id,
+                "name": wp.name,
+                "kind": wp.kind,
+                "kind_label": wp.kind.label(),
+                "region_id": wp.region_id,
+                "x": wp.x,
+                "y": wp.y,
+                "worker_count": wp.worker_ids.len(),
+                "max_workers": wp.max_workers,
+                "wage_offer": wp.wage_offer,
+                "output_item": wp.output_item,
+                "output_stock": wp.output_stock,
+                "total_produced": wp.total_produced,
+                "primary_skill_name": primary_skill_name,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -5338,10 +5595,11 @@ pub async fn get_worldmap_chunks(
         "chunks": chunks,
         "people": people,
         "herds": herds,
+        "workplaces": workplaces,
     })))
 }
 
-/// Universal Ctrl+K world finder across settlements, seams, herds, citizens, and factions (`GET /v1/spectator/finder`).
+/// Universal Ctrl+K world finder across settlements, workplaces, skills, seams, herds, citizens, and factions (`GET /v1/spectator/finder`).
 pub async fn get_world_finder(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5408,6 +5666,92 @@ pub async fn get_world_finder(
                     zoom: 1.05,
                     region_id: Some(s.region_id),
                     person_id: None,
+                    workplace_id: None,
+                });
+            }
+        }
+
+        if allow_cat("workplace") {
+            let mut sorted_wps: Vec<_> = w.workplaces.iter().collect();
+            sorted_wps.sort_by(|a, b| {
+                b.total_produced
+                    .cmp(&a.total_produced)
+                    .then_with(|| b.worker_ids.len().cmp(&a.worker_ids.len()))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let take_n = if cat_filter.is_some() { limit } else { 6 };
+            for wp in sorted_wps.into_iter().take(take_n) {
+                results.push(FinderItem {
+                    category: "workplace",
+                    id: format!("wp:{}", wp.id),
+                    title: wp.name.clone(),
+                    subtitle: format!(
+                        "{} · {}/{} workers · {} ({}) · wage {}",
+                        wp.kind.label(),
+                        wp.worker_ids.len(),
+                        wp.max_workers,
+                        wp.output_item,
+                        wp.output_stock,
+                        wp.wage_offer
+                    ),
+                    x: wp.x as f32,
+                    y: wp.y as f32,
+                    zoom: 1.65,
+                    region_id: Some(wp.region_id),
+                    person_id: None,
+                    workplace_id: Some(wp.id),
+                });
+            }
+        }
+
+        if allow_cat("skill") {
+            let mut sorted_skills: Vec<_> = w.skill_registry.skills.iter().collect();
+            sorted_skills.sort_by(|a, b| {
+                b.practitioners
+                    .cmp(&a.practitioners)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let take_n = if cat_filter.is_some() { limit } else { 6 };
+            for s in sorted_skills.into_iter().take(take_n) {
+                let best_wp = w
+                    .workplaces
+                    .iter()
+                    .filter(|wp| wp.primary_skill_id == s.id)
+                    .max_by(|a, b| {
+                        a.total_produced
+                            .cmp(&b.total_produced)
+                            .then_with(|| a.output_stock.cmp(&b.output_stock))
+                            .then_with(|| a.worker_ids.len().cmp(&b.worker_ids.len()))
+                            .then_with(|| b.id.cmp(&a.id))
+                    });
+                let (tx, ty, zoom, reg_id, wp_id) = if let Some(wp) = best_wp {
+                    (wp.x as f32, wp.y as f32, 1.65, Some(wp.region_id), Some(wp.id))
+                } else if let Some(st) = w.worldmap.settlements.first() {
+                    (st.x as f32, st.y as f32, 1.05, Some(st.region_id), None)
+                } else {
+                    (
+                        (w.worldmap.width as f32) * 0.5,
+                        (w.worldmap.height as f32) * 0.5,
+                        1.0,
+                        None,
+                        None,
+                    )
+                };
+                results.push(FinderItem {
+                    category: "skill",
+                    id: format!("skill:{}", s.id),
+                    title: s.name.clone(),
+                    subtitle: format!(
+                        "{} practitioners · {}",
+                        s.practitioners,
+                        protocol::skills::aptitude_name(s.primary_aptitude)
+                    ),
+                    x: tx,
+                    y: ty,
+                    zoom,
+                    region_id: reg_id,
+                    person_id: None,
+                    workplace_id: wp_id,
                 });
             }
         }
@@ -5441,6 +5785,7 @@ pub async fn get_world_finder(
                     zoom: 1.25,
                     region_id: seam.nearest_region,
                     person_id: None,
+                    workplace_id: None,
                 });
             }
         }
@@ -5466,6 +5811,7 @@ pub async fn get_world_finder(
                     zoom: 1.35,
                     region_id: None,
                     person_id: None,
+                    workplace_id: None,
                 });
             }
         }
@@ -5496,11 +5842,21 @@ pub async fn get_world_finder(
             scored_people.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
             let take_n = if cat_filter.is_some() { limit } else { 8 };
             for (_, p) in scored_people.into_iter().take(take_n) {
-                let (wx, wy) = w.worldmap.person_world_pos(p.region_id, p.x, p.y);
+                let (wx, wy) = person_live_world_pos(w, p);
                 let gov_tag = if governor_pids.contains(&p.id) {
                     "Governor · "
                 } else {
                     ""
+                };
+                let title_part = if !p.emergent_title.is_empty() {
+                    p.emergent_title.as_str()
+                } else {
+                    p.role.as_str()
+                };
+                let activity_part = if !p.activity_label.is_empty() {
+                    p.activity_label.as_str()
+                } else {
+                    p.fsm_state.as_str()
                 };
                 results.push(FinderItem {
                     category: "citizen",
@@ -5509,8 +5865,8 @@ pub async fn get_world_finder(
                     subtitle: format!(
                         "{}{} · {} · {}",
                         gov_tag,
-                        p.role.as_str(),
-                        p.fsm_state.as_str(),
+                        title_part,
+                        activity_part,
                         resolve_region_name(w, p.region_id)
                     ),
                     x: wx,
@@ -5518,6 +5874,7 @@ pub async fn get_world_finder(
                     zoom: 1.85,
                     region_id: Some(p.region_id),
                     person_id: Some(p.id),
+                    workplace_id: None,
                 });
             }
         }
@@ -5550,6 +5907,7 @@ pub async fn get_world_finder(
                     zoom: 0.65,
                     region_id: Some(anc.region_id),
                     person_id: None,
+                    workplace_id: None,
                 });
             }
         }
@@ -5598,6 +5956,125 @@ pub async fn get_world_finder(
                             zoom: 1.05,
                             region_id: Some(s.region_id),
                             person_id: None,
+                            workplace_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("workplace") {
+            for wp in &w.workplaces {
+                let primary_skill_name = w
+                    .skill_registry
+                    .get(wp.primary_skill_id)
+                    .map(|s| s.name.as_str())
+                    .unwrap_or("");
+                let name_l = wp.name.to_ascii_lowercase();
+                let kind_l = wp.kind.label().to_ascii_lowercase();
+                let out_l = wp.output_item.to_ascii_lowercase();
+                let skill_l = primary_skill_name.to_ascii_lowercase();
+                let id_str = format!("wp:{}", wp.id);
+                if name_l.contains(&q_lower)
+                    || kind_l.contains(&q_lower)
+                    || out_l.contains(&q_lower)
+                    || (!skill_l.is_empty() && skill_l.contains(&q_lower))
+                    || id_str.contains(&q_lower)
+                {
+                    let prio = if name_l.starts_with(&q_lower) {
+                        0
+                    } else if name_l.contains(&q_lower)
+                        || kind_l.starts_with(&q_lower)
+                        || out_l.starts_with(&q_lower)
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "workplace",
+                            id: id_str,
+                            title: wp.name.clone(),
+                            subtitle: format!(
+                                "{} · {}/{} workers · {} ({}) · wage {}",
+                                wp.kind.label(),
+                                wp.worker_ids.len(),
+                                wp.max_workers,
+                                wp.output_item,
+                                wp.output_stock,
+                                wp.wage_offer
+                            ),
+                            x: wp.x as f32,
+                            y: wp.y as f32,
+                            zoom: 1.65,
+                            region_id: Some(wp.region_id),
+                            person_id: None,
+                            workplace_id: Some(wp.id),
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("skill") {
+            for s in &w.skill_registry.skills {
+                let name_l = s.name.to_ascii_lowercase();
+                let code_l = s.code.to_ascii_lowercase();
+                let noun_l = s.title_noun.to_ascii_lowercase();
+                if name_l.contains(&q_lower)
+                    || code_l.contains(&q_lower)
+                    || noun_l.contains(&q_lower)
+                {
+                    let prio = if name_l.starts_with(&q_lower) || code_l.starts_with(&q_lower) {
+                        0
+                    } else if name_l.contains(&q_lower) || code_l.contains(&q_lower) {
+                        1
+                    } else {
+                        2
+                    };
+                    let best_wp = w
+                        .workplaces
+                        .iter()
+                        .filter(|wp| wp.primary_skill_id == s.id)
+                        .max_by(|a, b| {
+                            a.total_produced
+                                .cmp(&b.total_produced)
+                                .then_with(|| a.output_stock.cmp(&b.output_stock))
+                                .then_with(|| a.worker_ids.len().cmp(&b.worker_ids.len()))
+                                .then_with(|| b.id.cmp(&a.id))
+                        });
+                    let (tx, ty, zoom, reg_id, wp_id) = if let Some(wp) = best_wp {
+                        (wp.x as f32, wp.y as f32, 1.65, Some(wp.region_id), Some(wp.id))
+                    } else if let Some(st) = w.worldmap.settlements.first() {
+                        (st.x as f32, st.y as f32, 1.05, Some(st.region_id), None)
+                    } else {
+                        (
+                            (w.worldmap.width as f32) * 0.5,
+                            (w.worldmap.height as f32) * 0.5,
+                            1.0,
+                            None,
+                            None,
+                        )
+                    };
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "skill",
+                            id: format!("skill:{}", s.id),
+                            title: s.name.clone(),
+                            subtitle: format!(
+                                "{} practitioners · {}",
+                                s.practitioners,
+                                protocol::skills::aptitude_name(s.primary_aptitude)
+                            ),
+                            x: tx,
+                            y: ty,
+                            zoom,
+                            region_id: reg_id,
+                            person_id: None,
+                            workplace_id: wp_id,
                         },
                     ));
                 }
@@ -5649,6 +6126,7 @@ pub async fn get_world_finder(
                             zoom: 0.65,
                             region_id: reg_id,
                             person_id: None,
+                            workplace_id: None,
                         },
                     ));
                 }
@@ -5687,6 +6165,7 @@ pub async fn get_world_finder(
                             zoom: 1.25,
                             region_id: seam.nearest_region,
                             person_id: None,
+                            workplace_id: None,
                         },
                     ));
                 }
@@ -5719,6 +6198,7 @@ pub async fn get_world_finder(
                             zoom: 1.35,
                             region_id: None,
                             person_id: None,
+                            workplace_id: None,
                         },
                     ));
                 }
@@ -5731,13 +6211,17 @@ pub async fn get_world_finder(
                 let name_l = p.name.to_ascii_lowercase();
                 let role_l = p.role.as_str().to_ascii_lowercase();
                 let state_l = p.fsm_state.as_str().to_ascii_lowercase();
+                let title_l = p.emergent_title.to_ascii_lowercase();
+                let activity_l = p.activity_label.to_ascii_lowercase();
                 if name_l.contains(&q_lower)
                     || role_l.contains(&q_lower)
                     || state_l.contains(&q_lower)
+                    || (!title_l.is_empty() && title_l.contains(&q_lower))
+                    || (!activity_l.is_empty() && activity_l.contains(&q_lower))
                 {
                     let prio = if name_l.starts_with(&q_lower) {
                         0
-                    } else if name_l.contains(&q_lower) {
+                    } else if name_l.contains(&q_lower) || title_l.starts_with(&q_lower) {
                         2
                     } else {
                         3
@@ -5756,11 +6240,21 @@ pub async fn get_world_finder(
                     .then_with(|| a.1.id.cmp(&b.1.id))
             });
             for (prio, p) in citizen_hits.into_iter().take(limit) {
-                let (wx, wy) = w.worldmap.person_world_pos(p.region_id, p.x, p.y);
+                let (wx, wy) = person_live_world_pos(w, p);
                 let gov_tag = if governor_pids.contains(&p.id) {
                     "Governor · "
                 } else {
                     ""
+                };
+                let title_part = if !p.emergent_title.is_empty() {
+                    p.emergent_title.as_str()
+                } else {
+                    p.role.as_str()
+                };
+                let activity_part = if !p.activity_label.is_empty() {
+                    p.activity_label.as_str()
+                } else {
+                    p.fsm_state.as_str()
                 };
                 ranked.push((
                     prio,
@@ -5771,8 +6265,8 @@ pub async fn get_world_finder(
                         subtitle: format!(
                             "{}{} · {} · {}",
                             gov_tag,
-                            p.role.as_str(),
-                            p.fsm_state.as_str(),
+                            title_part,
+                            activity_part,
                             resolve_region_name(w, p.region_id)
                         ),
                         x: wx,
@@ -5780,6 +6274,7 @@ pub async fn get_world_finder(
                         zoom: 1.85,
                         region_id: Some(p.region_id),
                         person_id: Some(p.id),
+                        workplace_id: None,
                     },
                 ));
             }
@@ -6322,6 +6817,7 @@ mod tests {
                 "chunks",
                 "people",
                 "herds",
+                "workplaces",
             ] {
                 assert!(
                     ch.get(key).is_some(),
@@ -6332,6 +6828,21 @@ mod tests {
             assert_eq!(chunks_arr.len(), 9, "expected 3x3=9 chunks for 0..=2 x 0..=2");
             assert!(chunks_arr[0].get("elevation").is_some());
             assert!(chunks_arr[0].get("owner_actor").is_some());
+            if let Some(first_person) = ch["people"].as_array().and_then(|arr| arr.first()) {
+                for pkey in [
+                    "home_wx",
+                    "home_wy",
+                    "workplace_id",
+                    "emergent_title",
+                    "activity_label",
+                    "carrying",
+                ] {
+                    assert!(
+                        first_person.as_object().unwrap().contains_key(pkey),
+                        "chunk person missing key '{pkey}'"
+                    );
+                }
+            }
 
             // Verify 36-chunk area clamp when requesting a huge window
             let mut big_resp = client
@@ -6347,7 +6858,102 @@ mod tests {
                 "chunks endpoint must clamp viewport to <= 36 chunks"
             );
 
-            // 3. /v1/spectator/finder?q= (curated highlights) and filtered query
+            // 3. /v1/spectator/town exposes skills, aptitudes, workplaces, and skill_registry_count
+            let first_rid = settlements[0]["region_id"].as_u64().unwrap();
+            let mut town_resp = client
+                .get(&format!("{base}/v1/spectator/town?region=e{first_rid}"))
+                .call()
+                .unwrap();
+            assert_eq!(town_resp.status().as_u16(), 200);
+            let town: serde_json::Value = town_resp.body_mut().read_json().unwrap();
+            assert!(
+                town["skill_registry_count"].as_u64().unwrap_or(0) > 0,
+                "expected seeded skills in /v1/spectator/town"
+            );
+            let town_wps = town["workplaces"].as_array().unwrap();
+            assert!(
+                !town_wps.is_empty(),
+                "expected seeded workplaces in /v1/spectator/town"
+            );
+            if let Some(tp) = town["people"].as_array().and_then(|arr| arr.first()) {
+                for pkey in [
+                    "aptitudes",
+                    "emergent_title",
+                    "activity_label",
+                    "workplace_id",
+                    "workplace_name",
+                    "home_wx",
+                    "home_wy",
+                    "world_x",
+                    "world_y",
+                    "skills",
+                ] {
+                    assert!(
+                        tp.as_object().unwrap().contains_key(pkey),
+                        "town person missing key '{pkey}'"
+                    );
+                }
+                for akey in ["strength", "dexterity", "wit", "attunement", "presence"] {
+                    assert!(
+                        tp["aptitudes"].as_object().unwrap().contains_key(akey),
+                        "town person aptitudes missing key '{akey}'"
+                    );
+                }
+            }
+
+            // 4. /v1/spectator/workplace?id=... and ?x=...&y=...
+            let wp_id = town_wps[0]["id"].as_u64().unwrap();
+            let wp_x = town_wps[0]["x"].as_u64().unwrap();
+            let wp_y = town_wps[0]["y"].as_u64().unwrap();
+            let mut wp_resp = client
+                .get(&format!("{base}/v1/spectator/workplace?id={wp_id}"))
+                .call()
+                .unwrap();
+            assert_eq!(wp_resp.status().as_u16(), 200);
+            let wp_json: serde_json::Value = wp_resp.body_mut().read_json().unwrap();
+            for wkey in [
+                "id",
+                "name",
+                "kind",
+                "kind_label",
+                "region_id",
+                "region_name",
+                "x",
+                "y",
+                "owner_actor",
+                "owner_name",
+                "primary_skill_id",
+                "primary_skill_code",
+                "primary_skill_name",
+                "primary_aptitude",
+                "max_workers",
+                "worker_count",
+                "wage_offer",
+                "avg_skill",
+                "input_item",
+                "input_stock",
+                "output_item",
+                "output_stock",
+                "output_per_shift",
+                "total_produced",
+                "active_tech_name",
+                "recent_log",
+                "workers",
+            ] {
+                assert!(
+                    wp_json.as_object().unwrap().contains_key(wkey),
+                    "workplace detail missing key '{wkey}'"
+                );
+            }
+            let mut wp_xy_resp = client
+                .get(&format!("{base}/v1/spectator/workplace?x={wp_x}&y={wp_y}"))
+                .call()
+                .unwrap();
+            assert_eq!(wp_xy_resp.status().as_u16(), 200);
+            let wp_xy_json: serde_json::Value = wp_xy_resp.body_mut().read_json().unwrap();
+            assert_eq!(wp_xy_json["id"].as_u64(), Some(wp_id));
+
+            // 5. /v1/spectator/finder?q= (curated highlights) and filtered queries incl. workplace & skill
             let mut f_resp = client
                 .get(&format!("{base}/v1/spectator/finder?q="))
                 .call()
@@ -6366,6 +6972,7 @@ mod tests {
                 "zoom",
                 "region_id",
                 "person_id",
+                "workplace_id",
             ] {
                 assert!(
                     results[0].as_object().unwrap().contains_key(key),
@@ -6376,6 +6983,77 @@ mod tests {
                 results.iter().any(|r| r["category"] == "settlement"),
                 "expected at least one settlement highlight"
             );
+
+            // Workplace & skill categories in /v1/spectator/finder
+            let mut wp_find_resp = client
+                .get(&format!("{base}/v1/spectator/finder?q=&category=workplace"))
+                .call()
+                .unwrap();
+            assert_eq!(wp_find_resp.status().as_u16(), 200);
+            let wp_find: serde_json::Value = wp_find_resp.body_mut().read_json().unwrap();
+            let wp_hits = wp_find["results"].as_array().unwrap();
+            assert!(
+                !wp_hits.is_empty() && wp_hits[0]["category"] == "workplace",
+                "expected workplace hits in /v1/spectator/finder"
+            );
+            assert!(wp_hits[0]["workplace_id"].as_u64().is_some());
+
+            let wp_name_tok: String = wp_json["name"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !wp_name_tok.is_empty() {
+                let mut wp_q_resp = client
+                    .get(&format!(
+                        "{base}/v1/spectator/finder?q={wp_name_tok}&category=workplace&limit=50"
+                    ))
+                    .call()
+                    .unwrap();
+                assert_eq!(wp_q_resp.status().as_u16(), 200);
+                let wp_q: serde_json::Value = wp_q_resp.body_mut().read_json().unwrap();
+                assert!(
+                    wp_q["results"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["workplace_id"].as_u64() == Some(wp_id)),
+                    "expected workplace id {wp_id} when searching '{wp_name_tok}'"
+                );
+            }
+
+            let mut sk_find_resp = client
+                .get(&format!("{base}/v1/spectator/finder?q=&category=skill"))
+                .call()
+                .unwrap();
+            assert_eq!(sk_find_resp.status().as_u16(), 200);
+            let sk_find: serde_json::Value = sk_find_resp.body_mut().read_json().unwrap();
+            let sk_hits = sk_find["results"].as_array().unwrap();
+            assert!(
+                !sk_hits.is_empty() && sk_hits[0]["category"] == "skill",
+                "expected skill hits in /v1/spectator/finder"
+            );
+            let sk_tok: String = sk_hits[0]["title"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric())
+                .collect();
+            if !sk_tok.is_empty() {
+                let mut sk_q_resp = client
+                    .get(&format!(
+                        "{base}/v1/spectator/finder?q={sk_tok}&category=skill"
+                    ))
+                    .call()
+                    .unwrap();
+                assert_eq!(sk_q_resp.status().as_u16(), 200);
+                let sk_q: serde_json::Value = sk_q_resp.body_mut().read_json().unwrap();
+                assert!(
+                    !sk_q["results"].as_array().unwrap().is_empty(),
+                    "expected skill hit when searching '{sk_tok}'"
+                );
+            }
 
             // Search for the first alphanumeric token of the first settlement's name
             let first_name = settlements[0]["name"].as_str().unwrap_or("");

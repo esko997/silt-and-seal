@@ -553,6 +553,8 @@ enum RowRef {
     Fsm { actor_id: ActorId, idx: usize },
     Seam { id: u32, idx: usize },
     Herd { id: u32, idx: usize },
+    Workplace { id: u32, idx: usize },
+    Skill { id: u32, idx: usize },
 }
 
 impl RowRef {
@@ -563,6 +565,8 @@ impl RowRef {
             RowRef::Fsm { actor_id, .. } => actor_id,
             RowRef::Seam { id, .. } => EntityId(id as u64),
             RowRef::Herd { id, .. } => EntityId(id as u64),
+            RowRef::Workplace { id, .. } => EntityId(id as u64),
+            RowRef::Skill { id, .. } => EntityId(id as u64),
         }
     }
 
@@ -588,6 +592,12 @@ impl RowRef {
                 .get(idx)
                 .and_then(|h| h.domesticated_by)
                 .unwrap_or(EntityId(id as u64)),
+            RowRef::Workplace { id, idx } => w
+                .workplaces
+                .get(idx)
+                .map(|wp| wp.region_id)
+                .unwrap_or(EntityId(id as u64)),
+            RowRef::Skill { id, .. } => EntityId(id as u64),
         }
     }
 }
@@ -746,6 +756,19 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .enumerate()
             .map(|(idx, h)| RowRef::Herd { id: h.id, idx })
             .collect(),
+        Collection::Workplaces => w
+            .workplaces
+            .iter()
+            .enumerate()
+            .map(|(idx, wp)| RowRef::Workplace { id: wp.id, idx })
+            .collect(),
+        Collection::Skills => w
+            .skill_registry
+            .skills
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| RowRef::Skill { id: s.id, idx })
+            .collect(),
     }
 }
 
@@ -779,6 +802,8 @@ fn eval_filter(
             RowRef::Fsm { actor_id, .. } => actor_id == *target,
             RowRef::Seam { id, .. } => target.0 == id as u64,
             RowRef::Herd { id, .. } => target.0 == id as u64,
+            RowRef::Workplace { id, .. } => target.0 == id as u64,
+            RowRef::Skill { id, .. } => target.0 == id as u64,
             RowRef::Entity(id) => {
                 id == *target
                     || (matches!(
@@ -842,6 +867,15 @@ fn eval_filter(
                     == Some(aid),
                 _ => false,
             },
+            Collection::Workplaces => match row {
+                RowRef::Workplace { idx, .. } => w
+                    .workplaces
+                    .get(idx)
+                    .and_then(|wp| w.graph.region_controller.get(&wp.region_id).copied().flatten())
+                    == Some(aid),
+                _ => false,
+            },
+            Collection::Skills => true,
         },
         FilterExpr::BorderAny => match col {
             Collection::Routes => {
@@ -1023,6 +1057,29 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
         ],
         Collection::Seams => &["id", "name", "kind", "x", "y", "tiles", "richness", "region"],
         Collection::Herds => &["id", "species", "count", "x", "y", "owner"],
+        Collection::Workplaces => &[
+            "id",
+            "name",
+            "kind",
+            "region",
+            "workers",
+            "max_workers",
+            "wage",
+            "output",
+            "output_stock",
+            "produced",
+            "skill",
+        ],
+        Collection::Skills => &[
+            "id",
+            "code",
+            "name",
+            "title",
+            "aptitude",
+            "origin",
+            "practitioners",
+            "tick",
+        ],
     }
 }
 
@@ -1682,6 +1739,62 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Workplaces => {
+            let RowRef::Workplace { idx, .. } = row else {
+                return None;
+            };
+            let wp = w.workplaces.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(wp.id as i64)),
+                "name" => Some(FieldValue::Text(wp.name.clone())),
+                "kind" | "kind_label" => Some(FieldValue::Text(wp.kind.label().to_string())),
+                "region" | "region_id" => Some(FieldValue::Entity(wp.region_id)),
+                "owner" | "owner_actor" => wp.owner_actor.map(FieldValue::Entity),
+                "x" => Some(FieldValue::Int(wp.x as i64)),
+                "y" => Some(FieldValue::Int(wp.y as i64)),
+                "workers" | "worker_count" => Some(FieldValue::Int(wp.worker_ids.len() as i64)),
+                "max_workers" | "cap" => Some(FieldValue::Int(wp.max_workers as i64)),
+                "wage" | "wage_offer" => Some(FieldValue::Int(wp.wage_offer as i64)),
+                "input" | "input_item" => wp.input_item.clone().map(FieldValue::Text),
+                "input_stock" => Some(FieldValue::Int(wp.input_stock as i64)),
+                "output" | "output_item" => Some(FieldValue::Text(wp.output_item.clone())),
+                "output_stock" | "stock" => Some(FieldValue::Int(wp.output_stock as i64)),
+                "output_per_shift" => Some(FieldValue::Int(wp.output_per_shift as i64)),
+                "produced" | "total_produced" => Some(FieldValue::Int(wp.total_produced as i64)),
+                "skill" | "primary_skill" => {
+                    let label = w
+                        .skill_registry
+                        .get(wp.primary_skill_id)
+                        .map(|s| s.code.clone())
+                        .unwrap_or_else(|| wp.primary_skill_id.to_string());
+                    Some(FieldValue::Text(label))
+                }
+                "skill_id" | "primary_skill_id" => {
+                    Some(FieldValue::Int(wp.primary_skill_id as i64))
+                }
+                "tech" | "active_tech" => wp.active_tech_name.clone().map(FieldValue::Text),
+                _ => None,
+            }
+        }
+        Collection::Skills => {
+            let RowRef::Skill { idx, .. } = row else {
+                return None;
+            };
+            let s = w.skill_registry.skills.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(s.id as i64)),
+                "code" => Some(FieldValue::Text(s.code.clone())),
+                "name" => Some(FieldValue::Text(s.name.clone())),
+                "title" | "title_noun" => Some(FieldValue::Text(s.title_noun.clone())),
+                "aptitude" | "primary_aptitude" => Some(FieldValue::Text(
+                    protocol::skills::aptitude_name(s.primary_aptitude).to_string(),
+                )),
+                "origin" => Some(FieldValue::Text(format!("{:?}", s.origin))),
+                "practitioners" => Some(FieldValue::Int(s.practitioners as i64)),
+                "tick" | "created_tick" => Some(FieldValue::Int(s.created_tick as i64)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -1697,7 +1810,7 @@ fn format_field_cell(
         None => match f.as_str() {
             "ep" => "ep:blind".into(),
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
-            | "kin" => "-".into(),
+            | "kin" | "input" | "input_item" | "tech" | "active_tech" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -1746,6 +1859,11 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
         Collection::Sites => w.graph.sites.get(&eid).map(|s| s.region_id),
         Collection::Estates => w.graph.estates.get(&eid).map(|e| e.region_id),
         Collection::Archives => w.graph.archives.get(&eid).map(|a| a.region_id),
+        Collection::Workplaces => w
+            .workplaces
+            .iter()
+            .find(|wp| wp.id as u64 == eid.0)
+            .map(|wp| wp.region_id),
         _ => None,
     }
 }
@@ -2442,8 +2560,107 @@ fn build_order_from_action(
             params.insert("region".into(), FieldValue::Entity(rid));
             Ok(("settle_frontier".into(), params))
         }
+        "found_guild" | "guild" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let is_entity_lit = |v: &ValueLit| -> bool {
+                match v {
+                    ValueLit::Int(n) => *n >= 0,
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s).is_some(),
+                    _ => false,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut code = named_arg(&["code", "skill_code", "id"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut name = named_arg(&["name", "title"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+            let mut aptitude = named_arg(&["aptitude", "apt", "stat"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if code.is_none() {
+                code = pos.first().and_then(|a| a.value.as_str()).map(str::to_string);
+            }
+            if name.is_none() {
+                name = pos.get(1).and_then(|a| a.value.as_str()).map(str::to_string);
+            }
+            if pos.len() >= 4 {
+                if region.is_none() && is_entity_lit(&pos[2].value) {
+                    region = extract_entity(&pos[2].value);
+                }
+                if aptitude.is_none() {
+                    aptitude = pos[3].value.as_str().map(str::to_string);
+                }
+            } else if pos.len() == 3 {
+                if is_entity_lit(&pos[2].value) && region.is_none() {
+                    region = extract_entity(&pos[2].value);
+                } else if aptitude.is_none() {
+                    aptitude = pos[2].value.as_str().map(str::to_string);
+                }
+            }
+
+            let raw_code = code.ok_or_else(|| {
+                "found_guild requires a skill code, e.g. `! found_guild(signal_corps, \"Signal Corps\", e1, wit)`"
+                    .to_string()
+            })?;
+            let clean_code = raw_code.trim().to_ascii_lowercase().replace(' ', "_");
+            if clean_code.is_empty() {
+                return Err("found_guild skill code cannot be empty".to_string());
+            }
+            let clean_name = name
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| clean_code.replace('_', " "));
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "found_guild requires a region, e.g. `! found_guild(signal_corps, \"Signal Corps\", e1, wit)` or `@r[id=e1] ! found_guild(signal_corps, Signal_Corps, wit)`"
+                    .to_string()
+            })?;
+            let raw_apt = aptitude.unwrap_or_else(|| "wit".to_string());
+            let clean_apt = match raw_apt.trim().to_ascii_lowercase().as_str() {
+                "str" | "strength" => "strength",
+                "dex" | "dexterity" => "dexterity",
+                "wit" | "int" | "intellect" | "mind" => "wit",
+                "att" | "attunement" | "intuition" => "attunement",
+                "pre" | "pres" | "presence" | "cha" | "charisma" => "presence",
+                other => {
+                    return Err(format!(
+                        "unknown aptitude '{other}' in found_guild (expected strength, dexterity, wit, attunement, or presence)"
+                    ));
+                }
+            };
+
+            params.insert("code".into(), FieldValue::Text(clean_code));
+            params.insert("name".into(), FieldValue::Text(clean_name));
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("aptitude".into(), FieldValue::Text(clean_apt.to_string()));
+            Ok(("found_guild".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude))"
         )),
     }
 }
@@ -3129,6 +3346,118 @@ mod tests {
         assert!(
             herd_own_out.contains(&aid.to_string()),
             "expected domesticated herd owned by {aid}:\n{herd_own_out}"
+        );
+    }
+
+    #[test]
+    fn siltlang_exec_workplaces_skills_and_found_guild() {
+        let (state, bundle) =
+            AppState::bootstrap("work_skill_unit", 42, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+
+        assert!(
+            !rt.engine.world.workplaces.is_empty(),
+            "expected bootstrapped world to contain seeded workplaces"
+        );
+        assert!(
+            !rt.engine.world.skill_registry.skills.is_empty(),
+            "expected bootstrapped world to contain seeded skills"
+        );
+
+        // 1. @work[own] projection and full field list
+        let work_own = parse_siltlang_stmt("@work[own]{id,name,kind,workers,output,wage}")
+            .expect("parse @work[own]");
+        let work_own_out = exec_stmt(&mut rt, aid, work_own).expect("exec @work[own]");
+        assert_eq!(
+            work_own_out.lines().next().unwrap_or(""),
+            "id\tname\tkind\tworkers\toutput\twage"
+        );
+        assert!(
+            !work_own_out.contains("(0 rows)"),
+            "expected owned workplaces in @work[own]:\n{work_own_out}"
+        );
+
+        let work_full = parse_siltlang_stmt(
+            "@work{id,name,kind,region,x,y,workers,max_workers,wage,input,input_stock,output,output_stock,produced,skill}",
+        )
+        .expect("parse full @work");
+        let work_full_out = exec_stmt(&mut rt, aid, work_full).expect("exec full @work");
+        assert_eq!(
+            work_full_out.lines().next().unwrap_or(""),
+            "id\tname\tkind\tregion\tx\ty\tworkers\tmax_workers\twage\tinput\tinput_stock\toutput\toutput_stock\tproduced\tskill"
+        );
+        assert!(work_full_out.lines().count() >= 2);
+
+        // 2. @skill full query
+        let skill_q = parse_siltlang_stmt(
+            "@skill{id,code,name,title,aptitude,origin,practitioners,tick}",
+        )
+        .expect("parse @skill");
+        let skill_out = exec_stmt(&mut rt, aid, skill_q).expect("exec @skill");
+        assert_eq!(
+            skill_out.lines().next().unwrap_or(""),
+            "id\tcode\tname\ttitle\taptitude\torigin\tpractitioners\ttick"
+        );
+        assert!(skill_out.lines().count() >= 2);
+
+        // 3. Standalone `! found_guild(...)` and selector-targeted `@r[id=...] ! guild(...)`
+        let fg1 = parse_siltlang_stmt(&format!(
+            "! found_guild(signal_corps, \"Signal Corps\", {own_rid}, wit)"
+        ))
+        .expect("parse standalone found_guild");
+        let fg1_out = exec_stmt(&mut rt, aid, fg1).expect("exec standalone found_guild");
+        assert!(
+            fg1_out.contains("found_guild") && fg1_out.contains("queued"),
+            "expected queued found_guild order, got {fg1_out}"
+        );
+
+        let fg2 = parse_siltlang_stmt(&format!(
+            "@r[id={own_rid}] ! guild(silt_watchers, Silt_Watchers, presence)"
+        ))
+        .expect("parse targeted guild alias");
+        let fg2_out = exec_stmt(&mut rt, aid, fg2).expect("exec targeted guild alias");
+        assert!(
+            fg2_out.contains("found_guild") && fg2_out.contains("queued"),
+            "expected queued found_guild order from guild alias, got {fg2_out}"
+        );
+
+        let queued: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "found_guild")
+            .collect();
+        assert_eq!(queued.len(), 2, "expected 2 queued found_guild orders");
+        assert_eq!(
+            queued[0].params.get("code"),
+            Some(&FieldValue::Text("signal_corps".into()))
+        );
+        assert_eq!(
+            queued[0].params.get("name"),
+            Some(&FieldValue::Text("Signal Corps".into()))
+        );
+        assert_eq!(
+            queued[0].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            queued[0].params.get("aptitude"),
+            Some(&FieldValue::Text("wit".into()))
+        );
+        assert_eq!(
+            queued[1].params.get("code"),
+            Some(&FieldValue::Text("silt_watchers".into()))
+        );
+        assert_eq!(
+            queued[1].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            queued[1].params.get("aptitude"),
+            Some(&FieldValue::Text("presence".into()))
         );
     }
 }

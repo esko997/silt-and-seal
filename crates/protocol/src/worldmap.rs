@@ -59,6 +59,10 @@ pub const STRUCT_WELL_PUMP: u8 = 16;
 pub const STRUCT_RUIN_SITE: u8 = 17;
 pub const STRUCT_OIL_DERRICK: u8 = 18;
 pub const STRUCT_POWER_POLE: u8 = 19;
+pub const STRUCT_BAKERY: u8 = 20;
+pub const STRUCT_APOTHECARY: u8 = 21;
+pub const STRUCT_FOUNDRY: u8 = 22;
+pub const STRUCT_SCRIBE_HALL: u8 = 23;
 
 // Livestock herd species codes (u8)
 pub const HERD_DRAFT_OXEN: u8 = 0;
@@ -131,6 +135,10 @@ pub fn structure_name(s: u8) -> &'static str {
         STRUCT_RUIN_SITE => "ruin_site",
         STRUCT_OIL_DERRICK => "oil_derrick",
         STRUCT_POWER_POLE => "power_pole",
+        STRUCT_BAKERY => "bakery",
+        STRUCT_APOTHECARY => "apothecary",
+        STRUCT_FOUNDRY => "foundry",
+        STRUCT_SCRIBE_HALL => "scribe_hall",
         _ => "unknown",
     }
 }
@@ -153,7 +161,15 @@ fn structure_overview_priority(s: u8) -> u8 {
         STRUCT_MINE_SHAFT => 80,
         STRUCT_RUIN_SITE => 76,
         STRUCT_POWER_POLE => 72,
-        STRUCT_GRANARY | STRUCT_WORKSHOP | STRUCT_KILN | STRUCT_SAWMILL | STRUCT_QUARRY_PIT => 66,
+        STRUCT_GRANARY
+        | STRUCT_WORKSHOP
+        | STRUCT_KILN
+        | STRUCT_SAWMILL
+        | STRUCT_QUARRY_PIT
+        | STRUCT_BAKERY
+        | STRUCT_APOTHECARY
+        | STRUCT_FOUNDRY
+        | STRUCT_SCRIBE_HALL => 66,
         STRUCT_WELL_PUMP => 60,
         STRUCT_PAVED_ROAD => 56,
         STRUCT_CANAL => 50,

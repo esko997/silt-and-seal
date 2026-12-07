@@ -1,5 +1,6 @@
 use crate::economy::Profession;
 use crate::ids::RegionId;
+use crate::skills::Aptitudes;
 use serde::{Deserialize, Serialize};
 
 /// Conway-style cellular organism occupying a tile of a town's 32x32 BiosphereGrid.
@@ -229,7 +230,7 @@ pub struct SocialTie {
 }
 
 /// An individual named human being simulated via a compact classical FSM on a town's 32x32 grid.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Person {
     pub id: u32,
     pub name: String,
@@ -270,9 +271,57 @@ pub struct Person {
     #[serde(default)]
     pub journal: Vec<String>,
     pub alive: bool,
+    #[serde(default)]
+    pub aptitudes: Aptitudes,
+    #[serde(default)]
+    pub skills: Vec<(u32, u8)>,
+    #[serde(default)]
+    pub workplace_id: Option<u32>,
+    #[serde(default)]
+    pub world_x: f32,
+    #[serde(default)]
+    pub world_y: f32,
+    #[serde(default)]
+    pub home_wx: u16,
+    #[serde(default)]
+    pub home_wy: u16,
+    #[serde(default)]
+    pub emergent_title: String,
+    #[serde(default)]
+    pub activity_label: String,
 }
 
 impl Person {
+    pub fn skill_level(&self, skill_id: u32) -> u8 {
+        self.skills
+            .iter()
+            .find(|&&(sid, _)| sid == skill_id)
+            .map(|&(_, lvl)| lvl)
+            .unwrap_or(0)
+    }
+
+    pub fn set_skill_level(&mut self, skill_id: u32, level: u8) {
+        let clamped = level.min(100);
+        if let Some(entry) = self.skills.iter_mut().find(|(sid, _)| *sid == skill_id) {
+            entry.1 = clamped;
+        } else if clamped > 0 {
+            self.skills.push((skill_id, clamped));
+        }
+        self.skills.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    }
+
+    pub fn bump_skill(&mut self, skill_id: u32, delta: u8) -> u8 {
+        let next = self.skill_level(skill_id).saturating_add(delta).min(100);
+        self.set_skill_level(skill_id, next);
+        next
+    }
+
+    pub fn top_skill(&self) -> Option<(u32, u8)> {
+        self.skills
+            .iter()
+            .copied()
+            .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
+    }
     pub fn log_event(&mut self, tick: u64, msg: impl AsRef<str>) {
         self.journal.push(format!("t{}: {}", tick, msg.as_ref()));
         if self.journal.len() > 8 {

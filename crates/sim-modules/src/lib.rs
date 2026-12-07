@@ -9,6 +9,7 @@ pub mod nonstate_v1;
 pub mod people_v1;
 pub mod politics_v1;
 pub mod pops_v1;
+pub mod workplaces_v2;
 pub mod worldmap_v2;
 
 use sim_core::SimModule;
@@ -23,6 +24,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(economy_v1::EconomyV1::default()),
         Box::new(city_v1::CityV1::default()),
         Box::new(people_v1::PeopleV1::default()),
+        Box::new(workplaces_v2::WorkplacesV2Module),
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
@@ -2459,5 +2461,417 @@ mod tests {
         let p_se = wm.person_world_pos(anchor.region_id, 31, 31);
         assert!(p_se.0 >= p_center.0 && p_se.0 <= 255.0);
         assert!(p_se.1 >= p_center.1 && p_se.1 <= 255.0);
+    }
+
+    #[test]
+    fn workplaces_and_open_ended_skills_seed_and_produce_chains() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("wp_chains_test", 11223, &cfg);
+
+        // 1. SkillRegistry seeded with all 14 base crafts
+        assert!(
+            w.skill_registry.skills.len() >= 14,
+            "expected >= 14 base craft skills, got {}",
+            w.skill_registry.skills.len()
+        );
+        for code in [
+            "grain_farming",
+            "baking_milling",
+            "ore_mining",
+            "metal_smelting",
+            "herbal_apothecary",
+            "scribe_archiving",
+        ] {
+            let def = w
+                .skill_registry
+                .find_by_code(code)
+                .unwrap_or_else(|| panic!("missing base craft skill '{code}'"));
+            assert_eq!(def.origin, SkillOrigin::BaseCraft);
+        }
+
+        // 2. New structure codes stamped on worldmap and workplaces populated with rosters
+        let mut saw_bakery = false;
+        let mut saw_apothecary = false;
+        let mut saw_foundry = false;
+        let mut saw_scribe_hall = false;
+        for ch in &w.worldmap.chunks {
+            for &st in &ch.structure {
+                match st {
+                    STRUCT_BAKERY => saw_bakery = true,
+                    STRUCT_APOTHECARY => saw_apothecary = true,
+                    STRUCT_FOUNDRY => saw_foundry = true,
+                    STRUCT_SCRIBE_HALL => saw_scribe_hall = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_bakery, "expected STRUCT_BAKERY stamped on worldmap");
+        assert!(saw_apothecary, "expected STRUCT_APOTHECARY stamped on worldmap");
+        assert!(saw_foundry, "expected STRUCT_FOUNDRY stamped on worldmap");
+        assert!(saw_scribe_hall, "expected STRUCT_SCRIBE_HALL stamped on worldmap");
+        assert!(
+            !w.workplaces.is_empty(),
+            "expected world.workplaces populated at worldgen"
+        );
+        assert!(
+            w.workplaces.iter().any(|wp| !wp.worker_ids.is_empty()),
+            "expected workplaces to hold real citizen worker rosters"
+        );
+        assert!(
+            w.people
+                .iter()
+                .filter(|p| p.alive)
+                .all(|p| !p.skills.is_empty() && !p.emergent_title.is_empty() && p.home_wx > 0),
+            "expected every living citizen initialized with skills, emergent_title, and home coords"
+        );
+
+        // 3. Verify FarmPlot -> Bakery and MineShaft -> Foundry local supply chains
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        let target_rid = engine
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&rid| {
+                let has = |k: WorkplaceKind| {
+                    engine
+                        .world
+                        .workplaces
+                        .iter()
+                        .any(|wp| wp.region_id == rid && wp.kind == k)
+                };
+                has(WorkplaceKind::FarmPlot)
+                    && has(WorkplaceKind::Bakery)
+                    && has(WorkplaceKind::MineShaft)
+                    && has(WorkplaceKind::Foundry)
+            })
+            .expect("expected a settlement containing FarmPlot, Bakery, MineShaft, and Foundry");
+
+        // Ensure all 4 chain workplaces in target_rid have active workers and drain processor inputs to 0
+        // so Bakery MUST pull grain from FarmPlot and Foundry MUST pull iron_ore from MineShaft.
+        let mut region_people: Vec<usize> = engine
+            .world
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.region_id == target_rid)
+            .map(|(i, _)| i)
+            .collect();
+        for kind in [
+            WorkplaceKind::FarmPlot,
+            WorkplaceKind::Bakery,
+            WorkplaceKind::MineShaft,
+            WorkplaceKind::Foundry,
+        ] {
+            let wp_idx = engine
+                .world
+                .workplaces
+                .iter()
+                .position(|wp| wp.region_id == target_rid && wp.kind == kind)
+                .unwrap();
+            if matches!(kind, WorkplaceKind::Bakery | WorkplaceKind::Foundry) {
+                engine.world.workplaces[wp_idx].input_stock = 0;
+            }
+            if engine.world.workplaces[wp_idx].worker_ids.is_empty() {
+                if let Some(pi) = region_people.pop() {
+                    let pid = engine.world.people[pi].id;
+                    if let Some(old_wid) = engine.world.people[pi].workplace_id {
+                        if let Some(old_wp) = engine
+                            .world
+                            .workplaces
+                            .iter_mut()
+                            .find(|w| w.id == old_wid)
+                        {
+                            old_wp.worker_ids.retain(|&id| id != pid);
+                        }
+                    }
+                    let wp_id = engine.world.workplaces[wp_idx].id;
+                    engine.world.workplaces[wp_idx].worker_ids.push(pid);
+                    engine.world.people[pi].workplace_id = Some(wp_id);
+                }
+            }
+        }
+
+        engine.step_n(24);
+
+        for (kind, expected_out) in [
+            (WorkplaceKind::FarmPlot, "grain"),
+            (WorkplaceKind::Bakery, "bread"),
+            (WorkplaceKind::MineShaft, "iron_ore"),
+            (WorkplaceKind::Foundry, "iron_ingot"),
+        ] {
+            let wp = engine
+                .world
+                .workplaces
+                .iter()
+                .find(|wp| wp.region_id == target_rid && wp.kind == kind)
+                .unwrap();
+            assert_eq!(wp.output_item, expected_out);
+            assert!(
+                wp.total_produced > 0,
+                "expected {:?} in {} to produce {} via local chain (total_produced={})",
+                kind,
+                target_rid,
+                expected_out,
+                wp.total_produced
+            );
+            assert!(
+                !wp.recent_log.is_empty(),
+                "expected {:?} to record production shift log",
+                kind
+            );
+        }
+    }
+
+    #[test]
+    fn emergent_role_specialization_shifts_workers_to_high_wage_need() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("wp_wage_shift_test", 22334, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let apoth_idx = engine
+            .world
+            .workplaces
+            .iter()
+            .position(|wp| wp.kind == WorkplaceKind::Apothecary)
+            .expect("expected an Apothecary workplace");
+        let rid = engine.world.workplaces[apoth_idx].region_id;
+        let apoth_id = engine.world.workplaces[apoth_idx].id;
+        let apoth_skill_id = engine.world.workplaces[apoth_idx].primary_skill_id;
+
+        // Open generous capacity at Apothecary with a strong wage spike; soften competing town wages
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id != rid {
+                continue;
+            }
+            if wp.id == apoth_id {
+                wp.max_workers = 10;
+                wp.wage_offer = 45;
+                wp.output_stock = 0;
+            } else {
+                wp.wage_offer = 8;
+                wp.output_stock = 70;
+            }
+        }
+
+        let before_workers = engine.world.workplaces[apoth_idx].worker_ids.clone();
+
+        // Step 36 ticks: tick 24 triggers dynamic wage migration, tick 36 runs a production + skill-gain shift
+        engine.step_n(36);
+
+        let after_workers = &engine.world.workplaces[apoth_idx].worker_ids;
+        assert!(
+            after_workers.len() > before_workers.len(),
+            "expected high-wage Apothecary to attract workers organically ({} -> {})",
+            before_workers.len(),
+            after_workers.len()
+        );
+
+        let migrated_pid = after_workers
+            .iter()
+            .copied()
+            .find(|wid| !before_workers.contains(wid))
+            .expect("expected at least one newly migrated worker");
+        let worker = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == migrated_pid)
+            .expect("expected migrated citizen in world.people");
+        assert_eq!(worker.workplace_id, Some(apoth_id));
+        assert!(
+            worker.skill_level(apoth_skill_id) >= 2,
+            "expected migrated worker to practice and grow apothecary skill (got {})",
+            worker.skill_level(apoth_skill_id)
+        );
+        assert!(
+            worker.emergent_title.contains("Apothecary"),
+            "expected emergent_title to update to Apothecary craft (got '{}')",
+            worker.emergent_title
+        );
+    }
+
+    #[test]
+    fn citizen_commutes_move_smoothly_and_carry_workplace_output() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("wp_commute_test", 33445, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        // Pick an alive citizen whose workplace and home are distinct tiles
+        let (pid, wp_name, wp_output) = engine
+            .world
+            .people
+            .iter()
+            .find_map(|p| {
+                if !p.alive {
+                    return None;
+                }
+                let wid = p.workplace_id?;
+                let wp = engine.world.workplaces.iter().find(|w| w.id == wid)?;
+                if wp.x != p.home_wx || wp.y != p.home_wy {
+                    Some((p.id, wp.name.clone(), wp.output_item.clone()))
+                } else {
+                    None
+                }
+            })
+            .expect("expected an alive citizen commuting between distinct home and workplace tiles");
+
+        let start_pos = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| (p.world_x, p.world_y))
+            .unwrap();
+
+        let mut prev = start_pos;
+        let mut moved = false;
+        let mut max_step: f32 = 0.0;
+        let mut saw_work = false;
+        let mut saw_haul_with_cargo = false;
+        let mut saw_rest = false;
+
+        for _ in 0..12 {
+            engine.step_n(1);
+            let p = engine
+                .world
+                .people
+                .iter()
+                .find(|p| p.id == pid)
+                .expect("expected citizen");
+            let cur = (p.world_x, p.world_y);
+            let step = ((cur.0 - prev.0).powi(2) + (cur.1 - prev.1).powi(2)).sqrt();
+            if step > 0.01 {
+                moved = true;
+            }
+            if step > max_step {
+                max_step = step;
+            }
+            if p.activity_label.contains(&wp_name) {
+                saw_work = true;
+            }
+            if p.activity_label == format!("Hauling {wp_output} to market")
+                && p.carrying.is_some()
+            {
+                saw_haul_with_cargo = true;
+            }
+            if p.activity_label == "Resting at household" {
+                saw_rest = true;
+            }
+            prev = cur;
+        }
+
+        assert!(moved, "expected citizen (world_x, world_y) to commute across map");
+        assert!(
+            max_step <= 0.80,
+            "expected smooth per-tick commute step <= 0.7 tiles (plus quantization), got {max_step:.3}"
+        );
+        assert!(saw_work, "expected work shift activity_label referencing workplace '{wp_name}'");
+        assert!(
+            saw_haul_with_cargo,
+            "expected market haul phase carrying workplace output '{wp_output}'"
+        );
+        assert!(saw_rest, "expected household rest phase");
+    }
+
+    #[test]
+    fn found_guild_order_mints_custom_skill_doctrine_in_registry() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("wp_guild_test", 44556, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine.world.graph.actor_regions(actor_id)[0];
+        let skills_before = engine.world.skill_registry.skills.len();
+
+        let mut params = BTreeMap::new();
+        params.insert("code".into(), FieldValue::Text("alkali_glassblowing".into()));
+        params.insert("name".into(), FieldValue::Text("Alkali Glassblowing".into()));
+        params.insert("title_noun".into(), FieldValue::Text("Glassblower".into()));
+        params.insert("aptitude".into(), FieldValue::Text("dexterity".into()));
+        params.insert("region".into(), FieldValue::Entity(rid));
+        engine.submit_order(actor_id, "found_guild", params);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderExecuted
+                    && e.primary_entity == actor_id
+                    && e.payload["verb"] == "found_guild"
+            }),
+            "expected OrderExecuted for found_guild"
+        );
+        assert_eq!(
+            engine.world.skill_registry.skills.len(),
+            skills_before + 1,
+            "expected found_guild to mint a brand-new skill in SkillRegistry"
+        );
+
+        let guild_skill = engine
+            .world
+            .skill_registry
+            .find_by_code("alkali_glassblowing")
+            .expect("expected 'alkali_glassblowing' in SkillRegistry")
+            .clone();
+        assert_eq!(
+            guild_skill.origin,
+            SkillOrigin::GuildDoctrine {
+                actor_id,
+                code: "alkali_glassblowing".into(),
+            }
+        );
+        assert_eq!(guild_skill.primary_aptitude, APT_DEXTERITY);
+        assert!(
+            guild_skill.practitioners >= 1,
+            "expected local apprentices counted as practitioners (got {})",
+            guild_skill.practitioners
+        );
+
+        let guild_wp = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|wp| wp.region_id == rid && wp.primary_skill_id == guild_skill.id)
+            .expect("expected guild workplace specialized for the minted skill");
+        assert!(!guild_wp.worker_ids.is_empty());
+
+        let first_apprentice_id = guild_wp.worker_ids[0];
+        let level_before = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == first_apprentice_id)
+            .map(|p| {
+                assert!(
+                    p.emergent_title.contains("Glassblower"),
+                    "expected apprentice title to include 'Glassblower', got '{}'",
+                    p.emergent_title
+                );
+                p.skill_level(guild_skill.id)
+            })
+            .unwrap();
+        assert!(level_before >= 18);
+
+        // Step 12 more ticks and verify ongoing learning-by-doing in the custom guild skill
+        engine.step_n(12);
+        let level_after = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == first_apprentice_id)
+            .map(|p| p.skill_level(guild_skill.id))
+            .unwrap();
+        assert!(
+            level_after > level_before,
+            "expected apprentice to keep leveling custom guild skill ({level_before} -> {level_after})"
+        );
     }
 }

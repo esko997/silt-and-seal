@@ -59,6 +59,10 @@ const state = {
   isoUnderground: false, // SC2K [U] Underground Cutaway toggle in ISO district mode
   isoBioOverlay: false, // Wave A4 [B] 32×32 Cellular Biosphere overlay in ISO district mode
   selectedPersonId: null, // Clicked individual living citizen on the zoomed town map
+  selectedWorkplaceId: null, // Clicked workplace building on the 256×256 world map
+  workplaceDetail: null, // Latest /v1/spectator/workplace?id=N payload
+  workplaceLoading: false,
+  workplaceError: null,
   selectedCourierId: null,
   selectedActorId: null, // Left-rail faction highlight/filter on map
   selectedScrollKey: null, // "${archiveId}:${entryId}" open in Scriptorium Parchment Reader
@@ -976,6 +980,103 @@ async function fetchWorldOverview(force = false) {
   }
 }
 
+async function fetchWorkplaceDetail(workplaceId) {
+  const wid = Number(workplaceId);
+  if (!Number.isFinite(wid)) return null;
+  try {
+    const detail = await apiGet(`/v1/spectator/workplace?id=${wid}`);
+    if (detail && typeof detail === "object") {
+      if (state.selectedWorkplaceId === wid) {
+        state.workplaceDetail = detail;
+        state.workplaceError = null;
+      }
+      return detail;
+    }
+    return null;
+  } catch (err) {
+    if (state.selectedWorkplaceId === wid) {
+      state.workplaceError = err?.message || "Workplace telemetry unavailable";
+    }
+    return null;
+  }
+}
+
+async function selectWorkplace(workplaceOrId, { fly = false, zoom = null, fallbackPreview = null } = {}) {
+  const isObj = workplaceOrId && typeof workplaceOrId === "object";
+  const wid = Number(isObj ? workplaceOrId.id : workplaceOrId);
+  if (!Number.isFinite(wid)) return;
+
+  const knownFromChunks = (worldViewport?.chunkWorkplaces || []).find((w) => w && w.id === wid) || null;
+  const seed = isObj ? workplaceOrId : knownFromChunks || fallbackPreview || null;
+
+  state.selectedWorkplaceId = wid;
+  state.selectedPersonId = null;
+  state.selectedCourierId = null;
+  state.selectedDistrictHotspot = null;
+  state.worldFeatureCard = null;
+  renderWorldHoverCard(null);
+
+  if (seed?.region_id != null) {
+    state.selectedRegionId = seed.region_id;
+  }
+  if (!state.workplaceDetail || state.workplaceDetail.id !== wid) {
+    state.workplaceDetail = seed ? { ...seed } : null;
+  }
+  state.workplaceLoading = true;
+  state.workplaceError = null;
+
+  worldViewport?.setSelectedWorkplace(wid);
+  worldViewport?.setSelectedPerson(null);
+  isoViewport?.setSelectedPerson(null);
+  if (state.selectedRegionId != null) {
+    worldViewport?.setSelectedRegion(state.selectedRegionId);
+  }
+
+  switchTab("inspect");
+  renderInspectTab();
+  const insp = $("tab-inspect");
+  if (insp) insp.scrollTop = 0;
+
+  if (fly && seed && seed.x != null && seed.y != null) {
+    if (state.view !== "world") {
+      state.view = "world";
+      updateChips();
+      updateZoomBreadcrumb();
+      renderStage();
+    }
+    const vp = ensureWorldViewport();
+    if (vp) {
+      vp.resize();
+      vp.flyTo(seed.x, seed.y, zoom ?? Math.max(1.75, vp.cam.zoom), seed.name || seed.kind_label || "");
+    }
+  }
+
+  const detail = await fetchWorkplaceDetail(wid);
+  if (state.selectedWorkplaceId !== wid) return;
+  state.workplaceLoading = false;
+  if (detail) {
+    state.workplaceDetail = detail;
+    if (detail.region_id != null) {
+      state.selectedRegionId = detail.region_id;
+      worldViewport?.setSelectedRegion(detail.region_id);
+    }
+    if (fly && (!seed || seed.x == null || seed.y == null) && detail.x != null && detail.y != null) {
+      if (state.view !== "world") {
+        state.view = "world";
+        updateChips();
+        updateZoomBreadcrumb();
+        renderStage();
+      }
+      const vp = ensureWorldViewport();
+      if (vp) {
+        vp.resize();
+        vp.flyTo(detail.x, detail.y, zoom ?? Math.max(1.75, vp.cam.zoom), detail.name || detail.kind_label || "");
+      }
+    }
+  }
+  renderInspectTab();
+}
+
 async function selectWorldCitizen(regionId, personId) {
   const pid = Number(personId);
   if (!Number.isFinite(pid)) return;
@@ -984,12 +1085,17 @@ async function selectWorldCitizen(regionId, personId) {
     state.selectedRegionId = rid;
   }
   state.selectedPersonId = pid;
+  state.selectedWorkplaceId = null;
+  state.workplaceDetail = null;
   state.selectedCourierId = null;
   state.selectedDistrictHotspot = null;
   worldViewport?.setSelectedRegion(rid);
   worldViewport?.setSelectedPerson(pid);
+  worldViewport?.setSelectedWorkplace(null);
   switchTab("inspect");
   renderInspectTab();
+  const insp0 = $("tab-inspect");
+  if (insp0) insp0.scrollTop = 0;
 
   if (rid != null) {
     let town = state.townDetail && state.townDetail.region_id === rid ? state.townDetail : null;
@@ -1004,7 +1110,7 @@ async function selectWorldCitizen(regionId, personId) {
   }
 }
 
-async function flyToWorld(x, y, zoom = 1.35, label = "", regionId = null, personId = null) {
+async function flyToWorld(x, y, zoom = 1.35, label = "", regionId = null, personId = null, workplaceId = null) {
   if (state.view !== "world") {
     state.view = "world";
     updateChips();
@@ -1021,6 +1127,8 @@ async function flyToWorld(x, y, zoom = 1.35, label = "", regionId = null, person
       ? Number(zoom)
       : personId != null
       ? 2.15
+      : workplaceId != null
+      ? 1.75
       : regionId != null
       ? 1.05
       : 1.35;
@@ -1030,14 +1138,28 @@ async function flyToWorld(x, y, zoom = 1.35, label = "", regionId = null, person
     vp.flyTo(x, y, targetZoom, label || "");
   }
 
-  if (personId != null) {
+  if (workplaceId != null) {
+    await selectWorkplace(workplaceId, {
+      fly: false,
+      fallbackPreview: {
+        id: Number(workplaceId),
+        name: label || `Workplace #${workplaceId}`,
+        x,
+        y,
+        region_id: regionId ?? null,
+      },
+    });
+  } else if (personId != null) {
     await selectWorldCitizen(regionId, personId);
   } else if (regionId != null) {
     state.selectedRegionId = regionId;
     state.selectedPersonId = null;
+    state.selectedWorkplaceId = null;
+    state.workplaceDetail = null;
     state.selectedCourierId = null;
     vp?.setSelectedRegion(regionId);
     vp?.setSelectedPerson(null);
+    vp?.setSelectedWorkplace(null);
     switchTab("inspect");
     renderInspectTab();
   }
@@ -1046,9 +1168,13 @@ async function flyToWorld(x, y, zoom = 1.35, label = "", regionId = null, person
 function selectCitizenById(personId) {
   if (personId == null) return;
   state.selectedPersonId = personId;
+  state.selectedWorkplaceId = null;
+  state.workplaceDetail = null;
   state.selectedCourierId = null;
   state.selectedDistrictHotspot = null;
   isoViewport?.setSelectedPerson(personId);
+  worldViewport?.setSelectedPerson(personId);
+  worldViewport?.setSelectedWorkplace(null);
   switchTab("inspect");
   renderInspectTab();
   const insp = $("tab-inspect");
@@ -1186,6 +1312,9 @@ function jumpToRegion(regionId, { zoom = false, openInspect = true } = {}) {
   }
   state.selectedRegionId = regionId;
   state.selectedCourierId = null;
+  state.selectedWorkplaceId = null;
+  state.workplaceDetail = null;
+  worldViewport?.setSelectedWorkplace(null);
   if (openInspect) switchTab("inspect");
   if (zoom || state.zoomedRegionId != null) {
     enterSiteZoom(regionId);
@@ -1588,6 +1717,14 @@ async function refreshAll() {
     renderTimeline();
     renderStage();
     fetchWorldOverview(firstConnect || state.replayTick != null);
+    if (state.selectedWorkplaceId != null) {
+      const wid = state.selectedWorkplaceId;
+      fetchWorkplaceDetail(wid).then((d) => {
+        if (d && state.selectedWorkplaceId === wid && state.activeTab === "inspect") {
+          renderInspectTab();
+        }
+      });
+    }
     renderDramaSpotlight();
     renderActiveTabs();
 
@@ -2551,17 +2688,33 @@ function renderWorldHoverCard(feature, transient = false) {
       </div>`;
   } else if (feature.kind === "person" && feature.person) {
     const p = feature.person;
-    const fsm = String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
-    const carry = p.carrying && String(p.carrying).toLowerCase() !== "none" ? ` · Carrying: ${p.carrying}` : "";
+    const titleTag = p.emergent_title || p.role || "citizen";
+    const activity = p.activity_label || String(p.fsm_state || "idle").replaceAll("_", " ");
+    const carry = p.carrying && String(p.carrying).toLowerCase() !== "none" ? ` · Carrying: ${p.carrying.replaceAll("_", " ")}` : "";
     el.innerHTML = `
       <div class="wm-fc-head">
         <span class="wm-fc-dot" style="background:#f0c451"></span>
         <span class="wm-fc-title">👤 ${esc(p.name || `Citizen #${p.id}`)}</span>
-        <span class="wm-fc-tag">${esc(String(p.role || "citizen").toUpperCase())}</span>
+        <span class="wm-fc-tag">${esc(String(titleTag).toUpperCase())}</span>
       </div>
       <div class="wm-fc-body">
-        <div>State: <b>${esc(fsm)}</b>${esc(carry)}</div>
-        <div>Click to open Citizen Life Card &amp; Diary</div>
+        <div><b>${esc(activity)}</b>${esc(carry)}</div>
+        <div>Click for Citizen Life Card · Home ↔ Work X-Ray active</div>
+      </div>`;
+  } else if (feature.kind === "workplace" && feature.workplace) {
+    const wp = feature.workplace;
+    const kindTag = String(wp.kind_label || wp.kind || "workplace").replaceAll("_", " ").toUpperCase();
+    const staff = `${wp.worker_count ?? 0}/${wp.max_workers ?? 0}`;
+    const outStr = wp.output_item ? `${wp.output_item.replaceAll("_", " ")} (${fmtInt(wp.output_stock ?? 0)})` : "Local craft";
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:#e09a3e"></span>
+        <span class="wm-fc-title">⚒ ${esc(wp.name || kindTag)}</span>
+        <span class="wm-fc-tag">${esc(kindTag)}</span>
+      </div>
+      <div class="wm-fc-body">
+        <div>Workers: <b>${esc(staff)}</b> · Wage: <b>${fmtInt(wp.wage_offer ?? 0)}c</b> · Skill: <b>${esc(wp.primary_skill_name || "Craft")}</b></div>
+        <div>Output: <b>${esc(outStr)}</b> · Click for Building I/O &amp; Roster</div>
       </div>`;
   }
 
@@ -2590,11 +2743,14 @@ function ensureWorldViewport() {
     onSelectRegion: (regionId) => {
       state.selectedRegionId = regionId;
       state.selectedPersonId = null;
+      state.selectedWorkplaceId = null;
+      state.workplaceDetail = null;
       state.selectedCourierId = null;
       state.worldFeatureCard = null;
       renderWorldHoverCard(null);
       worldViewport?.setSelectedRegion(regionId);
       worldViewport?.setSelectedPerson(null);
+      worldViewport?.setSelectedWorkplace(null);
       switchTab("inspect");
       renderInspectTab();
     },
@@ -2602,6 +2758,11 @@ function ensureWorldViewport() {
       state.worldFeatureCard = null;
       renderWorldHoverCard(null);
       selectWorldCitizen(regionId, personId);
+    },
+    onSelectWorkplace: (wp) => {
+      state.worldFeatureCard = null;
+      renderWorldHoverCard(null);
+      selectWorkplace(wp, { fly: false });
     },
     onSelectFeature: (feature) => {
       state.worldFeatureCard = feature;
@@ -2625,13 +2786,30 @@ function ensureWorldViewport() {
       const hit = info.hit;
       if (hit?.kind === "person" && hit.person) {
         const p = hit.person;
-        const fsm = String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
+        const title = p.emergent_title || p.role || "citizen";
+        const act = p.activity_label || String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
+        const carry = p.carrying && String(p.carrying).toLowerCase() !== "none" ? ` · 🎒 ${p.carrying.replaceAll("_", " ")}` : "";
         if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "person", person: p }, true);
         if (bar) {
           bar.innerHTML =
             `<span class="hb-name">👤 ${esc(p.name || `Citizen #${p.id}`)}</span>` +
-            ` · ${esc(p.role || "citizen")} · <b>${esc(fsm)}</b>` +
+            ` · <em>${esc(title)}</em> · <b>${esc(act)}</b>${esc(carry)}` +
             `<span style="color:var(--dim)"> · click for Citizen Life Card</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "workplace" && hit.workplace) {
+        const wp = hit.workplace;
+        const kindLbl = wp.kind_label || wp.kind || "Workplace";
+        const staff = `${wp.worker_count ?? 0}/${wp.max_workers ?? 0}`;
+        if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "workplace", workplace: wp }, true);
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">⚒ ${esc(wp.name || kindLbl)}</span>` +
+            ` · ${esc(kindLbl)} · <b>${esc(staff)} workers</b> · Wage ${fmtInt(wp.wage_offer ?? 0)}c` +
+            `${wp.output_item ? ` · ${esc(wp.output_item.replaceAll("_", " "))} (${fmtInt(wp.output_stock ?? 0)})` : ""}` +
+            `<span style="color:var(--dim)"> · click for Building I/O</span>`;
         }
         return;
       }
@@ -2689,6 +2867,7 @@ function ensureWorldViewport() {
   }
   worldViewport.setSelectedRegion(state.selectedRegionId);
   worldViewport.setSelectedPerson(state.selectedPersonId);
+  worldViewport.setSelectedWorkplace(state.selectedWorkplaceId);
   worldViewport.setSelectedActor(state.selectedActorId);
   updateWorldHud({ tier: worldViewport.getTier(), zoom: worldViewport.cam.zoom, overlay: worldViewport.overlay, hoverX: 128, hoverY: 128 });
   return worldViewport;
@@ -2706,6 +2885,7 @@ function renderStage() {
     if (vp) {
       vp.setSelectedRegion(state.selectedRegionId);
       vp.setSelectedPerson(state.selectedPersonId);
+      vp.setSelectedWorkplace(state.selectedWorkplaceId);
       vp.setSelectedActor(state.selectedActorId);
       vp.resize();
       vp.start();
@@ -3623,17 +3803,191 @@ function citizenMoodBarRow(moodVal) {
     </div>`;
 }
 
+function formatItemLabel(item) {
+  if (!item) return "";
+  return String(item).replaceAll("_", " ").trim();
+}
+
+function normalizeSkillPct(raw) {
+  const n = Number(raw ?? 0);
+  if (!Number.isFinite(n)) return 0;
+  if (n > 0 && n <= 1.0) return Math.round(n * 100);
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function renderWorkplaceCard() {
+  if (state.selectedWorkplaceId == null) return "";
+  const wp = state.workplaceDetail;
+  if (!wp) {
+    if (state.workplaceLoading) {
+      return `
+        <div class="card workplace-card">
+          <div class="card-head-row workplace-head-frame">
+            <h3>⚒ BUILDING I/O · LOADING…</h3>
+            <button type="button" class="tbtn" id="btn-workplace-back">[← Back to Region]</button>
+          </div>
+          <div class="empty-hint">Surveying building ledger &amp; worker roster…</div>
+        </div>`;
+    }
+    return `
+      <div class="card workplace-card">
+        <div class="card-head-row workplace-head-frame">
+          <h3>⚒ WORKPLACE #${esc(state.selectedWorkplaceId)}</h3>
+          <button type="button" class="tbtn" id="btn-workplace-back">[← Back to Region]</button>
+        </div>
+        <div class="empty-hint">${esc(state.workplaceError || "Workplace details unavailable.")}</div>
+      </div>`;
+  }
+
+  const kindTag = String(wp.kind_label || wp.kind || "workplace").replaceAll("_", " ").toUpperCase();
+  const wx = wp.x != null ? Math.round(Number(wp.x)) : "?";
+  const wy = wp.y != null ? Math.round(Number(wp.y)) : "?";
+  const ownerTxt = wp.owner_name || (wp.owner_actor != null ? actorShortName(wp.owner_actor) : null);
+  const regTxt = wp.region_name || (wp.region_id != null ? regionName(wp.region_id) : null);
+
+  const inputName = formatItemLabel(wp.input_item);
+  const inputBlock = inputName
+    ? `<div class="io-node io-in">
+        <span class="io-k">INPUT</span>
+        <span class="io-v">${esc(inputName)}</span>
+        <span class="io-stock">(${fmtInt(wp.input_stock ?? 0)})</span>
+      </div>`
+    : `<div class="io-node io-in io-raw">
+        <span class="io-k">SOURCE</span>
+        <span class="io-v">Local Site</span>
+        <span class="io-stock">raw</span>
+      </div>`;
+
+  const avgSkill = normalizeSkillPct(wp.avg_skill ?? 0);
+  const skillName = wp.primary_skill_name || wp.kind_label || "Craft";
+  const aptHint = wp.primary_aptitude ? String(wp.primary_aptitude).slice(0, 3).toUpperCase() : "";
+
+  const outputName = formatItemLabel(wp.output_item) || "goods";
+  const outputBlock = `<div class="io-node io-out">
+      <span class="io-k">OUTPUT</span>
+      <span class="io-v">${esc(outputName)}</span>
+      <span class="io-stock">(${fmtInt(wp.output_stock ?? 0)})</span>
+    </div>`;
+
+  const shiftRate = wp.output_per_shift != null && Number.isFinite(Number(wp.output_per_shift))
+    ? Number(wp.output_per_shift).toFixed(1).replace(/\.0$/, "")
+    : "—";
+
+  const workers = Array.isArray(wp.workers) ? wp.workers : [];
+  const maxWorkers = wp.max_workers ?? workers.length;
+  const rosterHtml = workers.length
+    ? `<div class="wp-roster-list">
+        ${workers.map((w) => {
+          const skPct = normalizeSkillPct(w.skill_level ?? 0);
+          const skCls = skPct >= 70 ? "sem-ok" : skPct >= 40 ? "sem-warn" : "sem-mid";
+          const m = w.mood != null ? Math.max(-100, Math.min(100, Math.round(Number(w.mood)))) : null;
+          const mStr = m == null ? "—" : m > 0 ? `+${m}` : `${m}`;
+          const mCls = m == null ? "sem-mid" : m < -20 ? "sem-crit" : m < 10 ? "sem-warn" : "sem-ok";
+          const carry = w.carrying && String(w.carrying).toLowerCase() !== "none" ? formatItemLabel(w.carrying) : null;
+          return `
+            <button type="button" class="worker-roster-row"
+              data-wp-worker-id="${esc(w.id)}"
+              data-wp-worker-region="${wp.region_id ?? ""}"
+              data-wp-worker-x="${w.x ?? wp.x ?? ""}"
+              data-wp-worker-y="${w.y ?? wp.y ?? ""}">
+              <span class="wr-top">
+                <span class="wr-name-wrap">
+                  <strong class="wr-name">${esc(w.name || `Worker #${w.id}`)}</strong>
+                  ${w.emergent_title ? `<span class="wr-title">${esc(w.emergent_title)}</span>` : ""}
+                </span>
+                <span class="wr-pills">
+                  <span class="wr-skill-pill ${skCls}" title="Skill Mastery">${skPct}%</span>
+                  <span class="wr-mood-pill ${mCls}" title="Mood">☺ ${esc(mStr)}</span>
+                </span>
+              </span>
+              <span class="wr-sub">
+                <span class="wr-act">${esc(w.activity_label || "On shift")}</span>
+                ${carry ? `<span class="wr-carry">🎒 ${esc(carry)}</span>` : ""}
+              </span>
+            </button>`;
+        }).join("")}
+      </div>`
+    : `<div class="empty-hint" style="margin-top:4px">${state.workplaceLoading ? "Loading active shift…" : "No workers currently assigned to this shift."}</div>`;
+
+  const rawLog = Array.isArray(wp.recent_log) ? wp.recent_log.slice(-4).reverse() : [];
+  const logHtml = rawLog.length
+    ? `<div class="wp-log-section">
+        <div class="prov-head">RECENT BUILDING LOG (${rawLog.length})</div>
+        <div class="wp-log-list">
+          ${rawLog.map((entry) => {
+            if (typeof entry === "string") {
+              return `<div class="wp-log-row">${esc(entry)}</div>`;
+            }
+            const tStr = entry.tick != null ? `<span class="diary-tick">T${entry.tick}</span>` : "";
+            const txt = entry.text || entry.summary || entry.message || JSON.stringify(entry);
+            return `<div class="wp-log-row">${tStr}<span>${esc(txt)}</span></div>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
+
+  return `
+    <div class="card workplace-card" data-workplace="${esc(wp.id)}">
+      <div class="card-head-row workplace-head-frame">
+        <div class="wp-title-group">
+          <h3>⚒ ${esc(wp.name || kindTag)}</h3>
+          <span class="wp-kind-badge">${esc(kindTag)}</span>
+        </div>
+        <div class="wp-head-actions">
+          <button type="button" class="tbtn accent" id="btn-workplace-center" title="Center camera on building">[📍 Center]</button>
+          <button type="button" class="tbtn" id="btn-workplace-back">[← Back to Region]</button>
+        </div>
+      </div>
+      <div class="wp-submeta">
+        <span>(${wx}, ${wy})</span>
+        ${regTxt ? `<span>· ${esc(regTxt)}</span>` : ""}
+        ${ownerTxt ? `<span>· <strong style="color:${wp.owner_actor != null ? actorColor(wp.owner_actor) : "var(--ochre)"}">${esc(ownerTxt)}</strong></span>` : ""}
+        ${state.workplaceLoading ? `<span class="wp-syncing">↻ syncing…</span>` : ""}
+      </div>
+
+      <div class="io-flow-strip">
+        ${inputBlock}
+        <span class="io-arrow" aria-hidden="true">──▶</span>
+        <div class="io-node io-proc">
+          <span class="io-k">⚒ ${esc(skillName)}</span>
+          <span class="io-v">avg ${avgSkill}%${aptHint ? ` · ${esc(aptHint)}` : ""}</span>
+        </div>
+        <span class="io-arrow" aria-hidden="true">──▶</span>
+        ${outputBlock}
+      </div>
+
+      <div class="kv-grid wp-metrics-grid">
+        <div class="kv-row"><span class="kv-k">Wage Offer</span><span class="sem-ok">${fmtInt(wp.wage_offer ?? 0)}c</span></div>
+        <div class="kv-row"><span class="kv-k">Output / Shift</span><span>${esc(shiftRate)}</span></div>
+        <div class="kv-row"><span class="kv-k">Total Produced</span><span class="sem-ok">${fmtInt(wp.total_produced ?? 0)}</span></div>
+        <div class="kv-row"><span class="kv-k">Active Tech</span><span class="${wp.active_tech_name ? "wp-tech-active" : ""}">${esc(wp.active_tech_name || "Traditional")}</span></div>
+      </div>
+
+      <div class="wp-roster-wrap">
+        <div class="prov-head">LIVE WORKER ROSTER (${workers.length} / ${maxWorkers} · click worker to follow)</div>
+        ${rosterHtml}
+      </div>
+
+      ${logHtml}
+    </div>`;
+}
+
 function renderCitizenLifeCardHtml(r) {
   if (state.selectedPersonId == null) return "";
   const people = state.townDetail?.people || [];
-  const p = people.find((x) => x && x.id === state.selectedPersonId);
+  const townP = people.find((x) => x && x.id === state.selectedPersonId) || null;
+  const worldP = (worldViewport?.visiblePeople || []).find((x) => x && x.id === state.selectedPersonId) || null;
+  const p = townP && worldP ? { ...worldP, ...townP, activity_label: townP.activity_label || worldP.activity_label, emergent_title: townP.emergent_title || worldP.emergent_title, carrying: townP.carrying ?? worldP.carrying, workplace_id: townP.workplace_id ?? worldP.workplace_id } : (townP || worldP);
   if (!p) return "";
 
   const roleStr = String(p.role || "Citizen");
-  const roleCol = citizenRoleColorHex(roleStr);
-  const portraitRole = roleStr.toLowerCase().includes("guard")
+  const emergentTitle = p.emergent_title ? String(p.emergent_title).trim() : "";
+  const primaryTitle = emergentTitle || roleStr;
+  const showSecondaryRole = Boolean(emergentTitle && roleStr && emergentTitle.toLowerCase() !== roleStr.toLowerCase());
+  const roleCol = citizenRoleColorHex(primaryTitle || roleStr);
+  const portraitRole = primaryTitle.toLowerCase().includes("guard")
     ? "general"
-    : roleStr.toLowerCase().includes("elder")
+    : primaryTitle.toLowerCase().includes("elder")
     ? "sovereign"
     : "governor";
   const portraitUrl = getPortraitDataUrl({
@@ -3651,7 +4005,68 @@ function renderCitizenLifeCardHtml(r) {
   const cs = creedShort(p.creed);
   const fsmText = String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
   const fsmCls = citizenFsmBadgeClass(p.fsm_state);
-  const carrying = p.carrying && String(p.carrying).toLowerCase() !== "none" ? String(p.carrying) : null;
+  const carrying = p.carrying && String(p.carrying).toLowerCase() !== "none" ? formatItemLabel(p.carrying) : null;
+  const activityLabel = p.activity_label ? String(p.activity_label).trim() : "";
+
+  // 5 Base Aptitudes strip (STR · DEX · WIT · ATT · PRE)
+  const apt = p.aptitudes && typeof p.aptitudes === "object" ? p.aptitudes : null;
+  const aptList = apt
+    ? [
+        { k: "STR", v: normalizeSkillPct(apt.strength) },
+        { k: "DEX", v: normalizeSkillPct(apt.dexterity) },
+        { k: "WIT", v: normalizeSkillPct(apt.wit) },
+        { k: "ATT", v: normalizeSkillPct(apt.attunement) },
+        { k: "PRE", v: normalizeSkillPct(apt.presence) },
+      ]
+    : [];
+  const aptitudesHtml = aptList.length
+    ? `<div class="citizen-aptitudes-wrap">
+        <div class="prov-head">BASE APTITUDES</div>
+        <div class="aptitude-grid">
+          ${aptList.map((a) => {
+            const cls = a.v >= 70 ? "apt-hi" : a.v >= 45 ? "apt-mid" : "apt-lo";
+            return `
+              <div class="apt-cell ${cls}">
+                <span class="apt-k">${a.k}</span>
+                <span class="apt-v">${a.v}</span>
+                <span class="apt-bar"><span class="apt-fill" style="width:${a.v}%"></span></span>
+              </div>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
+
+  // Practiced Open-Ended Skills section
+  const skills = Array.isArray(p.skills)
+    ? p.skills
+        .filter((s) => s && (s.name || s.code))
+        .slice()
+        .sort((a, b) => Number(b.level ?? 0) - Number(a.level ?? 0))
+    : [];
+  const skillsHtml = skills.length
+    ? `<div class="citizen-skills-wrap">
+        <div class="prov-head">PRACTICED SKILLS (${skills.length})</div>
+        <div class="skill-pills">
+          ${skills.map((sk) => {
+            const pct = normalizeSkillPct(sk.level ?? 0);
+            const sCls = pct >= 70 ? "sk-master" : pct >= 40 ? "sk-journeyman" : "sk-novice";
+            return `
+              <div class="skill-pill ${sCls}" title="${esc(sk.code || sk.name)} · ${pct}%">
+                <div class="skill-pill-top">
+                  <span class="skill-pill-name">${esc(sk.name || sk.code)}</span>
+                  <span class="skill-pill-pct">${pct}%</span>
+                </div>
+                <div class="skill-pill-track"><div class="skill-pill-fill" style="width:${pct}%"></div></div>
+              </div>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
+
+  // Visit Workplace action button when citizen has an assigned workplace
+  const visitWpBtn = p.workplace_id != null
+    ? `<button type="button" class="tbtn accent citizen-visit-wp-btn" id="btn-citizen-visit-workplace" data-workplace-id="${esc(p.workplace_id)}" title="Open ${esc(p.workplace_name || `Workplace #${p.workplace_id}`)} Building I/O Card &amp; fly camera">[⚒ Visit Workplace${p.workplace_name ? `: ${esc(p.workplace_name)}` : ""}]</button>`
+    : "";
 
   // Pathogen & Immunity block (only show crimson INFECTED when infection_strain > 0 && stage !== "healthy")
   const strainNum = Number(p.infection_strain ?? 0);
@@ -3745,16 +4160,20 @@ function renderCitizenLifeCardHtml(r) {
             <span class="citizen-age">${p.age_seasons ?? "?"} seasons</span>
           </div>
           <div class="citizen-tags">
-            <span class="badge" style="color:${roleCol};border-color:${roleCol}">${esc(roleStr)}</span>
+            <span class="badge citizen-emergent-title" style="color:${roleCol};border-color:${roleCol}">${esc(primaryTitle)}</span>
+            ${showSecondaryRole ? `<span class="badge citizen-role-sub">${esc(roleStr)}</span>` : ""}
             <span class="badge" style="color:${cs.color}">${esc(cs.label)}</span>
             ${p.household_id != null ? `<span class="badge">Household #${p.household_id}</span>` : ""}
           </div>
+          ${activityLabel ? `<div class="citizen-activity-pill">⚒ ${esc(activityLabel)}</div>` : ""}
           <div class="citizen-fsm-row">
             <span class="citizen-fsm-badge ${fsmCls}" data-tip="human_fsm">${esc(fsmText)}</span>
             ${carrying ? `<span class="citizen-carry-badge">🎒 ${esc(carrying)}</span>` : ""}
           </div>
         </div>
       </div>
+
+      ${visitWpBtn ? `<div class="citizen-wp-action-row">${visitWpBtn}</div>` : ""}
 
       <div class="citizen-bars">
         ${citizenNeedBarRow("Health", p.health, false)}
@@ -3763,6 +4182,9 @@ function renderCitizenLifeCardHtml(r) {
         ${citizenNeedBarRow("Thirst", p.thirst, true)}
         ${citizenMoodBarRow(p.mood)}
       </div>
+
+      ${aptitudesHtml}
+      ${skillsHtml}
 
       <div class="kv-grid citizen-stats-grid">
         <div class="kv-row"><span class="kv-k">Coin</span><span class="sem-ok">${Math.round(Number(p.coin ?? 0))}</span></div>
@@ -3953,8 +4375,14 @@ function renderInspectTab() {
       ${r ? `<button class="tbtn accent" id="btn-inspect-zoom">${zoomBtnLbl}</button>` : ""}
     </div>`;
 
+  const workplaceCard = renderWorkplaceCard();
+
   if (!r) {
-    el.innerHTML = navBar + courierCard + `<div class="empty-hint">Click any Region or Courier on the map to inspect.</div>`;
+    el.innerHTML =
+      navBar +
+      workplaceCard +
+      courierCard +
+      (workplaceCard || courierCard ? "" : `<div class="empty-hint">Click any Region, Workplace, Citizen, or Courier on the map to inspect.</div>`);
     bindInspectNav(null);
     return;
   }
@@ -4227,6 +4655,7 @@ function renderInspectTab() {
 
   el.innerHTML = `
     ${navBar}
+    ${workplaceCard}
     ${citizenLifeCard}
     ${courierCard}
     ${hotspotCard}
@@ -4334,11 +4763,65 @@ function bindInspectNav(r) {
     for (const jBtn of inspectEl.querySelectorAll("[data-jump-region]")) {
       jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
     }
+    const wpCenter = $("btn-workplace-center");
+    if (wpCenter && state.workplaceDetail) {
+      wpCenter.onclick = () => {
+        const wp = state.workplaceDetail;
+        if (wp && wp.x != null && wp.y != null) {
+          if (state.view !== "world") {
+            state.view = "world";
+            updateChips();
+            updateZoomBreadcrumb();
+            renderStage();
+          }
+          const vp = ensureWorldViewport();
+          if (vp) {
+            vp.resize();
+            vp.setSelectedWorkplace(wp.id);
+            vp.flyTo(wp.x, wp.y, Math.max(1.85, vp.cam.zoom), wp.name || wp.kind_label || "");
+          }
+        }
+      };
+    }
+    const wpBack = $("btn-workplace-back");
+    if (wpBack) {
+      wpBack.onclick = () => {
+        state.selectedWorkplaceId = null;
+        state.workplaceDetail = null;
+        worldViewport?.setSelectedWorkplace(null);
+        renderInspectTab();
+      };
+    }
+    for (const wBtn of inspectEl.querySelectorAll(".worker-roster-row[data-wp-worker-id]")) {
+      wBtn.onclick = () => {
+        const pid = Number(wBtn.dataset.wpWorkerId);
+        const ridRaw = wBtn.dataset.wpWorkerRegion;
+        const rid = ridRaw !== "" && Number.isFinite(Number(ridRaw)) ? Number(ridRaw) : (state.workplaceDetail?.region_id ?? r?.id ?? null);
+        const wx = Number(wBtn.dataset.wpWorkerX);
+        const wy = Number(wBtn.dataset.wpWorkerY);
+        if (!Number.isFinite(pid)) return;
+        if (Number.isFinite(wx) && Number.isFinite(wy)) {
+          flyToWorld(wx, wy, 2.15, wBtn.querySelector(".wr-name")?.textContent || "", rid, pid, null);
+        } else {
+          selectWorldCitizen(rid, pid);
+        }
+      };
+    }
+    const visitWp = $("btn-citizen-visit-workplace");
+    if (visitWp) {
+      visitWp.onclick = () => {
+        const wid = Number(visitWp.dataset.workplaceId);
+        if (Number.isFinite(wid)) {
+          selectWorkplace(wid, { fly: true });
+        }
+      };
+    }
     const citBack = $("btn-citizen-back");
     if (citBack) {
       citBack.onclick = () => {
         state.selectedPersonId = null;
         isoViewport?.setSelectedPerson(null);
+        worldViewport?.setSelectedPerson(null);
         renderInspectTab();
       };
     }
@@ -5916,7 +6399,10 @@ window.__SILT_STATE__ = state;
 window.SiltApp = {
   visitCitizen: (regionId, personId) => visitCitizen(regionId, personId),
   jumpToRegion: (regionId, opts) => jumpToRegion(regionId, opts),
-  flyToWorld: (x, y, zoom, label, regionId, personId) => flyToWorld(x, y, zoom, label, regionId, personId),
+  flyToWorld: (x, y, zoom, label, regionId, personId, workplaceId = null) =>
+    flyToWorld(x, y, zoom, label, regionId, personId, workplaceId),
+  openWorkplace: (workplaceId) => selectWorkplace(workplaceId, { fly: true }),
+  getChunkWorkplaces: () => worldViewport?.chunkWorkplaces || [],
   getApiHeaders: () => {
     const headers = {};
     if (state.token) {

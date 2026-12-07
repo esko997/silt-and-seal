@@ -1412,6 +1412,15 @@ impl SimModule for PeopleV1 {
                         ties: Vec::new(),
                         journal: Vec::new(),
                         alive: true,
+                        aptitudes: Aptitudes::default(),
+                        skills: Vec::new(),
+                        workplace_id: None,
+                        world_x: 0.0,
+                        world_y: 0.0,
+                        home_wx: 0,
+                        home_wy: 0,
+                        emergent_title: String::new(),
+                        activity_label: String::new(),
                     };
                     apprentice.log_event(tick, format!("Came of age in {rname}"));
                     for &mid in &member_ids {

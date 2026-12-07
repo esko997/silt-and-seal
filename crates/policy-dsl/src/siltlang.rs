@@ -29,8 +29,10 @@ pub enum Collection {
     Districts, // @d
     Fsms,      // @fsm
     Biosphere, // @bio
-    Seams,     // @seam
-    Herds,     // @herd
+    Seams,      // @seam
+    Herds,      // @herd
+    Workplaces, // @work
+    Skills,     // @skill
 }
 
 impl Collection {
@@ -53,6 +55,8 @@ impl Collection {
             "bio" | "biosphere" | "valley" | "ecology" => Some(Self::Biosphere),
             "seam" | "seams" => Some(Self::Seams),
             "herd" | "herds" => Some(Self::Herds),
+            "work" | "works" | "workplace" | "workplaces" => Some(Self::Workplaces),
+            "skill" | "skills" => Some(Self::Skills),
             _ => None,
         }
     }
@@ -76,6 +80,8 @@ impl Collection {
             Self::Biosphere => "@bio",
             Self::Seams => "@seam",
             Self::Herds => "@herd",
+            Self::Workplaces => "@work",
+            Self::Skills => "@skill",
         }
     }
 }
@@ -1407,6 +1413,8 @@ impl SiltParser {
                     | "settle"
                     | "settle_frontier"
                     | "charter_town"
+                    | "found_guild"
+                    | "guild"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1542,13 +1550,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill)"
                 ),
             });
         };
@@ -2001,7 +2009,9 @@ fn compile_selector_to_policy(
         | Collection::Fsms
         | Collection::Biosphere
         | Collection::Seams
-        | Collection::Herds => {
+        | Collection::Herds
+        | Collection::Workplaces
+        | Collection::Skills => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -2835,6 +2845,94 @@ mod tests {
                 assert_eq!(fields, &["id", "species", "count", "owner"]);
             }
             other => panic!("expected @herds[own] Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_work_skill_collections_and_found_guild_actions() {
+        let prog = concat!(
+            "@work[own]{id,name,kind,workers,output,wage}; ",
+            "@works[region=e1]{id,name}; ",
+            "@skill{id,code,name,practitioners}; ",
+            "@skills[aptitude=wit]{id,code}; ",
+            "! found_guild(signal_corps, \"Signal Corps\", e1, wit); ",
+            "! guild(salt_alchemists, \"Salt Alchemists\", e2, attunement); ",
+            "found_guild(glass_blowers, \"Glass Blowers\", e1, dexterity); ",
+            "@r[id=e1] ! found_guild(signal_corps, Signal_Corps, wit)"
+        );
+        let stmts =
+            parse_siltlang(prog).expect("@work, @skill, and found_guild statements should parse");
+        assert_eq!(stmts.len(), 8);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Workplaces);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["id", "name", "kind", "workers", "output", "wage"]);
+            }
+            other => panic!("expected @work[own] Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Workplaces);
+                assert_eq!(fields, &["id", "name"]);
+            }
+            other => panic!("expected @works Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Skills);
+                assert_eq!(selector.filter, None);
+                assert_eq!(fields, &["id", "code", "name", "practitioners"]);
+            }
+            other => panic!("expected @skill Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Skills);
+                assert_eq!(fields, &["id", "code"]);
+            }
+            other => panic!("expected @skills Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "found_guild");
+                assert_eq!(actions[0].args.len(), 4);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("signal_corps".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Str("Signal Corps".into()));
+                assert_eq!(actions[0].args[2].value, ValueLit::Ident("e1".into()));
+                assert_eq!(actions[0].args[3].value, ValueLit::Ident("wit".into()));
+            }
+            other => panic!("expected standalone found_guild Action, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "guild");
+                assert_eq!(actions[0].args.len(), 4);
+            }
+            other => panic!("expected guild alias Action, got {other:?}"),
+        }
+        match &stmts[6] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "found_guild");
+                assert_eq!(actions[0].args.len(), 4);
+            }
+            other => panic!("expected bare found_guild Action, got {other:?}"),
+        }
+        match &stmts[7] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "found_guild");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("signal_corps".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("Signal_Corps".into()));
+                assert_eq!(actions[0].args[2].value, ValueLit::Ident("wit".into()));
+            }
+            other => panic!("expected region-targeted found_guild Action, got {other:?}"),
         }
     }
 }

@@ -1,6 +1,6 @@
 use crate::world::WorldState;
 use protocol::*;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 const MAP_W: u16 = DEFAULT_WORLD_CHUNKS_X * WORLD_CHUNK_SIZE;
 const MAP_H: u16 = DEFAULT_WORLD_CHUNKS_Y * WORLD_CHUNK_SIZE;
@@ -104,6 +104,9 @@ const SEAM_SPECS: &[SeamSpec] = &[
 
 /// Generate the contiguous 256x256 (16x16 chunk) Far-Future Living Earth world map deterministically.
 pub fn generate_contiguous_worldmap(world: &mut WorldState) {
+    world.skill_registry.seed_base_crafts();
+    world.workplaces.clear();
+
     let seed = world.seed ^ 0xFA4F_0704_EA47_0002;
     let mut map = ContiguousWorldMap::new_empty(DEFAULT_WORLD_CHUNKS_X, DEFAULT_WORLD_CHUNKS_Y);
 
@@ -653,8 +656,21 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     }
 
     // 6. Stamp each settlement's living town footprint directly onto the 256x256 map
+    //    and collect productive workplaces for world.workplaces.
+    let mut stamped_workplaces: Vec<(RegionId, String, Option<ActorId>, WorkplaceKind, u16, u16)> =
+        Vec::new();
     for anchor in &settlements {
-        stamp_settlement_footprint(&mut map, world, anchor);
+        let town_wps = stamp_settlement_footprint(&mut map, world, anchor);
+        for (kind, wx, wy) in town_wps {
+            stamped_workplaces.push((
+                anchor.region_id,
+                anchor.name.clone(),
+                anchor.controller_actor,
+                kind,
+                wx,
+                wy,
+            ));
+        }
     }
 
     // 7. Trace inter-city RoadCorridors for every Route (auto-placing Bridges over RiverWater!)
@@ -832,6 +848,57 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     }
 
     world.worldmap = map;
+
+    // 9. Populate world.workplaces from stamped settlement buildings
+    let mut next_wp_id = 1u32;
+    for (region_id, town_name, owner_actor, kind, wx, wy) in stamped_workplaces {
+        let primary_skill_id = world
+            .skill_registry
+            .find_by_code(kind.primary_skill_code())
+            .map(|s| s.id)
+            .unwrap_or(1);
+        let (input_opt, output_str) = kind.io_recipe();
+        let max_workers: u8 = match kind {
+            WorkplaceKind::FarmPlot => 7,
+            WorkplaceKind::Bakery
+            | WorkplaceKind::Foundry
+            | WorkplaceKind::Workshop
+            | WorkplaceKind::Apothecary
+            | WorkplaceKind::MineShaft
+            | WorkplaceKind::Bazaar => 6,
+            _ => 5,
+        };
+        let wage_offer: u16 = match kind {
+            WorkplaceKind::Foundry | WorkplaceKind::Apothecary | WorkplaceKind::ScribeHall => 16,
+            WorkplaceKind::Bakery | WorkplaceKind::Workshop | WorkplaceKind::MineShaft => 15,
+            _ => 14,
+        };
+        world.workplaces.push(Workplace {
+            id: next_wp_id,
+            name: format!("{town_name} {}", kind.label()),
+            kind,
+            region_id,
+            x: wx,
+            y: wy,
+            owner_actor,
+            primary_skill_id,
+            max_workers,
+            worker_ids: Vec::new(),
+            wage_offer,
+            input_item: input_opt.map(|s| s.to_string()),
+            input_stock: if input_opt.is_some() { 10 } else { 0 },
+            output_item: output_str.to_string(),
+            output_stock: if input_opt.is_none() { 12 } else { 6 },
+            output_per_shift: 0,
+            total_produced: 0,
+            active_tech_name: None,
+            recent_log: Vec::new(),
+        });
+        next_wp_id += 1;
+    }
+
+    // 10. Seed citizen aptitudes, home world coords, initial workplaces, practiced skills & titles
+    seed_uninitialized_citizens(world);
 }
 
 fn settlement_biome_affinity(biome_tag: &str, tile_biome: u8) -> i32 {
@@ -879,6 +946,10 @@ fn is_protected_civic_building(s: u8) -> bool {
             | STRUCT_SAWMILL
             | STRUCT_OIL_DERRICK
             | STRUCT_RUIN_SITE
+            | STRUCT_BAKERY
+            | STRUCT_APOTHECARY
+            | STRUCT_FOUNDRY
+            | STRUCT_SCRIBE_HALL
     )
 }
 
@@ -886,17 +957,23 @@ fn stamp_settlement_footprint(
     map: &mut ContiguousWorldMap,
     world: &WorldState,
     anchor: &SettlementAnchor,
-) {
+) -> Vec<(WorkplaceKind, u16, u16)> {
     let sx = anchor.x as i32;
     let sy = anchor.y as i32;
     let owner_u16 = anchor.controller_actor.map(|a| a.0 as u16).unwrap_or(0);
     let reg_u16 = anchor.region_id.0 as u16;
+    let mut workplaces: Vec<(WorkplaceKind, u16, u16)> = Vec::with_capacity(14);
 
-    let set_town_tile = |map: &mut ContiguousWorldMap, dx: i32, dy: i32, st: u8, veg: Option<u8>| {
+    let set_town_tile = |map: &mut ContiguousWorldMap,
+                         dx: i32,
+                         dy: i32,
+                         st: u8,
+                         veg: Option<u8>|
+     -> Option<(u16, u16)> {
         let tx = sx + dx;
         let ty = sy + dy;
         if !(2..MAP_W_I32 - 2).contains(&tx) || !(2..MAP_H_I32 - 2).contains(&ty) {
-            return;
+            return None;
         }
         let ux = tx as u16;
         let uy = ty as u16;
@@ -904,7 +981,7 @@ fn stamp_settlement_footprint(
             if st == STRUCT_PAVED_ROAD || st == STRUCT_DIRT_PATH {
                 map.set_structure(ux, uy, STRUCT_BRIDGE);
             }
-            return;
+            return None;
         }
         map.set_structure(ux, uy, st);
         map.set_controller_region(ux, uy, reg_u16);
@@ -912,6 +989,7 @@ fn stamp_settlement_footprint(
         if let Some(v) = veg {
             map.set_vegetation(ux, uy, v);
         }
+        Some((ux, uy))
     };
 
     // Center Hall
@@ -935,32 +1013,44 @@ fn stamp_settlement_footprint(
         }
     }
 
-    // Core civic structures
-    set_town_tile(map, 1, 1, STRUCT_BAZAAR, Some(VEG_NONE));
+    // Core civic & productive buildings
     set_town_tile(map, -1, -1, STRUCT_GRANARY, Some(VEG_NONE));
-    set_town_tile(map, 1, -1, STRUCT_WELL_PUMP, Some(VEG_NONE));
-    set_town_tile(map, -1, 1, STRUCT_WORKSHOP, Some(VEG_NONE));
-    set_town_tile(map, 2, -1, STRUCT_KILN, Some(VEG_NONE));
+    for &(dx, dy, kind) in &[
+        (1, 1, WorkplaceKind::Bazaar),
+        (1, -1, WorkplaceKind::WellPump),
+        (-1, 1, WorkplaceKind::Workshop),
+        (2, -1, WorkplaceKind::Kiln),
+        (-2, 1, WorkplaceKind::Bakery),
+        (2, 1, WorkplaceKind::Apothecary),
+        (3, -1, WorkplaceKind::Foundry),
+        (-1, -2, WorkplaceKind::ScribeHall),
+    ] {
+        if let Some((ux, uy)) = set_town_tile(map, dx, dy, kind.structure_code(), Some(VEG_NONE)) {
+            workplaces.push((kind, ux, uy));
+        }
+    }
 
     // Residential houses
     for &(dx, dy) in &[
         (-2, -1),
-        (-2, 1),
-        (2, 1),
-        (-1, -2),
         (1, -2),
         (-2, -2),
         (2, 2),
         (-3, -1),
         (3, 1),
+        (-3, 1),
+        (3, 2),
+        (-1, -3),
+        (1, -3),
     ] {
         set_town_tile(map, dx, dy, STRUCT_HOUSE, Some(VEG_NONE));
     }
 
     // Surrounding farm plots & pasture pens
+    let mut farm_wp: Option<(u16, u16)> = None;
     for &(dx, dy) in &[
-        (-3, 2),
         (-2, 2),
+        (-3, 2),
         (-1, 2),
         (1, 2),
         (-3, 4),
@@ -968,15 +1058,28 @@ fn stamp_settlement_footprint(
         (2, 4),
         (3, 4),
     ] {
-        set_town_tile(map, dx, dy, STRUCT_FARM_PLOT, Some(VEG_GRAIN_CROP));
-        let ux = (sx + dx).clamp(2, MAP_W_I32 - 3) as u16;
-        let uy = (sy + dy).clamp(2, MAP_H_I32 - 3) as u16;
-        if map.get_biome(ux, uy) != BIOME_RIVER_WATER {
+        if let Some((ux, uy)) = set_town_tile(map, dx, dy, STRUCT_FARM_PLOT, Some(VEG_GRAIN_CROP)) {
+            if farm_wp.is_none() {
+                farm_wp = Some((ux, uy));
+            }
             map.set_fertility(ux, uy, map.get_fertility(ux, uy).max(165));
         }
     }
+    if let Some((ux, uy)) = farm_wp {
+        workplaces.push((WorkplaceKind::FarmPlot, ux, uy));
+    }
+
+    let mut pasture_wp: Option<(u16, u16)> = None;
     for &(dx, dy) in &[(-4, -2), (-4, -3), (4, -2), (4, -3)] {
-        set_town_tile(map, dx, dy, STRUCT_PASTURE_PEN, Some(VEG_WILD_GRASS));
+        if let Some((ux, uy)) = set_town_tile(map, dx, dy, STRUCT_PASTURE_PEN, Some(VEG_WILD_GRASS))
+        {
+            if pasture_wp.is_none() {
+                pasture_wp = Some((ux, uy));
+            }
+        }
+    }
+    if let Some((ux, uy)) = pasture_wp {
+        workplaces.push((WorkplaceKind::PasturePen, ux, uy));
     }
 
     // Ruin site if region has a pre-collapse Ruin in EntityGraph
@@ -994,8 +1097,9 @@ fn stamp_settlement_footprint(
         }
     }
 
-    // Stamp up to 2 resource-matched extractors within radius 14
-    let mut placed_extractor = false;
+    // Stamp resource-matched extractors within radius 14
+    let mut placed_mine = false;
+    let mut placed_other_extractor = false;
     let mut placed_sawmill = false;
     let r_scan = 14i32;
     'outer: for r in 4..=r_scan {
@@ -1011,27 +1115,37 @@ fn stamp_settlement_footprint(
                 }
                 let ux = tx as u16;
                 let uy = ty as u16;
-                if map.get_biome(ux, uy) == BIOME_RIVER_WATER || map.get_structure(ux, uy) != STRUCT_NONE {
+                if map.get_biome(ux, uy) == BIOME_RIVER_WATER
+                    || map.get_structure(ux, uy) != STRUCT_NONE
+                {
                     continue;
                 }
-                if !placed_extractor {
-                    let dk = map.get_deposit_kind(ux, uy);
-                    let ext = match dk {
-                        DEPOSIT_CRUDE_OIL_SEEP => Some(STRUCT_OIL_DERRICK),
-                        DEPOSIT_IRON_ORE | DEPOSIT_COPPER_ORE | DEPOSIT_COAL_SEAM => {
-                            Some(STRUCT_MINE_SHAFT)
-                        }
-                        DEPOSIT_LIMESTONE | DEPOSIT_CLAY => Some(STRUCT_QUARRY_PIT),
+                let dk = map.get_deposit_kind(ux, uy);
+                if !placed_mine
+                    && matches!(
+                        dk,
+                        DEPOSIT_IRON_ORE | DEPOSIT_COPPER_ORE | DEPOSIT_COAL_SEAM
+                    )
+                {
+                    map.set_structure(ux, uy, STRUCT_MINE_SHAFT);
+                    map.set_controller_region(ux, uy, reg_u16);
+                    map.set_owner_actor(ux, uy, owner_u16);
+                    workplaces.push((WorkplaceKind::MineShaft, ux, uy));
+                    placed_mine = true;
+                    continue;
+                }
+                if !placed_other_extractor {
+                    let ext_kind = match dk {
+                        DEPOSIT_CRUDE_OIL_SEEP => Some(WorkplaceKind::OilDerrick),
+                        DEPOSIT_LIMESTONE | DEPOSIT_CLAY => Some(WorkplaceKind::QuarryPit),
                         _ => None,
                     };
-                    if let Some(st) = ext {
-                        map.set_structure(ux, uy, st);
+                    if let Some(kind) = ext_kind {
+                        map.set_structure(ux, uy, kind.structure_code());
                         map.set_controller_region(ux, uy, reg_u16);
                         map.set_owner_actor(ux, uy, owner_u16);
-                        placed_extractor = true;
-                        if placed_sawmill {
-                            break 'outer;
-                        }
+                        workplaces.push((kind, ux, uy));
+                        placed_other_extractor = true;
                         continue;
                     }
                 }
@@ -1039,14 +1153,243 @@ fn stamp_settlement_footprint(
                     map.set_structure(ux, uy, STRUCT_SAWMILL);
                     map.set_controller_region(ux, uy, reg_u16);
                     map.set_owner_actor(ux, uy, owner_u16);
+                    workplaces.push((WorkplaceKind::Sawmill, ux, uy));
                     placed_sawmill = true;
                 }
-                if placed_extractor && placed_sawmill {
+                if placed_mine && placed_other_extractor && placed_sawmill {
                     break 'outer;
                 }
             }
         }
     }
+
+    // Ensure settlements with a Foundry have a local MineShaft supply chain
+    if !placed_mine {
+        for &(dx, dy) in &[(4, -1), (4, 1), (-4, 1), (-4, -1)] {
+            if let Some((ux, uy)) = set_town_tile(map, dx, dy, STRUCT_MINE_SHAFT, Some(VEG_NONE)) {
+                workplaces.push((WorkplaceKind::MineShaft, ux, uy));
+                break;
+            }
+        }
+    }
+
+    workplaces
+}
+
+fn role_preferred_workplace_kinds(role: HumanRole) -> &'static [WorkplaceKind] {
+    match role {
+        HumanRole::Farmer => &[WorkplaceKind::FarmPlot, WorkplaceKind::PasturePen],
+        HumanRole::Baker => &[WorkplaceKind::Bakery, WorkplaceKind::FarmPlot],
+        HumanRole::WaterBearer => &[WorkplaceKind::WellPump, WorkplaceKind::FarmPlot],
+        HumanRole::Stonecutter => &[
+            WorkplaceKind::MineShaft,
+            WorkplaceKind::QuarryPit,
+            WorkplaceKind::Foundry,
+        ],
+        HumanRole::Builder => &[
+            WorkplaceKind::Workshop,
+            WorkplaceKind::Kiln,
+            WorkplaceKind::Sawmill,
+            WorkplaceKind::Foundry,
+        ],
+        HumanRole::SporeForager => &[
+            WorkplaceKind::Apothecary,
+            WorkplaceKind::PasturePen,
+            WorkplaceKind::Sawmill,
+        ],
+        HumanRole::Scribe => &[WorkplaceKind::ScribeHall, WorkplaceKind::Bazaar],
+        HumanRole::Healer => &[WorkplaceKind::Apothecary, WorkplaceKind::WellPump],
+        HumanRole::Trader => &[WorkplaceKind::Bazaar, WorkplaceKind::Bakery],
+        HumanRole::Guard => &[
+            WorkplaceKind::Foundry,
+            WorkplaceKind::MineShaft,
+            WorkplaceKind::OilDerrick,
+        ],
+        HumanRole::Elder => &[WorkplaceKind::ScribeHall, WorkplaceKind::Bazaar],
+    }
+}
+
+/// Recompute `practitioners` counts in `world.skill_registry` across all living citizens.
+pub fn recompute_skill_practitioners(world: &mut WorldState) {
+    let mut counts: BTreeMap<u32, u32> = BTreeMap::new();
+    for p in &world.people {
+        if !p.alive {
+            continue;
+        }
+        for &(sid, lvl) in &p.skills {
+            if lvl > 0 {
+                *counts.entry(sid).or_insert(0) += 1;
+            }
+        }
+    }
+    for s in &mut world.skill_registry.skills {
+        s.practitioners = counts.get(&s.id).copied().unwrap_or(0);
+    }
+}
+
+/// Deterministically seed aptitudes, worldmap home coordinates, workplaces, practiced skills,
+/// and emergent titles for any living citizen not yet placed on the 256x256 worldmap.
+pub fn seed_uninitialized_citizens(world: &mut WorldState) {
+    if !world.worldmap.is_initialized() {
+        return;
+    }
+    if world.skill_registry.skills.is_empty() {
+        world.skill_registry.seed_base_crafts();
+    }
+
+    // Collect house coordinates around each settlement anchor
+    let mut houses_by_region: BTreeMap<RegionId, Vec<(u16, u16)>> = BTreeMap::new();
+    let mut anchor_by_region: BTreeMap<RegionId, (u16, u16)> = BTreeMap::new();
+    for anchor in &world.worldmap.settlements {
+        anchor_by_region.insert(anchor.region_id, (anchor.x, anchor.y));
+        let mut tiles: Vec<(u16, u16)> = Vec::new();
+        for dy in -4..=4i32 {
+            for dx in -4..=4i32 {
+                let tx = anchor.x as i32 + dx;
+                let ty = anchor.y as i32 + dy;
+                if !(0..MAP_W_I32).contains(&tx) || !(0..MAP_H_I32).contains(&ty) {
+                    continue;
+                }
+                let ux = tx as u16;
+                let uy = ty as u16;
+                if world.worldmap.get_structure(ux, uy) == STRUCT_HOUSE {
+                    tiles.push((ux, uy));
+                }
+            }
+        }
+        if tiles.is_empty() {
+            tiles.push((anchor.x, anchor.y));
+        }
+        houses_by_region.insert(anchor.region_id, tiles);
+    }
+
+    // Index workplaces per region
+    let mut wps_by_region: BTreeMap<RegionId, Vec<usize>> = BTreeMap::new();
+    for (idx, wp) in world.workplaces.iter().enumerate() {
+        wps_by_region.entry(wp.region_id).or_default().push(idx);
+    }
+
+    let skill_ids: Vec<u32> = world.skill_registry.skills.iter().map(|s| s.id).collect();
+    let seed = world.seed;
+
+    for p in &mut world.people {
+        if !p.alive {
+            continue;
+        }
+        if p.home_wx != 0 || p.home_wy != 0 {
+            continue;
+        }
+
+        let h = splitmix64(
+            seed ^ (p.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA971_70DE,
+        );
+        p.aptitudes = Aptitudes {
+            strength: 30 + ((h & 0xFF) as u8 % 59),
+            dexterity: 30 + (((h >> 8) & 0xFF) as u8 % 59),
+            wit: 30 + (((h >> 16) & 0xFF) as u8 % 59),
+            attunement: 30 + (((h >> 24) & 0xFF) as u8 % 59),
+            presence: 30 + (((h >> 32) & 0xFF) as u8 % 59),
+        };
+
+        let (hx, hy) = houses_by_region
+            .get(&p.region_id)
+            .and_then(|list| list.get((p.household_id as usize) % list.len()).copied())
+            .or_else(|| anchor_by_region.get(&p.region_id).copied())
+            .unwrap_or((128, 128));
+        p.home_wx = hx;
+        p.home_wy = hy;
+        p.world_x = hx as f32;
+        p.world_y = hy as f32;
+
+        // Assign an initial workplace in this settlement (matching role preference first, then best aptitude fit)
+        let mut assigned_wp_idx: Option<usize> = None;
+        if let Some(region_wps) = wps_by_region.get(&p.region_id) {
+            let prefs = role_preferred_workplace_kinds(p.role);
+            for &pref_kind in prefs {
+                if let Some(&widx) = region_wps.iter().find(|&&wi| {
+                    let wp = &world.workplaces[wi];
+                    wp.kind == pref_kind && wp.worker_ids.len() < wp.max_workers as usize
+                }) {
+                    assigned_wp_idx = Some(widx);
+                    break;
+                }
+            }
+            if assigned_wp_idx.is_none() {
+                let mut best_widx: Option<usize> = None;
+                let mut best_score: u32 = 0;
+                for &wi in region_wps {
+                    let wp = &world.workplaces[wi];
+                    if wp.worker_ids.len() >= wp.max_workers as usize {
+                        continue;
+                    }
+                    let apt_idx = world
+                        .skill_registry
+                        .get(wp.primary_skill_id)
+                        .map(|s| s.primary_aptitude)
+                        .unwrap_or(APT_WIT);
+                    let apt = p.aptitudes.get(apt_idx) as u32;
+                    let open_bonus = (wp.max_workers as u32).saturating_sub(wp.worker_ids.len() as u32) * 8;
+                    let sc = apt + open_bonus;
+                    if sc > best_score {
+                        best_score = sc;
+                        best_widx = Some(wi);
+                    }
+                }
+                assigned_wp_idx = best_widx;
+            }
+        }
+
+        let primary_skill_id = if let Some(widx) = assigned_wp_idx {
+            let wp = &mut world.workplaces[widx];
+            if !wp.worker_ids.contains(&p.id) {
+                wp.worker_ids.push(p.id);
+            }
+            p.workplace_id = Some(wp.id);
+            p.activity_label = format!("{} at {}", wp.kind.work_verb(), wp.name);
+            wp.primary_skill_id
+        } else {
+            p.workplace_id = None;
+            p.activity_label = "Resting at household".to_string();
+            let fallback_code = role_preferred_workplace_kinds(p.role)[0].primary_skill_code();
+            world
+                .skill_registry
+                .find_by_code(fallback_code)
+                .map(|s| s.id)
+                .unwrap_or_else(|| skill_ids.first().copied().unwrap_or(1))
+        };
+
+        // Seed 1-3 practiced skills
+        let primary_apt = world
+            .skill_registry
+            .get(primary_skill_id)
+            .map(|s| s.primary_aptitude)
+            .unwrap_or(APT_WIT);
+        let base_lvl = (((p.skill as u16) + (p.aptitudes.get(primary_apt) as u16)) / 2)
+            .clamp(18, 65) as u8;
+        p.set_skill_level(primary_skill_id, base_lvl);
+
+        if !skill_ids.is_empty() {
+            let extra_count = 1 + ((h >> 40) % 2) as usize; // 1 or 2 extra skills (total 2-3)
+            for k in 0..extra_count {
+                let sidx = ((h >> (44 + k * 6)) as usize) % skill_ids.len();
+                let sid = skill_ids[sidx];
+                if sid != primary_skill_id && p.skill_level(sid) == 0 {
+                    let lvl = 10 + (((h >> (48 + k * 4)) as u8) % 22);
+                    p.set_skill_level(sid, lvl);
+                }
+            }
+        }
+
+        if let Some(def) = world.skill_registry.get(primary_skill_id) {
+            p.emergent_title = emergent_rank_title(p.skill_level(primary_skill_id), &def.title_noun);
+        } else if let Some((top_sid, top_lvl)) = p.top_skill() {
+            if let Some(def) = world.skill_registry.get(top_sid) {
+                p.emergent_title = emergent_rank_title(top_lvl, &def.title_noun);
+            }
+        }
+    }
+
+    recompute_skill_practitioners(world);
 }
 
 /// Trace a 4-connected path from `start` to `goal`, appending each visited tile to `out`.
