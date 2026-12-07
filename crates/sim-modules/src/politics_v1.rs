@@ -629,7 +629,7 @@ impl SimModule for PoliticsV1 {
             // A) Incentive-driven Embezzlement (`CoverEmbezzlement`) — non-capital Governors only
             if ch.office == OfficeKind::Governor && !is_capital && ctx.tick % 15 == 0 {
                 let owner_still_controls = ctx.world.graph.region_controller.get(&rid).copied().flatten() == Some(owner);
-                if owner_still_controls && ch.greed > (ch.loyalty + ch.audit_fear) {
+                if owner_still_controls && ch.greed > (ch.loyalty + ch.audit_fear + 0.04) {
                     let real_food = ctx
                         .world
                         .truth
@@ -719,14 +719,14 @@ impl SimModule for PoliticsV1 {
                     .unwrap_or(false);
 
                 let should_plot = !cooling_down
-                    && ((ch.loyalty < 0.38 && ch.ambition > 0.55)
-                        || (reg_unrest > 0.62 && ch.ambition > 0.48)
-                        || (estate_disloyal && reg_unrest > 0.54));
+                    && ((ch.loyalty < 0.30 && ch.ambition > 0.62)
+                        || (reg_unrest > 0.74 && ch.ambition > 0.56)
+                        || (estate_disloyal && reg_unrest > 0.70));
 
                 if should_plot {
                     ctx.world.graph.characters.get_mut(&cid).unwrap().plotting_coup = true;
                     let prog = self.coup_progress.entry(cid).or_insert(0.0);
-                    *prog += 0.008 + (reg_unrest - 0.45).max(0.0) * 0.018;
+                    *prog += 0.005 + (reg_unrest - 0.55).max(0.0) * 0.015;
 
                     // Conspirators actively conceal heresy/unrest in their province
                     if !is_capital {

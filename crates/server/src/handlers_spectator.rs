@@ -38,11 +38,65 @@ async fn auth_gm(state: &AppState, headers: &HeaderMap) -> Result<(), (StatusCod
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessMode {
+    Gm,
+    Spectator,
+}
+
+impl AccessMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            AccessMode::Gm => "gm",
+            AccessMode::Spectator => "spectator",
+        }
+    }
+}
+
+async fn auth_spectator_or_gm(
+    state: &AppState,
+    headers: &HeaderMap,
+    query_tok: Option<&str>,
+) -> Result<AccessMode, (StatusCode, Json<ApiErrorBody>)> {
+    let provided = bearer_token(headers)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| query_tok.map(str::trim).filter(|s| !s.is_empty()));
+    let rt = state.inner.read().await;
+    match provided {
+        Some(tok) if tok == rt.gm_token => Ok(AccessMode::Gm),
+        Some(tok) if !rt.spectator_token.is_empty() && tok == rt.spectator_token => {
+            Ok(AccessMode::Spectator)
+        }
+        None if rt.public_spectator => Ok(AccessMode::Spectator),
+        _ => Err((
+            StatusCode::FORBIDDEN,
+            Json(ApiErrorBody {
+                code: "forbidden".into(),
+                message: "invalid or missing spectator/GM token".into(),
+            }),
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct TokenQuery {
+    pub token: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct SpectatorStateWithAccess {
+    #[serde(flatten)]
+    pub state: SpectatorStateResponse,
+    pub access_mode: &'static str,
+}
+
 pub async fn get_state(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<SpectatorStateResponse>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<SpectatorStateWithAccess>, (StatusCode, Json<ApiErrorBody>)> {
+    let mode = auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let w = &rt.engine.world;
     let actors = w
@@ -68,20 +122,23 @@ pub async fn get_state(
         .cloned()
         .collect();
 
-    Ok(Json(SpectatorStateResponse {
-        world_id: w.world_id.clone(),
-        seed: w.seed,
-        tick: w.tick,
-        season: w.season(),
-        paused: rt.paused,
-        tick_ms: rt.tick_ms,
-        state_hash: rt.engine.state_hash(),
-        actors,
-        region_count: w.graph.regions.len(),
-        active_caravans: w.graph.caravans.values().filter(|c| c.active).count(),
-        active_armies: w.graph.armies.values().filter(|a| a.active).count(),
-        active_couriers: w.graph.couriers.values().filter(|c| c.active).count(),
-        recent_chronicle,
+    Ok(Json(SpectatorStateWithAccess {
+        state: SpectatorStateResponse {
+            world_id: w.world_id.clone(),
+            seed: w.seed,
+            tick: w.tick,
+            season: w.season(),
+            paused: rt.paused,
+            tick_ms: rt.tick_ms,
+            state_hash: rt.engine.state_hash(),
+            actors,
+            region_count: w.graph.regions.len(),
+            active_caravans: w.graph.caravans.values().filter(|c| c.active).count(),
+            active_armies: w.graph.armies.values().filter(|a| a.active).count(),
+            active_couriers: w.graph.couriers.values().filter(|c| c.active).count(),
+            recent_chronicle,
+        },
+        access_mode: mode.as_str(),
     }))
 }
 
@@ -89,6 +146,7 @@ pub async fn get_state(
 pub struct DiffQuery {
     pub actor: String,
     pub tick: Option<u64>,
+    pub token: Option<String>,
 }
 
 pub async fn get_epistemic_diff(
@@ -96,7 +154,7 @@ pub async fn get_epistemic_diff(
     headers: HeaderMap,
     Query(q): Query<DiffQuery>,
 ) -> Result<Json<EpistemicDiffReport>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let aid = parse_entity_id(&q.actor).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -144,8 +202,9 @@ pub async fn get_epistemic_diff(
 pub async fn get_all_couriers(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
 ) -> Result<Json<Vec<Courier>>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let list = rt.engine.world.graph.couriers.values().cloned().collect();
     Ok(Json(list))
@@ -154,6 +213,7 @@ pub async fn get_all_couriers(
 #[derive(Deserialize)]
 pub struct LimitQuery {
     pub limit: Option<usize>,
+    pub token: Option<String>,
 }
 
 pub async fn get_thoughts(
@@ -161,7 +221,7 @@ pub async fn get_thoughts(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<Vec<ThoughtRecord>>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let list = rt.store.list_thoughts(q.limit.unwrap_or(50)).unwrap_or_default();
     Ok(Json(list))
@@ -177,6 +237,7 @@ pub struct NarratedEvent {
 #[derive(Deserialize)]
 pub struct ChronicleQuery {
     pub limit: Option<usize>,
+    pub token: Option<String>,
 }
 
 pub async fn get_chronicle(
@@ -184,7 +245,7 @@ pub async fn get_chronicle(
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
 ) -> Result<Json<Vec<NarratedEvent>>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let w = &rt.engine.world;
     let limit = q.limit.unwrap_or(100);
@@ -210,7 +271,7 @@ pub async fn get_chronicle_dispatches(
     headers: HeaderMap,
     Query(q): Query<ChronicleQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let limit = q.limit.unwrap_or(20).clamp(1, 200);
     let dispatches = rt.store.list_chronicle_dispatches(limit).unwrap_or_default();
@@ -246,6 +307,14 @@ pub async fn post_gm_chronicle_dispatch(
 #[derive(Deserialize)]
 pub struct WorldQuery {
     pub tick: Option<u64>,
+    pub token: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct TownQuery {
+    pub region: Option<String>,
+    pub tick: Option<u64>,
+    pub token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -255,6 +324,7 @@ pub struct AsciiMapQuery {
     pub w: Option<usize>,
     pub h: Option<usize>,
     pub tick: Option<u64>,
+    pub token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -264,13 +334,15 @@ pub struct AsciiSiteQuery {
     pub w: Option<usize>,
     pub h: Option<usize>,
     pub tick: Option<u64>,
+    pub token: Option<String>,
 }
 
 pub async fn get_snapshots(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let ticks = rt.store.list_snapshot_ticks().unwrap_or_default();
     Ok(Json(serde_json::json!({
@@ -284,7 +356,7 @@ pub async fn get_ascii_map(
     headers: HeaderMap,
     Query(q): Query<AsciiMapQuery>,
 ) -> Result<Json<sim_core::AsciiMapGrid>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
     let lens = q.lens.as_deref().unwrap_or("terrain");
     let actor = q.actor.as_deref().and_then(parse_entity_id);
@@ -319,7 +391,7 @@ pub async fn get_ascii_site(
     headers: HeaderMap,
     Query(q): Query<AsciiSiteQuery>,
 ) -> Result<Json<sim_core::AsciiMapGrid>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rid = parse_entity_id(&q.region).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -1843,6 +1915,175 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
                 .unwrap_or("codex");
             format!("{actor} adopted Codex-Chip '{entry_id}' into active governance!")
         }
+        EventKind::PathogenEmerged => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| payload_entity(p, "origin_region"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "origin_region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let name = p
+                .get("name")
+                .or_else(|| p.get("strain_name"))
+                .or_else(|| p.get("strain"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    p.get("strain_id")
+                        .or_else(|| p.get("id"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|sid| w.pathogen_strains.get(&(sid as u16)))
+                        .map(|s| s.name.clone())
+                })
+                .unwrap_or_else(|| "unknown pathogen".to_string());
+            format!("NEW STRAIN in {rname}: '{name}' emerged in the basin waters!")
+        }
+        EventKind::OutbreakDeclared => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let sick = p
+                .get("sick")
+                .or_else(|| p.get("sick_count"))
+                .or_else(|| p.get("cases"))
+                .or_else(|| p.get("count"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1);
+            let strain = p
+                .get("strain")
+                .or_else(|| p.get("strain_name"))
+                .or_else(|| p.get("name"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    p.get("strain_id")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|sid| w.pathogen_strains.get(&(sid as u16)))
+                        .map(|s| s.name.clone())
+                })
+                .unwrap_or_else(|| "an unknown blight".to_string());
+            format!("OUTBREAK in {rname}: {sick} citizens fell ill with {strain}.")
+        }
+        EventKind::HealerTreatedOutbreak => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            format!("Healers in {rname} curbed the outbreak — citizens returning to work.")
+        }
+        EventKind::TownFestivalHeld => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            format!("FESTIVAL in {rname}: prosperous citizens celebrated a bountiful harvest!")
+        }
+        EventKind::CitizenMilestone => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            match p
+                .get("summary")
+                .or_else(|| p.get("detail"))
+                .or_else(|| p.get("text"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(summary) if summary.contains(&rname) => summary.to_string(),
+                Some(summary) => format!("{rname}: {summary}"),
+                None => {
+                    let who = p
+                        .get("person_name")
+                        .or_else(|| p.get("name"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("A citizen");
+                    format!("{who} reached a milestone in {rname}.")
+                }
+            }
+        }
         EventKind::PolicyFired => {
             let aname = resolve_actor_name(w, prim);
             let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
@@ -2957,13 +3198,213 @@ fn compute_crises_and_digest(
     (crises, digest)
 }
 
+fn organism_code(kind: OrganismKind) -> u8 {
+    match kind {
+        OrganismKind::None => 0,
+        OrganismKind::GrainCrop => 1,
+        OrganismKind::SaltReed => 2,
+        OrganismKind::AlkaliLichen => 3,
+        OrganismKind::AmberMycelia => 4,
+        OrganismKind::SporeCap => 5,
+    }
+}
+
+/// Live individual human & 32x32 cellular biosphere detail for a single settlement (`GET /v1/spectator/town?region=eN`).
+pub async fn get_town_detail(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TownQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    let mode = auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let is_historical = historical.is_some();
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    let rid = match q.region.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_entity_id(raw).ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorBody {
+                    code: "bad_region_id".into(),
+                    message: format!("invalid region id '{raw}'"),
+                }),
+            )
+        })?,
+        None => w.graph.regions.keys().next().copied().ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(ApiErrorBody {
+                    code: "not_found".into(),
+                    message: "no regions available in world".into(),
+                }),
+            )
+        })?,
+    };
+
+    let region = w.graph.regions.get(&rid).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                code: "not_found".into(),
+                message: format!("region {rid} not found"),
+            }),
+        )
+    })?;
+
+    let fallback_bio;
+    let bio = match w.biospheres.get(&rid) {
+        Some(b) => b,
+        None => {
+            fallback_bio = BiosphereGrid::new(rid);
+            &fallback_bio
+        }
+    };
+    let cell_count = bio.cells.len();
+    let mut water = Vec::with_capacity(cell_count);
+    let mut salt = Vec::with_capacity(cell_count);
+    let mut organic = Vec::with_capacity(cell_count);
+    let mut organism = Vec::with_capacity(cell_count);
+    let mut biomass = Vec::with_capacity(cell_count);
+    let mut pathogen_id = Vec::with_capacity(cell_count);
+    let mut pathogen_load = Vec::with_capacity(cell_count);
+    for c in &bio.cells {
+        water.push(c.water);
+        salt.push(c.salt);
+        organic.push(c.organic);
+        organism.push(organism_code(c.organism));
+        biomass.push(c.biomass);
+        pathogen_id.push(c.pathogen_id);
+        pathogen_load.push(c.pathogen_load);
+    }
+
+    let person_names: std::collections::HashMap<u32, &str> = w
+        .people
+        .iter()
+        .map(|p| (p.id, p.name.as_str()))
+        .collect();
+
+    let mut people_json: Vec<serde_json::Value> = Vec::new();
+    let mut population = 0usize;
+    let mut sick_count = 0usize;
+    let mut mood_sum = 0i64;
+    for p in w.people.iter().filter(|p| p.alive && p.region_id == rid) {
+        population += 1;
+        if p.infection_stage != InfectionStage::Healthy {
+            sick_count += 1;
+        }
+        mood_sum += p.mood as i64;
+        let ties: Vec<serde_json::Value> = p
+            .ties
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "other_id": t.other_id,
+                    "other_name": person_names.get(&t.other_id).copied().unwrap_or("Unknown"),
+                    "kind": t.kind,
+                    "strength": t.strength,
+                })
+            })
+            .collect();
+        people_json.push(serde_json::json!({
+            "id": p.id,
+            "name": p.name,
+            "age_seasons": p.age_seasons,
+            "household_id": p.household_id,
+            "x": p.x,
+            "y": p.y,
+            "home_x": p.home_x,
+            "home_y": p.home_y,
+            "work_x": p.work_x,
+            "work_y": p.work_y,
+            "target_x": p.target_x,
+            "target_y": p.target_y,
+            "role": p.role,
+            "creed": p.creed,
+            "fsm_state": p.fsm_state,
+            "hunger": p.hunger,
+            "thirst": p.thirst,
+            "energy": p.energy,
+            "health": p.health,
+            "mood": p.mood,
+            "stress": p.stress,
+            "honesty": p.honesty,
+            "diligence": p.diligence,
+            "sociability": p.sociability,
+            "skill": p.skill,
+            "coin": p.coin,
+            "carrying": p.carrying,
+            "infection_strain": p.infection_strain,
+            "infection_stage": p.infection_stage,
+            "immune_strains": p.immune_strains,
+            "ties": ties,
+            "journal": p.journal,
+        }));
+    }
+
+    let avg_mood = if population > 0 {
+        ((mood_sum as f64 / population as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let building_count = w
+        .districts
+        .get(&rid)
+        .map(|grid| {
+            grid.cells
+                .iter()
+                .filter(|c| {
+                    c.is_complete()
+                        && !matches!(c.kind, DistrictTileKind::Road | DistrictTileKind::Canal)
+                })
+                .count()
+        })
+        .unwrap_or(0);
+
+    let festivals_ready = population > 0 && sick_count == 0 && avg_mood >= 20.0;
+    let pathogen_strains: Vec<&PathogenStrain> = w.pathogen_strains.values().collect();
+
+    Ok(Json(serde_json::json!({
+        "access_mode": mode.as_str(),
+        "tick": w.tick,
+        "season": w.season(),
+        "is_historical": is_historical,
+        "region_id": rid,
+        "region_name": region.name,
+        "biosphere": {
+            "width": bio.width,
+            "height": bio.height,
+            "water": water,
+            "salt": salt,
+            "organic": organic,
+            "organism": organism,
+            "biomass": biomass,
+            "pathogen_id": pathogen_id,
+            "pathogen_load": pathogen_load,
+        },
+        "people": people_json,
+        "pathogen_strains": pathogen_strains,
+        "summary": {
+            "population": population,
+            "sick_count": sick_count,
+            "avg_mood": avg_mood,
+            "building_count": building_count,
+            "festivals_ready": festivals_ready,
+        },
+    })))
+}
+
 /// Full ground-truth world snapshot for the Web Spectator & TUI clients (live or historical `?tick=T`).
 pub async fn get_world_snapshot(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<WorldQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
+    let mode = auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rt = state.inner.read().await;
 
     let historical: Option<sim_core::WorldState> = match q.tick {
@@ -2972,6 +3413,35 @@ pub async fn get_world_snapshot(
     };
     let is_historical = historical.is_some();
     let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    #[derive(Default)]
+    struct LivingAgg {
+        population: usize,
+        sick_count: usize,
+        mood_sum: i64,
+        healers: usize,
+        builders: usize,
+        active_strain_ids: std::collections::BTreeSet<u16>,
+    }
+    let mut living_by_region: std::collections::BTreeMap<RegionId, LivingAgg> =
+        std::collections::BTreeMap::new();
+    for p in w.people.iter().filter(|p| p.alive) {
+        let agg = living_by_region.entry(p.region_id).or_default();
+        agg.population += 1;
+        agg.mood_sum += p.mood as i64;
+        if p.infection_stage != InfectionStage::Healthy {
+            agg.sick_count += 1;
+            if p.infection_strain > 0 {
+                agg.active_strain_ids.insert(p.infection_strain);
+            }
+        }
+        if p.role == HumanRole::Healer {
+            agg.healers += 1;
+        }
+        if p.role == HumanRole::Builder {
+            agg.builders += 1;
+        }
+    }
 
     let regions: Vec<serde_json::Value> = w
         .graph
@@ -3263,6 +3733,34 @@ pub async fn get_world_snapshot(
                 None => serde_json::Value::Null,
             };
 
+            let living_summary = match living_by_region.get(&r.id) {
+                Some(agg) => {
+                    let avg_mood = if agg.population > 0 {
+                        ((agg.mood_sum as f64 / agg.population as f64) * 10.0).round() / 10.0
+                    } else {
+                        0.0
+                    };
+                    let active_strain_ids: Vec<u16> =
+                        agg.active_strain_ids.iter().copied().collect();
+                    serde_json::json!({
+                        "population": agg.population,
+                        "sick_count": agg.sick_count,
+                        "avg_mood": avg_mood,
+                        "healers": agg.healers,
+                        "builders": agg.builders,
+                        "active_strain_ids": active_strain_ids,
+                    })
+                }
+                None => serde_json::json!({
+                    "population": 0,
+                    "sick_count": 0,
+                    "avg_mood": 0.0,
+                    "healers": 0,
+                    "builders": 0,
+                    "active_strain_ids": [],
+                }),
+            };
+
             serde_json::json!({
                 "id": r.id,
                 "name": r.name,
@@ -3292,6 +3790,7 @@ pub async fn get_world_snapshot(
                 "pop_cohorts": pop_cohorts,
                 "market": market_json,
                 "district": district_json,
+                "living_summary": living_summary,
             })
         })
         .collect();
@@ -3792,6 +4291,8 @@ pub async fn get_world_snapshot(
                 EventKind::DebtDefaulted | EventKind::CustomsSeized => "$",
                 EventKind::ArmyMutinied | EventKind::MercenaryDefected => "⚔",
                 EventKind::CreedSchism | EventKind::SectFounded => "☽",
+                EventKind::OutbreakDeclared => "☣",
+                EventKind::TownFestivalHeld => "☀",
                 _ => return None,
             };
             let reg_id = payload_entity(&ev.payload, "region")
@@ -3827,6 +4328,7 @@ pub async fn get_world_snapshot(
     timeline_milestones.reverse();
 
     let sects: Vec<&SectDefinition> = w.sects.values().collect();
+    let pathogen_strains: Vec<&PathogenStrain> = w.pathogen_strains.values().collect();
     let trace_start = w.policy_traces.len().saturating_sub(40);
     let policy_traces: Vec<serde_json::Value> = w.policy_traces[trace_start..]
         .iter()
@@ -3852,6 +4354,7 @@ pub async fn get_world_snapshot(
         compute_crises_and_digest(w, &rt.engine.bus.history, &activity_alerts);
 
     Ok(Json(serde_json::json!({
+        "access_mode": mode.as_str(),
         "world_id": w.world_id,
         "seed": w.seed,
         "tick": w.tick,
@@ -3879,6 +4382,7 @@ pub async fn get_world_snapshot(
         "seized_customs": seized_customs,
         "merc_contracts": merc_contracts,
         "sects": sects,
+        "pathogen_strains": pathogen_strains,
         "policy_traces": policy_traces,
         "timeline_milestones": timeline_milestones,
         "relationships": relationships,
@@ -4178,20 +4682,9 @@ pub async fn ws_spectator_stream(
     Query(q): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiErrorBody>)> {
-    let tok = bearer_token(&headers)
-        .map(|s| s.to_string())
-        .or(q.token);
+    let _mode = auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
     let rx = {
         let rt = state.inner.read().await;
-        if tok.as_deref() != Some(rt.gm_token.as_str()) {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Json(ApiErrorBody {
-                    code: "forbidden".into(),
-                    message: "invalid or missing GM token".into(),
-                }),
-            ));
-        }
         rt.spectator_tx.subscribe()
     };
     Ok(ws.on_upgrade(move |socket| handle_spectator_ws(socket, rx)))

@@ -32,6 +32,8 @@ impl Default for WakeupConfig {
 pub struct TokenBundle {
     pub world_id: String,
     pub gm_token: String,
+    #[serde(default)]
+    pub spectator_token: String,
     pub actors: BTreeMap<String, ActorTokenEntry>,
     #[serde(default)]
     pub nonstate_actors: BTreeMap<String, ActorTokenEntry>,
@@ -100,6 +102,8 @@ pub struct ServerRuntime {
     pub tick_ms: u64,
     pub wakeup_cfg: WakeupConfig,
     pub gm_token: String,
+    pub spectator_token: String,
+    pub public_spectator: bool,
     pub token_to_actor: BTreeMap<String, ActorId>,
     pub actor_to_token: BTreeMap<ActorId, String>,
     pub wake_trackers: BTreeMap<ActorId, ActorWakeTracker>,
@@ -149,6 +153,7 @@ impl AppState {
         let last_persisted_seq = engine.bus.next_seq;
 
         let gm_token = derive_token(seed, "gm", 0);
+        let spectator_token = derive_token(seed, "spectator", 0);
         let mut token_to_actor = BTreeMap::new();
         let mut actor_to_token = BTreeMap::new();
         let mut wake_trackers = BTreeMap::new();
@@ -179,6 +184,7 @@ impl AppState {
         let bundle = TokenBundle {
             world_id: wid,
             gm_token: gm_token.clone(),
+            spectator_token: spectator_token.clone(),
             actors: actor_entries,
             nonstate_actors: nonstate_entries,
         };
@@ -192,6 +198,8 @@ impl AppState {
             tick_ms: tick_ms.max(50),
             wakeup_cfg: WakeupConfig::default(),
             gm_token,
+            spectator_token,
+            public_spectator: false,
             token_to_actor,
             actor_to_token,
             wake_trackers,
@@ -208,6 +216,11 @@ impl AppState {
             },
             bundle,
         ))
+    }
+
+    pub async fn set_public_spectator(&self, enabled: bool) {
+        let mut rt = self.inner.write().await;
+        rt.public_spectator = enabled;
     }
 
     /// Advance the simulation by one tick, persist events/snapshots, notify spectators & wake scheduler.

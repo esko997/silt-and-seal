@@ -9,6 +9,13 @@ import { IsoViewport } from "./iso/renderer.js";
 import { getCoinDataUrl } from "./iso/sprites.js";
 import { getFactionHeraldry } from "./iso/heraldry.js";
 import { getPortraitDataUrl } from "/iso/portraits.js";
+import {
+  initOnboarding,
+  openTour,
+  openFieldGuide,
+  closeOnboardingOverlays,
+  maybeAutoStartTour,
+} from "./tour.js";
 
 const FACTION_PALETTE = [
   "#e09a3e",
@@ -23,9 +30,11 @@ const FACTION_PALETTE = [
 
 const state = {
   token: localStorage.getItem("silt_gm_token") || "",
+  accessMode: null, // "gm" | "spectator" | null
   world: null,
   asciiMap: null,
   asciiSite: null,
+  townDetail: null, // latest /v1/spectator/town response when zoomed into a living town
   diff: null,
   thoughts: [],
   couriersAll: [],
@@ -39,6 +48,8 @@ const state = {
   selectedRegionId: null,
   zoomedRegionId: null, // null = Macro World Map, number = Local District / 72x28 Zoom
   isoUnderground: false, // SC2K [U] Underground Cutaway toggle in ISO district mode
+  isoBioOverlay: false, // Wave A4 [B] 32×32 Cellular Biosphere overlay in ISO district mode
+  selectedPersonId: null, // Clicked individual living citizen on the zoomed town map
   selectedCourierId: null,
   selectedActorId: null, // Left-rail faction highlight/filter on map
   selectedScrollKey: null, // "${archiveId}:${entryId}" open in Scriptorium Parchment Reader
@@ -57,6 +68,12 @@ const state = {
   gmArmedTool: null, // null | "glass_storm" | "unrest_spike" | "forged_rumor"
   gmFeedbackLog: [], // recent GM paint/inject confirmations
   gmToastTimer: null,
+  cinemaFollow: false, // Wave A4 [🎬 FOLLOW] auto-pan drama cinema mode
+  cinemaTimer: null,
+  cinemaCursor: 0,
+  seenCalloutKeys: new Set(),
+  calloutsPrimed: false,
+  meetCitizenIdx: 0,
   dfLayout: { cellW: 8, cellH: 14, offX: 0, offY: 0 },
 };
 
@@ -748,24 +765,42 @@ function buildEmptySlotSvg(isScorched) {
 
 // === API Helpers ===
 async function apiGet(path) {
-  const res = await fetch(path, {
-    headers: { Authorization: `Bearer ${state.token}` },
-  });
+  const headers = {};
+  if (state.token) {
+    headers.Authorization = `Bearer ${state.token}`;
+  }
+  const res = await fetch(path, { headers });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
 }
 
 async function apiPost(path, body) {
+  const headers = { "Content-Type": "application/json" };
+  if (state.token) {
+    headers.Authorization = `Bearer ${state.token}`;
+  }
   const res = await fetch(path, {
     method: "POST",
-    headers: {
-      Authorization: `Bearer ${state.token}`,
-      "Content-Type": "application/json",
-    },
+    headers,
     body: JSON.stringify(body),
   });
   if (!res.ok) throw new Error(`${res.status} ${await res.text()}`);
   return res.json();
+}
+
+function applyAccessMode(mode) {
+  const norm = mode === "spectator" ? "spectator" : "gm";
+  state.accessMode = norm;
+  const isSpec = norm === "spectator";
+  document.body.classList.toggle("observatory-mode", isSpec);
+  const pill = $("observatory-pill");
+  const unlock = $("btn-gm-unlock");
+  if (pill) pill.classList.toggle("hidden", !isSpec);
+  if (unlock) unlock.classList.toggle("hidden", !isSpec);
+  if (isSpec) {
+    if (state.gmArmedTool) setGmArmedTool(null);
+    if (state.activeTab === "gm") switchTab("story");
+  }
 }
 
 // === Navigation & Zoom Helpers ===
@@ -781,7 +816,7 @@ function buildSiteQuery(regionId) {
 }
 
 async function fetchSiteGrid(regionId) {
-  if (!state.token || regionId == null) return null;
+  if (regionId == null) return null;
   try {
     return await apiGet(buildSiteQuery(regionId));
   } catch (err) {
@@ -790,11 +825,90 @@ async function fetchSiteGrid(regionId) {
   }
 }
 
+async function fetchTownDetail(regionId) {
+  if (regionId == null) return null;
+  try {
+    const qs = state.replayTick != null
+      ? `?region=e${regionId}&tick=${state.replayTick}`
+      : `?region=e${regionId}`;
+    const data = await apiGet(`/v1/spectator/town${qs}`);
+    if (state.zoomedRegionId === regionId) {
+      state.townDetail = data;
+      isoViewport?.setTownDetail(data);
+    }
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function selectCitizenById(personId) {
+  if (personId == null) return;
+  state.selectedPersonId = personId;
+  state.selectedCourierId = null;
+  state.selectedDistrictHotspot = null;
+  isoViewport?.setSelectedPerson(personId);
+  switchTab("inspect");
+  renderInspectTab();
+  const insp = $("tab-inspect");
+  if (insp) insp.scrollTop = 0;
+}
+
+async function meetCitizenInRegion(regionId) {
+  const rid = regionId ?? state.zoomedRegionId ?? state.selectedRegionId ?? state.world?.regions?.[0]?.id;
+  if (rid == null) return;
+  if (state.view !== "iso") {
+    state.view = "iso";
+    updateChips();
+  }
+  if (state.zoomedRegionId !== rid) {
+    await enterSiteZoom(rid);
+  }
+  let town = state.townDetail && state.townDetail.region_id === rid ? state.townDetail : null;
+  if (!town) {
+    town = await fetchTownDetail(rid);
+  }
+  const people = Array.isArray(town?.people) ? town.people : [];
+  if (!people.length) {
+    showGmToast("No living citizens loaded for this district yet.", false);
+    return;
+  }
+
+  // Prioritize interesting active citizens: Sick, Healers, Builders, Haulers, Farmers
+  const scorePerson = (p) => {
+    let s = 0;
+    const st = String(p.fsm_state || "").toLowerCase();
+    const role = String(p.role || "").toLowerCase();
+    if (String(p.infection_stage || "").toLowerCase() === "symptomatic" || st.includes("sick")) s += 50;
+    if (st === "healing_neighbor" || role.includes("heal")) s += 45;
+    if (st === "building_tile" || role.includes("build") || role.includes("stone")) s += 38;
+    if (st === "hauling_goods" || (p.carrying && String(p.carrying).toLowerCase() !== "none")) s += 26;
+    if (role.includes("farm")) s += 18;
+    if ((p.journal || []).length > 0) s += 12;
+    if ((p.ties || []).length > 0) s += 10;
+    return s;
+  };
+  const ranked = people.slice().sort((a, b) => scorePerson(b) - scorePerson(a) || a.id - b.id);
+  const pool = ranked.slice(0, Math.min(12, ranked.length));
+  const chosen = pool[state.meetCitizenIdx % pool.length];
+  state.meetCitizenIdx++;
+  if (chosen) {
+    selectCitizenById(chosen.id);
+  }
+}
+
 async function enterSiteZoom(regionId) {
   if (regionId == null) return;
+  const changedRegion = state.zoomedRegionId !== regionId;
   state.selectedRegionId = regionId;
   state.selectedCourierId = null;
   state.zoomedRegionId = regionId;
+  if (changedRegion) {
+    state.selectedPersonId = null;
+    state.townDetail = null;
+    isoViewport?.setSelectedPerson(null);
+    isoViewport?.setTownDetail(null);
+  }
   if (state.view === "iso") {
     ensureIsoViewport();
     syncIsoState();
@@ -802,6 +916,8 @@ async function enterSiteZoom(regionId) {
     updateChips();
     updateZoomBreadcrumb();
     renderStage();
+    renderInspectTab();
+    await fetchTownDetail(regionId);
     renderInspectTab();
     return;
   }
@@ -816,9 +932,16 @@ async function enterSiteZoom(regionId) {
 function exitSiteZoom() {
   state.zoomedRegionId = null;
   state.asciiSite = null;
+  state.townDetail = null;
+  state.selectedPersonId = null;
+  state.isoBioOverlay = false;
   state.selectedDistrictHotspot = null;
-  if (isoViewport && isoViewport.mode !== "world") {
-    isoViewport.setMode("world", null);
+  if (isoViewport) {
+    isoViewport.setSelectedPerson(null);
+    isoViewport.setTownDetail(null);
+    if (isoViewport.mode !== "world") {
+      isoViewport.setMode("world", null);
+    }
   }
   state.isoUnderground = Boolean(isoViewport?.underground);
   hideTooltip();
@@ -856,6 +979,7 @@ function updateZoomBreadcrumb() {
   const isoHint = $("iso-crumb-hint");
   const isoBack = $("btn-iso-back");
   const isoUnd = $("btn-iso-underground");
+  const isoBio = $("btn-iso-bio");
 
   if (state.zoomedRegionId != null) {
     const r = regionById(state.zoomedRegionId);
@@ -869,11 +993,15 @@ function updateZoomBreadcrumb() {
     isoSep.classList.remove("hidden");
     isoReg.classList.remove("hidden");
     isoBack.classList.remove("hidden");
+    if (isoBio) isoBio.classList.remove("hidden");
     isoBar.classList.add("district-mode");
     isoBar.classList.toggle("strata-mode", state.isoUnderground);
+    isoBar.classList.toggle("bio-mode", state.isoBioOverlay && !state.isoUnderground);
     isoHint.textContent = state.isoUnderground
-      ? "16×16 UNDERGROUND STRATA · [U] Surface · [Esc] Basin"
-      : "16×16 DISTRICT DIORAMA · [U] Strata · [Esc] Basin";
+      ? "16×16 UNDERGROUND STRATA · [U] Surface · [B] Bio Cells · [Esc] Basin"
+      : state.isoBioOverlay
+      ? "32×32 CELLULAR BIOSPHERE · Click citizens · [B] Hide Bio · [U] Strata · [Esc] Basin"
+      : "16×16 LIVING TOWN · Click citizens · [B] Bio Cells · [U] Strata · [Esc] Basin";
   } else {
     bar.classList.add("hidden");
     zBtn.classList.remove("active");
@@ -882,11 +1010,17 @@ function updateZoomBreadcrumb() {
     isoSep.classList.add("hidden");
     isoReg.classList.add("hidden");
     isoBack.classList.add("hidden");
-    isoBar.classList.remove("district-mode");
+    if (isoBio) isoBio.classList.add("hidden");
+    isoBar.classList.remove("district-mode", "bio-mode");
     isoBar.classList.toggle("strata-mode", state.isoUnderground);
     isoHint.textContent = state.isoUnderground
       ? "BASIN UNDERGROUND STRATA · [U] Surface · Dbl-click 16×16 strata · [R] reset"
-      : "Drag pan · Scroll zoom · [U] Underground · Dbl-click 16×16 district · [R] reset";
+      : "Drag pan · Scroll zoom · [U] Underground · Dbl-click 16×16 living town · [R] reset";
+  }
+
+  if (isoBio) {
+    isoBio.classList.toggle("bio-on", state.isoBioOverlay && !state.isoUnderground);
+    isoBio.textContent = state.isoBioOverlay && !state.isoUnderground ? "[B: BIO ON]" : "[B: BIO CELLS]";
   }
 
   if (isoUnd) {
@@ -994,9 +1128,149 @@ function narrateEvent(ev) {
   return rLabel ? `${prettyKind} in ${rLabel}.` : `${prettyKind} (e${ev?.primary_entity ?? "?"}).`;
 }
 
+// === Floating Map Callouts & Cinema Follow Mode ===
+const CALLOUT_EVENT_MAP = {
+  townfestivalheld: { tag: "🎉 FESTIVAL!", color: "#ffd859" },
+  town_festival_held: { tag: "🎉 FESTIVAL!", color: "#ffd859" },
+  outbreakdeclared: { tag: "☣ OUTBREAK!", color: "#ff4b5c" },
+  outbreak_declared: { tag: "☣ OUTBREAK!", color: "#ff4b5c" },
+  pathogenemerged: { tag: "☣ NEW STRAIN!", color: "#d96be8" },
+  pathogen_emerged: { tag: "☣ NEW STRAIN!", color: "#d96be8" },
+  couplaunched: { tag: "✦ COUP!", color: "#ff4540" },
+  coup_launched: { tag: "✦ COUP!", color: "#ff4540" },
+  worldscarformed: { tag: "☈ WORLD SCAR!", color: "#ff6e48" },
+  world_scar_formed: { tag: "☈ WORLD SCAR!", color: "#ff6e48" },
+  buildingcompleted: { tag: "⚒ BUILT!", color: "#7ee081" },
+  building_completed: { tag: "⚒ BUILT!", color: "#7ee081" },
+  courierdelivered: { tag: "✉ DISPATCH", color: "#6be8de" },
+  courier_delivered: { tag: "✉ DISPATCH", color: "#6be8de" },
+  archiveburned: { tag: "🔥 ARCHIVE BURNED!", color: "#ff5a36" },
+  archive_burned: { tag: "🔥 ARCHIVE BURNED!", color: "#ff5a36" },
+};
+
+function emitCalloutsForEvents(events, primeOnly = false) {
+  if (!Array.isArray(events) || !events.length) return;
+  for (const ev of events) {
+    if (!ev) continue;
+    const rawKind = String(ev.kind || "").trim();
+    const normKind = rawKind.toLowerCase();
+    const spec = CALLOUT_EVENT_MAP[normKind] || CALLOUT_EVENT_MAP[normKind.replaceAll("_", "")];
+    if (!spec) continue;
+    const key = ev.id != null ? `id:${ev.id}` : `${ev.tick ?? "?"}|${normKind}|${ev.primary_entity ?? ""}`;
+    if (state.seenCalloutKeys.has(key)) continue;
+    state.seenCalloutKeys.add(key);
+    if (state.seenCalloutKeys.size > 400) {
+      const first = state.seenCalloutKeys.values().next().value;
+      state.seenCalloutKeys.delete(first);
+    }
+    if (primeOnly) continue;
+    const rid = extractRegionIdFromEvent(ev);
+    if (rid != null && isoViewport) {
+      isoViewport.pushCallout(rid, spec.tag, spec.color);
+    }
+  }
+}
+
+function panCinemaToDrama() {
+  if (!state.world) return;
+  const candidates = [];
+  const latestDisp = state.dispatches?.[0];
+  if (latestDisp?.spotlight_region != null && regionById(latestDisp.spotlight_region)) {
+    candidates.push(latestDisp.spotlight_region);
+  }
+  const evs = getMergedEvents()
+    .slice()
+    .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0));
+  for (const ev of evs) {
+    const k = String(ev.kind || "").toLowerCase().replaceAll("_", "");
+    if (CALLOUT_EVENT_MAP[k] || ev.chronicle_tier === "historic") {
+      const rid = extractRegionIdFromEvent(ev);
+      if (rid != null && !candidates.includes(rid)) candidates.push(rid);
+    }
+    if (candidates.length >= 6) break;
+  }
+  for (const c of state.world.crises || []) {
+    if (c.region_id != null && regionById(c.region_id) && !candidates.includes(c.region_id)) {
+      candidates.push(c.region_id);
+    }
+  }
+  for (const r of state.world.regions || []) {
+    if ((r.living_summary?.sick_count || 0) > 0 && !candidates.includes(r.id)) {
+      candidates.push(r.id);
+    }
+  }
+  if (!candidates.length) {
+    for (const r of state.world.regions || []) candidates.push(r.id);
+  }
+  if (!candidates.length) return;
+
+  const rid = candidates[state.cinemaCursor % candidates.length];
+  state.cinemaCursor++;
+
+  if (state.view !== "iso") {
+    state.view = "iso";
+    updateChips();
+  }
+  if (state.zoomedRegionId != null) {
+    exitSiteZoom();
+  }
+  state.selectedRegionId = rid;
+  renderStage();
+  isoViewport?.centerOnRegion(rid);
+  renderInspectTab();
+}
+
+function toggleCinemaFollow(force) {
+  const next = typeof force === "boolean" ? force : !state.cinemaFollow;
+  state.cinemaFollow = next;
+  const btn = $("btn-cinema-follow");
+  if (btn) {
+    btn.classList.toggle("active", state.cinemaFollow);
+    btn.textContent = state.cinemaFollow ? "[🎬 FOLLOWING]" : "[🎬 FOLLOW]";
+  }
+  if (state.cinemaTimer) {
+    clearInterval(state.cinemaTimer);
+    state.cinemaTimer = null;
+  }
+  if (state.cinemaFollow) {
+    panCinemaToDrama();
+    state.cinemaTimer = setInterval(() => {
+      if (!state.cinemaFollow) return;
+      panCinemaToDrama();
+    }, 12000);
+    showGmToast("🎬 Cinema Follow ON — panning to latest valley drama every 12s", false);
+  }
+}
+
+// === Dismissible 1-Line Tab Reading Hints ===
+function renderTabHintHtml(tabKey, text) {
+  try {
+    if (localStorage.getItem(`silt_hint_dismissed_${tabKey}`)) return "";
+  } catch {}
+  return `
+    <div class="tab-read-hint" data-hint-box="${esc(tabKey)}">
+      <span class="trh-text">ℹ ${esc(text)}</span>
+      <button type="button" class="tbtn trh-close" data-dismiss-hint="${esc(tabKey)}" title="Dismiss hint">[×]</button>
+    </div>`;
+}
+
+function bindDismissableHints(container) {
+  if (!container) return;
+  for (const btn of container.querySelectorAll("[data-dismiss-hint]")) {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const key = btn.dataset.dismissHint;
+      try {
+        localStorage.setItem(`silt_hint_dismissed_${key}`, "1");
+      } catch {}
+      const box = container.querySelector(`[data-hint-box="${key}"]`);
+      if (box) box.remove();
+    };
+  }
+}
+
 // === Data Refresh & WebSocket ===
 async function refreshAll() {
-  if (!state.token) return;
   try {
     const tickQs = state.replayTick != null ? `?tick=${state.replayTick}` : "";
     const mapParams = new URLSearchParams({
@@ -1017,6 +1291,10 @@ async function refreshAll() {
     ];
     if (state.zoomedRegionId != null) {
       reqs.push(apiGet(buildSiteQuery(state.zoomedRegionId)).catch(() => null));
+      const townQs = state.replayTick != null
+        ? `?region=e${state.zoomedRegionId}&tick=${state.replayTick}`
+        : `?region=e${state.zoomedRegionId}`;
+      reqs.push(apiGet(`/v1/spectator/town${townQs}`).catch(() => null));
     }
 
     const results = await Promise.all(reqs);
@@ -1026,11 +1304,19 @@ async function refreshAll() {
     state.asciiMap = asciiMap;
     if (state.zoomedRegionId != null) {
       state.asciiSite = results[6] || state.asciiSite;
+      if (results[7]) {
+        state.townDetail = results[7];
+        isoViewport?.setTownDetail(results[7]);
+      }
     }
     state.snapshotTicks = snaps.ticks || [];
     state.thoughts = Array.isArray(thoughts) ? thoughts : [];
     state.couriersAll = Array.isArray(couriersAll) ? couriersAll : [];
     state.chronicle = Array.isArray(chronicle) ? chronicle : [];
+
+    // Apply Public Observatory vs GM access mode cleanly
+    const detectedMode = world.access_mode || (state.token ? "gm" : "spectator");
+    applyAccessMode(detectedMode);
 
     if (Array.isArray(world.chronicle_dispatches)) {
       if (state.replayTick != null) {
@@ -1053,8 +1339,8 @@ async function refreshAll() {
       state.selectedRegionId = world.regions[0].id;
     }
 
-    // Auto-collapse auth box once first successful fetch completes
-    if (!state.connected) {
+    const firstConnect = !state.connected;
+    if (firstConnect) {
       state.connected = true;
       $("auth-wrap").classList.remove("open");
     }
@@ -1068,10 +1354,25 @@ async function refreshAll() {
     renderStage();
     renderDramaSpotlight();
     renderActiveTabs();
+
+    // Prime historical events on initial load, then spawn live floating callouts on new events
+    if (!state.calloutsPrimed) {
+      emitCalloutsForEvents(world.recent_events || [], true);
+      emitCalloutsForEvents(state.chronicle || [], true);
+      state.calloutsPrimed = true;
+    } else if (state.replayTick == null) {
+      emitCalloutsForEvents(world.recent_events || [], false);
+    }
+
+    if (firstConnect) {
+      if (!state.ws) connectWs();
+      setTimeout(() => maybeAutoStartTour(), 350);
+    }
   } catch (err) {
     state.connected = false;
+    applyAccessMode("gm");
     $("auth-wrap").classList.add("open");
-    $("world-meta").textContent = `auth error: ${err.message}`;
+    $("world-meta").textContent = state.token ? `auth error: ${err.message}` : "enter GM token to connect";
   }
 }
 
@@ -1086,19 +1387,25 @@ function connectWs() {
     state.ws.close();
     state.ws = null;
   }
-  if (!state.token) return;
+  if (!state.token && state.accessMode !== "spectator") return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/v1/spectator/stream?token=${encodeURIComponent(state.token)}`);
+  const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
+  const ws = new WebSocket(`${proto}://${location.host}/v1/spectator/stream${qs}`);
   ws.onopen = () => setWsStatus(true);
   ws.onclose = () => {
     setWsStatus(false);
     setTimeout(() => {
-      if (state.token) connectWs();
+      if (state.token || state.accessMode === "spectator") connectWs();
     }, 3000);
   };
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
+      if (Array.isArray(msg.events) && state.replayTick == null) {
+        emitCalloutsForEvents(msg.events, false);
+      } else if (msg.event && state.replayTick == null) {
+        emitCalloutsForEvents([msg.event], false);
+      }
       if (msg.type === "activity" && msg.activity && state.world) {
         const act = msg.activity;
         if (!Array.isArray(state.world.activities)) state.world.activities = [];
@@ -1760,23 +2067,27 @@ function ensureIsoViewport() {
       if (!hit) {
         if (bar) {
           bar.textContent = state.zoomedRegionId != null
-            ? "16×16 District Diorama · Hover buildings/strata · [U] Underground Cutaway · [Esc] Back to Basin"
+            ? "16×16 Living Town · Click any citizen for their Life Card · [B] Bio Cells · [U] Underground · [Esc] Back"
             : state.isoUnderground
             ? "Basin Underground Cutaway · Verdigris Aquifers, Alkali Veins, Stone Conduits & Hoard Vaults · [U] Surface"
-            : "Drag to pan · Scroll to zoom · [U] Underground Cutaway · Click to inspect · Dbl-click for 16×16 District.";
+            : "Drag to pan · Scroll to zoom · [U] Underground Cutaway · Click to inspect · Dbl-click for 16×16 Living Town.";
         }
         hideTooltip();
         return;
       }
 
       const r = hit.regionId != null ? regionById(hit.regionId) : null;
-      if (hit.kind === "region" && r) {
-        if (bar) bar.innerHTML = formatRegionHoverHtml(r, " · dbl-click 16×16 district");
+      if (hit.kind === "person" && hit.person) {
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">👤 ${esc(hit.label)}</span>` +
+            `<span style="color:var(--dim)"> · click for Life Card &amp; Diary</span>`;
+        }
+      } else if (hit.kind === "region" && r) {
+        if (bar) bar.innerHTML = formatRegionHoverHtml(r, " · dbl-click 16×16 living town");
         hideTooltip();
         return;
-      }
-
-      if (hit.kind === "district_hotspot" || hit.kind === "district_tile") {
+      } else if (hit.kind === "district_hotspot" || hit.kind === "district_tile") {
         if (bar) {
           const bioBit = hit.bioBrief
             ? ` · <span class="hb-bio">${esc(hit.bioBrief)}</span>`
@@ -1815,16 +2126,25 @@ function ensureIsoViewport() {
         hideTooltip();
       }
     },
+    onSelectPerson: (person) => {
+      if (person?.id != null) {
+        selectCitizenById(person.id);
+      }
+    },
     onSelect: (hit) => {
       if (!hit) return;
       if (hit.kind === "courier" && hit.entityId != null) {
         state.selectedCourierId = hit.entityId;
+        state.selectedPersonId = null;
+        isoViewport?.setSelectedPerson(null);
         switchTab("inspect");
         renderInspectTab();
         return;
       }
       if (hit.kind === "district_hotspot") {
         state.selectedDistrictHotspot = hit;
+        state.selectedPersonId = null;
+        isoViewport?.setSelectedPerson(null);
         if (hit.regionId != null) state.selectedRegionId = hit.regionId;
         state.selectedCourierId = null;
         switchTab("inspect");
@@ -1844,8 +2164,9 @@ function ensureIsoViewport() {
     onZoom: (regionId) => {
       enterSiteZoom(regionId);
     },
-    onModeChange: (mode, regionId, underground) => {
+    onModeChange: (mode, regionId, underground, bioOverlay) => {
       state.isoUnderground = Boolean(underground);
+      state.isoBioOverlay = Boolean(bioOverlay);
       state.zoomedRegionId = mode === "district" ? regionId : null;
       updateZoomBreadcrumb();
       renderInspectTab();
@@ -2378,7 +2699,9 @@ function renderStoryTab() {
   }).join("");
 
   const fBtn = (id, label) => `<button class="chip ${state.storyFilter === id ? "active" : ""}" data-sf="${id}">${label}</button>`;
+  const storyHint = renderTabHintHtml("story", "Read Chronicler Dispatches, sovereign private thoughts, forged letters, and narrated events — click [→ Region] to jump on the map.");
   el.innerHTML = `
+    ${storyHint}
     <div class="story-filters">
       ${fBtn("all", "[ALL]")}
       ${fBtn("chronicler", "[CHRONICLER]")}
@@ -2391,6 +2714,7 @@ function renderStoryTab() {
       ${cardsHtml || `<div class="empty-hint">No entries matching this filter yet.</div>`}
     </div>
   `;
+  bindDismissableHints(el);
 
   for (const b of el.querySelectorAll("[data-sf]")) {
     b.onclick = () => {
@@ -2684,6 +3008,245 @@ function renderMutatingSectsCardHtml(r, w) {
             </div>`;
         }).join("")}
       </div>
+    </div>`;
+}
+
+// === Wave A4: Citizen Life Card & Living Town Summary Helpers ===
+function citizenRoleColorHex(role) {
+  const k = String(role || "").toLowerCase();
+  if (k.includes("water")) return "#48d1e8";
+  if (k.includes("stone") || k.includes("build")) return "#d47a44";
+  if (k.includes("bak") || k.includes("trad")) return "#f2e2bc";
+  if (k.includes("heal")) return "#3ee888";
+  if (k.includes("scrib")) return "#b47cf0";
+  if (k.includes("guard") || k.includes("sold")) return "#6fa4eb";
+  if (k.includes("eld")) return "#f2c649";
+  if (k.includes("farm")) return "#a8b848";
+  return "#e09a3e";
+}
+
+function citizenFsmBadgeClass(fsmState) {
+  const s = String(fsmState || "").toLowerCase();
+  if (s.includes("sick") || s.includes("starv") || s.includes("flee")) return "fsm-crit";
+  if (s.includes("heal")) return "fsm-heal";
+  if (s.includes("build")) return "fsm-build";
+  if (s.includes("haul") || s.includes("work") || s.includes("harvest")) return "fsm-work";
+  return "fsm-idle";
+}
+
+function findStrainInfo(strainId) {
+  const list = [
+    ...(state.townDetail?.pathogen_strains || []),
+    ...(state.world?.pathogen_strains || []),
+  ];
+  return list.find((s) => s && s.id === strainId) || null;
+}
+
+function citizenNeedBarRow(label, val, invertBad = false) {
+  const raw = Math.max(0, Math.min(1, Number(val ?? 0)));
+  const pct = Math.round(raw * 100);
+  const score = invertBad ? 1 - raw : raw;
+  const cls = score < 0.32 ? "crit" : score < 0.62 ? "warn" : "ok";
+  return `
+    <div class="cbar-row">
+      <span class="cbar-lbl">${esc(label)}</span>
+      <div class="cbar-track"><div class="cbar-fill cb-${cls}" style="width:${pct}%"></div></div>
+      <span class="cbar-val sem-${cls}">${pct}%</span>
+    </div>`;
+}
+
+function renderCitizenLifeCardHtml(r) {
+  if (state.selectedPersonId == null) return "";
+  const people = state.townDetail?.people || [];
+  const p = people.find((x) => x && x.id === state.selectedPersonId);
+  if (!p) return "";
+
+  const roleStr = String(p.role || "Citizen");
+  const roleCol = citizenRoleColorHex(roleStr);
+  const portraitRole = roleStr.toLowerCase().includes("guard")
+    ? "general"
+    : roleStr.toLowerCase().includes("elder")
+    ? "sovereign"
+    : "governor";
+  const portraitUrl = getPortraitDataUrl({
+    id: p.id ?? 0,
+    name: p.name || "",
+    role: portraitRole,
+    factionColor: roleCol,
+    plotting: false,
+    vendetta: false,
+    stashing: false,
+    fearful: (p.stress || 0) > 0.65 || String(p.infection_stage || "").toLowerCase() === "symptomatic",
+    fallen: false,
+  });
+
+  const cs = creedShort(p.creed);
+  const fsmText = String(p.fsm_state || "idle").replaceAll("_", " ").toUpperCase();
+  const fsmCls = citizenFsmBadgeClass(p.fsm_state);
+  const carrying = p.carrying && String(p.carrying).toLowerCase() !== "none" ? String(p.carrying) : null;
+
+  // Pathogen & Immunity block
+  const infStrain = p.infection_strain != null ? findStrainInfo(p.infection_strain) : null;
+  const infStage = p.infection_stage ? String(p.infection_stage).replaceAll("_", " ").toUpperCase() : "";
+  const immList = Array.isArray(p.immune_strains) ? p.immune_strains : [];
+  let pathogenHtml = "";
+  if (p.infection_strain != null || immList.length > 0) {
+    const infLine = p.infection_strain != null
+      ? `<div class="cpath-active" data-tip="pathogen_strain">
+          <strong>☣ INFECTED:</strong> ${esc(infStrain?.name || `Strain #${p.infection_strain}`)}
+          <span class="badge deceived">${esc(infStage || "ACTIVE")}</span>
+          ${infStrain ? `<span class="cpath-flags">${infStrain.waterborne ? "waterborne " : ""}${infStrain.airborne ? "airborne " : ""}${infStrain.salt_hardy ? "salt-hardy " : ""}sev ${Number(infStrain.severity ?? 0).toFixed(2)}</span>` : ""}
+        </div>`
+      : "";
+    const immLine = immList.length > 0
+      ? `<div class="cpath-immune" data-tip="pathogen_strain">
+          <span class="cpath-imm-lbl">IMMUNE:</span>
+          ${immList.map((sid) => {
+            const st = findStrainInfo(sid);
+            return `<span class="badge ok">${esc(st?.name || `Strain #${sid}`)}</span>`;
+          }).join("")}
+        </div>`
+      : "";
+    pathogenHtml = `<div class="citizen-pathogen-box">${infLine}${immLine}</div>`;
+  }
+
+  // Clickable Social Ties
+  const ties = Array.isArray(p.ties) ? p.ties : [];
+  const tiesHtml = ties.length
+    ? `<div class="citizen-ties-wrap">
+        <div class="prov-head">SOCIAL TIES (${ties.length} · click to follow on map)</div>
+        <div class="citizen-ties">
+          ${ties.map((t) => {
+            const kindRaw = String(t.kind || "Friend");
+            const kLow = kindRaw.toLowerCase();
+            const tCls = kLow.includes("grudge") ? "tie-grudge"
+              : kLow.includes("heal") ? "tie-healer"
+              : kLow.includes("family") ? "tie-family"
+              : "tie-friend";
+            const existsInTown = people.some((x) => x.id === t.other_id);
+            return `<button type="button" class="tie-btn ${tCls}" data-select-person="${t.other_id}" ${existsInTown ? "" : 'disabled title="Not currently in this district"'}>
+              <span class="tie-kind">${esc(kindRaw)}</span>
+              <span class="tie-name">${esc(t.other_name || `#${t.other_id}`)}</span>
+              ${t.strength != null ? `<span class="tie-str">${Math.round(Number(t.strength) * 100)}%</span>` : ""}
+            </button>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
+
+  // Personal Life Diary (reverse-chronological)
+  const journal = Array.isArray(p.journal) ? p.journal.slice().reverse() : [];
+  const diaryHtml = journal.length
+    ? `<div class="citizen-diary">
+        <div class="prov-head">PERSONAL LIFE DIARY (${journal.length})</div>
+        <div class="citizen-diary-list">
+          ${journal.map((entry) => {
+            if (typeof entry === "string") {
+              return `<div class="diary-row">${esc(entry)}</div>`;
+            }
+            const tickStr = entry.tick != null ? `<span class="diary-tick">T${entry.tick}</span>` : "";
+            const txt = entry.text || entry.summary || entry.entry || entry.message || JSON.stringify(entry);
+            return `<div class="diary-row">${tickStr}<span>${esc(txt)}</span></div>`;
+          }).join("")}
+        </div>
+      </div>`
+    : `<div class="empty-hint" style="margin-top:6px">No diary entries recorded yet for ${esc(p.name)}.</div>`;
+
+  return `
+    <div class="card citizen-card" data-region="${r?.id ?? ""}">
+      <div class="card-head-row citizen-head-frame">
+        <h3><span class="tip-term" data-tip="human_fsm">┌─ CITIZEN LIFE CARD ─┐</span></h3>
+        <button type="button" class="tbtn" id="btn-citizen-back">[← Back to Region]</button>
+      </div>
+      <div class="citizen-top">
+        <img class="portrait-img citizen-portrait-48" src="${portraitUrl}" width="48" height="48" alt="${esc(p.name)}" />
+        <div class="citizen-ident">
+          <div class="citizen-name-row">
+            <strong class="citizen-name">${esc(p.name || `Citizen #${p.id}`)}</strong>
+            <span class="citizen-age">${p.age_seasons ?? "?"} seasons</span>
+          </div>
+          <div class="citizen-tags">
+            <span class="badge" style="color:${roleCol};border-color:${roleCol}">${esc(roleStr)}</span>
+            <span class="badge" style="color:${cs.color}">${esc(cs.label)}</span>
+            ${p.household_id != null ? `<span class="badge">Household #${p.household_id}</span>` : ""}
+          </div>
+          <div class="citizen-fsm-row">
+            <span class="citizen-fsm-badge ${fsmCls}" data-tip="human_fsm">${esc(fsmText)}</span>
+            ${carrying ? `<span class="citizen-carry-badge">🎒 ${esc(carrying)}</span>` : ""}
+          </div>
+        </div>
+      </div>
+
+      <div class="citizen-bars">
+        ${citizenNeedBarRow("Health", p.health, false)}
+        ${citizenNeedBarRow("Energy", p.energy, false)}
+        ${citizenNeedBarRow("Hunger", p.hunger, true)}
+        ${citizenNeedBarRow("Thirst", p.thirst, true)}
+        ${citizenNeedBarRow("Mood", p.mood, false)}
+      </div>
+
+      <div class="kv-grid citizen-stats-grid">
+        <div class="kv-row"><span class="kv-k">Coin</span><span class="sem-ok">${Math.round(Number(p.coin ?? 0))}</span></div>
+        <div class="kv-row"><span class="kv-k">Skill</span><span>${Math.round(Number(p.skill ?? 0) * 100)}%</span></div>
+        <div class="kv-row"><span class="kv-k">Honesty</span><span>${Math.round(Number(p.honesty ?? 0) * 100)}%</span></div>
+        <div class="kv-row"><span class="kv-k">Diligence</span><span>${Math.round(Number(p.diligence ?? 0) * 100)}%</span></div>
+      </div>
+
+      ${pathogenHtml}
+      ${tiesHtml}
+      ${diaryHtml}
+    </div>`;
+}
+
+function renderLivingSummaryCardHtml(r, w) {
+  const ls = r?.living_summary || (state.townDetail?.region_id === r?.id ? state.townDetail.summary : null);
+  const hasTownPeople = state.townDetail?.region_id === r?.id && (state.townDetail.people || []).length > 0;
+  if (!ls && !hasTownPeople) {
+    return `
+      <div class="card living-summary-card" data-region="${r.id}">
+        <div class="card-head-row">
+          <h3><span class="tip-term" data-tip="human_fsm">👤 Living Citizens &amp; Outbreaks</span></h3>
+          <button type="button" class="tbtn accent" id="btn-meet-citizen" data-meet-region="${r.id}">[👤 Meet a Citizen]</button>
+        </div>
+        <div class="empty-hint">Zoom into ${esc(r.name)} or click [👤 Meet a Citizen] to follow individual walking residents and the 32×32 cellular biosphere.</div>
+      </div>`;
+  }
+
+  const pop = ls?.population ?? (state.townDetail?.people?.length || 0);
+  const sick = ls?.sick_count ?? 0;
+  const moodPct = ls?.avg_mood != null ? Math.round(ls.avg_mood * 100) : null;
+  const healers = ls?.healers ?? 0;
+  const builders = ls?.builders ?? 0;
+  const activeIds = Array.isArray(ls?.active_strain_ids) ? ls.active_strain_ids : [];
+  const strains = [
+    ...(state.townDetail?.pathogen_strains || []),
+    ...(w?.pathogen_strains || []),
+  ];
+  const activeStrains = activeIds
+    .map((id) => strains.find((s) => s && s.id === id) || { id, name: `Strain #${id}` });
+
+  const strainsHtml = activeStrains.length
+    ? `<div class="living-strains">
+        ${activeStrains.map((st) => `
+          <span class="strain-pill" data-tip="pathogen_strain">
+            ☣ ${esc(st.name)}${st.active_cases != null ? ` (${st.active_cases})` : ""}
+          </span>`).join("")}
+      </div>`
+    : `<div class="living-healthy-line">✓ No active pathogen outbreaks in ${esc(r.name)}.</div>`;
+
+  return `
+    <div class="card living-summary-card ${sick > 0 ? "has-outbreak" : ""}" data-region="${r.id}">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="human_fsm">👤 Living Citizens &amp; Outbreaks</span></h3>
+        <button type="button" class="tbtn accent" id="btn-meet-citizen" data-meet-region="${r.id}">[👤 Meet a Citizen]</button>
+      </div>
+      <div class="kv-grid">
+        <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Residents</span><span><strong>${fmtInt(pop)}</strong></span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="pathogen_strain">Sick Now</span><span class="${sick > 0 ? "sem-crit" : "sem-ok"}">${sick > 0 ? `☣ ${sick}` : "0"}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Avg Mood</span><span class="${moodPct != null && moodPct < 45 ? "sem-warn" : "sem-ok"}">${moodPct != null ? `${moodPct}%` : "—"}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Healers / Build</span><span>${healers} / ${builders}</span></div>
+      </div>
+      ${strainsHtml}
     </div>`;
 }
 
@@ -3001,11 +3564,15 @@ function renderInspectTab() {
     filterActorId: r.controller ?? null,
     filterRegionId: r.id,
   });
+  const citizenLifeCard = renderCitizenLifeCardHtml(r);
+  const livingSummaryCard = renderLivingSummaryCardHtml(r, w);
 
   el.innerHTML = `
     ${navBar}
+    ${citizenLifeCard}
     ${courierCard}
     ${hotspotCard}
+    ${livingSummaryCard}
     <div class="card" data-region="${r.id}">
       <div class="card-head-row">
         <h3>⌂ ${esc(r.name)} (e${r.id})</h3>
@@ -3107,6 +3674,27 @@ function bindInspectNav(r) {
   if (inspectEl) {
     for (const jBtn of inspectEl.querySelectorAll("[data-jump-region]")) {
       jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+    }
+    const citBack = $("btn-citizen-back");
+    if (citBack) {
+      citBack.onclick = () => {
+        state.selectedPersonId = null;
+        isoViewport?.setSelectedPerson(null);
+        renderInspectTab();
+      };
+    }
+    for (const tBtn of inspectEl.querySelectorAll("[data-select-person]")) {
+      tBtn.onclick = () => {
+        const pid = Number(tBtn.dataset.selectPerson);
+        if (Number.isFinite(pid)) selectCitizenById(pid);
+      };
+    }
+    const meetBtn = $("btn-meet-citizen");
+    if (meetBtn) {
+      meetBtn.onclick = () => {
+        const rid = Number(meetBtn.dataset.meetRegion);
+        meetCitizenInRegion(Number.isFinite(rid) ? rid : r?.id);
+      };
     }
   }
 }
@@ -3640,7 +4228,9 @@ function renderConspiracyTab() {
       </div>`;
   }).join("");
 
+  const plotsHint = renderTabHintHtml("conspiracy", "Trace blood vendettas, coup plots, skimming hoards, forged letters, and blinded automatons — click any corkboard node to inspect.");
   el.innerHTML = `
+    ${plotsHint}
     ${corkboardHtml}
     ${automatonCardHtml}
     <div class="card forged-letters-card">
@@ -3667,6 +4257,7 @@ function renderConspiracyTab() {
   for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
     jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
   }
+  bindDismissableHints(el);
   for (const node of el.querySelectorAll(".cb-node")) {
     node.onclick = () => {
       const aid = node.dataset.cbActor != null ? Number(node.dataset.cbActor) : null;
@@ -3844,7 +4435,9 @@ function renderArchivesTab() {
         ${(a.policies || []).map((p) => `<div class="entry-item"><div><strong>${esc(p.name)}</strong> (p=${p.priority}, cd=${p.cooldown})</div><pre>${esc(p.source)}</pre></div>`).join("") || '<div class="empty-hint">No standing policies.</div>'}
       </div>`).join("");
 
-  el.innerHTML = physicsHtml + (archivesHtml || `<div class="empty-hint">No physical archives in basin.</div>`) + policiesHtml;
+  const archivesHint = renderTabHintHtml("archives", "Click any pixel scroll or glowing Codex-Chip on a Scriptorium shelf to unroll it, toggle God-Eye unblurred truth, and read its lineage.");
+  el.innerHTML = archivesHint + physicsHtml + (archivesHtml || `<div class="empty-hint">No physical archives in basin.</div>`) + policiesHtml;
+  bindDismissableHints(el);
 
   for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
     jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
@@ -4051,7 +4644,9 @@ function renderMintTab() {
       </tr>`;
   }).join("");
 
+  const mintHint = renderTabHintHtml("mint", "Compare tarnishing coin purity, FX vs salvage, Syndicate customs seizures, mercenary retainers, and sortable street prices across the basin.");
   el.innerHTML = `
+    ${mintHint}
     <div class="card">
       <div class="card-head-row">
         <h3><span class="tip-term" data-tip="fx_rate">Sovereign &amp; Syndicate Mints</span></h3>
@@ -4115,6 +4710,7 @@ function renderMintTab() {
   for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
     jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
   }
+  bindDismissableHints(el);
   if (prevScroll > 12) el.scrollTop = prevScroll;
 }
 
@@ -4297,6 +4893,9 @@ window.addEventListener("keydown", (ev) => {
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (ev.key === "Escape") {
+    if (closeOnboardingOverlays()) {
+      return;
+    }
     if (state.gmArmedTool) {
       setGmArmedTool(null);
       return;
@@ -4312,11 +4911,15 @@ window.addEventListener("keydown", (ev) => {
 
   if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
 
-  if ((ev.key === "u" || ev.key === "U") && state.view === "iso") {
+  if ((ev.key === "b" || ev.key === "B") && state.view === "iso") {
+    toggleIsoBioLayer();
+  } else if ((ev.key === "u" || ev.key === "U") && state.view === "iso") {
     const vp = ensureIsoViewport();
     if (vp) {
       syncIsoState();
       vp.toggleUnderground();
+      state.isoUnderground = Boolean(vp.underground);
+      state.isoBioOverlay = Boolean(vp.bioOverlay);
       updateZoomBreadcrumb();
     }
   } else if ((ev.key === "r" || ev.key === "R") && state.view === "iso") {
@@ -4398,15 +5001,58 @@ $("iso-crumb-world").onclick = () => {
   if (state.zoomedRegionId != null) exitSiteZoom();
   else isoViewport?.resetCamera(true);
 };
+async function toggleIsoBioLayer(force) {
+  if (state.view !== "iso") {
+    state.view = "iso";
+    updateChips();
+  }
+  const vp = ensureIsoViewport();
+  if (!vp) return;
+  if (state.zoomedRegionId == null) {
+    const rid = state.selectedRegionId ?? state.world?.regions?.[0]?.id;
+    if (rid == null) return;
+    await enterSiteZoom(rid);
+  }
+  syncIsoState();
+  const next = typeof force === "boolean" ? vp.setBioOverlay(force) : vp.toggleBioOverlay();
+  state.isoBioOverlay = Boolean(next);
+  state.isoUnderground = Boolean(vp.underground);
+  updateZoomBreadcrumb();
+}
+
 $("btn-iso-reset").onclick = () => isoViewport?.resetCamera(true);
+if ($("btn-iso-bio")) {
+  $("btn-iso-bio").onclick = () => toggleIsoBioLayer();
+}
 $("btn-iso-underground").onclick = () => {
   const vp = ensureIsoViewport();
   if (vp) {
     syncIsoState();
     vp.toggleUnderground();
+    state.isoUnderground = Boolean(vp.underground);
+    state.isoBioOverlay = Boolean(vp.bioOverlay);
     updateZoomBreadcrumb();
   }
 };
+if ($("btn-cinema-follow")) {
+  $("btn-cinema-follow").onclick = () => toggleCinemaFollow();
+}
+if ($("btn-open-tour")) {
+  $("btn-open-tour").onclick = () => openTour(0);
+}
+if ($("btn-open-guide")) {
+  $("btn-open-guide").onclick = () => openFieldGuide();
+}
+if ($("btn-gm-unlock")) {
+  $("btn-gm-unlock").onclick = (ev) => {
+    ev.stopPropagation();
+    const wrap = $("auth-wrap");
+    if (wrap) {
+      wrap.classList.add("open");
+      $("input-token")?.focus();
+    }
+  };
+}
 $("btn-autopause-resume").onclick = async () => {
   await apiPost("/v1/gm/clock", { action: "resume" });
   refreshAll();
@@ -4496,6 +5142,49 @@ for (const t of document.querySelectorAll(".tab")) {
   t.onclick = () => switchTab(t.dataset.tab);
 }
 
+// === Onboarding Tour & Illustrated Field Guide Wiring ===
+initOnboarding({
+  onOpenDistrict: () => {
+    const rid = state.zoomedRegionId ?? state.selectedRegionId ?? state.world?.regions?.[0]?.id;
+    if (rid != null) {
+      if (state.view !== "iso") {
+        state.view = "iso";
+        updateChips();
+      }
+      if (state.zoomedRegionId !== rid) {
+        enterSiteZoom(rid);
+      }
+    }
+  },
+  onToggleBio: (enabled) => {
+    const vp = ensureIsoViewport();
+    if (!vp) return;
+    if (typeof enabled === "boolean") vp.setBioOverlay(enabled);
+    else vp.toggleBioOverlay();
+    state.isoBioOverlay = Boolean(vp.bioOverlay);
+    state.isoUnderground = Boolean(vp.underground);
+    updateZoomBreadcrumb();
+  },
+  onToggleUnderground: (enabled) => {
+    const vp = ensureIsoViewport();
+    if (!vp) return;
+    vp.toggleUnderground(enabled);
+    state.isoUnderground = Boolean(vp.underground);
+    state.isoBioOverlay = Boolean(vp.bioOverlay);
+    updateZoomBreadcrumb();
+  },
+  onOpenTab: (tabName) => {
+    if (tabName) switchTab(tabName);
+  },
+  onSelectRandomCitizen: () => {
+    const rid = state.zoomedRegionId ?? state.selectedRegionId ?? state.world?.regions?.[0]?.id;
+    if (rid != null) meetCitizenInRegion(rid);
+  },
+  onExitZoom: () => {
+    if (state.zoomedRegionId != null) exitSiteZoom();
+  },
+});
+
 // === Boot ===
 ensureIsoViewport();
 const qsToken = new URLSearchParams(location.search).get("token");
@@ -4504,7 +5193,8 @@ if (qsToken) {
   $("input-token").value = qsToken;
   localStorage.setItem("silt_gm_token", qsToken);
 }
+// Always attempt zero-token Observatory boot immediately (falls back cleanly to GM auth prompt if private)
+refreshAll();
 if (state.token) {
-  refreshAll();
   connectWs();
 }

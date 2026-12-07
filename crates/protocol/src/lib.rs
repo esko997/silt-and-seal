@@ -5,6 +5,7 @@ pub mod economy;
 pub mod epistemic;
 pub mod events;
 pub mod ids;
+pub mod living;
 pub mod schema;
 pub mod vec_map;
 
@@ -15,4 +16,5 @@ pub use economy::*;
 pub use epistemic::*;
 pub use events::*;
 pub use ids::*;
+pub use living::*;
 pub use schema::*;

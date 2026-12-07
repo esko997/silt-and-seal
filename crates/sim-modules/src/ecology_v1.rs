@@ -381,14 +381,17 @@ impl SimModule for EcologyV1 {
 
             let st = self.regions.get_mut(&rid).unwrap();
 
-            // Seasonal climate forcing (gently net-saline so untended basins drift into crisis over years)
+            // Seasonal climate forcing (softened dry-season salinization so fertile basins remain oases while arid basins dry out organically)
             match season {
                 Season::Dry => {
-                    st.water_table = (st.water_table - 0.0045).max(0.12);
-                    st.salinity = (st.salinity + 0.0028).min(0.95);
+                    let arid = st.water_table < 0.52;
+                    st.water_table = (st.water_table - if arid { 0.0042 } else { 0.0028 }).max(0.12);
+                    let dry_sal = if arid { 0.0025 } else { 0.0012 };
+                    st.salinity = (st.salinity + dry_sal).min(0.95);
                 }
                 Season::AlkaliWind => {
-                    st.salinity = (st.salinity + 0.0038).min(0.95);
+                    let wind_sal = if st.water_table < 0.52 { 0.0036 } else { 0.0024 };
+                    st.salinity = (st.salinity + wind_sal).min(0.95);
                     if st.storm_ticks == 0 && ctx.rng.gen_bool(0.05) {
                         st.storm_ticks = ctx.rng.gen_range(4..=10);
                         ctx.bus.emit(

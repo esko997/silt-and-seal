@@ -53,3 +53,27 @@
 1. **Chronicler on Your Qwen Subscription:** Drop your DashScope/Qwen key into `~/.config/silt-and-seal/chronicler.env` (`chmod 600`) on `chungus2` per `runners/chronicler/README.md` and `systemctl --user restart silt-chronicler.service` (currently running smoothly on local `qwen3.8:27b-orcarouter`).
 2. **Playable Non-State LLM Runner:** Attach a 3rd `agent.py` runner to `Gilded Cistern Syndicate` or `Ashen Spear Free-Company` using their token from `aquarium1.tokens.json` (`nonstate_actors`) to watch an AI Merchant House play debt-collector against the two Sovereigns!
 3. **Hero Sprite Overrides:** Because `web/iso/sprites.js` caches every tile/building by key, any individual sprite can later be swapped to a hand-drawn or PixelLab/Retro Diffusion PNG without touching `renderer.js`.
+
+---
+
+## Overnight Pass #2 — Atomic Living Valley & Shareable Observatory (2026-12-07)
+
+### 7. Atomic Ground Floor: Cellular Biosphere CA + Individual Human FSMs
+- **Smallest Simulated Units:**
+  1. **Conway-Style `32×32` Cellular Biosphere (`biosphere_ca_v1.rs`):** Every town sits atop 1,024 micro-cells (`2×2` sub-cells per `16×16` city tile) running synchronous double-buffered rules for groundwater diffusion, seasonal evaporation, dry salt crystallization, wet leaching, and living cellular organisms (`GrainCrop`, `SaltReed` active desalinator, `AlkaliLichen` pioneer soil-builder, `AmberMycelia` fruiting into `SporeCap`) plus waterborne/airborne `PathogenStrain`s capable of blooming in warm canals and mutating daughter strains (`PathogenEmerged`).
+  2. **Individual Named Human Beings (`people_v1.rs`):** Every town houses ~240 named citizens (`~1,440` living individuals across the 6-town Living Valley; ~110/town in 16-region soak tests) grouped into real 2–5 person households with `TieKind::Family` links, 11 grounded vocations (`Farmer`, `WaterBearer`, `Stonecutter`, `Builder`, `Baker`, `SporeForager`, `Scribe`, `Healer`, `Guard`, `Trader`, `Elder`), bounded Dunbar social slots (max 8), personal life diaries, immunology, and a live classical FSM (`RestingHome`, `FetchingWater`, `Working`, `HaulingGoods`, `BuyingFood`, `BuildingTile`, `Socializing`, `HealingNeighbor`, `SickAtHome`, `Migrating`).
+- **Performance Measured in 1,000-Tick Release Soak:** **~880 ms per 1,000 ticks (< 0.9 ms/tick)** across 1,760 live individuals + 16,384 cellular biosphere tiles — leaving >10× headroom to scale toward 10,000–25,000 individuals.
+
+### 8. Grounded Human-First Tone Calibration
+- **Decision:** Dialed back automatic palace intrigue so ordinary life, community festivals (`TownFestivalHeld`), healer interventions (`HealerTreatedOutbreak`), and civilian road/quarry/terrace construction lead the narrative:
+  - 85% of citizens start with high honesty (`65..96`); ~75% of outer governors start honest (`greed 0.14..0.46`).
+  - Softened Dry/AlkaliWind salinization so well-watered valleys stay fertile oases while arid basins dry out organically (`eco_fail` dropped ~50% in soak, coups dropped to 10–23 per 1,000 ticks).
+  - Updated live `aquarium1` agent personas from ruthless schemers to thoughtful basin stewards focused on ecological discovery, public health, living cities, and prudent diplomacy.
+
+### 9. Shareable Read-Only Observatory & Interactive Onboarding
+- **Zero-Token Shareability (`--public-spectator` + `spectator_token`):** Friends on LAN/Tailscale open `http://192.168.1.104:7840/` directly with zero token pasting and automatically land in clean **Read-Only Observatory Mode** (all `/v1/gm/*` endpoints remain strictly HTTP 401/403 protected behind `?token=<gm_token>`).
+- **Onboarding & Legibility (`web/tour.js`, `web/iso/renderer.js`):**
+  - 5-step interactive Spotlight Tour auto-runs once on first visit (re-openable via `[? TOUR]`), walking visitors live through Zooming into a Town, `[B: BIO CELLS]`, `[U: UNDERGROUND]`, clicking an individual citizen (`Citizen Life Card`), and `[🎬 FOLLOW]` Cinema Mode.
+  - Illustrated Pixel Field Guide (`[? GUIDE]`) displays real rendered pixel sprites alongside 1-sentence plain-English captions.
+  - `/v1/spectator/town?region=eN` streams live individual humans & the `32×32` biosphere only for the currently zoomed town to keep WebSocket/HTTP bandwidth light.
+

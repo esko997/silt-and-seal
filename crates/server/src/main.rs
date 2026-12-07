@@ -33,6 +33,9 @@ struct Args {
     /// Start paused until GM resumes or steps
     #[arg(long, default_value_t = false)]
     paused: bool,
+    /// Enable public read-only Observatory Mode on /v1/spectator/* (GM controls still require gm_token)
+    #[arg(long, default_value_t = false)]
+    public_spectator: bool,
 }
 
 #[tokio::main]
@@ -55,6 +58,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.tick_ms,
         args.paused,
     )?;
+    state.set_public_spectator(args.public_spectator).await;
 
     let tokens_json = serde_json::to_string_pretty(&bundle)?;
     std::fs::write(&tokens_path, tokens_json)?;
@@ -68,9 +72,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router_with_web(state, Some(args.web_dir.clone()));
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     println!(
-        "silt-server listening on http://{} | world={} seed={} paused={} tick_ms={}",
-        args.bind, args.world_id, args.seed, args.paused, args.tick_ms
+        "silt-server listening on http://{} | world={} seed={} paused={} tick_ms={} public_spectator={}",
+        args.bind, args.world_id, args.seed, args.paused, args.tick_ms, args.public_spectator
     );
+    if args.public_spectator {
+        println!(
+            "observatory mode: ENABLED (public read-only /v1/spectator/*; /v1/gm/* requires gm_token)"
+        );
+    } else {
+        println!(
+            "observatory mode: token-gated (gm_token or spectator_token; pass --public-spectator for public read-only)"
+        );
+    }
     if args.web_dir.exists() {
         println!("web spectator desk: http://{}/", args.bind);
     }

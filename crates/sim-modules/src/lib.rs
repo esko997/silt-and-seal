@@ -1,10 +1,12 @@
 pub mod archives_v1;
+pub mod biosphere_ca_v1;
 pub mod city_v1;
 pub mod ecology_v1;
 pub mod economy_v1;
 pub mod epistemic_v1;
 pub mod logistics_v1;
 pub mod nonstate_v1;
+pub mod people_v1;
 pub mod politics_v1;
 pub mod pops_v1;
 
@@ -14,9 +16,11 @@ use sim_core::SimModule;
 pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
     vec![
         Box::new(ecology_v1::EcologyV1::default()),
+        Box::new(biosphere_ca_v1::BiosphereCaV1::default()),
         Box::new(logistics_v1::LogisticsV1::default()),
         Box::new(economy_v1::EconomyV1::default()),
         Box::new(city_v1::CityV1::default()),
+        Box::new(people_v1::PeopleV1::default()),
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
@@ -1356,6 +1360,296 @@ mod tests {
                     && t.to_state.as_deref() == Some("ALERT")
             }),
             "expected PolicyTraceEntry with outcome == blinded_by_lie for falsified province"
+        );
+    }
+
+    #[test]
+    fn cellular_biosphere_grows_crops_and_spreads_pathogen() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("bio_ca_test", 10101, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let (strain_id, rid) = engine
+            .world
+            .pathogen_strains
+            .values()
+            .next()
+            .map(|s| (s.id, s.origin_region))
+            .expect("expected Legends to seed an endemic pathogen strain");
+
+        {
+            let bio = engine
+                .world
+                .biospheres
+                .get_mut(&rid)
+                .expect("expected BiosphereGrid for origin region");
+
+            // Isolated GrainCrop cell outside farmer work band (8..=21)
+            let crop = bio.get_mut(2, 18);
+            crop.water = 150;
+            crop.salt = 30;
+            crop.organism = OrganismKind::GrainCrop;
+            crop.biomass = 80;
+
+            // SaltReed cell with high initial salt
+            let reed = bio.get_mut(3, 22);
+            reed.water = 150;
+            reed.salt = 90;
+            reed.organism = OrganismKind::SaltReed;
+            reed.biomass = 100;
+
+            // Seed canal cell (6, 20) and keep (4, 20) & (5, 20) clean to verify diffusion
+            let src = bio.get_mut(6, 20);
+            src.water = 230;
+            src.pathogen_id = strain_id;
+            src.pathogen_load = 55;
+            for &cx in &[4u8, 5u8] {
+                let c = bio.get_mut(cx, 20);
+                c.water = 230;
+                c.pathogen_id = 0;
+                c.pathogen_load = 0;
+            }
+        }
+
+        engine.step_n(20);
+
+        let bio = &engine.world.biospheres[&rid];
+        let crop_after = bio.get(2, 18);
+        assert_eq!(crop_after.organism, OrganismKind::GrainCrop);
+        assert!(
+            crop_after.biomass > 80,
+            "expected GrainCrop biomass to grow over 20 ticks, got {}",
+            crop_after.biomass
+        );
+
+        let reed_after = bio.get(3, 22);
+        assert_eq!(reed_after.organism, OrganismKind::SaltReed);
+        assert!(
+            reed_after.salt < 90,
+            "expected SaltReed to actively lower local salt, got {}",
+            reed_after.salt
+        );
+
+        let diffused = bio.get(5, 20);
+        assert_eq!(
+            diffused.pathogen_id, strain_id,
+            "expected waterborne pathogen to diffuse into adjacent canal cell (5, 20)"
+        );
+        assert!(
+            diffused.pathogen_load > 0,
+            "expected positive pathogen_load in diffused canal cell (5, 20)"
+        );
+
+        assert!(
+            engine
+                .world
+                .truth
+                .get_measured(rid, "bio.pathogen_cells")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                > 0,
+            "expected bio.pathogen_cells truth metric to be published"
+        );
+    }
+
+    #[test]
+    fn individual_humans_work_build_heal_and_catch_waterborne_disease() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("people_fsm_test", 20202, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let (strain_id, rid) = engine
+            .world
+            .pathogen_strains
+            .values()
+            .next()
+            .map(|s| (s.id, s.origin_region))
+            .expect("expected seeded pathogen strain");
+
+        let region_indices: Vec<usize> = engine
+            .world
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.region_id == rid)
+            .map(|(idx, _)| idx)
+            .collect();
+        assert!(region_indices.len() >= 4, "expected seeded citizens in region");
+
+        let victim_idx = region_indices[0];
+        let healer_idx = region_indices[1];
+        let builder_idx = region_indices[2];
+        let farmer_idx = region_indices[3];
+
+        // Configure victim thirsty near infected canal cell (7, 20)
+        {
+            let v = &mut engine.world.people[victim_idx];
+            v.role = HumanRole::Baker;
+            v.x = 7;
+            v.y = 18;
+            v.home_x = 7;
+            v.home_y = 16;
+            v.work_x = 16;
+            v.work_y = 16;
+            v.thirst = 150;
+            v.hunger = 20;
+            v.energy = 200;
+            v.health = 200;
+            v.infection_stage = InfectionStage::Healthy;
+            v.infection_strain = 0;
+            v.immune_strains.clear();
+        }
+        {
+            let bio = engine.world.biospheres.get_mut(&rid).unwrap();
+            let canal = bio.get_mut(7, 20);
+            canal.water = 230;
+            canal.pathogen_id = strain_id;
+            canal.pathogen_load = 60;
+
+            let field = bio.get_mut(12, 18);
+            field.water = 150;
+            field.salt = 25;
+            field.organism = OrganismKind::GrainCrop;
+            field.biomass = 180;
+        }
+
+        // Configure Healer stationed near victim's home so treatment completes swiftly
+        {
+            let h = &mut engine.world.people[healer_idx];
+            h.role = HumanRole::Healer;
+            h.x = 7;
+            h.y = 16;
+            h.home_x = 7;
+            h.home_y = 16;
+            h.work_x = 7;
+            h.work_y = 16;
+            h.hunger = 10;
+            h.thirst = 10;
+            h.energy = 220;
+            h.health = 240;
+        }
+
+        // Configure Builder next to an under-construction Workshop at district (4, 4) -> bio (8, 8)
+        engine
+            .world
+            .districts
+            .get_mut(&rid)
+            .unwrap()
+            .set_cell(DistrictCell::under_construction(
+                4,
+                4,
+                DistrictTileKind::Workshop,
+                BuilderOrigin::CivilianEnterprise,
+                Some(Profession::Salvagers),
+            ));
+        {
+            let bld = &mut engine.world.people[builder_idx];
+            bld.role = HumanRole::Builder;
+            bld.x = 8;
+            bld.y = 8;
+            bld.home_x = 8;
+            bld.home_y = 14;
+            bld.work_x = 8;
+            bld.work_y = 8;
+            bld.hunger = 10;
+            bld.thirst = 10;
+            bld.energy = 220;
+            bld.health = 240;
+            bld.carrying = None;
+            bld.coin = 10;
+        }
+
+        // Configure Farmer right on ripe GrainCrop (12, 18)
+        {
+            let f = &mut engine.world.people[farmer_idx];
+            f.role = HumanRole::Farmer;
+            f.x = 12;
+            f.y = 18;
+            f.home_x = 12;
+            f.home_y = 16;
+            f.work_x = 12;
+            f.work_y = 18;
+            f.hunger = 10;
+            f.thirst = 10;
+            f.energy = 220;
+            f.health = 240;
+            f.carrying = None;
+            f.coin = 20;
+        }
+
+        // Tick 1: victim drinks & catches waterborne pathogen, farmer harvests, builder advances Workshop
+        engine.step_n(1);
+
+        let victim_after_1 = &engine.world.people[victim_idx];
+        assert_eq!(
+            victim_after_1.fsm_state,
+            HumanFsmState::FetchingWater,
+            "expected thirsty citizen to fetch water at canal"
+        );
+        assert_eq!(
+            victim_after_1.infection_strain, strain_id,
+            "expected citizen drinking from infected canal to catch waterborne strain"
+        );
+        assert_eq!(victim_after_1.infection_stage, InfectionStage::Incubating);
+
+        let farmer_after_1 = &engine.world.people[farmer_idx];
+        assert_eq!(
+            farmer_after_1.carrying,
+            Some((CarryKind::Grain, 6)),
+            "expected farmer to harvest ripe GrainCrop into carrying slot"
+        );
+
+        let builder_after_1 = &engine.world.people[builder_idx];
+        assert_eq!(builder_after_1.fsm_state, HumanFsmState::BuildingTile);
+        assert!(
+            builder_after_1.coin >= 14,
+            "expected builder to earn coin building tile"
+        );
+
+        // Step 12 more ticks: farmer hauls grain to granary, workshop completes, victim turns symptomatic & healer treats them
+        engine.step_n(12);
+
+        let farmer_after = &engine.world.people[farmer_idx];
+        assert!(
+            farmer_after.coin >= 25,
+            "expected farmer to haul grain to granary and earn delivery coin (got {})",
+            farmer_after.coin
+        );
+
+        let workshop = engine.world.districts[&rid]
+            .get(4, 4)
+            .expect("expected Workshop cell at (4,4)");
+        assert!(
+            workshop.is_complete(),
+            "expected under-construction Workshop to complete with human builder work"
+        );
+
+        let victim_id = engine.world.people[victim_idx].id;
+        let healer_id = engine.world.people[healer_idx].id;
+        assert!(
+            engine.world.people[victim_idx]
+                .ties
+                .iter()
+                .any(|t| t.kind == TieKind::HealerSaved && t.other_id == healer_id),
+            "expected treated patient to form TieKind::HealerSaved bond with Healer"
+        );
+        assert!(
+            engine.world.people[healer_idx]
+                .ties
+                .iter()
+                .any(|t| t.kind == TieKind::HealerSaved && t.other_id == victim_id),
+            "expected Healer to form TieKind::HealerSaved bond with treated patient"
+        );
+
+        assert!(
+            engine
+                .world
+                .truth
+                .get_measured(rid, "people.count")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+                > 0,
+            "expected people.count truth metric to be published"
         );
     }
 }

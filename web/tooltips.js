@@ -568,6 +568,38 @@ export const GLOSSARY = {
     what: "Born from severe regional creed schisms and unmet survival needs, mutating sects forge procedural identities and enforce real mechanical tenets — such as Refuses Canal Tax, Hoards Spores, Protects Archives, Pacifist Levy, Zealous Militia, or Black Market Guild.",
     counterplay: "Check [INSPECT] for local sects and their active tenet pills; accommodate their doctrinal incentives or stabilize survival needs before sectarian tenets spread to neighboring hubs.",
   },
+
+  // === WAVE A4: LIVING TOWN MICROSCOPE, CELLULAR BIOSPHERE, PATHOGENS & OBSERVATORY ===
+  "biosphere_ca": {
+    title: "🌿 32×32 Cellular Biosphere",
+    subtitle: "Micro-Grid Ecological Automata · Press [B]",
+    what: "Every settlement sits atop a live 32×32 cellular biosphere simulating water seepage, alkali salt creep, organic compost, and five competing organisms — GrainCrop (emerald), SaltReed (verdigris), AlkaliLichen (chalk), AmberMycelia (amber), and SporeCap (magenta) — alongside drifting waterborne Pathogen plumes.",
+    counterplay: "Double-click any province to zoom in, then press [B] or click [B: BIO CELLS] to watch crops, salt reeds, fungi, and pathogen plumes spread across real street tiles.",
+  },
+  "pathogen_strain": {
+    title: "☣ Mutating Pathogen Strain",
+    subtitle: "Waterborne / Airborne Outbreak · Immunity & Severity",
+    what: "Living illnesses that emerge in stressed or spore-choked micro-cells and spread from tile to citizen (waterborne via canals/wells, airborne in crowds, or salt-hardy on crusted flats). Infected citizens fall ill, stay home, or are tended by local Healers, gaining lasting strain immunity upon recovery.",
+    counterplay: "Zoom into an afflicted town and toggle [B] Bio Cells to spot crimson pathogen plumes; click a sick citizen or Healer to inspect their strain, recovery, and immunity record.",
+  },
+  "human_fsm": {
+    title: "👤 Living Citizen (Human FSM)",
+    subtitle: "Individual Simulated Resident · Needs, Ties & Diary",
+    what: "Every province is populated by individual walking humans with unique names, ages, roles (Farmer, WaterBearer, Builder, Baker, Healer, Scribe, Guard, Elder), households, needs (health, energy, hunger, thirst, mood), friendships, grudges, and a personal life journal.",
+    counterplay: "Click any walking pixel figure on the zoomed 16×16 town map — or click [👤 Meet a Citizen] in [INSPECT] — to open their Life Card and follow their friends around town.",
+  },
+  "town_festival": {
+    title: "🎉 Town Festival Held",
+    subtitle: "Civic Relief · Mood Surge & Unrest Drop",
+    what: "When a town celebrates a strong harvest, completed construction, or civic patronage, residents gather for a festival — lifting individual citizen mood, easing regional unrest, and strengthening neighborly ties.",
+    counterplay: "Watch for golden floating FESTIVAL callouts over the Basin Atlas and read resident diary entries in the zoomed town to see who celebrated.",
+  },
+  "observatory_mode": {
+    title: "👁 Public Read-Only Observatory",
+    subtitle: "Zero-Token Live Spectator View",
+    what: "Anyone with the link can freely pan the living basin, zoom into 16×16 towns, toggle [B] Cellular Biosphere and [U] Underground X-Ray, read citizen life diaries, and scrub history — without altering simulation state.",
+    counterplay: "Click [🔑 GM] in the top-right bar and enter a GM Bearer Token at any time to unlock clock controls, the Click-on-Map GM Toolbelt, and crisis injectors.",
+  },
 };
 
 const ALIASES = {
@@ -745,6 +777,28 @@ const ALIASES = {
   sects: "mutating_sect",
   sect_founded: "mutating_sect",
   tenet: "mutating_sect",
+  // Wave A4: Living Town Microscope, Biosphere, Pathogens & Observatory
+  bio: "biosphere_ca",
+  biosphere: "biosphere_ca",
+  bio_cells: "biosphere_ca",
+  grain_crop: "biosphere_ca",
+  salt_reed: "biosphere_ca",
+  alkali_lichen: "biosphere_ca",
+  amber_mycelia: "biosphere_ca",
+  spore_cap: "biosphere_ca",
+  pathogen: "pathogen_strain",
+  pathogen_emerged: "pathogen_strain",
+  outbreak: "pathogen_strain",
+  outbreak_declared: "pathogen_strain",
+  citizen: "human_fsm",
+  person: "human_fsm",
+  living_person: "human_fsm",
+  living_summary: "human_fsm",
+  festival: "town_festival",
+  town_festival_held: "town_festival",
+  observatory: "observatory_mode",
+  spectator: "observatory_mode",
+  spectator_mode: "observatory_mode",
 };
 
 function resolveKey(rawKey) {
@@ -1126,6 +1180,68 @@ export function explainContext(key, regionOrWorld) {
       whyHere = chips.length
         ? `${chips.length} physical Codex-Chip(s) stored in ${region.name}'s Scriptorium: ${chips.map((c) => c.title || c.entry_id).join(", ")}.`
         : `No Codex-Chip cartridges inscribed in ${region.name}'s Scriptorium yet.`;
+    } else if (canonical === "human_fsm" || canonical === "biosphere_ca") {
+      const ls = region.living_summary;
+      if (ls) {
+        const moodPct = ls.avg_mood != null ? `${Math.round(ls.avg_mood * 100)}%` : "?";
+        const sickTxt = ls.sick_count > 0 ? `, ${ls.sick_count} sick` : ", all healthy";
+        whyHere = `${region.name} hosts ${ls.population ?? 0} individual citizens (${ls.healers ?? 0} healers, ${ls.builders ?? 0} builders, avg mood ${moodPct}${sickTxt}).`;
+      } else {
+        whyHere = `Double-click ${region.name} to enter its 16×16 town and 32×32 cellular biosphere.`;
+      }
+    } else if (canonical === "pathogen_strain") {
+      const ls = region.living_summary;
+      const activeIds = ls?.active_strain_ids || [];
+      const strains = world?.pathogen_strains || [];
+      const matched = activeIds.map((id) => strains.find((s) => s.id === id)).filter(Boolean);
+      if (matched.length) {
+        whyHere = `${region.name} active strain(s): ${matched.map((s) => `${s.name} (${s.active_cases} active, sev ${Number(s.severity ?? 0).toFixed(2)})`).join("; ")}.`;
+      } else if ((ls?.sick_count || 0) > 0) {
+        whyHere = `${ls.sick_count} resident(s) currently symptomatic in ${region.name}.`;
+      } else {
+        whyHere = `No active pathogen outbreaks reported in ${region.name}.`;
+      }
+    } else if (canonical === "town_festival") {
+      const festEv = (world?.recent_events || []).find((ev) => {
+        const k = String(ev?.kind || "").toLowerCase();
+        if (k !== "town_festival_held" && k !== "townfestivalheld") return false;
+        const p = ev.payload || {};
+        return ev.primary_entity === region.id || p.region_id === region.id || p.region === region.id;
+      });
+      whyHere = festEv
+        ? `Festival celebrated in ${region.name} at T${festEv.tick ?? "?"}: ${festEv.narration || "spirits lifted across the square."}`
+        : `No recent town festival recorded in ${region.name}.`;
+    }
+  }
+
+  // Basin-wide fallback for Wave A4 Biosphere, Pathogens, Citizens & Observatory
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "biosphere_ca" ||
+      canonical === "pathogen_strain" ||
+      canonical === "human_fsm" ||
+      canonical === "town_festival" ||
+      canonical === "observatory_mode")
+  ) {
+    if (canonical === "pathogen_strain") {
+      const strains = world.pathogen_strains || [];
+      const active = strains.filter((s) => (s.active_cases || 0) > 0);
+      whyHere = active.length
+        ? `${active.length} active strain(s): ${active.slice(0, 3).map((s) => `${s.name} (${s.active_cases} cases)`).join(", ")}.`
+        : strains.length
+        ? `${strains.length} historical strain(s) catalogued across the valley; no active cases right now.`
+        : "No pathogen strains have emerged in the valley yet.";
+    } else if (canonical === "human_fsm" || canonical === "biosphere_ca") {
+      const totalPop = (world.regions || []).reduce((acc, r) => acc + (r.living_summary?.population ?? 0), 0);
+      const totalSick = (world.regions || []).reduce((acc, r) => acc + (r.living_summary?.sick_count ?? 0), 0);
+      whyHere = totalPop > 0
+        ? `${totalPop.toLocaleString("en-US")} individual simulated humans living across ${(world.regions || []).length} provinces (${totalSick} currently sick).`
+        : "Double-click any province to inspect its 16×16 living town and 32×32 cellular biosphere.";
+    } else if (canonical === "observatory_mode") {
+      whyHere = world.access_mode === "spectator"
+        ? "Connected in Public Live Observatory mode (read-only). Click [🔑 GM] to authenticate with a GM token."
+        : "Connected with full Game Master access.";
     }
   }
 

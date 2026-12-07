@@ -504,14 +504,13 @@ impl SimModule for CityV1 {
             }
         }
 
-        // B. Real Physical Yields & C. Bottom-Up Civilian Enterprise (every 15 ticks)
+        // B. Real Physical Yields (every 15 ticks)
         if ctx.tick % 15 == 0 {
             for &rid in &rids {
                 let Some(sid) = ctx.world.graph.region_primary_site(rid) else {
                     continue;
                 };
 
-                // B. Real Physical Yields
                 if let Some(grid) = ctx.world.districts.get(&rid) {
                     let quarries = grid.count_completed(DistrictTileKind::Quarry) as i64;
                     let farms = grid.count_completed(DistrictTileKind::FarmTerrace) as i64;
@@ -547,8 +546,15 @@ impl SimModule for CityV1 {
                         }
                     }
                 }
+            }
+        }
 
-                // C. Bottom-Up Civilian Enterprise & Organic Sprawl
+        // C. Bottom-Up Civilian Enterprise & Organic Sprawl (every 10 ticks)
+        if ctx.tick % 10 == 0 {
+            for &rid in &rids {
+                let Some(sid) = ctx.world.graph.region_primary_site(rid) else {
+                    continue;
+                };
                 let (total_pop, salv_wealth, wk_size, farmer_surv) = ctx
                     .world
                     .pops
@@ -610,7 +616,7 @@ impl SimModule for CityV1 {
                             let candidate: Option<(DistrictTileKind, u8, u8, Option<Profession>)> =
                                 if planned {
                                     // Under PlannedGrid, civilians only build housing/farms along existing sovereign roads
-                                    if farmer_surv > 0.55 && farms < 14 {
+                                    if farmer_surv > 0.40 && farms < 14 {
                                         pick_adjacent_spot(
                                             grid,
                                             &[DistrictTileKind::Road],
@@ -646,9 +652,9 @@ impl SimModule for CityV1 {
                                 } else {
                                     // Under OrganicSprawl, civilians freely lay out enterprises
                                     let mut pick = None;
-                                    if salv_wealth > 16.0 && quarries < 3 && roads < 28 {
+                                    if salv_wealth > 11.0 && quarries < 3 && roads < 28 {
                                         let lay_road =
-                                            ((rid.0 + ctx.tick / 15) % 2 == 0) || quarries >= 2;
+                                            ((rid.0 + ctx.tick / 10) % 2 == 0) || quarries >= 2;
                                         if lay_road {
                                             pick = pick_adjacent_spot(
                                                 grid,
@@ -697,7 +703,7 @@ impl SimModule for CityV1 {
                                             )
                                         });
                                     }
-                                    if pick.is_none() && farmer_surv > 0.55 && farms < 14 {
+                                    if pick.is_none() && farmer_surv > 0.40 && farms < 14 {
                                         pick = pick_adjacent_spot(
                                             grid,
                                             &[DistrictTileKind::Canal, DistrictTileKind::Road],

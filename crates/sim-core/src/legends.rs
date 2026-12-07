@@ -69,15 +69,15 @@ impl LegendsGenerator {
         let mut world = WorldState::new(world_id, seed);
         let mut bus = EventBus::default();
 
-        let region_count = cfg.region_count.clamp(8, 24);
+        let region_count = cfg.region_count.clamp(3, 24);
         let actor_count = cfg.actor_count.clamp(2, 6);
         let basins = 3u32;
 
         let mut region_ids = Vec::with_capacity(region_count);
         let biomes = ["alkali_steppe", "dried_sea", "spore_fen", "sluice_valley", "glass_badlands"];
 
-        // 1. Create macro Regions arranged on a loose 4xN organic grid
-        let cols = 4i32;
+        // 1. Create macro Regions arranged on an organic grid (3x2 for compact Living Valleys, 4xN for basins)
+        let cols = if region_count <= 6 { 3i32 } else { 4i32 };
         for i in 0..region_count {
             let rid = world.graph.alloc_id();
             let pre = REGION_PREFIXES[(i + rng.gen_range(0..3)) % REGION_PREFIXES.len()];
@@ -422,7 +422,8 @@ impl LegendsGenerator {
                     .map(|e| e.id);
                 let first = CHAR_FIRST[(a_idx * 4 + r_offset + rng.gen_range(0..4)) % CHAR_FIRST.len()];
                 let last = CHAR_LAST[(rid.0 as usize + rng.gen_range(0..3)) % CHAR_LAST.len()];
-                let greedy_bias: f64 = if r_offset > 0 && rng.gen_bool(0.55) { 0.30 } else { 0.0 };
+                // Grounded human distribution: most governors are honest stewards; only ~25% of distant officials are tempted to skim
+                let greedy_bias: f64 = if r_offset > 0 && rng.gen_bool(0.25) { 0.24 } else { 0.0 };
 
                 world.graph.characters.insert(
                     gov_id,
@@ -434,11 +435,11 @@ impl LegendsGenerator {
                         office: OfficeKind::Governor,
                         location_region_id: rid,
                         alive: true,
-                        loyalty: (rng.gen_range(0.45f64..0.85f64) - greedy_bias * 0.5).clamp(0.20, 0.95),
-                        greed: (rng.gen_range(0.25f64..0.65f64) + greedy_bias).clamp(0.10, 0.95),
-                        ambition: rng.gen_range(0.20..0.80),
-                        self_preservation: rng.gen_range(0.30..0.80),
-                        honor: rng.gen_range(0.25..0.75),
+                        loyalty: (rng.gen_range(0.58f64..0.88f64) - greedy_bias * 0.45).clamp(0.28, 0.96),
+                        greed: (rng.gen_range(0.14f64..0.46f64) + greedy_bias).clamp(0.10, 0.90),
+                        ambition: rng.gen_range(0.18..0.68),
+                        self_preservation: rng.gen_range(0.25..0.72),
+                        honor: rng.gen_range(0.38..0.85),
                         audit_fear: 0.10,
                         plotting_coup: false,
                         secret_food_stash: 0,
@@ -701,6 +702,230 @@ impl LegendsGenerator {
                 }
             }
             world.districts.insert(rid, grid);
+
+            // Seed 32x32 Conway-style Cellular Biosphere Grid for this town
+            let mut bio = BiosphereGrid::new(rid);
+            for y in 0..32u8 {
+                for x in 0..32u8 {
+                    let is_canal_band = y == 20 || y == 21;
+                    let dist_canal = (y as i16 - 20).abs() as u8;
+                    let base_w: u8 = if is_canal_band {
+                        235
+                    } else {
+                        165u8.saturating_sub(dist_canal.saturating_mul(11))
+                    };
+                    let biome_salt: u8 = match biome {
+                        "dried_sea" => 85,
+                        "alkali_steppe" => 70,
+                        "glass_badlands" => 65,
+                        "spore_fen" => 28,
+                        _ => 42,
+                    };
+                    let base_s = biome_salt
+                        .saturating_add(rng.gen_range(0..22))
+                        .saturating_sub(if dist_canal <= 2 { 25 } else { 0 });
+                    let base_o: u8 = match biome {
+                        "spore_fen" => rng.gen_range(120..170),
+                        "sluice_valley" => rng.gen_range(105..155),
+                        _ => rng.gen_range(60..115),
+                    };
+
+                    let (org, biomass) = if is_canal_band {
+                        (OrganismKind::None, 0)
+                    } else if dist_canal == 2 && (x % 3 == 0) {
+                        (OrganismKind::SaltReed, rng.gen_range(90..180))
+                    } else if (y == 18 || y == 19 || y == 22 || y == 23) && (8..=21).contains(&x) {
+                        (OrganismKind::GrainCrop, rng.gen_range(95..195))
+                    } else if biome == "spore_fen" && rng.gen_bool(0.18) {
+                        (OrganismKind::AmberMycelia, rng.gen_range(70..160))
+                    } else if base_s > 75 && rng.gen_bool(0.14) {
+                        (OrganismKind::AlkaliLichen, rng.gen_range(60..140))
+                    } else {
+                        (OrganismKind::None, 0)
+                    };
+
+                    let cell = bio.get_mut(x, y);
+                    cell.water = base_w;
+                    cell.salt = base_s;
+                    cell.organic = base_o;
+                    cell.organism = org;
+                    cell.biomass = biomass;
+                }
+            }
+            world.biospheres.insert(rid, bio);
+        }
+
+        // Seed 1 dormant endemic waterborne pathogen strain in an outer canal cell
+        let strain_region = *region_ids.last().unwrap_or(&region_ids[0]);
+        let s1_id = world.next_strain_id;
+        world.next_strain_id += 1;
+        world.pathogen_strains.insert(
+            s1_id,
+            PathogenStrain {
+                id: s1_id,
+                name: "Silt-Ague".into(),
+                parent_strain: None,
+                born_tick: 0,
+                origin_region: strain_region,
+                waterborne: 48,
+                airborne: 22,
+                severity: 26,
+                incubation_ticks: 4,
+                shedding_ticks: 10,
+                salt_hardy: false,
+                total_cases: 0,
+                active_cases: 0,
+            },
+        );
+        if let Some(bio) = world.biospheres.get_mut(&strain_region) {
+            for &cx in &[6u8, 7u8, 8u8] {
+                let c = bio.get_mut(cx, 20);
+                c.pathogen_id = s1_id;
+                c.pathogen_load = 55;
+            }
+        }
+
+        // Seed Individual Named Human Beings (compact classical FSM citizens grouped in households!)
+        // Compact Living Valley (<= 8 towns): 240 individuals/town; larger 16-region soak: 110/town.
+        let people_per_town: usize = if region_count <= 8 { 240 } else { 110 };
+        let citizen_first: &[&str] = &[
+            "Maren", "Bram", "Tala", "Orrin", "Ilsa", "Pell", "Yara", "Daro", "Sable", "Kestrel",
+            "Vane", "Nox", "Riven", "Harrow", "Cora", "Linden", "Sora", "Fenn", "Orla", "Bex",
+            "Jora", "Thane", "Vela", "Garr", "Nira", "Dax", "Milo", "Asha", "Torin", "Edda",
+        ];
+        let citizen_last: &[&str] = &[
+            "Saltborn", "Chalkhand", "Marl", "Sluicewright", "Ashfield", "Cisterner", "Reedweaver",
+            "Kilnstone", "Sporewalker", "Dune", "Wadi", "Flint", "Silt", "Tally", "Ochre", "Lichen",
+        ];
+        let role_weights: &[(HumanRole, usize)] = &[
+            (HumanRole::Farmer, 34),
+            (HumanRole::WaterBearer, 14),
+            (HumanRole::Stonecutter, 10),
+            (HumanRole::Builder, 10),
+            (HumanRole::Baker, 6),
+            (HumanRole::SporeForager, 6),
+            (HumanRole::Scribe, 5),
+            (HumanRole::Healer, 5),
+            (HumanRole::Guard, 5),
+            (HumanRole::Trader, 3),
+            (HumanRole::Elder, 2),
+        ];
+        let mut role_wheel = Vec::with_capacity(100);
+        for &(r, w) in role_weights {
+            for _ in 0..w {
+                role_wheel.push(r);
+            }
+        }
+
+        let mut next_household_id = 1u32;
+        for &rid in &region_ids {
+            let maj_creed = world
+                .graph
+                .region_primary_site(rid)
+                .and_then(|sid| world.pops.get(&sid))
+                .and_then(|v| v.first())
+                .map(|c| c.creed.clone())
+                .unwrap_or_else(|| "cistern_orthodox".into());
+            let min_creed = if maj_creed == "cistern_orthodox" {
+                "salt_ascetic".to_string()
+            } else {
+                "cistern_orthodox".to_string()
+            };
+
+            let mut spawned = 0usize;
+            while spawned < people_per_town {
+                let hh_id = next_household_id;
+                next_household_id += 1;
+                let hh_size = rng.gen_range(2..=5).min(people_per_town - spawned);
+                let surname = citizen_last[rng.gen_range(0..citizen_last.len())];
+                let hh_creed = if rng.gen_bool(0.78) {
+                    maj_creed.clone()
+                } else {
+                    min_creed.clone()
+                };
+                // Place household near town tenements / inner roads (32x32 grid: around (10..21, 14..18))
+                let home_x = rng.gen_range(9u8..=21u8);
+                let home_y = rng.gen_range(14u8..=18u8);
+                let hh_start_idx = world.people.len();
+
+                for member_i in 0..hh_size {
+                    let pid = world.next_person_id;
+                    world.next_person_id += 1;
+                    let fname = citizen_first[(pid as usize + rng.gen_range(0..citizen_first.len())) % citizen_first.len()];
+                    let role = role_wheel[rng.gen_range(0..role_wheel.len())];
+                    let (work_x, work_y) = match role {
+                        HumanRole::Farmer => (rng.gen_range(8u8..=21u8), if rng.gen_bool(0.5) { 18 } else { 22 }),
+                        HumanRole::WaterBearer => (rng.gen_range(6u8..=24u8), 20),
+                        HumanRole::Stonecutter => (22, 10),
+                        HumanRole::Builder => (rng.gen_range(10u8..=22u8), 14),
+                        HumanRole::Baker | HumanRole::Trader => (16, 16),
+                        HumanRole::SporeForager => (rng.gen_range(4u8..=26u8), rng.gen_range(24u8..=28u8)),
+                        HumanRole::Scribe => (12, 10),
+                        HumanRole::Healer | HumanRole::Elder => (18, 12),
+                        HumanRole::Guard => (14, 14),
+                    };
+                    let honesty: u8 = if rng.gen_bool(0.85) {
+                        rng.gen_range(65..=96)
+                    } else {
+                        rng.gen_range(25..=64)
+                    };
+                    let age = if member_i == 0 {
+                        rng.gen_range(90..220)
+                    } else {
+                        rng.gen_range(35..190)
+                    };
+                    world.people.push(Person {
+                        id: pid,
+                        name: format!("{fname} {surname}"),
+                        age_seasons: age,
+                        household_id: hh_id,
+                        region_id: rid,
+                        x: home_x,
+                        y: home_y,
+                        home_x,
+                        home_y,
+                        work_x,
+                        work_y,
+                        target_x: work_x,
+                        target_y: work_y,
+                        role,
+                        creed: hh_creed.clone(),
+                        fsm_state: HumanFsmState::RestingHome,
+                        hunger: rng.gen_range(15..55),
+                        thirst: rng.gen_range(15..55),
+                        energy: rng.gen_range(170..235),
+                        health: rng.gen_range(210..255),
+                        mood: rng.gen_range(10..45),
+                        stress: rng.gen_range(5..25),
+                        honesty,
+                        diligence: rng.gen_range(45..95),
+                        sociability: rng.gen_range(35..92),
+                        skill: rng.gen_range(20..70),
+                        coin: rng.gen_range(18..65),
+                        carrying: None,
+                        infection_strain: 0,
+                        infection_stage: InfectionStage::Healthy,
+                        infection_timer: 0,
+                        immune_strains: Vec::new(),
+                        ties: Vec::new(),
+                        journal: vec![format!("t0: Settled with family in {} as {}", world.graph.regions[&rid].name, role.as_str())],
+                        alive: true,
+                    });
+                    spawned += 1;
+                }
+
+                // Wire real Family social ties inside household
+                let hh_end_idx = world.people.len();
+                let member_ids: Vec<u32> = world.people[hh_start_idx..hh_end_idx].iter().map(|p| p.id).collect();
+                for idx in hh_start_idx..hh_end_idx {
+                    let my_id = world.people[idx].id;
+                    for &oid in &member_ids {
+                        if oid != my_id {
+                            world.people[idx].add_or_strengthen_tie(oid, TieKind::Family, 85);
+                        }
+                    }
+                }
+            }
         }
 
         // 7. Seed Autonomous Non-State Actors (Merchant Syndicate, Mercenary Free-Company, Wandering Cult)

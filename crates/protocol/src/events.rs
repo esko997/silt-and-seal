@@ -139,6 +139,12 @@ pub enum EventKind {
     FsmTransitioned,
     CodexInscribed,
     CodexAdopted,
+    // Atomic Living Valley: Cellular Biosphere & Individual Human Life
+    PathogenEmerged,
+    OutbreakDeclared,
+    HealerTreatedOutbreak,
+    TownFestivalHeld,
+    CitizenMilestone,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

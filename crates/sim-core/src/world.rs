@@ -197,6 +197,19 @@ pub struct WorldState {
     /// Rolling spectator-only trace of Policy & FSM firings and `BLINDED BY LIE!` detections.
     #[serde(default)]
     pub policy_traces: Vec<PolicyTraceEntry>,
+    /// 32x32 Conway-style cellular biosphere grids (water, salt, organisms, pathogens) per Region.
+    #[serde(default)]
+    pub biospheres: BTreeMap<RegionId, BiosphereGrid>,
+    /// Living viral/microbial pathogen strains evolving across the world.
+    #[serde(default)]
+    pub pathogen_strains: BTreeMap<u16, PathogenStrain>,
+    #[serde(default)]
+    pub next_strain_id: u16,
+    /// Individual named human beings simulated via compact classical FSMs.
+    #[serde(default)]
+    pub people: Vec<Person>,
+    #[serde(default)]
+    pub next_person_id: u32,
 }
 
 impl WorldState {
@@ -237,6 +250,11 @@ impl WorldState {
             sects: BTreeMap::new(),
             actor_fsms: BTreeMap::new(),
             policy_traces: Vec::new(),
+            biospheres: BTreeMap::new(),
+            pathogen_strains: BTreeMap::new(),
+            next_strain_id: 1,
+            people: Vec::new(),
+            next_person_id: 1,
         }
     }
 

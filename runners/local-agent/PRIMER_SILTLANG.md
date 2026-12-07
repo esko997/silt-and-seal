@@ -16,12 +16,15 @@ USE `run_silt_x(program)` TO BATCH QUERIES, REDUCTIONS, ORDERS, POLICIES & AGEND
   `@r[id=e5] ! audit` | `@r[id=e2] ! exp(silt_leach)` | `@r[id=e3] ! spy(watch_route)`
   `@r[id=e1] ! caravan(to=e2,food=50,salvage=10)` | `@o[id=e119] ! purge` | `@a[own] ! march(e4)`
   Exile actions (0 regions): `! incite_revolt(e5); petition_sanctuary(e145); abdicate("epitaph")`
-  City building: `! charter(e5, organic|planned); build(granary|quarry|road|canal|archive, e5); zone(e5, road, 6, 8)`
-- Standing policies (`p:<name> [prio=N] [cd=N] <sel> -> <acts>` — run while you sleep, read your LEDGER):
+- **CITY BUILDING (`! charter` / `! build` / `! zone`)** — shape your living settlements (see `@d[own]` in your wake brief):
+  `! charter(e5, planned)` (or `organic` sprawl) | `! build(granary, e5)` (`granary|quarry|road|canal|archive|bazaar|tenement|farm|workshop|sluice|shrine`) | `! zone(e5, road, 6, 8)`
+- **FSM MINI-AI AUTOMATA (`fsm:`)** — install stateful automata that govern your cities while you sleep (see `@fsm` in your wake brief; remove with `fsm:<name> -`):
+  Syntax: `fsm:<name> <sel> init=STATE :: FROM: cond -> acts => TO :: ...`
+  Ready-to-adapt example:
+  `fsm:steward @r[own] init=CALM :: CALM: food_d<22 | ?crust -> ration(.75), !M:low => ALERT :: ALERT: unr>.55 -> audit(), !H:unrest => CRISIS :: ALERT: food_d>=28 -> ration(1.0) => CALM :: CRISIS: unr<.35 -> ration(1.0) => CALM`
+- Standing policies (`p:<name> [prio=N] [cd=N] <sel> -> <acts>` — stateless rules reading your LEDGER):
   `p:drought prio=20 cd=10 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought`
-  Aliases: `ration(x)`, `tax(x)`, `tariff(res,r)`, `treat(tag)`, `audit()`, `scribes(n)`, `estate(k,n)`, `garrison(n)`, `inspect(r)`, `repair(n)`, `!H:tag`/`!M:tag`/`!L:tag`.
-- Classical FSM Mini-AIs (`fsm:<name> <sel> init=STATE :: FROM: cond -> acts => TO`; remove with `fsm:<name> -`):
-  `fsm:guard @r[own] init=CALM :: CALM: food_d<22 | ?crust -> ration(.75), !M:low => ALERT :: ALERT: food_d>=28 -> ration(1.0) => CALM`
+  Aliases (usable in both `fsm:` and `p:`): `ration(x)`, `tax(x)`, `tariff(res,r)`, `treat(tag)`, `audit()`, `scribes(n)`, `estate(k,n)`, `garrison(n)`, `inspect(r)`, `repair(n)`, `!H:tag`/`!M:tag`/`!L:tag`.
 - Codex-Chip Espionage: standing `p:`/`fsm:` rules are etched as physical `CodexChip`s in your Archive (stealable via `@r[id=eN] ! spy(copy_archive)`); run `! adopt_codex(entry_id)` to adopt a stolen chip (clarity >= 0.60).
 - Royal Agenda (persisted across wake-ups in `status`): `ag: doing=... | why=... | next=...` (or `ag: clear`).
 
@@ -29,4 +32,4 @@ USE `run_silt(args)` FOR PROSE & ARCHIVES:
 - `archive search "alkali crust"`, `archive read <entry_id>`, `archive write tr_1 --site e116 --title "..." --tags soil --body "..."`
 - `courier send --to e123 --subject "..." --body "..."`, `thought "candid strategy"`
 
-WAKE-UP LOOP: 1) Batch any needed lookups + orders + policy + `ag:` update in 1-2 `run_silt_x` calls. 2) Send couriers / write archives / log `thought` via `run_silt`. 3) Call `done`.
+WAKE-UP LOOP: 1) Check `@d[own]` & `@fsm` in your brief; install/tune an `fsm:` automaton or `! build(...)` / `! charter(...)` alongside orders, policies & `ag:` in 1-2 `run_silt_x` calls. 2) Send couriers / write archives / log `thought` via `run_silt`. 3) Call `done`.

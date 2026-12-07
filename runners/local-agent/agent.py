@@ -224,6 +224,8 @@ def _count_valid_actions_in_silt_x(output: str) -> int:
             s.startswith("order#")
             or ("policy '" in s and "installed" in s)
             or ("policy '" in s and "removed" in s)
+            or ("fsm '" in s and "installed" in s)
+            or ("fsm '" in s and "removed" in s)
             or s.startswith("agenda set")
             or s == "agenda cleared"
         ):
@@ -360,7 +362,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.token,
                 [
                     "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}",
                 ],
             )
             boot_brief = (

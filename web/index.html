@@ -42,6 +42,11 @@
     </div>
 
     <div class="top-right">
+      <button id="btn-open-tour" class="tbtn" title="Start 5-step interactive guided tour">[? TOUR]</button>
+      <button id="btn-open-guide" class="tbtn" title="Open Illustrated Pixel Field Guide &amp; shortcuts">[? GUIDE]</button>
+      <span class="top-sep">│</span>
+      <span class="observatory-pill hidden" id="observatory-pill" data-tip="observatory_mode">👁 LIVE OBSERVATORY</span>
+      <button id="btn-gm-unlock" class="tbtn accent hidden" title="Enter GM Bearer Token to unlock Game Master controls">[🔑 GM]</button>
       <span class="ws-status" id="ws-status" title="WebSocket stream">
         <span class="ws-dot" id="ws-dot"></span>
         <span id="ws-text">OFF</span>
@@ -114,7 +119,8 @@
         </div>
 
         <div class="toolbar-right">
-          <button class="chip zoom-btn" id="btn-zoom-region" title="Double-click a region on the ASCII map or click here to open 72×28 Local Site Zoom">[⌖ ZOOM]</button>
+          <button class="chip follow-btn" id="btn-cinema-follow" title="Auto-Follow Drama Cinema Mode — smoothly pans to latest major basin event every 12s">[🎬 FOLLOW]</button>
+          <button class="chip zoom-btn" id="btn-zoom-region" title="Double-click a region on the map or click here to open Local Town Zoom">[⌖ ZOOM]</button>
           <div class="legend-wrap" id="legend-wrap">
             <button class="chip" id="btn-legend-toggle" title="Toggle glyph legend (hover glyphs to pulse on map)">[? LEGEND]</button>
             <div class="legend-popover hidden" id="legend-popover">
@@ -146,6 +152,7 @@
             <span class="crumb-region hidden" id="iso-crumb-region">e1 Region</span>
             <span class="crumb-hint" id="iso-crumb-hint">Drag pan · Scroll zoom · Dbl-click 16×16 district · [R] reset</span>
             <div class="iso-crumb-actions">
+              <button class="tbtn hidden" id="btn-iso-bio" data-tip="biosphere_ca" title="Toggle 32×32 Cellular Biosphere Overlay [B]">[B: BIO CELLS]</button>
               <button class="tbtn" id="btn-iso-underground" title="Toggle SimCity 2000 Underground Strata Cutaway [U]">[U: STRATA]</button>
               <button class="tbtn" id="btn-iso-reset" title="Reset isometric camera [R]">[Reset Cam]</button>
               <button class="tbtn accent hidden" id="btn-iso-back">[← Back to Basin]</button>

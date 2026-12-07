@@ -29,6 +29,66 @@ const CREED_COLORS = {
   other: "#a69c8a",
 };
 
+const PERSON_ROLE_COLORS = {
+  farmer: "#a8b848",
+  waterbearer: "#48d1e8",
+  water_bearer: "#48d1e8",
+  stonecutter: "#d47a44",
+  builder: "#d47a44",
+  baker: "#f2e2bc",
+  trader: "#f2e2bc",
+  healer: "#3ee888",
+  scribe: "#b47cf0",
+  guard: "#6fa4eb",
+  elder: "#f2c649",
+};
+
+const PERSON_SKIN_TONES = [
+  "#e2b586",
+  "#c99564",
+  "#d6bfa1",
+  "#b26f48",
+  "#a99166",
+  "#966c52",
+];
+
+const BIO_ORGANISMS = {
+  1: { name: "GrainCrop", color: "#76d160", rgb: [118, 209, 96] },
+  2: { name: "SaltReed", color: "#4ad1bc", rgb: [74, 209, 188] },
+  3: { name: "AlkaliLichen", color: "#e0dac8", rgb: [224, 218, 200] },
+  4: { name: "AmberMycelia", color: "#f0b341", rgb: [240, 179, 65] },
+  5: { name: "SporeCap", color: "#d96be8", rgb: [217, 107, 232] },
+};
+
+function personRoleColor(role, creed) {
+  const k = String(role || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+  if (PERSON_ROLE_COLORS[k]) return PERSON_ROLE_COLORS[k];
+  if (k.includes("water")) return "#48d1e8";
+  if (k.includes("stone") || k.includes("build")) return "#d47a44";
+  if (k.includes("bak") || k.includes("trad")) return "#f2e2bc";
+  if (k.includes("heal")) return "#3ee888";
+  if (k.includes("scrib")) return "#b47cf0";
+  if (k.includes("guard") || k.includes("sold")) return "#6fa4eb";
+  if (k.includes("eld")) return "#f2c649";
+  if (k.includes("farm")) return "#a8b848";
+  return creedColor(creed);
+}
+
+function carryingPipColor(carrying) {
+  if (!carrying) return null;
+  const s = String(carrying).toLowerCase().trim();
+  if (!s || s === "none" || s === "nothing") return null;
+  if (s.includes("grain") || s.includes("food") || s.includes("bread") || s.includes("wheat")) return "#ffd84d";
+  if (s.includes("water") || s.includes("jar") || s.includes("jug")) return "#5ceeff";
+  if (s.includes("stone") || s.includes("salvage") || s.includes("brick") || s.includes("timber")) return "#b8b2a6";
+  if (s.includes("spore") || s.includes("herb") || s.includes("med") || s.includes("amber")) return "#f0a43c";
+  return "#f5d362";
+}
+
+function formatPersonStateLabel(fsmState) {
+  return String(fsmState || "idle").replaceAll("_", " ").toUpperCase();
+}
+
 const SCAR_INFO = {
   collapsed_aquifer: {
     label: "Collapsed Aquifer",
@@ -173,14 +233,17 @@ export class IsoViewport {
 
     this.mode = "world"; // "world" | "district"
     this.underground = false;
+    this.bioOverlay = false;
     this.districtRegionId = null;
 
     this.world = null;
     this.diff = null;
+    this.townDetail = null;
     this.overlay = "terrain";
     this.lens = "god";
     this.selectedRegionId = null;
     this.selectedActorId = null;
+    this.selectedPersonId = null;
     this.highlightedGlyphs = null;
     this.gmTool = null; // null | "glass_storm" | "unrest_spike" | "forged_rumor"
 
@@ -196,6 +259,10 @@ export class IsoViewport {
     this.entityHitboxes = []; // [{ kind, id, x, y, w, h, glyph, label, detail, regionId, raw }]
     this.districtHitTiles = []; // [{ gx, gy, wx, wy, elev, kind, glyph, label, detail }]
     this.districtHotspots = []; // [{ kind, hotspotKind, regionId, gx, gy, x, y, w, h, glyph, label, detail, ... }]
+    this.personHitboxes = []; // [{ kind: "person", entityId, personId, x, y, w, h, person, ... }]
+    this.callouts = []; // [{ id, regionId, text, color, createdAt, duration, stackIdx }]
+    this._personInterp = new Map(); // personId -> { fromX, fromY, toX, toY, curX, curY, startedAt, duration }
+    this._calloutSeq = 0;
     this.hoveredHit = null;
 
     // Interaction state
@@ -252,10 +319,14 @@ export class IsoViewport {
     const changed = this.mode !== nextMode || this.districtRegionId !== regionId;
     this.mode = nextMode;
     this.districtRegionId = nextMode === "district" ? regionId : null;
+    if (nextMode !== "district") {
+      this.bioOverlay = false;
+      this.personHitboxes = [];
+    }
     this.hoveredHit = null;
     if (changed) {
       this.resetCamera(false);
-      this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground);
+      this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground, this.bioOverlay);
     }
     this.dirty = true;
   }
@@ -263,10 +334,120 @@ export class IsoViewport {
   toggleUnderground(force) {
     const next = typeof force === "boolean" ? force : !this.underground;
     this.underground = next;
+    if (this.underground && this.bioOverlay) {
+      this.bioOverlay = false;
+    }
     this.hoveredHit = null;
-    this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground);
+    this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground, this.bioOverlay);
     this.dirty = true;
     return this.underground;
+  }
+
+  setBioOverlay(enabled) {
+    const next = Boolean(enabled);
+    if (next && this.underground) {
+      this.underground = false;
+    }
+    this.bioOverlay = next;
+    this.hoveredHit = null;
+    this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground, this.bioOverlay);
+    this.dirty = true;
+    return this.bioOverlay;
+  }
+
+  toggleBioOverlay(force) {
+    const next = typeof force === "boolean" ? force : !this.bioOverlay;
+    return this.setBioOverlay(next);
+  }
+
+  setTownDetail(data) {
+    const now = performance.now();
+    if (!data) {
+      this.townDetail = null;
+      this._personInterp.clear();
+      this.personHitboxes = [];
+      this.dirty = true;
+      return;
+    }
+    if (this.townDetail && this.townDetail.region_id !== data.region_id) {
+      this._personInterp.clear();
+    }
+    const nextIds = new Set();
+    for (const p of data.people || []) {
+      if (p?.id == null) continue;
+      nextIds.add(p.id);
+      const nx = Number(p.x ?? 16);
+      const ny = Number(p.y ?? 16);
+      const prev = this._personInterp.get(p.id);
+      if (prev) {
+        const dist = Math.hypot(nx - prev.curX, ny - prev.curY);
+        if (dist > 0.01 && dist < 14) {
+          this._personInterp.set(p.id, {
+            fromX: prev.curX,
+            fromY: prev.curY,
+            toX: nx,
+            toY: ny,
+            curX: prev.curX,
+            curY: prev.curY,
+            startedAt: now,
+            duration: 950,
+          });
+        } else {
+          this._personInterp.set(p.id, {
+            fromX: nx,
+            fromY: ny,
+            toX: nx,
+            toY: ny,
+            curX: nx,
+            curY: ny,
+            startedAt: now,
+            duration: 1,
+          });
+        }
+      } else {
+        this._personInterp.set(p.id, {
+          fromX: nx,
+          fromY: ny,
+          toX: nx,
+          toY: ny,
+          curX: nx,
+          curY: ny,
+          startedAt: now,
+          duration: 1,
+        });
+      }
+    }
+    for (const oldId of this._personInterp.keys()) {
+      if (!nextIds.has(oldId)) this._personInterp.delete(oldId);
+    }
+    this.townDetail = data;
+    this.dirty = true;
+  }
+
+  setSelectedPerson(personId) {
+    this.selectedPersonId = personId ?? null;
+    this.dirty = true;
+  }
+
+  pushCallout(regionId, text, color = "#ffd66b") {
+    if (regionId == null || !text) return;
+    const now = performance.now();
+    // Prune expired before computing stack index
+    this.callouts = this.callouts.filter((c) => now - c.createdAt < c.duration);
+    const sameRegCount = this.callouts.filter((c) => c.regionId === regionId).length;
+    this.callouts.push({
+      id: ++this._calloutSeq,
+      regionId,
+      text: String(text),
+      color: color || "#ffd66b",
+      createdAt: now,
+      duration: 4500,
+      stackIdx: sameRegCount % 3,
+    });
+    if (this.callouts.length > 18) {
+      this.callouts = this.callouts.slice(-18);
+    }
+    this.dirty = true;
   }
 
   setGmTool(toolKind) {
@@ -642,6 +823,8 @@ export class IsoViewport {
     // Screen-space HUD overlay for Underground Cutaway (World & District modes)
     if (this.underground) {
       this._drawUndergroundHud(ctx, rect.width, rect.height);
+    } else if (this.mode === "district" && this.bioOverlay) {
+      this._drawBioOverlayHud(ctx, rect.width, rect.height);
     }
     // Screen-space armed GM Toolbelt HUD strip
     if (this.gmTool) {
@@ -1031,6 +1214,9 @@ export class IsoViewport {
         this._drawGmTargetReticle(ctx, targetPl, ts);
       }
     }
+
+    // 8. Auto-fading Floating Pixel Event Callouts over World Atlas regions!
+    this._drawWorldCallouts(ctx, ts);
   }
 
   // -------------------------------------------------------------------------
@@ -1256,6 +1442,47 @@ export class IsoViewport {
       const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
       this._drawRegionNameplate(ctx, pl, diffByReg.get(r.id) || [], dimmed);
     }
+
+    this._drawWorldCallouts(ctx, ts);
+  }
+
+  _drawWorldCallouts(ctx, ts) {
+    if (!this.callouts.length) return;
+    const now = performance.now();
+    this.callouts = this.callouts.filter((c) => now - c.createdAt < c.duration);
+    if (!this.callouts.length) return;
+
+    ctx.save();
+    ctx.font = '700 9.5px "JetBrains Mono", monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    for (const c of this.callouts) {
+      const pl = this.plotById.get(c.regionId);
+      if (!pl) continue;
+      const p = clamp((now - c.createdAt) / c.duration, 0, 1);
+      const fadeIn = clamp(p / 0.12, 0, 1);
+      const fadeOut = p > 0.72 ? clamp((1 - p) / 0.28, 0, 1) : 1;
+      const alpha = fadeIn * fadeOut;
+      if (alpha <= 0.02) continue;
+
+      const driftY = Math.round(p * 34 + c.stackIdx * 17);
+      const cx = Math.round(pl.cx);
+      const cy = Math.round(pl.cy - 44 - driftY);
+      const tw = ctx.measureText(c.text).width + 12;
+      const bx = Math.round(cx - tw / 2);
+      const by = cy - 8;
+
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "rgba(14, 11, 8, 0.94)";
+      ctx.fillRect(bx, by, tw, 16);
+      ctx.strokeStyle = c.color || "#ffd66b";
+      ctx.lineWidth = 1.25;
+      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 15);
+      ctx.fillStyle = c.color || "#ffe7a3";
+      ctx.fillText(c.text, cx, cy + 0.5);
+    }
+    ctx.restore();
   }
 
   _drawDiamondFill(ctx, cx, cy, fillStyle) {
@@ -2618,6 +2845,7 @@ export class IsoViewport {
     // Build hit-test tiles & draw 16×16 in exact painter's order (gx + gy)
     this.districtHitTiles = [];
     this.districtHotspots = [];
+    this.personHitboxes = [];
     const hoveredTileKey =
       (this.hoveredHit?.kind === "district_tile" || this.hoveredHit?.kind === "district_hotspot") &&
       this.hoveredHit.gx != null &&
@@ -2754,6 +2982,11 @@ export class IsoViewport {
           );
         }
 
+        // Wave A4: 32×32 Cellular Biosphere micro-cell sub-diamonds (2×2 per macro-tile)
+        if (this.bioOverlay && this.townDetail?.biosphere && this.townDetail.region_id === r.id) {
+          this._drawBioTileSubcells(ctx, this.townDetail.biosphere, gx, gy, wp.x, wp.y, pulse, frame2);
+        }
+
         // Stamp District Building (including Living City tiles & animated construction scaffolding!)
         const b = buildings.get(key);
         if (b) {
@@ -2878,27 +3111,38 @@ export class IsoViewport {
       this._drawConstructionProgressBar(ctx, pb.wx, pb.wy, pb.pct, pb.isSovereign);
     }
 
-    // Town Square Crowd of animated pixel figures colored by actual pop_cohorts!
+    // Wave A4: Render Individual Walking Living Citizens from /v1/spectator/town (or static crowd fallback)
     const sqOrigin = tileToWorld(7.2, 8.5, 1);
-    this._drawDistrictCrowd(ctx, r, ts);
-    this.districtHotspots.push({
-      kind: "district_hotspot",
-      hotspotKind: "crowd",
-      regionId: r.id,
-      gx: 7,
-      gy: 8,
-      x: Math.round(sqOrigin.x - 38),
-      y: Math.round(sqOrigin.y - 18),
-      w: 76,
-      h: 36,
-      glyph: "pops",
-      label: `${r.name} Town Square Crowd`,
-      detail: crowdDetail,
-      tooltipTitle: `☻ ${r.name} Town Square Crowd`,
-      tooltipLive: crowdTooltip,
-    });
-    if (hoveredCrowd) {
-      hoveredOverlayTag = { x: sqOrigin.x, y: sqOrigin.y - 24, text: `Town Square (${r.pop_total ?? 0} POP)` };
+    const hasLivingPeople =
+      this.townDetail &&
+      this.townDetail.region_id === r.id &&
+      Array.isArray(this.townDetail.people) &&
+      this.townDetail.people.length > 0;
+
+    if (hasLivingPeople) {
+      this._drawLivingTownPeople(ctx, r, ts, pulse);
+    } else {
+      this.personHitboxes = [];
+      this._drawDistrictCrowd(ctx, r, ts);
+      this.districtHotspots.push({
+        kind: "district_hotspot",
+        hotspotKind: "crowd",
+        regionId: r.id,
+        gx: 7,
+        gy: 8,
+        x: Math.round(sqOrigin.x - 38),
+        y: Math.round(sqOrigin.y - 18),
+        w: 76,
+        h: 36,
+        glyph: "pops",
+        label: `${r.name} Town Square Crowd`,
+        detail: crowdDetail,
+        tooltipTitle: `☻ ${r.name} Town Square Crowd`,
+        tooltipLive: crowdTooltip,
+      });
+      if (hoveredCrowd) {
+        hoveredOverlayTag = { x: sqOrigin.x, y: sqOrigin.y - 24, text: `Town Square (${r.pop_total ?? 0} POP)` };
+      }
     }
 
     // Crisp floating pixel reticle label over hovered District Hotspot
@@ -3031,6 +3275,324 @@ export class IsoViewport {
     }
   }
 
+  _drawSubDiamondFill(ctx, cx, cy, halfW, halfH, fillStyle) {
+    ctx.fillStyle = fillStyle;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - halfH);
+    ctx.lineTo(cx + halfW, cy);
+    ctx.lineTo(cx, cy + halfH);
+    ctx.lineTo(cx - halfW, cy);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  _drawBioTileSubcells(ctx, bio, gx, gy, tileCx, tileCy, pulse, frame2) {
+    const bw = bio.width || 32;
+    const bh = bio.height || 32;
+    const subHW = TILE_W / 4; // 12
+    const subHH = TILE_H / 4; // 6
+
+    // 4 sub-diamonds (ox, oy) cleanly partition macro tile (gx, gy)
+    for (let oy = 0; oy < 2; oy++) {
+      for (let ox = 0; ox < 2; ox++) {
+        const bx = gx * 2 + ox;
+        const by = gy * 2 + oy;
+        if (bx < 0 || by < 0 || bx >= bw || by >= bh) continue;
+        const idx = by * bw + bx;
+
+        // Relative center offset inside macro diamond
+        const sx = tileCx + (ox - oy) * subHW;
+        const sy = tileCy + (ox + oy - 1) * subHH;
+
+        const water = bio.water?.[idx] ?? 0;
+        const org = bio.organism?.[idx] ?? 0;
+        const biomass = bio.biomass?.[idx] ?? 0;
+        const pathLoad = bio.pathogen_load?.[idx] ?? 0;
+
+        // 1. Blue-teal shimmer where water > 130
+        if (water > 130) {
+          const wFrac = clamp((water - 130) / 125, 0, 1);
+          const wAlpha = (0.16 + wFrac * 0.28 + pulse * 0.05).toFixed(2);
+          this._drawSubDiamondFill(ctx, sx, sy, subHW, subHH, `rgba(52, 202, 218, ${wAlpha})`);
+          if (wFrac > 0.35 && ((bx + by + frame2) & 1) === 0) {
+            ctx.fillStyle = "rgba(182, 250, 255, 0.55)";
+            ctx.fillRect(Math.round(sx - 2), Math.round(sy), 4, 1);
+          }
+        }
+
+        // 2. Colored cellular organism colonies scaled by biomass
+        const orgMeta = BIO_ORGANISMS[org];
+        if (orgMeta && biomass > 4) {
+          const bFrac = clamp(biomass / 255, 0.08, 1);
+          const [r0, g0, b0] = orgMeta.rgb;
+          const fillA = (0.20 + bFrac * 0.52).toFixed(2);
+          this._drawSubDiamondFill(ctx, sx, sy, subHW - 0.5, subHH - 0.3, `rgba(${r0},${g0},${b0},${fillA})`);
+          // Crisp pixel colony cluster in center of micro-cell
+          ctx.fillStyle = orgMeta.color;
+          ctx.fillRect(Math.round(sx - 1), Math.round(sy - 1), 2, 2);
+          if (biomass > 110) {
+            ctx.fillStyle = "rgba(255, 252, 232, 0.78)";
+            ctx.fillRect(Math.round(sx), Math.round(sy - 1), 1, 1);
+            ctx.fillStyle = orgMeta.color;
+            ctx.fillRect(Math.round(sx - 3), Math.round(sy), 2, 1);
+            ctx.fillRect(Math.round(sx + 2), Math.round(sy), 2, 1);
+          }
+        }
+
+        // 3. Pulsing crimson biohazard overlay wherever pathogen_load > 15
+        if (pathLoad > 15) {
+          const pFrac = clamp((pathLoad - 15) / 180, 0.15, 1);
+          const pAlpha = (0.26 + pFrac * 0.42 + pulse * 0.18).toFixed(2);
+          this._drawSubDiamondFill(ctx, sx, sy, subHW, subHH, `rgba(255, 42, 68, ${pAlpha})`);
+          ctx.fillStyle = pulse > 0.5 ? "#ffd0d6" : "#ff425a";
+          ctx.fillRect(Math.round(sx - 1), Math.round(sy - 1), 2, 2);
+        }
+      }
+    }
+  }
+
+  _drawLivingTownPeople(ctx, r, ts, pulse) {
+    const people = this.townDetail?.people || [];
+    const now = performance.now();
+    this.personHitboxes = [];
+
+    const drawList = [];
+    for (const p of people) {
+      if (p?.id == null) continue;
+      const interp = this._personInterp.get(p.id);
+      let ix = Number(p.x ?? 16);
+      let iy = Number(p.y ?? 16);
+      if (interp) {
+        const t = clamp((now - interp.startedAt) / Math.max(1, interp.duration), 0, 1);
+        const ease = 1 - (1 - t) * (1 - t);
+        ix = interp.fromX + (interp.toX - interp.fromX) * ease;
+        iy = interp.fromY + (interp.toY - interp.fromY) * ease;
+        interp.curX = ix;
+        interp.curY = iy;
+      }
+
+      const gx = clamp(ix / 2.0, 0, 15.5);
+      const gy = clamp(iy / 2.0, 0, 15.5);
+      const elev = this._districtElevation(clamp(Math.floor(gx), 0, 15), clamp(Math.floor(gy), 0, 15));
+      const wp = tileToWorld(gx, gy, elev);
+      drawList.push({ p, gx, gy, wx: wp.x, wy: wp.y });
+    }
+
+    // Painter's order: draw back-to-front so nearer citizens stand cleanly in front
+    drawList.sort((a, b) => (a.gx + a.gy) - (b.gx + b.gy) || a.p.id - b.p.id);
+
+    let selectedTag = null;
+    let hoveredTag = null;
+
+    for (const item of drawList) {
+      const { p, wx, wy } = item;
+      const roleStr = String(p.role || "Citizen");
+      const roleLow = roleStr.toLowerCase();
+      const fsmLow = String(p.fsm_state || "idle").toLowerCase();
+      const isSick = String(p.infection_stage || "").toLowerCase() === "symptomatic";
+      const isHealer = roleLow.includes("heal");
+      const isSelected = this.selectedPersonId === p.id;
+      const isHovered = this.hoveredHit?.kind === "person" && this.hoveredHit.personId === p.id;
+      const isStill = fsmLow.includes("sick") || fsmLow.includes("sleep") || fsmLow.includes("rest");
+      const bob = isStill ? 0 : (((this.animTick + p.id) >> 1) & 1);
+
+      const fx = Math.round(wx - 2);
+      const fy = Math.round(wy - 8 - bob);
+
+      // Selected citizen bright golden diamond ring underneath
+      if (isSelected || isHovered) {
+        ctx.save();
+        ctx.strokeStyle = isSelected ? "#ffe46b" : "#fff5cc";
+        ctx.lineWidth = isSelected ? 1.8 : 1.2;
+        ctx.beginPath();
+        ctx.moveTo(wx, wy - 5);
+        ctx.lineTo(wx + 9, wy);
+        ctx.lineTo(wx, wy + 5);
+        ctx.lineTo(wx - 9, wy);
+        ctx.closePath();
+        ctx.stroke();
+        if (isSelected) {
+          ctx.fillStyle = `rgba(255, 224, 102, ${(0.18 + 0.14 * pulse).toFixed(2)})`;
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Symptomatic pulsing bio-crimson/green halo
+      if (isSick) {
+        this._drawPulseRing(
+          ctx,
+          wx,
+          wy - 3,
+          7 + pulse * 2.5,
+          pulse > 0.5 ? "rgba(255, 62, 78, 0.85)" : "rgba(136, 232, 78, 0.80)"
+        );
+      }
+
+      // Ground shadow dot
+      ctx.fillStyle = "rgba(0, 0, 0, 0.52)";
+      ctx.fillRect(fx, Math.round(wy - 1), 5, 2);
+
+      // Crisp 6×10 pixel figure (dark 1px outline + head + role-colored tunic)
+      ctx.fillStyle = "#120e0b";
+      ctx.fillRect(fx - 1, fy - 1, 6, 10);
+
+      // Head (seeded skin tone, slightly pale if sick)
+      const skinCol = isSick
+        ? "#c7d4a6"
+        : PERSON_SKIN_TONES[hashInt(p.id * 17) % PERSON_SKIN_TONES.length];
+      ctx.fillStyle = skinCol;
+      ctx.fillRect(fx + 1, fy, 2, 2);
+
+      // Role-colored tunic
+      const tunicCol = personRoleColor(p.role, p.creed);
+      ctx.fillStyle = tunicCol;
+      ctx.fillRect(fx, fy + 2, 4, 5);
+      // Subtle tunic shoulder highlight
+      ctx.fillStyle = "rgba(255, 255, 255, 0.25)";
+      ctx.fillRect(fx, fy + 2, 1, 4);
+      // Boots / legs (alternating stride pixels when moving)
+      ctx.fillStyle = "#261d15";
+      ctx.fillRect(fx, fy + 7, 1, 1);
+      ctx.fillRect(fx + 3, fy + 7 - (bob ? 0 : 0), 1, 1);
+
+      // Healer bright emerald-white cross pip
+      if (isHealer) {
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(fx + 1, fy + 3, 2, 1);
+        ctx.fillRect(fx + 2, fy + 2, 1, 3);
+      }
+
+      // Carried-item pixel dot
+      const carryCol = carryingPipColor(p.carrying);
+      if (carryCol) {
+        ctx.fillStyle = "#120e0b";
+        ctx.fillRect(fx + 3, fy + 3, 3, 3);
+        ctx.fillStyle = carryCol;
+        ctx.fillRect(fx + 4, fy + 4, 2, 2);
+      }
+
+      // Tiny sparkle pip when actively healing_neighbor or building_tile!
+      if (fsmLow === "healing_neighbor" || fsmLow === "building_tile") {
+        const spCol = fsmLow === "healing_neighbor" ? "#72ffbd" : "#ffe670";
+        const spY = fy - 4 - (((this.animTick + p.id) >> 1) & 1);
+        ctx.fillStyle = spCol;
+        ctx.fillRect(Math.round(wx), spY, 1, 3);
+        ctx.fillRect(Math.round(wx - 1), spY + 1, 3, 1);
+      }
+
+      const carrySuffix = p.carrying && String(p.carrying).toLowerCase() !== "none"
+        ? ` (carrying ${p.carrying})`
+        : "";
+      const sickSuffix = isSick ? " · ☣ SICK" : "";
+      const label = `${p.name || `Citizen #${p.id}`} · ${roleStr} · ${formatPersonStateLabel(p.fsm_state)}${carrySuffix}${sickSuffix}`;
+
+      this.personHitboxes.push({
+        kind: "person",
+        entityId: p.id,
+        personId: p.id,
+        regionId: r.id,
+        x: fx - 4,
+        y: fy - 4,
+        w: 13,
+        h: 15,
+        glyph: "human_fsm",
+        label,
+        detail: `Age ${p.age_seasons ?? "?"}s · Mood ${Math.round((p.mood ?? 0.5) * 100)}% · Health ${Math.round((p.health ?? 1) * 100)}% · Click for Life Card`,
+        tooltipTitle: `👤 ${p.name || `Citizen #${p.id}`}`,
+        tooltipLive: `${roleStr} (${p.creed || "local"}) — ${formatPersonStateLabel(p.fsm_state)}${carrySuffix}. Health ${Math.round((p.health ?? 1) * 100)}%, Mood ${Math.round((p.mood ?? 0.5) * 100)}%, Coin ${Math.round(p.coin ?? 0)}.${isSick ? " Symptomatic infection active!" : ""}`,
+        person: p,
+      });
+
+      if (isSelected) {
+        selectedTag = { x: wx, y: fy - 8, text: `★ ${p.name || `#${p.id}`}` };
+      } else if (isHovered) {
+        hoveredTag = { x: wx, y: fy - 8, text: p.name || `#${p.id}` };
+      }
+    }
+
+    // Draw crisp floating nameplate for selected (and hovered) citizen
+    const drawTag = (tag, borderCol, textCol) => {
+      if (!tag) return;
+      ctx.save();
+      ctx.font = '700 9px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(tag.text).width + 10;
+      const bx = Math.round(tag.x - tw / 2);
+      const by = Math.round(tag.y - 14);
+      ctx.fillStyle = "rgba(14, 11, 8, 0.94)";
+      ctx.fillRect(bx, by, tw, 14);
+      ctx.strokeStyle = borderCol;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 13);
+      ctx.fillStyle = textCol;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag.text, bx + tw / 2, by + 7.5);
+      ctx.restore();
+    };
+    drawTag(hoveredTag, "#d4c39a", "#f5ebd6");
+    drawTag(selectedTag, "#ffe46b", "#fff4bd");
+  }
+
+  _drawBioOverlayHud(ctx, viewW, viewH) {
+    const bio = this.townDetail?.biosphere;
+    const counts = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, water: 0, pathogen: 0 };
+    if (bio) {
+      const len = (bio.width || 32) * (bio.height || 32);
+      for (let i = 0; i < len; i++) {
+        const o = bio.organism?.[i] ?? 0;
+        if (counts[o] != null) counts[o]++;
+        if ((bio.water?.[i] ?? 0) > 130) counts.water++;
+        if ((bio.pathogen_load?.[i] ?? 0) > 15) counts.pathogen++;
+      }
+    }
+
+    ctx.save();
+    const w = 248;
+    const h = 114;
+    const x = 12;
+    const y = Math.max(12, viewH - h - 12);
+
+    ctx.fillStyle = "rgba(10, 14, 11, 0.92)";
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeStyle = "#5ec97a";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#8ff5a4";
+    ctx.fillText("🌿 32×32 CELLULAR BIOSPHERE [B]", x + 8, y + 15);
+
+    ctx.font = '9.5px "JetBrains Mono", monospace';
+    const items = [
+      ["#76d160", `GrainCrop`, counts[1], 10, 32],
+      ["#4ad1bc", `SaltReed`, counts[2], 130, 32],
+      ["#e0dac8", `AlkaliLichen`, counts[3], 10, 48],
+      ["#f0b341", `AmberMycelia`, counts[4], 130, 48],
+      ["#d96be8", `SporeCap`, counts[5], 10, 64],
+      ["#34cada", `Water >130`, counts.water, 130, 64],
+    ];
+    for (const [col, name, cnt, ox, oy] of items) {
+      ctx.fillStyle = col;
+      ctx.fillRect(x + ox, y + oy - 7, 7, 7);
+      ctx.fillStyle = "#e6dec8";
+      ctx.fillText(`${name} ${bio ? cnt : ""}`, x + ox + 11, y + oy);
+    }
+
+    ctx.fillStyle = counts.pathogen > 0 ? "#ff4c61" : "#8fa092";
+    ctx.fillText(
+      counts.pathogen > 0
+        ? `☣ PATHOGEN PLUME: ${counts.pathogen} cell(s)!`
+        : "☣ PATHOGEN PLUME: none active",
+      x + 10,
+      y + 84
+    );
+
+    ctx.fillStyle = "#8a998d";
+    ctx.fillText("[B] Hide Bio · [U] Underground · Click citizen", x + 10, y + 102);
+    ctx.restore();
+  }
+
   _drawDistrictCrowd(ctx, r, ts) {
     const cohorts = r.pop_cohorts || [];
     const total = Math.max(1, cohorts.reduce((acc, c) => acc + (c.size || 0), 0));
@@ -3145,6 +3707,7 @@ export class IsoViewport {
 
     this.districtHitTiles = [];
     this.districtHotspots = [];
+    this.personHitboxes = [];
 
     // 1. Subterranean dark slate strata blocks + glowing verdigris aquifer + crystalline alkali veins
     for (let sum = 0; sum <= 30; sum++) {
@@ -3349,6 +3912,15 @@ export class IsoViewport {
     const wp = this._screenToWorld(sx, sy, rect.width, rect.height);
 
     if (this.mode === "district") {
+      // 0) Highest priority: individual walking living citizens (front-to-back)
+      if (!this.underground && this.personHitboxes.length) {
+        for (let i = this.personHitboxes.length - 1; i >= 0; i--) {
+          const pb = this.personHitboxes[i];
+          if (wp.x >= pb.x && wp.x <= pb.x + pb.w && wp.y >= pb.y && wp.y <= pb.y + pb.h) {
+            return { ...pb };
+          }
+        }
+      }
       // 1) Test clickable District Building / Crowd / Scar hotspots front-to-back first!
       for (let i = this.districtHotspots.length - 1; i >= 0; i--) {
         const hs = this.districtHotspots[i];
@@ -3456,14 +4028,14 @@ export class IsoViewport {
       if (ev.target !== this.canvas) return;
 
       const hit = this._hitTest(ev.clientX, ev.clientY);
-      const prevKey = this.hoveredHit ? `${this.hoveredHit.kind}:${this.hoveredHit.hotspotKind || ""}:${this.hoveredHit.regionId}:${this.hoveredHit.entityId}:${this.hoveredHit.gx},${this.hoveredHit.gy}` : "";
-      const nextKey = hit ? `${hit.kind}:${hit.hotspotKind || ""}:${hit.regionId}:${hit.entityId}:${hit.gx},${hit.gy}` : "";
+      const prevKey = this.hoveredHit ? `${this.hoveredHit.kind}:${this.hoveredHit.personId ?? ""}:${this.hoveredHit.hotspotKind || ""}:${this.hoveredHit.regionId}:${this.hoveredHit.entityId}:${this.hoveredHit.gx},${this.hoveredHit.gy}` : "";
+      const nextKey = hit ? `${hit.kind}:${hit.personId ?? ""}:${hit.hotspotKind || ""}:${hit.regionId}:${hit.entityId}:${hit.gx},${hit.gy}` : "";
       this.hoveredHit = hit;
       if (this.gmTool) {
         this.canvas.style.cursor = "crosshair";
       } else {
         this.canvas.style.cursor =
-          hit && (hit.kind === "district_hotspot" || hit.kind === "scar" || hit.kind === "courier" || hit.kind === "hoard_vault" || hit.kind === "customs_banner")
+          hit && (hit.kind === "person" || hit.kind === "district_hotspot" || hit.kind === "scar" || hit.kind === "courier" || hit.kind === "hoard_vault" || hit.kind === "customs_banner")
             ? "pointer"
             : "";
       }
@@ -3483,6 +4055,10 @@ export class IsoViewport {
           if (rid != null) {
             this.cb.onGmPaint?.(rid, this.gmTool);
           }
+          return;
+        }
+        if (hit && hit.kind === "person" && hit.person) {
+          this.cb.onSelectPerson?.(hit.person, hit);
           return;
         }
         if (hit) this.cb.onSelect?.(hit, ev);
