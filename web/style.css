@@ -288,7 +288,12 @@ input:focus, select:focus, textarea:focus {
   min-height: 0;
 }
 .factions-section {
-  flex: 1.15;
+  flex: 1.05;
+  border-bottom: 1px solid var(--border);
+}
+.free-powers-section {
+  flex: 0.62;
+  max-height: 220px;
   border-bottom: 1px solid var(--border);
 }
 .crises-section {
@@ -800,15 +805,66 @@ input:focus, select:focus, textarea:focus {
 
 .timeline-bar {
   display: flex;
-  align-items: center;
+  align-items: flex-end;
   gap: 8px;
-  padding: 4px 8px;
+  padding: 4px 8px 5px 8px;
   background: var(--panel-alt);
   border-top: 1px solid var(--border);
   flex-shrink: 0;
 }
-#scrub-range {
+.timeline-track-wrap {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.timeline-milestones {
+  position: relative;
+  height: 18px;
+  width: 100%;
+  border-bottom: 1px dotted #322a1f;
+}
+.tl-notch {
+  position: absolute;
+  bottom: 1px;
+  transform: translateX(-50%);
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: #17130e;
+  border: 1px solid var(--border-hi);
+  color: var(--ochre);
+  font-size: 9.5px;
+  line-height: 1;
+  cursor: pointer;
+  z-index: 2;
+  transition: transform 90ms ease, border-color 90ms ease, background 90ms ease;
+}
+.tl-notch.stagger {
+  bottom: 3px;
+}
+.tl-notch:hover,
+.tl-notch.active {
+  transform: translateX(-50%) translateY(-2px) scale(1.16);
+  z-index: 12;
+  background: #2e210f;
+  border-color: #ffe37a;
+  color: #fff6cf;
+  box-shadow: 0 0 8px rgba(240, 196, 81, 0.45);
+}
+.tl-notch.ms-coup { color: #d896ff; border-color: #6b3c8a; background: #1c1224; }
+.tl-notch.ms-fall { color: #ff8e88; border-color: #8a2e2a; background: #261110; }
+.tl-notch.ms-scar { color: #ffaa6b; border-color: #994924; background: #26140d; }
+.tl-notch.ms-econ { color: #ffe066; border-color: #8f6b1c; background: #241c0a; }
+.tl-notch.ms-war { color: #ff6e66; border-color: #9e2a24; background: #2b1010; }
+.tl-notch.ms-creed { color: #84e6f5; border-color: #2f6c78; background: #102024; }
+#scrub-range {
+  width: 100%;
+  margin: 0;
   accent-color: var(--ochre);
   cursor: pointer;
 }
@@ -919,11 +975,12 @@ input:focus, select:focus, textarea:focus {
   border: none;
   border-bottom: 2px solid transparent;
   border-right: 1px solid #262019;
-  padding: 6px 3px;
-  font-size: 10.5px;
+  padding: 6px 2px;
+  font-size: 9.8px;
   font-weight: 700;
   cursor: pointer;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
 }
 .tab:last-child {
   border-right: none;
@@ -1995,6 +2052,395 @@ input:focus, select:focus, textarea:focus {
   display: flex;
   flex-wrap: wrap;
   gap: 3px;
+}
+
+/* ======================== SLICE 4: FREE POWERS, [MINT] PANEL, GM TOOLBELT ======================== */
+/* Free Powers Compact Rail Cards */
+.free-power-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 6px;
+  background: #14110d;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--border-hi);
+  cursor: pointer;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+.free-power-card:hover {
+  background: var(--panel-elev);
+  border-color: var(--border-hi);
+}
+.free-power-card.selected {
+  background: #241c12;
+  border-color: var(--ochre);
+}
+.free-power-card.fp-syndicate { border-left-color: #f0c451; }
+.free-power-card.fp-mercenary { border-left-color: #e2584f; }
+.free-power-card.fp-cult { border-left-color: #b788e6; }
+
+.fp-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.fp-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+}
+.fp-name {
+  font-weight: 700;
+  font-size: 10.8px;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fp-kind-badge {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.fp-kind-badge.fp-syndicate {
+  color: #ffe380;
+  background: #2b210b;
+  border-color: #8a691e;
+}
+.fp-kind-badge.fp-mercenary {
+  color: #ffb2ad;
+  background: #2e1211;
+  border-color: #8a2c27;
+}
+.fp-kind-badge.fp-cult {
+  color: #dfb8ff;
+  background: #21132e;
+  border-color: #6b3f94;
+}
+.fp-status {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 9.6px;
+  color: #cfc3ab;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fp-muted { color: var(--muted); }
+.fp-contract {
+  color: #f5d27a;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.fp-pill {
+  font-size: 9px;
+  padding: 0 4px;
+  background: #1b1712;
+  border: 1px solid #3c3225;
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.fp-pill.fp-pill-gold {
+  color: #ffe482;
+  background: #33240c;
+  border-color: #9e7520;
+  font-weight: 700;
+}
+
+/* [MINT] Tab: Tarnishing Pixel Coins, FX Bars & Debt Meters */
+.mint-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.mint-card {
+  position: relative;
+  background: #14110d;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--ochre);
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.mint-card.mint-syndicate {
+  background: linear-gradient(180deg, #1b160d 0%, #14100b 100%);
+  border-color: #5c4820;
+}
+.mint-card.mint-frozen {
+  background: linear-gradient(180deg, #241110 0%, #160c0b 100%);
+  border-color: #8f2d28;
+}
+.mint-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.coin-pixel-img {
+  display: block;
+  width: 24px;
+  height: 24px;
+  flex-shrink: 0;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  background: #0c0a08;
+  border: 1px solid #3d3324;
+  padding: 1px;
+  cursor: help;
+}
+.mint-head-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.mint-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.mint-actor {
+  font-size: 11px;
+}
+.mint-code {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  background: #0d0b08;
+  border: 1px solid var(--border-hi);
+  color: var(--ink);
+}
+.mint-sub-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 9.6px;
+}
+.mint-purity-tag {
+  font-weight: 700;
+  padding: 0 4px;
+  border: 1px solid var(--border);
+  cursor: help;
+}
+.mint-purity-tag.mint-gold {
+  color: #ffe878;
+  background: #2e2309;
+  border-color: #9e761e;
+}
+.mint-purity-tag.mint-brass {
+  color: #d9b878;
+  background: #241d11;
+  border-color: #705830;
+}
+.mint-purity-tag.mint-lead {
+  color: #b5bac4;
+  background: #1b1d22;
+  border-color: #545963;
+}
+.mint-debase {
+  color: var(--muted);
+}
+.credit-frozen-stamp {
+  flex-shrink: 0;
+  padding: 2px 5px;
+  font-size: 8.8px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
+  letter-spacing: 0.05em;
+  color: #ffd0cd;
+  background: #591311;
+  border: 1.5px solid #ff4b45;
+  transform: rotate(-3deg);
+  box-shadow: 0 0 8px rgba(226, 72, 64, 0.35);
+}
+
+.mint-meter-row {
+  display: grid;
+  grid-template-columns: 88px 1fr 78px;
+  align-items: center;
+  gap: 6px;
+  font-size: 9.8px;
+  cursor: help;
+}
+.mint-m-lbl {
+  color: var(--muted);
+  white-space: nowrap;
+}
+.mint-m-val {
+  text-align: right;
+  font-weight: 700;
+  color: var(--ink);
+  white-space: nowrap;
+}
+.mint-bar-track {
+  position: relative;
+  height: 8px;
+  background: #0c0a08;
+  border: 1px solid #332b20;
+  overflow: hidden;
+}
+.mint-bar-fill {
+  height: 100%;
+}
+.mint-bar-fill.fx-ok { background: linear-gradient(90deg, #3a8f84, #6ee3d4); }
+.mint-bar-fill.fx-warn { background: linear-gradient(90deg, #b58326, #f0c451); }
+.mint-bar-fill.fx-crit { background: linear-gradient(90deg, #9c2521, #ff5d57); }
+.mint-parity-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: rgba(255, 245, 210, 0.65);
+}
+.mint-dual-track {
+  display: flex;
+}
+.mint-bar-treas {
+  height: 100%;
+  background: linear-gradient(90deg, #a67824, #f0c451);
+}
+.mint-bar-debt {
+  height: 100%;
+  background: linear-gradient(90deg, #8f221e, #ff5a54);
+}
+.mint-foot-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9.6px;
+  color: var(--muted);
+  border-top: 1px dotted #2c241b;
+  padding-top: 3px;
+}
+.mint-foot-meta strong {
+  color: #dfd3bd;
+}
+
+/* Sortable Basin Bazaar Price Board */
+.bazaar-table-wrap {
+  overflow-x: auto;
+}
+.bazaar-table th,
+.bazaar-table td {
+  padding: 3.5px 4px;
+  font-size: 10px;
+}
+.sortable-th {
+  cursor: pointer;
+  user-select: none;
+}
+.sortable-th:hover {
+  color: var(--ochre);
+}
+.sortable-th.sorted {
+  color: #ffe28a;
+}
+.bazaar-row {
+  cursor: pointer;
+}
+.bazaar-row:hover {
+  background: #1f1a13;
+}
+.bazaar-row.selected {
+  background: #2b2112;
+}
+.bazaar-seized-dot {
+  margin-left: 4px;
+  color: #ffe066;
+  font-size: 10px;
+}
+
+/* Click-on-Map GM Toolbelt & Floating Toast */
+.gm-toolbelt-card.is-armed {
+  border-color: var(--cinnabar);
+  border-left: 3px solid #ff4d45;
+  background: linear-gradient(180deg, #241110 0%, #170e0c 100%);
+}
+.gm-toolbelt-hint {
+  font-size: 10px;
+  color: #d6c8b2;
+  margin-bottom: 7px;
+  line-height: 1.38;
+}
+.gm-paint-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  margin-bottom: 6px;
+}
+.gm-paint-btn {
+  border: 1px solid #52402a;
+  background: #1a150f;
+  padding: 5px 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-align: center;
+}
+.gm-paint-btn.armed {
+  color: #fff3bd;
+  background: #571714;
+  border-color: #ffe066;
+  box-shadow: 0 0 10px rgba(255, 86, 74, 0.42);
+}
+#btn-gm-disarm[disabled] {
+  opacity: 0.45;
+  cursor: default;
+}
+.gm-log-list {
+  margin-top: 5px;
+  padding-top: 5px;
+  border-top: 1px dotted #382c20;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.gm-log-row {
+  font-size: 9.8px;
+  color: #cfbfa4;
+  padding: 2px 5px;
+  background: #100d0a;
+  border-left: 2px solid var(--ochre);
+}
+#iso-canvas.gm-armed {
+  cursor: crosshair;
+  box-shadow: inset 0 0 0 2px rgba(255, 84, 74, 0.72);
+}
+.gm-toast {
+  position: absolute;
+  bottom: 34px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 250;
+  max-width: 90%;
+  padding: 6px 12px;
+  background: rgba(24, 34, 18, 0.95);
+  border: 1px solid var(--moss);
+  color: #e4ffd4;
+  font-size: 11px;
+  font-weight: 700;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gm-toast.error {
+  background: rgba(54, 14, 14, 0.96);
+  border-color: var(--cinnabar);
+  color: #ffd0cd;
 }
 
 /* ======================== RESPONSIVE BREAKPOINTS ======================== */

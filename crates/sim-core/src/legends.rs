@@ -656,6 +656,100 @@ impl LegendsGenerator {
             world.pops.insert(primary_sid, cohorts);
         }
 
+        // 7. Seed Autonomous Non-State Actors (Merchant Syndicate, Mercenary Free-Company, Wandering Cult)
+        let frontier_rid = region_ids
+            .iter()
+            .copied()
+            .find(|rid| world.graph.region_controller.get(rid).copied().flatten().is_none())
+            .unwrap_or(region_ids[0]);
+        let frontier_sid = world.graph.region_primary_site(frontier_rid);
+
+        // 7a. Merchant Syndicate (basin creditor & customs house)
+        let synd_id = world.graph.alloc_id();
+        world.graph.actors.insert(
+            synd_id,
+            Actor {
+                id: synd_id,
+                name: "Gilded Cistern Syndicate".into(),
+                actor_kind: ActorKind::Syndicate,
+                active: true,
+                capital_site_id: None,
+                doctrine_tags: vec!["free_trade".into(), "credit_ledger".into()],
+            },
+        );
+        world.ledgers.insert(synd_id, EpistemicLedger::new(synd_id));
+        let mut synd_cur = CurrencyState::new(synd_id, "GCS");
+        synd_cur.treasury_coin = 950.0;
+        synd_cur.salvage_reserves = 180.0;
+        world.currencies.insert(synd_id, synd_cur);
+
+        // 7b. Mercenary Free-Company with a standing contractable Army
+        let merc_id = world.graph.alloc_id();
+        world.graph.actors.insert(
+            merc_id,
+            Actor {
+                id: merc_id,
+                name: "Ashen Spear Free-Company".into(),
+                actor_kind: ActorKind::Mercenary,
+                active: true,
+                capital_site_id: None,
+                doctrine_tags: vec!["coin_oath".into()],
+            },
+        );
+        world.ledgers.insert(merc_id, EpistemicLedger::new(merc_id));
+        let mut merc_cur = CurrencyState::new(merc_id, "ASH");
+        merc_cur.treasury_coin = 350.0;
+        world.currencies.insert(merc_id, merc_cur);
+
+        let merc_army_id = world.graph.alloc_id();
+        let merc_loc = match frontier_sid {
+            Some(sid) => EntityLocation::AtSite {
+                site_id: sid,
+                region_id: frontier_rid,
+            },
+            None => EntityLocation::InRegion {
+                region_id: frontier_rid,
+            },
+        };
+        let frontier_name = world.graph.regions[&frontier_rid].name.clone();
+        world.graph.armies.insert(
+            merc_army_id,
+            Army {
+                id: merc_army_id,
+                name: "Ashen Spear Banner".into(),
+                owner_actor_id: merc_id,
+                commander_char_id: None,
+                location: merc_loc,
+                path: Vec::new(),
+                strength: 110,
+                morale: 0.85,
+                food_supply: 220,
+                water_supply: 220,
+                active: true,
+                biography: vec![ProvenanceEvent {
+                    tick: 0,
+                    actor: Some(merc_id),
+                    action: "chartered".into(),
+                    detail: format!("Camped at {frontier_name} awaiting coin contracts"),
+                }],
+            },
+        );
+
+        // 7c. Wandering Cult operating across borders
+        let cult_id = world.graph.alloc_id();
+        world.graph.actors.insert(
+            cult_id,
+            Actor {
+                id: cult_id,
+                name: "Order of the Weeping Spore".into(),
+                actor_kind: ActorKind::Cult,
+                active: true,
+                capital_site_id: None,
+                doctrine_tags: vec!["spore_mystic".into(), "wandering_pilgrims".into()],
+            },
+        );
+        world.ledgers.insert(cult_id, EpistemicLedger::new(cult_id));
+
         (world, bus)
     }
 }

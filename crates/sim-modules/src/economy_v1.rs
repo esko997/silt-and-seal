@@ -662,7 +662,12 @@ impl SimModule for EconomyV1 {
             }
 
             if let Some(aid) = controller {
-                *actor_tax_income.entry(aid).or_insert(0.0) += site_tax_coin;
+                let effective_tax = if ctx.world.seized_customs.contains_key(&rid) {
+                    site_tax_coin * 0.60
+                } else {
+                    site_tax_coin
+                };
+                *actor_tax_income.entry(aid).or_insert(0.0) += effective_tax;
             }
 
             let stocks = [

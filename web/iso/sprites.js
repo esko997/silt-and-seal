@@ -449,6 +449,215 @@ function buildWaxFogStamp() {
   return addPixelOutline(canvas, "#1c0b0b");
 }
 
+function buildCustomsBanner() {
+  const { canvas, ctx } = makeCanvas(24, 24);
+  // Crimson-and-gold syndicate customs heraldic pennant backdrop
+  rect(ctx, 4, 2, 16, 15, "#591817");
+  rect(ctx, 5, 3, 14, 13, "#7a211e");
+  // Swallowtail banner bottom notch
+  rect(ctx, 4, 17, 6, 2, "#591817");
+  rect(ctx, 14, 17, 6, 2, "#591817");
+  rect(ctx, 5, 19, 3, 2, "#421110");
+  rect(ctx, 16, 19, 3, 2, "#421110");
+  // Gold banner top rod + finials
+  hline(ctx, 3, 20, 2, "#f0c451");
+  hline(ctx, 4, 19, 1, "#fff2ad");
+  px(ctx, 2, 2, "#ffd966");
+  px(ctx, 21, 2, "#ffd966");
+  // Subtle gold inner border trim
+  hline(ctx, 5, 18, 3, "#c99634");
+  vline(ctx, 5, 3, 15, "#9c6d22");
+  vline(ctx, 18, 3, 15, "#9c6d22");
+
+  // Golden Merchant Balance Scale emblem centered in pennant
+  // Central balance pillar & pedestal
+  vline(ctx, 11, 5, 14, "#ffd84d");
+  vline(ctx, 12, 5, 14, "#c98f22");
+  hline(ctx, 9, 14, 14, "#f0b835");
+  hline(ctx, 10, 13, 13, "#fff0a6");
+  // Top balance finial
+  rect(ctx, 11, 4, 2, 2, "#fff5ba");
+  // Horizontal balance beam
+  hline(ctx, 6, 17, 6, "#ffe47a");
+  hline(ctx, 7, 16, 7, "#c98f22");
+  // Left & right hanging chains
+  px(ctx, 7, 8, "#e6b84c");
+  px(ctx, 6, 9, "#e6b84c");
+  px(ctx, 8, 9, "#c98f22");
+  px(ctx, 16, 8, "#e6b84c");
+  px(ctx, 15, 9, "#c98f22");
+  px(ctx, 17, 9, "#e6b84c");
+  // Left weighing pan
+  hline(ctx, 5, 9, 10, "#fff0a6");
+  hline(ctx, 6, 8, 11, "#e09f2b");
+  // Right weighing pan
+  hline(ctx, 14, 18, 10, "#fff0a6");
+  hline(ctx, 15, 17, 11, "#e09f2b");
+
+  return addPixelOutline(canvas, "#170c0a");
+}
+
+// ---------------------------------------------------------------------------
+// 2B. PROGRAMMATIC TARNISHING PIXEL COIN SPRITE GENERATOR (20×20 Data URL)
+// ---------------------------------------------------------------------------
+const _coinUrlCache = new Map();
+
+export function getCoinDataUrl(purity = 1.0, frozen = false) {
+  const p = Number.isFinite(Number(purity)) ? Number(purity) : 1.0;
+  const tier = p >= 0.85 ? "gold" : p >= 0.60 ? "brass" : "lead";
+  const isFrozen = Boolean(frozen);
+  const key = `${tier}|${isFrozen ? 1 : 0}`;
+  if (_coinUrlCache.has(key)) return _coinUrlCache.get(key);
+
+  const { canvas, ctx } = makeCanvas(20, 20);
+  const cx = 9.5;
+  const cy = 9.5;
+
+  const pal = tier === "gold"
+    ? {
+        rimHi: "#fff7c2",
+        rimLo: "#9c6410",
+        faceHi: "#ffe266",
+        face: "#f0b429",
+        faceSh: "#c98618",
+        sealHi: "#fff9d6",
+        sealLo: "#9e6611",
+        outline: "#241608",
+      }
+    : tier === "brass"
+    ? {
+        rimHi: "#d4ba78",
+        rimLo: "#5c4620",
+        faceHi: "#b8964f",
+        face: "#947438",
+        faceSh: "#6e5426",
+        sealHi: "#c7ab69",
+        sealLo: "#57421e",
+        patina: "#4f806e",
+        outline: "#1f180c",
+      }
+    : {
+        rimHi: "#8a8f99",
+        rimLo: "#2a2c33",
+        faceHi: "#6d717a",
+        face: "#52555e",
+        faceSh: "#383b42",
+        sealHi: "#7a7e87",
+        sealLo: "#282a30",
+        crack: "#1c1d21",
+        outline: "#121317",
+      };
+
+  // Helper: clipped notches / ragged bites out of the coin disk
+  const isChipped = (x, y) => {
+    if (tier === "brass") {
+      // 1 clean clipped notch on upper-right edge
+      if (x >= 14 && y <= 6 && x + (6 - y) >= 16) return true;
+    } else if (tier === "lead") {
+      // Ragged multi-bite clipped edges on lead/tin coin
+      if (x >= 13 && y <= 6 && x + (6 - y) >= 15) return true;
+      if (x <= 5 && y >= 13 && (5 - x) + y >= 15) return true;
+      if (x >= 14 && y >= 13 && x + y >= 28) return true;
+      if (x <= 4 && y <= 5 && x + y <= 7) return true;
+      if ((x === 9 || x === 10) && y <= 2) return true;
+    }
+    return false;
+  };
+
+  for (let y = 1; y < 19; y++) {
+    for (let x = 1; x < 19; x++) {
+      if (isChipped(x, y)) continue;
+      const dx = x - cx;
+      const dy = y - cy;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const maxR = tier === "lead"
+        ? 7.8 + (hash2d(x, y, 509) - 0.5) * 0.9
+        : 8.1;
+      if (dist > maxR) continue;
+
+      let col = pal.face;
+      if (dist >= 6.4) {
+        // Outer minted rim
+        col = dx + dy < 0 ? pal.rimHi : pal.rimLo;
+      } else if (dist >= 5.3) {
+        // Inner recessed ring groove
+        col = dx + dy < 0 ? pal.faceSh : pal.faceHi;
+      } else {
+        // Coin face lighting
+        const n = hash2d(x, y, tier === "gold" ? 101 : tier === "brass" ? 211 : 307);
+        if (dx + dy < -2.2) col = pal.faceHi;
+        else if (dx + dy > 2.5) col = pal.faceSh;
+        else if (n > 0.82) col = pal.faceHi;
+        else if (n < 0.16) col = pal.faceSh;
+
+        // Oxidized patina flecks on brass
+        if (tier === "brass" && n > 0.87 && (x + y) % 3 === 0) {
+          col = pal.patina;
+        }
+      }
+      px(ctx, x, y, col);
+    }
+  }
+
+  // Embossed central seal emblem (sharp & gleaming on gold, worn on brass, cracked on lead)
+  if (tier === "gold") {
+    // Embossed imperial diamond-and-crown seal + gleam
+    hline(ctx, 8, 11, 6, pal.sealHi);
+    px(ctx, 7, 7, pal.sealHi);
+    px(ctx, 12, 7, pal.sealLo);
+    rect(ctx, 8, 7, 4, 6, pal.face);
+    hline(ctx, 9, 10, 7, pal.sealHi);
+    hline(ctx, 8, 11, 9, pal.sealHi);
+    hline(ctx, 8, 11, 10, pal.sealLo);
+    hline(ctx, 9, 10, 12, pal.sealLo);
+    px(ctx, 7, 12, pal.sealLo);
+    px(ctx, 12, 12, pal.sealLo);
+    // Gleaming specular pixel sparkle at top-left rim
+    px(ctx, 5, 5, "#ffffff");
+    px(ctx, 6, 4, "#fffbe0");
+    px(ctx, 4, 6, "#fffbe0");
+  } else if (tier === "brass") {
+    // Worn dulled seal motif
+    hline(ctx, 8, 11, 8, pal.sealHi);
+    hline(ctx, 8, 11, 11, pal.sealLo);
+    vline(ctx, 9, 7, 12, pal.sealHi);
+    vline(ctx, 10, 7, 12, pal.sealLo);
+    // Exposed darker edge along clipped notch
+    px(ctx, 13, 5, pal.rimLo);
+    px(ctx, 14, 6, pal.rimLo);
+  } else {
+    // Faint worn stamp + dark crack line across chipped lead coin
+    rect(ctx, 8, 8, 3, 3, pal.sealLo);
+    px(ctx, 8, 8, pal.sealHi);
+    const crack = [[6, 5], [7, 6], [8, 7], [9, 8], [10, 9], [11, 10], [12, 11], [12, 12], [13, 13]];
+    for (const [kx, ky] of crack) {
+      px(ctx, kx, ky, pal.crack);
+    }
+  }
+
+  addPixelOutline(canvas, pal.outline);
+
+  // Crimson X stamp across coin face if sovereign credit is frozen!
+  if (isFrozen) {
+    for (let i = 3; i <= 16; i++) {
+      // Dark under-shadow for crisp contrast
+      px(ctx, i, i + 1, "#520b09");
+      px(ctx, 19 - i, i + 1, "#520b09");
+      // Bold crimson X strokes (2px thick)
+      px(ctx, i, i, "#ff3b35");
+      if (i < 16) px(ctx, i + 1, i, "#e02420");
+      px(ctx, 19 - i, i, "#ff3b35");
+      if (19 - i > 3) px(ctx, 18 - i, i, "#e02420");
+    }
+    // Bright highlight at X center
+    rect(ctx, 9, 9, 2, 2, "#ff9994");
+  }
+
+  const url = canvas.toDataURL("image/png");
+  _coinUrlCache.set(key, url);
+  return url;
+}
+
 // ---------------------------------------------------------------------------
 // 3. ISOMETRIC ARCHITECTURAL BUILDING SPRITES (48×48, bottom-center anchor at (24, 38))
 // ---------------------------------------------------------------------------
@@ -1352,6 +1561,7 @@ export function getSpriteAtlas() {
       farm_withered: buildFarmDecal(false),
       water_canal: [buildWaterCanal(0), buildWaterCanal(1)],
       wax_fog_stamp: buildWaxFogStamp(),
+      customs_banner: buildCustomsBanner(),
     },
     buildings: {
       sluice_ok: buildSluiceSprite(false),

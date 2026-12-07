@@ -33,6 +33,8 @@ pub struct TokenBundle {
     pub world_id: String,
     pub gm_token: String,
     pub actors: BTreeMap<String, ActorTokenEntry>,
+    #[serde(default)]
+    pub nonstate_actors: BTreeMap<String, ActorTokenEntry>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +154,7 @@ impl AppState {
         let mut wake_trackers = BTreeMap::new();
         let mut wake_channels = BTreeMap::new();
         let mut actor_entries = BTreeMap::new();
+        let mut nonstate_entries = BTreeMap::new();
 
         for (&aid, actor) in &engine.world.graph.actors {
             let tok = derive_token(seed, &actor.name, aid.0);
@@ -160,14 +163,16 @@ impl AppState {
             wake_trackers.insert(aid, ActorWakeTracker::default());
             let (tx, _) = broadcast::channel(16);
             wake_channels.insert(aid, tx);
-            actor_entries.insert(
-                actor.name.clone(),
-                ActorTokenEntry {
-                    actor_id: aid,
-                    actor_name: actor.name.clone(),
-                    token: tok,
-                },
-            );
+            let entry = ActorTokenEntry {
+                actor_id: aid,
+                actor_name: actor.name.clone(),
+                token: tok,
+            };
+            if actor.actor_kind == ActorKind::Sovereign {
+                actor_entries.insert(actor.name.clone(), entry);
+            } else {
+                nonstate_entries.insert(actor.name.clone(), entry);
+            }
         }
 
         let (spectator_tx, _) = broadcast::channel(64);
@@ -175,6 +180,7 @@ impl AppState {
             world_id: wid,
             gm_token: gm_token.clone(),
             actors: actor_entries,
+            nonstate_actors: nonstate_entries,
         };
 
         let rt = ServerRuntime {
@@ -251,8 +257,16 @@ impl ServerRuntime {
         if self.paused {
             return true;
         }
-        let any_active = self.engine.world.graph.actors.values().any(|a| a.active);
-        if !any_active && !self.engine.world.graph.actors.is_empty() {
+        let playable_actors: Vec<_> = self
+            .engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| matches!(a.actor_kind, ActorKind::Sovereign | ActorKind::Exile))
+            .collect();
+        let any_active = playable_actors.iter().any(|a| a.active);
+        if !any_active && !playable_actors.is_empty() {
             self.paused = true;
             self.pause_reason = Some("era_ended".into());
             let _ = self.spectator_tx.send(

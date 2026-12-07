@@ -3,6 +3,7 @@ pub mod ecology_v1;
 pub mod economy_v1;
 pub mod epistemic_v1;
 pub mod logistics_v1;
+pub mod nonstate_v1;
 pub mod politics_v1;
 pub mod pops_v1;
 
@@ -15,6 +16,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(logistics_v1::LogisticsV1::default()),
         Box::new(economy_v1::EconomyV1::default()),
         Box::new(pops_v1::PopsV1::default()),
+        Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
         Box::new(archives_v1::ArchivesV1::default()),
         Box::new(epistemic_v1::EpistemicV1::default()),
@@ -851,5 +853,151 @@ mod tests {
         assert_eq!(after_recopy.biography[0].action, "authored");
         assert_eq!(after_recopy.biography[1].action, "recopied");
         assert_eq!(after_recopy.biography[1].actor, Some(actor_id));
+    }
+
+    #[test]
+    fn syndicate_seizes_customs_on_default() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("syndicate_test", 13579, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereign_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active Sovereign actor");
+        let synd_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Syndicate)
+            .map(|a| a.id)
+            .expect("expected active Syndicate actor");
+        let sov_regions = engine.world.graph.actor_regions(sovereign_id);
+        assert!(!sov_regions.is_empty());
+
+        let mut borrow_params = BTreeMap::new();
+        borrow_params.insert("amount".into(), FieldValue::Float(400.0));
+        engine.submit_order(sovereign_id, "borrow", borrow_params);
+        engine.step_n(1);
+
+        engine.submit_order(sovereign_id, "default", BTreeMap::new());
+        engine.step_n(1);
+
+        let seized_ev = engine
+            .bus
+            .history
+            .iter()
+            .find(|e| {
+                e.kind == EventKind::CustomsSeized
+                    && e.secondary_entities == vec![synd_id, sovereign_id]
+                    && e.chronicle_tier == ChronicleTier::Historic
+            })
+            .expect("expected Historic CustomsSeized event after sovereign default");
+        let seized_rid = seized_ev.primary_entity;
+        assert!(
+            sov_regions.contains(&seized_rid),
+            "expected seized region {seized_rid} to belong to defaulter {sovereign_id}"
+        );
+        assert_eq!(
+            engine.world.seized_customs.get(&seized_rid).copied(),
+            Some(synd_id),
+            "expected world.seized_customs to record the Syndicate"
+        );
+
+        // Next tick must not double-seize another region from the same DebtDefaulted event
+        let seized_count_before = engine.world.seized_customs.len();
+        engine.step_n(1);
+        assert_eq!(
+            engine.world.seized_customs.len(),
+            seized_count_before,
+            "expected single DebtDefaulted event to seize customs only once"
+        );
+    }
+
+    #[test]
+    fn mercenary_hire_and_defection_on_outbid() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("merc_test", 24680, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least two Sovereign actors");
+        let sov_a = sovereigns[0];
+        let sov_b = sovereigns[1];
+
+        let merc_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Mercenary)
+            .map(|a| a.id)
+            .expect("expected active Mercenary actor");
+
+        // Sovereign A hires Mercenary for 200 coin
+        let mut hire_a = BTreeMap::new();
+        hire_a.insert("merc_actor".into(), FieldValue::Entity(merc_id));
+        hire_a.insert("payment".into(), FieldValue::Float(200.0));
+        engine.submit_order(sov_a, "hire_mercs", hire_a);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::MercenaryContracted
+                    && e.primary_entity == merc_id
+                    && e.secondary_entities == vec![sov_a]
+                    && e.chronicle_tier == ChronicleTier::Notable
+            }),
+            "expected MercenaryContracted event for Sovereign A"
+        );
+        assert_eq!(
+            engine.world.merc_contracts[&merc_id].employer_actor_id,
+            sov_a
+        );
+
+        // Lowball bid from Sovereign B (< 1.25x = 250) must be rejected
+        let mut low_b = BTreeMap::new();
+        low_b.insert("merc_actor".into(), FieldValue::Entity(merc_id));
+        low_b.insert("payment".into(), FieldValue::Float(220.0));
+        engine.submit_order(sov_b, "hire_mercs", low_b);
+        engine.step_n(1);
+        assert_eq!(
+            engine.world.merc_contracts[&merc_id].employer_actor_id,
+            sov_a,
+            "expected lowball bid below 1.25x to leave contract with Sovereign A"
+        );
+
+        // Sovereign B outbids by > 1.25x (260 > 250) -> Mercenary defects to B
+        let mut outbid_b = BTreeMap::new();
+        outbid_b.insert("merc_actor".into(), FieldValue::Entity(merc_id));
+        outbid_b.insert("payment".into(), FieldValue::Float(260.0));
+        engine.submit_order(sov_b, "hire_mercs", outbid_b);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::MercenaryDefected
+                    && e.primary_entity == merc_id
+                    && e.secondary_entities == vec![sov_a, sov_b]
+                    && e.payload["reason"] == "outbid"
+                    && e.chronicle_tier == ChronicleTier::Historic
+            }),
+            "expected Historic MercenaryDefected event with reason=outbid"
+        );
+        let contract = &engine.world.merc_contracts[&merc_id];
+        assert_eq!(contract.employer_actor_id, sov_b);
+        assert!((contract.coin_per_season - 260.0).abs() < 1e-6);
     }
 }

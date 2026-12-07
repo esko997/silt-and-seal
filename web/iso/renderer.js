@@ -181,6 +181,7 @@ export class IsoViewport {
     this.selectedRegionId = null;
     this.selectedActorId = null;
     this.highlightedGlyphs = null;
+    this.gmTool = null; // null | "glass_storm" | "unrest_spike" | "forged_rumor"
 
     // Camera state (world coordinates centered on screen)
     this.cam = { x: 0, y: 120, zoom: 1.0 };
@@ -265,6 +266,51 @@ export class IsoViewport {
     this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground);
     this.dirty = true;
     return this.underground;
+  }
+
+  setGmTool(toolKind) {
+    this.gmTool = toolKind || null;
+    this.canvas.classList.toggle("gm-armed", Boolean(this.gmTool));
+    if (!this.gmTool) {
+      this.canvas.style.cursor = "";
+    }
+    this.dirty = true;
+  }
+
+  _gmToolMeta(toolKind = this.gmTool) {
+    switch (toolKind) {
+      case "glass_storm":
+        return { icon: "⚡", short: "GLASS STORM", verb: "DROP GLASS STORM ON", color: "#ffd84d" };
+      case "unrest_spike":
+        return { icon: "🔥", short: "UNREST SPIKE", verb: "SPIKE UNREST IN", color: "#ff5c52" };
+      case "forged_rumor":
+        return { icon: "✉", short: "FORGED RUMOR", verb: "PLANT FORGED RUMOR IN", color: "#f0b44c" };
+      default:
+        return null;
+    }
+  }
+
+  _seizedCustomsMap() {
+    const map = new Map();
+    const w = this.world;
+    if (!w) return map;
+    for (const sc of w.seized_customs || []) {
+      if (sc?.region_id != null) {
+        map.set(sc.region_id, {
+          syndicate_id: sc.syndicate_id,
+          syndicate_name: sc.syndicate_name || `Syndicate e${sc.syndicate_id}`,
+        });
+      }
+    }
+    for (const r of w.regions || []) {
+      if (r.seized_by && !map.has(r.id)) {
+        map.set(r.id, {
+          syndicate_id: r.seized_by.actor_id,
+          syndicate_name: r.seized_by.actor_name || `Syndicate e${r.seized_by.actor_id}`,
+        });
+      }
+    }
+    return map;
   }
 
   resetCamera(smooth = true) {
@@ -590,6 +636,10 @@ export class IsoViewport {
     if (this.underground) {
       this._drawUndergroundHud(ctx, rect.width, rect.height);
     }
+    // Screen-space armed GM Toolbelt HUD strip
+    if (this.gmTool) {
+      this._drawGmArmedHud(ctx, rect.width, rect.height);
+    }
 
     ctx.restore();
   }
@@ -881,10 +931,14 @@ export class IsoViewport {
     // 3. Draw Isometric Causeways & Canals connecting linked world.routes
     this._drawWorldRoutes(ctx, frame2);
 
+    // 3b. Glowing Animated Arbitrage Trade-Flow Arcs for active Caravans in transit!
+    this._drawArbitrageTradeArcs(ctx, ts);
+
     // 4. Stamp Animated Moving Entity Sprites (caravan, army, courier, refugee, operative)
     this._drawWorldEntities(ctx, frame2, pulse, hl, scarHitboxes);
 
-    // 5. Weather Particles, Epistemic Wax Fog Stamps, & Pulsing Crisis Rings
+    // 5. Weather Particles, Epistemic Wax Fog Stamps, Customs Banners & Pulsing Crisis Rings
+    const seizedMap = this._seizedCustomsMap();
     for (const pl of this.plots) {
       const r = pl.region;
       const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
@@ -925,6 +979,31 @@ export class IsoViewport {
       if (flags.deceived || (this.overlay === "belief" && flags.priceFog) || (this.overlay === "market" && flags.priceFog)) {
         ctx.drawImage(atlas.decals.wax_fog_stamp, Math.round(pl.cx + 16), Math.round(pl.cy - 34));
       }
+
+      // Golden Merchant Balance Scale Customs Seizure Banner above any seized region!
+      const seizedInfo = seizedMap.get(r.id);
+      if (seizedInfo && atlas.decals.customs_banner) {
+        const bobY = Math.round(Math.sin(ts / 340 + pl.id) * 1.5);
+        const bx = Math.round(pl.cx - 12);
+        const by = Math.round(pl.cy - 56 + bobY);
+        this._drawPulseRing(ctx, pl.cx, pl.cy - 30, 17 + pulse * 3, `rgba(240, 196, 81, ${(0.45 + 0.35 * pulse).toFixed(2)})`);
+        ctx.drawImage(atlas.decals.customs_banner, bx, by);
+        this.entityHitboxes.push({
+          kind: "customs_banner",
+          id: `customs:${r.id}`,
+          x: bx - 3,
+          y: by - 3,
+          w: 30,
+          h: 30,
+          glyph: "customs_seized",
+          label: `⚖ Customs Seized (${r.name})`,
+          detail: `${seizedInfo.syndicate_name} collects port tariffs in ${r.name}`,
+          tooltipTitle: `⚖ Port Customs Seized — ${r.name}`,
+          tooltipLive: `${seizedInfo.syndicate_name} seized port tariffs in ${r.name} following sovereign default.`,
+          regionId: r.id,
+          raw: seizedInfo,
+        });
+      }
     }
 
     // 6. Crisp Pixel-Framed Floating Region Nameplates (clean, below each Hold)
@@ -932,6 +1011,14 @@ export class IsoViewport {
       const r = pl.region;
       const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
       this._drawRegionNameplate(ctx, pl, diffByReg.get(r.id) || [], dimmed);
+    }
+
+    // 7. Click-on-Map GM Toolbelt Target Reticle over hovered region!
+    if (this.gmTool && this.hoveredHit?.regionId != null) {
+      const targetPl = this.plotById.get(this.hoveredHit.regionId);
+      if (targetPl) {
+        this._drawGmTargetReticle(ctx, targetPl, ts);
+      }
     }
   }
 
@@ -1332,6 +1419,189 @@ export class IsoViewport {
       }
       ctx.restore();
     }
+  }
+
+  _drawArbitrageTradeArcs(ctx, ts) {
+    const w = this.world;
+    const caravans = w?.caravans || [];
+    if (!caravans.length) return;
+
+    // Map site_id -> region_id for destination lookup
+    const siteToReg = new Map();
+    for (const r of w.regions || []) {
+      for (const s of r.sites || []) {
+        siteToReg.set(s.id, r.id);
+      }
+    }
+    const actorKindById = new Map();
+    for (const a of w.actors || []) {
+      actorKindById.set(a.id, String(a.actor_kind || "").toLowerCase());
+    }
+
+    const pairCount = new Map();
+    for (let idx = 0; idx < caravans.length; idx++) {
+      const c = caravans[idx];
+      const loc = parseLocation(c.location);
+      if (!loc) continue;
+      const origRid = loc.from ?? loc.regionId;
+      const destRid =
+        siteToReg.get(c.dest_site_id) ??
+        (Array.isArray(c.path) && c.path.length ? c.path[c.path.length - 1] : null) ??
+        loc.to;
+      if (origRid == null || destRid == null || origRid === destRid) continue;
+
+      const plA = this.plotById.get(origRid);
+      const plB = this.plotById.get(destRid);
+      if (!plA || !plB) continue;
+
+      const pairKey = `${Math.min(origRid, destRid)}:${Math.max(origRid, destRid)}`;
+      const fanIdx = pairCount.get(pairKey) || 0;
+      pairCount.set(pairKey, fanIdx + 1);
+
+      const x0 = plA.cx;
+      const y0 = plA.cy - 10;
+      const x2 = plB.cx;
+      const y2 = plB.cy - 10;
+      const dist = Math.hypot(x2 - x0, y2 - y0);
+      const lift = clamp(dist * 0.28, 28, 82) + fanIdx * 12;
+      const mx = (x0 + x2) / 2;
+      const my = (y0 + y2) / 2 - lift;
+
+      const ownerKind = actorKindById.get(c.owner_actor_id) || "";
+      const isSyndicate = ownerKind === "syndicate" || c.owner_actor_id === 0;
+      const glowCol = isSyndicate ? "rgba(255, 210, 77, 0.22)" : "rgba(82, 224, 207, 0.20)";
+      const arcCol = isSyndicate ? "#ffd452" : "#5be6d5";
+      const sparkCore = isSyndicate ? "#fff7bf" : "#d6fff9";
+      const sparkHalo = isSyndicate ? "#ffbe3b" : "#42d4c3";
+
+      ctx.save();
+      ctx.lineCap = "round";
+
+      // Soft outer glowing ribbon
+      ctx.strokeStyle = glowCol;
+      ctx.lineWidth = 4.5;
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(mx, my, x2, y2);
+      ctx.stroke();
+
+      // Animated dotted golden/teal trade arc
+      ctx.strokeStyle = arcCol;
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash([3, 6]);
+      ctx.lineDashOffset = -(ts / 36 + idx * 5);
+      ctx.beginPath();
+      ctx.moveTo(x0, y0);
+      ctx.quadraticCurveTo(mx, my, x2, y2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Traveling luminous trade sparkles along the quadratic Bezier curve
+      const sparkleCount = 3;
+      for (let s = 0; s < sparkleCount; s++) {
+        const t = ((ts / 1900) + (s / sparkleCount) + (idx * 0.17)) % 1;
+        const omt = 1 - t;
+        const sx = omt * omt * x0 + 2 * omt * t * mx + t * t * x2;
+        const sy = omt * omt * y0 + 2 * omt * t * my + t * t * y2;
+        const fade = Math.sin(t * Math.PI);
+        ctx.globalAlpha = clamp(0.35 + fade * 0.65, 0.2, 1.0);
+        // Cross-star pixel sparkle
+        ctx.fillStyle = sparkHalo;
+        ctx.fillRect(Math.round(sx - 2), Math.round(sy), 5, 1);
+        ctx.fillRect(Math.round(sx), Math.round(sy - 2), 1, 5);
+        ctx.fillStyle = sparkCore;
+        ctx.fillRect(Math.round(sx - 1), Math.round(sy - 1), 3, 3);
+      }
+
+      ctx.restore();
+    }
+  }
+
+  _drawGmTargetReticle(ctx, pl, ts) {
+    const meta = this._gmToolMeta();
+    if (!meta || !pl) return;
+    const pulse = 0.5 + 0.5 * Math.sin(ts / 150);
+    const r = pl.region;
+
+    // 5×5 isometric plot outer diamond vertices
+    const halfW = 5 * (TILE_W / 2);
+    const halfH = 5 * (TILE_H / 2);
+    const cx = pl.cx;
+    const cy = pl.cy;
+
+    ctx.save();
+    // Subtle crimson/gold target tint over plot diamond
+    ctx.fillStyle = `rgba(226, 62, 54, ${(0.12 + 0.08 * pulse).toFixed(2)})`;
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - halfH);
+    ctx.lineTo(cx + halfW, cy);
+    ctx.lineTo(cx, cy + halfH);
+    ctx.lineTo(cx - halfW, cy);
+    ctx.closePath();
+    ctx.fill();
+
+    // Bold dashed crimson outer reticle + animated gold inner dash
+    ctx.lineWidth = 3.2;
+    ctx.strokeStyle = "#ff4540";
+    ctx.setLineDash([8, 6]);
+    ctx.lineDashOffset = -(ts / 35);
+    ctx.stroke();
+
+    ctx.lineWidth = 1.8;
+    ctx.strokeStyle = "#ffe066";
+    ctx.setLineDash([4, 10]);
+    ctx.lineDashOffset = (ts / 35);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Center crosshair brackets
+    const chR = 16 + pulse * 3;
+    ctx.strokeStyle = "#ffe066";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(cx - chR - 6, cy - 6); ctx.lineTo(cx - chR + 2, cy - 6);
+    ctx.moveTo(cx + chR - 2, cy - 6); ctx.lineTo(cx + chR + 6, cy - 6);
+    ctx.moveTo(cx, cy - 6 - chR * 0.65); ctx.lineTo(cx, cy - 6 - chR * 0.25);
+    ctx.moveTo(cx, cy - 6 + chR * 0.25); ctx.lineTo(cx, cy - 6 + chR * 0.65);
+    ctx.stroke();
+
+    // Bold GM action target placard
+    const text = `[GM: ${meta.verb} ${r.name}]`;
+    ctx.font = '700 10.5px "JetBrains Mono", monospace';
+    const tw = ctx.measureText(text).width + 14;
+    const bx = Math.round(cx - tw / 2);
+    const by = Math.round(cy - 68);
+    ctx.fillStyle = "rgba(48, 10, 10, 0.95)";
+    ctx.fillRect(bx, by, tw, 18);
+    ctx.strokeStyle = pulse > 0.5 ? "#ffe066" : "#ff4c45";
+    ctx.lineWidth = 1.5;
+    ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 17);
+    ctx.fillStyle = "#fff1b8";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, bx + tw / 2, by + 9.5);
+    ctx.restore();
+  }
+
+  _drawGmArmedHud(ctx, viewW, _viewH) {
+    const meta = this._gmToolMeta();
+    if (!meta) return;
+    const text = `${meta.icon} GM PAINT ARMED: ${meta.short} · Click any region to inject · [Esc] Disarm`;
+    ctx.save();
+    ctx.font = '700 10.5px "JetBrains Mono", monospace';
+    const tw = Math.min(viewW - 24, ctx.measureText(text).width + 18);
+    const bx = Math.round((viewW - tw) / 2);
+    const by = 10;
+    ctx.fillStyle = "rgba(56, 12, 12, 0.94)";
+    ctx.fillRect(bx, by, tw, 22);
+    ctx.strokeStyle = "#ff5c52";
+    ctx.lineWidth = 1.2;
+    ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 21);
+    ctx.fillStyle = "#ffe58f";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(text, bx + tw / 2, by + 11.5);
+    ctx.restore();
   }
 
   _resolveEntityPos(loc, slotIdx, slotBuckets) {
@@ -2366,6 +2636,74 @@ export class IsoViewport {
       const holdWp = tileToWorld(7, 5, 2);
       this._drawPulseRing(ctx, holdWp.x, holdWp.y - 6, 26 + pulse * 6, `rgba(242, 72, 64, ${(0.55 + 0.45 * pulse).toFixed(2)})`);
     }
+
+    // Golden Merchant Balance Scale Customs Seizure Banner in 16×16 District View!
+    const seizedInfo = this._seizedCustomsMap().get(r.id);
+    if (seizedInfo && atlas.decals.customs_banner) {
+      const holdWp = tileToWorld(7, 5, 2);
+      const bobY = Math.round(Math.sin(ts / 340 + r.id) * 1.5);
+      const bx = Math.round(holdWp.x - 12);
+      const by = Math.round(holdWp.y - 64 + bobY);
+      this._drawPulseRing(ctx, holdWp.x, holdWp.y - 36, 19 + pulse * 3, `rgba(240, 196, 81, ${(0.45 + 0.35 * pulse).toFixed(2)})`);
+      ctx.drawImage(atlas.decals.customs_banner, bx, by);
+
+      const tag = `⚖ CUSTOMS SEIZED · ${seizedInfo.syndicate_name}`;
+      ctx.save();
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(tag).width + 12;
+      const px0 = Math.round(holdWp.x - tw / 2);
+      const py0 = by - 18;
+      ctx.fillStyle = "rgba(62, 18, 16, 0.94)";
+      ctx.fillRect(px0, py0, tw, 15);
+      ctx.strokeStyle = "#f0c451";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(px0 + 0.5, py0 + 0.5, tw - 1, 14);
+      ctx.fillStyle = "#ffe896";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tag, px0 + tw / 2, py0 + 8);
+      ctx.restore();
+
+      this.districtHotspots.push({
+        kind: "district_hotspot",
+        hotspotKind: "customs_banner",
+        regionId: r.id,
+        gx: 7,
+        gy: 5,
+        x: bx - 4,
+        y: py0 - 2,
+        w: Math.max(32, tw),
+        h: 46,
+        glyph: "customs_seized",
+        label: `⚖ Customs Seized (${r.name})`,
+        detail: `${seizedInfo.syndicate_name} collects port tariffs in ${r.name}`,
+        tooltipTitle: `⚖ Port Customs Seized — ${r.name}`,
+        tooltipLive: `${seizedInfo.syndicate_name} seized port tariffs in ${r.name} following sovereign default.`,
+      });
+    }
+
+    // Click-on-Map GM Toolbelt Target Reticle in 16×16 District View!
+    if (this.gmTool && this.hoveredHit) {
+      const meta = this._gmToolMeta();
+      if (meta) {
+        const text = `[GM: ${meta.verb} ${r.name}]`;
+        ctx.save();
+        ctx.font = '700 11px "JetBrains Mono", monospace';
+        const tw = ctx.measureText(text).width + 16;
+        const bx = Math.round(centerWp.x - tw / 2);
+        const by = Math.round(centerWp.y - 84);
+        ctx.fillStyle = "rgba(48, 10, 10, 0.95)";
+        ctx.fillRect(bx, by, tw, 20);
+        ctx.strokeStyle = pulse > 0.5 ? "#ffe066" : "#ff4c45";
+        ctx.lineWidth = 1.5;
+        ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 19);
+        ctx.fillStyle = "#fff1b8";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(text, bx + tw / 2, by + 10.5);
+        ctx.restore();
+      }
+    }
   }
 
   _drawDistrictCrowd(ctx, r, ts) {
@@ -2796,10 +3134,14 @@ export class IsoViewport {
       const prevKey = this.hoveredHit ? `${this.hoveredHit.kind}:${this.hoveredHit.hotspotKind || ""}:${this.hoveredHit.regionId}:${this.hoveredHit.entityId}:${this.hoveredHit.gx},${this.hoveredHit.gy}` : "";
       const nextKey = hit ? `${hit.kind}:${hit.hotspotKind || ""}:${hit.regionId}:${hit.entityId}:${hit.gx},${hit.gy}` : "";
       this.hoveredHit = hit;
-      this.canvas.style.cursor =
-        hit && (hit.kind === "district_hotspot" || hit.kind === "scar" || hit.kind === "courier" || hit.kind === "hoard_vault")
-          ? "pointer"
-          : "";
+      if (this.gmTool) {
+        this.canvas.style.cursor = "crosshair";
+      } else {
+        this.canvas.style.cursor =
+          hit && (hit.kind === "district_hotspot" || hit.kind === "scar" || hit.kind === "courier" || hit.kind === "hoard_vault" || hit.kind === "customs_banner")
+            ? "pointer"
+            : "";
+      }
       if (prevKey !== nextKey) this.dirty = true;
       this.cb.onHover?.(hit, ev);
     };
@@ -2811,6 +3153,13 @@ export class IsoViewport {
       this.canvas.classList.remove("grabbing");
       if (!wasDrag && ev.target === this.canvas) {
         const hit = this._hitTest(ev.clientX, ev.clientY);
+        if (this.gmTool) {
+          const rid = hit?.regionId ?? (this.mode === "district" ? this.districtRegionId : null);
+          if (rid != null) {
+            this.cb.onGmPaint?.(rid, this.gmTool);
+          }
+          return;
+        }
         if (hit) this.cb.onSelect?.(hit, ev);
       }
     };
@@ -2825,6 +3174,7 @@ export class IsoViewport {
     };
 
     this._onDblClick = (ev) => {
+      if (this.gmTool) return;
       if (this.mode !== "world") return;
       const hit = this._hitTest(ev.clientX, ev.clientY);
       if (hit && hit.regionId != null) {

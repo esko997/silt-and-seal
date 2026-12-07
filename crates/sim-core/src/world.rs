@@ -112,6 +112,15 @@ impl EventBus {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MercenaryContract {
+    pub merc_actor_id: ActorId,
+    pub employer_actor_id: ActorId,
+    pub coin_per_season: f64,
+    pub until_tick: u64,
+    pub target_region: Option<RegionId>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldState {
     pub world_id: String,
@@ -170,6 +179,12 @@ pub struct WorldState {
     /// Active refugee-borne spore-cough contagion countdown ticks per region.
     #[serde(default)]
     pub region_contagion_ticks: BTreeMap<RegionId, u32>,
+    /// Regions whose customs/tariff revenue has been seized by a Merchant Syndicate after sovereign debt default.
+    #[serde(default)]
+    pub seized_customs: BTreeMap<RegionId, ActorId>,
+    /// Active mercenary company contracts keyed by mercenary ActorId.
+    #[serde(default)]
+    pub merc_contracts: BTreeMap<ActorId, MercenaryContract>,
 }
 
 impl WorldState {
@@ -204,6 +219,8 @@ impl WorldState {
             site_subsidies: BTreeMap::new(),
             pending_stock_deltas: Vec::new(),
             region_contagion_ticks: BTreeMap::new(),
+            seized_customs: BTreeMap::new(),
+            merc_contracts: BTreeMap::new(),
         }
     }
 

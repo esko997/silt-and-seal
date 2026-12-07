@@ -127,6 +127,11 @@ pub enum EventKind {
     SuccessionAppointed,
     // Slice 3 (D3): Object & Site Provenance + Permanent World Scars
     WorldScarFormed,
+    // Slice 4 (D4): Autonomous Non-State Actors
+    CustomsSeized,
+    MercenaryContracted,
+    MercenaryDefected,
+    CultProselytized,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

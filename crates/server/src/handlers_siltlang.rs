@@ -1520,8 +1520,97 @@ fn build_order_from_action(
             }
             Ok(("abdicate".into(), params))
         }
+        "hire_mercs" | "hire" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let mut merc_actor = named_arg(&["merc_actor", "merc", "actor"]).and_then(|v| {
+                extract_entity(v).or_else(|| v.as_str().and_then(|s| resolve_actor_ref(w, s)))
+            });
+            let mut payment =
+                named_arg(&["payment", "amount", "amt", "coin"]).and_then(|v| v.as_f64());
+            let mut region = named_arg(&["region", "to", "target"]).and_then(extract_entity);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if let Some(first) = pos.first() {
+                if matches!(first.value, ValueLit::Int(_) | ValueLit::Float(_)) {
+                    // Shorthand: `! hire_mercs(250)` or `! hire_mercs(250, eRegion)` (auto-pick first merc)
+                    if payment.is_none() {
+                        payment = first.value.as_f64();
+                    }
+                    if region.is_none() {
+                        if let Some(second) = pos.get(1) {
+                            region = Some(extract_entity(&second.value).ok_or_else(|| {
+                                "hire_mercs target region must be a region id (e.g. e5)".to_string()
+                            })?);
+                        }
+                    }
+                } else {
+                    // Explicit merc: `! hire_mercs(eMerc, 250[, eRegion])`
+                    if merc_actor.is_none() {
+                        let resolved = extract_entity(&first.value)
+                            .or_else(|| {
+                                first.value.as_str().and_then(|s| resolve_actor_ref(w, s))
+                            })
+                            .ok_or_else(|| {
+                                "hire_mercs requires a mercenary actor id or name (e.g. e150)"
+                                    .to_string()
+                            })?;
+                        merc_actor = Some(resolved);
+                    }
+                    if payment.is_none() {
+                        if let Some(second) = pos.get(1) {
+                            payment = Some(second.value.as_f64().ok_or_else(|| {
+                                "hire_mercs payment must be a number, e.g. `! hire_mercs(e150, 250)`"
+                                    .to_string()
+                            })?);
+                        }
+                    }
+                    if region.is_none() {
+                        if let Some(third) = pos.get(2) {
+                            region = Some(extract_entity(&third.value).ok_or_else(|| {
+                                "hire_mercs target region must be a region id (e.g. e5)".to_string()
+                            })?);
+                        }
+                    }
+                }
+            }
+
+            if region.is_none() {
+                region = resolve_target_region(w, col, eid);
+            }
+
+            if let Some(mid) = merc_actor {
+                params.insert("merc_actor".into(), FieldValue::Entity(mid));
+            }
+            if let Some(pay) = payment {
+                params.insert("payment".into(), FieldValue::Float(pay));
+            }
+            if let Some(rid) = region {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("hire_mercs".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]))"
         )),
     }
 }
@@ -1802,5 +1891,67 @@ mod tests {
         assert!(hits.len() >= 2);
         assert_eq!(hits[0].entry_id, "tr_new", "newer identical treatise should rank higher");
         assert!(hits[0].score > hits[1].score);
+    }
+
+    #[test]
+    fn siltlang_exec_hire_mercs_explicit_and_autopick() {
+        let (state, bundle) =
+            AppState::bootstrap("hire_mercs_unit", 77, None, 1000, true).expect("bootstrap");
+        let mut actors_iter = bundle.actors.values();
+        let sov_a = actors_iter.next().expect("first sovereign").actor_id;
+        let sov_b = actors_iter.next().expect("second sovereign").actor_id;
+
+        let mut rt = state.inner.try_write().unwrap();
+        let merc_id = rt
+            .engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Mercenary)
+            .map(|a| a.id)
+            .expect("expected seeded Mercenary actor");
+        let target_rid = rt.engine.world.graph.actor_regions(sov_b)[0];
+
+        // 1. Explicit form: `! hire_mercs(eMerc, 250, eRegion)`
+        let stmt1 = parse_siltlang_stmt(&format!("! hire_mercs({merc_id}, 250, {target_rid})"))
+            .expect("parse explicit hire_mercs");
+        let out1 = exec_stmt(&mut rt, sov_a, stmt1).expect("exec explicit hire_mercs");
+        assert!(out1.contains("hire_mercs"));
+        rt.engine.step_n(1);
+
+        let c1 = rt
+            .engine
+            .world
+            .merc_contracts
+            .get(&merc_id)
+            .expect("expected mercenary contract after explicit hire_mercs");
+        assert_eq!(c1.employer_actor_id, sov_a);
+        assert!((c1.coin_per_season - 250.0).abs() < 1e-6);
+        assert_eq!(c1.target_region, Some(target_rid));
+
+        // 2. Auto-pick form: `! hire_mercs(320)` from Sovereign B (> 1.25x outbid)
+        let stmt2 = parse_siltlang_stmt("! hire_mercs(320)").expect("parse autopick hire_mercs");
+        let out2 = exec_stmt(&mut rt, sov_b, stmt2).expect("exec autopick hire_mercs");
+        assert!(out2.contains("hire_mercs"));
+        rt.engine.step_n(1);
+
+        let c2 = rt
+            .engine
+            .world
+            .merc_contracts
+            .get(&merc_id)
+            .expect("expected updated mercenary contract after outbid");
+        assert_eq!(c2.employer_actor_id, sov_b);
+        assert!((c2.coin_per_season - 320.0).abs() < 1e-6);
+        assert!(
+            rt.engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::MercenaryDefected
+                    && e.primary_entity == merc_id
+                    && e.secondary_entities == vec![sov_a, sov_b]
+                    && e.payload["reason"] == "outbid"
+            }),
+            "expected MercenaryDefected(outbid) event via SiltLang autopick outbid"
+        );
     }
 }

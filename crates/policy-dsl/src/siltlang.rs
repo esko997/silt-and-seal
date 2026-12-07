@@ -924,6 +924,8 @@ impl SiltParser {
                     | "petition_sanctuary"
                     | "sanctuary"
                     | "abdicate"
+                    | "hire_mercs"
+                    | "hire"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1886,6 +1888,53 @@ mod tests {
                 assert!(actions[0].args.is_empty());
             }
             other => panic!("expected region-targeted incite_revolt Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_hire_mercs_actions() {
+        let prog = "! hire_mercs(e150, 250, e5); ! hire_mercs(250); hire_mercs(e150, 300); @r[id=e5] ! hire_mercs(250)";
+        let stmts = parse_siltlang(prog).expect("hire_mercs siltlang should parse");
+        assert_eq!(stmts.len(), 4);
+
+        match &stmts[0] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "hire_mercs");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e150".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Int(250));
+                assert_eq!(actions[0].args[2].value, ValueLit::Ident("e5".into()));
+            }
+            other => panic!("expected explicit hire_mercs Action, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "hire_mercs");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(250));
+            }
+            other => panic!("expected autopick hire_mercs Action, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "hire_mercs");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e150".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Int(300));
+            }
+            other => panic!("expected bare hire_mercs Action, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(5))));
+                assert_eq!(actions[0].name, "hire_mercs");
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(250));
+            }
+            other => panic!("expected region-targeted hire_mercs Action, got {other:?}"),
         }
     }
 }

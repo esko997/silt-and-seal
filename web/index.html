@@ -74,6 +74,16 @@
         </div>
       </section>
 
+      <section class="rail-section free-powers-section" id="free-powers-section">
+        <div class="rail-header">
+          <span>┌─ FREE POWERS ─┐</span>
+          <span class="rail-count" id="free-powers-count"></span>
+        </div>
+        <div class="rail-scroll" id="free-powers-rail">
+          <div class="empty-hint">No autonomous free powers active.</div>
+        </div>
+      </section>
+
       <section class="rail-section crises-section">
         <div class="rail-header">
           <span>┌─ ACTIVE CRISES ─┐</span>
@@ -159,11 +169,15 @@
         <div class="svg-stage" id="view-svg">
           <svg id="world-svg" viewBox="-60 -60 440 440" preserveAspectRatio="xMidYMid meet"></svg>
         </div>
+        <div class="gm-toast hidden" id="gm-toast" role="status"></div>
       </div>
 
       <div class="timeline-bar">
         <button id="btn-live" class="tbtn accent">[● LIVE]</button>
-        <input id="scrub-range" type="range" min="0" max="0" value="0" />
+        <div class="timeline-track-wrap">
+          <div class="timeline-milestones" id="timeline-milestones"></div>
+          <input id="scrub-range" type="range" min="0" max="0" value="0" />
+        </div>
         <span class="tbadge" id="scrub-label">LIVE</span>
       </div>
     </section>
@@ -181,6 +195,7 @@
       <nav class="tabs">
         <button class="tab active" data-tab="story">[STORY]</button>
         <button class="tab" data-tab="inspect">[INSPECT]</button>
+        <button class="tab" data-tab="mint">[MINT]</button>
         <button class="tab" data-tab="conspiracy">[PLOTS]</button>
         <button class="tab" data-tab="archives">[ARCHIVES]</button>
         <button class="tab" data-tab="gm">[GM]</button>
@@ -191,6 +206,9 @@
       </div>
       <div class="tab-body" id="tab-inspect">
         <div class="empty-hint">Click any Region or Courier on the map to inspect.</div>
+      </div>
+      <div class="tab-body" id="tab-mint">
+        <div class="empty-hint">Connect with your GM token to inspect Mints, Customs Seizures, and the Basin Bazaar.</div>
       </div>
       <div class="tab-body" id="tab-conspiracy"></div>
       <div class="tab-body" id="tab-archives"></div>

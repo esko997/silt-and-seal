@@ -498,6 +498,38 @@ export const GLOSSARY = {
     what: "Every physical archive scroll, regional site, and field army accumulates a permanent chronological biography recording who authored, excavated, recopied, stole, repaired, or captured it across ticks.",
     counterplay: "Trace provenance timelines in the [ARCHIVES] Parchment Reader and [INSPECT] Site Biography to uncover stolen state secrets, historic sieges, and long-term infrastructure decay.",
   },
+
+  // === SLICE 4: FREE POWERS, CUSTOMS SEIZURES, MINT & ERA TIMELINE ===
+  "syndicate": {
+    title: "⚖ Merchant Syndicate (Free Power)",
+    subtitle: "Autonomous Non-State Trade & Credit Consortium",
+    what: "Stateless caravan cartels and banking houses that span sovereign borders. Syndicates dispatch golden arbitrage convoys between price-gapped bazaars, underwrite sovereign credit, and seize port customs whenever a crown defaults.",
+    counterplay: "Track syndicate treasuries and customs seizures in the [MINT] tab; keep sovereign debt serviced and coin purity above 0.85 so your ports are not foreclosed.",
+  },
+  "customs_seized": {
+    title: "⚖ Port Customs Seized (CustomsSeized)",
+    subtitle: "Creditor Foreclosure · Tariff Revenue Diverted",
+    what: "When a sovereign defaults on Merchant House debt, a Syndicate seizes direct control of regional port tariffs — hanging golden balance-scale banners over the Hold and syphoning customs coin straight into its own vault.",
+    counterplay: "Inspect active foreclosures in [MINT], stabilize currency FX and salvage reserves, and restore creditworthiness to reclaim port tariffs.",
+  },
+  "mercenary": {
+    title: "⚔ Mercenary Company (Free Power)",
+    subtitle: "Autonomous Sellsword Host · Seasonal Coin Contracts",
+    what: "Independent field regiments that hire themselves out to sovereigns for a seasonal coin retainer (`coin_per_season` until `until_tick`). If wages lapse or their employer goes bankrupt, mercenaries defect, turn rogue, or sell their spears to a rival court.",
+    counterplay: "Monitor active retainers and expiry ticks in [MINT] and the Free Powers rail; never hire sellswords you cannot pay through the next dry season.",
+  },
+  "wandering_cult": {
+    title: "☽ Wandering Cult (Free Power)",
+    subtitle: "Autonomous Heterodox Missionaries · Creed Drift",
+    what: "Nomadic mystic orders drifting across stressed provinces, preaching in shrines and bazaars to convert distressed POP cohorts (`CultProselytized`), raise heresy pressure, and spark creed schisms.",
+    counterplay: "Keep regional POP survival high and Spore Clergy loyal; watch minority_share spikes on the [Creed] map overlay when a cult enters your basin.",
+  },
+  "era_timeline": {
+    title: "✦ Illustrated Era Timeline",
+    subtitle: "Historic Turning Points · Instant Replay Scrub",
+    what: "Plots up to 40 defining turning points across the basin's history directly over the timeline bar — Coups (✦), Exiles/Falls (☠), World Scars (☈), Defaults & Customs Seizures ($), Mutinies & Defections (⚔), and Creed Schisms (☽).",
+    counterplay: "Hover any icon notch to read its narrated turning point, or click it to scrub the map straight back to that historic tick (or nearest snapshot).",
+  },
 };
 
 const ALIASES = {
@@ -636,6 +668,21 @@ const ALIASES = {
   site_biography: "provenance",
   object_provenance: "provenance",
   scroll: "provenance",
+  // Slice 4: Free Powers, Customs Seizures, Mint & Era Timeline
+  "⚖": "syndicate",
+  merchant_syndicate: "syndicate",
+  seized_customs: "customs_seized",
+  customs_banner: "customs_seized",
+  merc: "mercenary",
+  merc_contract: "mercenary",
+  merc_contracts: "mercenary",
+  mercenary_contracted: "mercenary",
+  mercenary_defected: "mercenary",
+  cult: "wandering_cult",
+  cult_proselytized: "wandering_cult",
+  "☽": "wandering_cult",
+  timeline_milestones: "era_timeline",
+  milestones: "era_timeline",
 };
 
 function resolveKey(rawKey) {
@@ -965,6 +1012,57 @@ export function explainContext(key, regionOrWorld) {
       } else {
         whyHere = `Sites in ${region.name} have no recorded provenance events yet.`;
       }
+    } else if (canonical === "customs_seized") {
+      const seized = region.seized_by
+        || (world?.seized_customs || []).find((sc) => sc.region_id === region.id);
+      if (seized) {
+        const sname = seized.actor_name || seized.syndicate_name || `Syndicate e${seized.actor_id ?? seized.syndicate_id}`;
+        whyHere = `${sname} holds seized port customs in ${region.name}, diverting local tariff coin.`;
+      } else {
+        whyHere = `Port tariffs in ${region.name} remain under sovereign collection.`;
+      }
+    }
+  }
+
+  // Basin-wide fallback for Slice 4 Free Powers, Customs Seizures & Era Timeline
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "syndicate" ||
+      canonical === "customs_seized" ||
+      canonical === "mercenary" ||
+      canonical === "wandering_cult" ||
+      canonical === "era_timeline")
+  ) {
+    if (canonical === "customs_seized") {
+      const list = world.seized_customs || [];
+      whyHere = list.length
+        ? `${list.length} port(s) currently under Syndicate customs seizure: ${list.slice(0, 3).map((x) => `${x.region_name} (${x.syndicate_name})`).join(", ")}.`
+        : "No regional port customs are currently seized across the basin.";
+    } else if (canonical === "syndicate") {
+      const synds = (world.actors || []).filter((a) => String(a.actor_kind || "").toLowerCase() === "syndicate");
+      const ports = (world.seized_customs || []).length;
+      whyHere = synds.length
+        ? `${synds.length} active Merchant Syndicate(s): ${synds.map((a) => a.name).join(", ")} (${ports} seized port${ports === 1 ? "" : "s"}).`
+        : "No autonomous Merchant Syndicates are active in this basin.";
+    } else if (canonical === "mercenary") {
+      const contracts = world.merc_contracts || [];
+      const mercs = (world.actors || []).filter((a) => String(a.actor_kind || "").toLowerCase() === "mercenary");
+      whyHere = contracts.length
+        ? `${contracts.length} active mercenary contract(s): ${contracts.slice(0, 2).map((mc) => `${mc.merc_name} → ${mc.employer_name} (${Math.round(mc.coin_per_season)}/s until t${mc.until_tick})`).join("; ")}.`
+        : mercs.length
+        ? `${mercs.length} uncontracted mercenary company/companies seeking a patron: ${mercs.map((a) => a.name).join(", ")}.`
+        : "No mercenary companies are active in this basin.";
+    } else if (canonical === "wandering_cult") {
+      const cults = (world.actors || []).filter((a) => String(a.actor_kind || "").toLowerCase() === "cult");
+      whyHere = cults.length
+        ? `${cults.length} wandering cult(s) proselytizing across the basin: ${cults.map((a) => a.name).join(", ")}.`
+        : "No wandering cults are currently active in this basin.";
+    } else if (canonical === "era_timeline") {
+      const ms = world.timeline_milestones || [];
+      whyHere = ms.length
+        ? `${ms.length} historic turning point(s) plotted from t${ms[0].tick} to t${ms[ms.length - 1].tick}. Click any icon notch to jump.`
+        : "No major era milestones recorded yet — advance the clock to populate turning points.";
     }
   }
 

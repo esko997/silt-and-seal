@@ -6,6 +6,7 @@ import {
   hideTooltip,
 } from "./tooltips.js";
 import { IsoViewport } from "./iso/renderer.js";
+import { getCoinDataUrl } from "./iso/sprites.js";
 import { getPortraitDataUrl } from "/iso/portraits.js";
 
 const FACTION_PALETTE = [
@@ -50,6 +51,11 @@ const state = {
   activeTab: "story", // default active tab
   storyFilter: "all", // "all" | "chronicler" | "minds" | "letters" | "events"
   storyShowMinor: false,
+  mintSortCol: "food_price", // sortable Basin Bazaar price board column
+  mintSortDir: "desc", // "asc" | "desc"
+  gmArmedTool: null, // null | "glass_storm" | "unrest_spike" | "forged_rumor"
+  gmFeedbackLog: [], // recent GM paint/inject confirmations
+  gmToastTimer: null,
   dfLayout: { cellW: 8, cellH: 14, offX: 0, offY: 0 },
 };
 
@@ -1123,47 +1129,166 @@ function renderTimeline() {
   const ticks = state.snapshotTicks;
   const slider = $("scrub-range");
   const label = $("scrub-label");
+  const liveTick = state.world?.live_tick ?? state.world?.tick ?? 0;
+
   if (!ticks.length) {
     slider.min = "0";
     slider.max = "0";
     slider.value = "0";
     label.textContent = "LIVE";
     label.classList.remove("replay");
+  } else {
+    slider.min = "0";
+    slider.max = String(ticks.length);
+    if (state.replayTick == null) {
+      slider.value = String(ticks.length);
+      label.textContent = `LIVE · T${liveTick}`;
+      label.classList.remove("replay");
+    } else {
+      const idx = ticks.indexOf(state.replayTick);
+      slider.value = String(idx >= 0 ? idx : ticks.length - 1);
+      label.textContent = `REPLAY @ T${state.replayTick}`;
+      label.classList.add("replay");
+    }
+  }
+
+  renderTimelineMilestones();
+}
+
+function milestoneKindClass(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k.includes("coup")) return "ms-coup";
+  if (k.includes("exile") || k.includes("abdicat")) return "ms-fall";
+  if (k.includes("scar")) return "ms-scar";
+  if (k.includes("default") || k.includes("customs")) return "ms-econ";
+  if (k.includes("mutin") || k.includes("defect")) return "ms-war";
+  if (k.includes("schism") || k.includes("cult")) return "ms-creed";
+  return "ms-coup";
+}
+
+function nearestSnapshotTick(targetTick) {
+  const ticks = state.snapshotTicks || [];
+  const liveTick = state.world?.live_tick ?? state.world?.tick ?? 0;
+  if (!ticks.length) return null;
+  let best = ticks[0];
+  let bestDist = Math.abs(best - targetTick);
+  for (const t of ticks) {
+    const d = Math.abs(t - targetTick);
+    if (d < bestDist) {
+      best = t;
+      bestDist = d;
+    }
+  }
+  if (Math.abs(liveTick - targetTick) < bestDist) {
+    return null; // closer to live head
+  }
+  return best;
+}
+
+function renderTimelineMilestones() {
+  const container = $("timeline-milestones");
+  if (!container) return;
+  const milestones = state.world?.timeline_milestones || [];
+  if (!milestones.length) {
+    container.innerHTML = "";
     return;
   }
-  slider.min = "0";
-  slider.max = String(ticks.length);
-  if (state.replayTick == null) {
-    slider.value = String(ticks.length);
-    label.textContent = `LIVE · T${state.world?.live_tick ?? state.world?.tick ?? 0}`;
-    label.classList.remove("replay");
-  } else {
-    const idx = ticks.indexOf(state.replayTick);
-    slider.value = String(idx >= 0 ? idx : ticks.length - 1);
-    label.textContent = `REPLAY @ T${state.replayTick}`;
-    label.classList.add("replay");
+
+  const ticks = state.snapshotTicks || [];
+  const liveTick = state.world?.live_tick ?? state.world?.tick ?? 0;
+  const allTickNums = [
+    ...ticks,
+    liveTick,
+    ...milestones.map((m) => Number(m.tick ?? 0)),
+  ].filter((n) => Number.isFinite(n));
+  const minTick = allTickNums.length ? Math.min(...allTickNums) : 0;
+  const maxTick = Math.max(minTick + 1, liveTick, ...allTickNums);
+  const span = Math.max(1, maxTick - minTick);
+
+  // Stagger slight vertical offsets when two milestones share nearly identical positions
+  let prevPct = -999;
+  let stagger = 0;
+  container.innerHTML = milestones.map((m, idx) => {
+    const t = Number(m.tick ?? 0);
+    const pct = Math.max(1.5, Math.min(98.5, ((t - minTick) / span) * 100));
+    if (Math.abs(pct - prevPct) < 2.2) {
+      stagger = (stagger + 1) % 2;
+    } else {
+      stagger = 0;
+    }
+    prevPct = pct;
+    const cls = milestoneKindClass(m.kind);
+    const isActive = state.replayTick != null && Math.abs(state.replayTick - t) <= 2;
+    const icon = m.icon || "✦";
+    const detail = `T${t} · ${m.label || String(m.kind || "milestone").replaceAll("_", " ")} (Click to jump)`;
+    return `
+      <button type="button"
+        class="tl-notch ${cls} ${stagger ? "stagger" : ""} ${isActive ? "active" : ""}"
+        style="left:${pct.toFixed(2)}%"
+        data-ms-idx="${idx}"
+        data-ms-tick="${t}"
+        ${m.region_id != null ? `data-ms-region="${m.region_id}" data-region="${m.region_id}"` : ""}
+        data-tip="era_timeline"
+        data-tip-detail="${esc(detail)}">${esc(icon)}</button>`;
+  }).join("");
+
+  for (const btn of container.querySelectorAll(".tl-notch[data-ms-tick]")) {
+    btn.onclick = (ev) => {
+      ev.stopPropagation();
+      const targetTick = Number(btn.dataset.msTick);
+      const rid = btn.dataset.msRegion != null && btn.dataset.msRegion !== "" ? Number(btn.dataset.msRegion) : null;
+      const snap = nearestSnapshotTick(targetTick);
+      state.replayTick = snap;
+      if (rid != null && regionById(rid)) {
+        state.selectedRegionId = rid;
+      }
+      refreshAll().then(() => {
+        if (rid != null && regionById(rid) && state.view === "iso" && state.zoomedRegionId == null && isoViewport) {
+          isoViewport.centerOnRegion(rid);
+        }
+      });
+    };
   }
 }
 
-// === LEFT RAIL: FACTIONS & MINDS ===
+// === LEFT RAIL: FACTIONS & MINDS + FREE POWERS ===
+function isFreePowerActor(actor) {
+  const k = String(actor?.actor_kind || "").toLowerCase();
+  return k === "syndicate" || k === "mercenary" || k === "cult";
+}
+
+function freePowerMeta(actorKind) {
+  const k = String(actorKind || "").toLowerCase();
+  if (k === "syndicate") {
+    return { emblem: "⚖", label: "Syndicate", cls: "fp-syndicate", tip: "syndicate", role: "governor" };
+  }
+  if (k === "mercenary") {
+    return { emblem: "⚔", label: "Mercenary", cls: "fp-mercenary", tip: "mercenary", role: "general" };
+  }
+  return { emblem: "☽", label: "Cult", cls: "fp-cult", tip: "wandering_cult", role: "governor" };
+}
+
 function renderFactionRail() {
   const rail = $("faction-rail");
   const w = state.world;
   if (!w) return;
 
-  const actors = (w.actors || []).slice().sort((a, b) => {
-    const rank = (x) => {
-      const s = getRealmStatus(x, w);
-      if (s === "stable") return 0;
-      if (s === "distressed") return 1;
-      if (s === "bankrupt") return 2;
-      if (s === "exiled") return 3;
-      return 4;
-    };
-    const dr = rank(a) - rank(b);
-    if (dr !== 0) return dr;
-    return (b.region_count ?? 0) - (a.region_count ?? 0);
-  });
+  const actors = (w.actors || [])
+    .filter((a) => !isFreePowerActor(a))
+    .slice()
+    .sort((a, b) => {
+      const rank = (x) => {
+        const s = getRealmStatus(x, w);
+        if (s === "stable") return 0;
+        if (s === "distressed") return 1;
+        if (s === "bankrupt") return 2;
+        if (s === "exiled") return 3;
+        return 4;
+      };
+      const dr = rank(a) - rank(b);
+      if (dr !== 0) return dr;
+      return (b.region_count ?? 0) - (a.region_count ?? 0);
+    });
 
   const popByActor = new Map();
   for (const r of w.regions || []) {
@@ -1175,72 +1300,169 @@ function renderFactionRail() {
   $("factions-count").textContent = `${actors.filter((a) => a.active !== false).length}/${actors.length}`;
 
   if (!actors.length) {
-    rail.innerHTML = `<div class="empty-hint">No factions in basin.</div>`;
+    rail.innerHTML = `<div class="empty-hint">No sovereign factions in basin.</div>`;
+  } else {
+    rail.innerHTML = actors.map((a) => {
+      const color = actorColor(a.id);
+      const rStatus = getRealmStatus(a, w);
+      const rLabel = realmStatusLabel(rStatus);
+      const act = getActorActivity(a);
+      const mind = formatMindStatus(a, act);
+      const cur = actorCurrency(a.id);
+      const totalPops = popByActor.get(a.id) || 0;
+      const isSel = state.selectedActorId === a.id;
+
+      let curHtml = "";
+      if (cur) {
+        const frozen = (cur.credit_frozen_until || 0) > (w.tick ?? 0);
+        const cls = frozen || cur.fx_vs_salvage < 0.65
+          ? "deceived"
+          : cur.purity < 0.85 || (cur.debt_total || 0) > 0
+          ? "stale"
+          : "";
+        const txt = `${cur.code} fx ${cur.fx_vs_salvage.toFixed(2)} · pur ${Math.round(cur.purity * 100)}% · debt ${Math.round(cur.debt_total || 0)}${frozen ? " FRZ" : ""}`;
+        curHtml = `
+          <div class="fc-cur">
+            <span class="badge ${cls}" data-actor-id="${a.id}" data-tip="fx_rate">${esc(txt)}</span>
+          </div>`;
+      }
+
+      const portraitUrl = sovereignPortraitUrl(a, rStatus);
+
+      return `
+        <div class="faction-card ${isSel ? "selected" : ""} realm-${esc(rStatus)}" data-actor-id="${a.id}" style="border-left-color:${color}">
+          <div class="fc-head-row">
+            <img class="portrait-img portrait-34 ${rStatus === "fallen" ? "portrait-fallen" : ""}" src="${portraitUrl}" width="34" height="34" alt="${esc(a.name)}" title="${esc(a.name)} (e${a.id})" />
+            <div class="fc-head-main">
+              <div class="fc-top">
+                <span class="fc-name-wrap">
+                  <span class="swatch" style="background:${color}"></span>
+                  <span class="fc-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
+                </span>
+                <span class="realm-badge st-${esc(rStatus)}" data-actor-id="${a.id}" data-tip="realm_status">${esc(rLabel)}</span>
+              </div>
+              <div class="fc-mind">
+                <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${esc(mind.badgeText)}</span>
+                <span class="mind-detail" title="${esc(mind.plainText)}${mind.model ? ` (${mind.model})` : ""}">${esc(mind.plainText)}</span>
+              </div>
+            </div>
+          </div>
+          <div class="fc-stats">
+            <span>${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtInt(totalPops)} pop</span>
+            <span>${(a.policies || []).length} pol${mind.model ? ` · ${esc(mind.model.slice(0, 8))}` : ""}</span>
+          </div>
+          ${curHtml}
+        </div>`;
+    }).join("");
+
+    for (const el of rail.querySelectorAll(".faction-card[data-actor-id]")) {
+      el.onclick = () => {
+        const aid = Number(el.dataset.actorId);
+        state.selectedActorId = state.selectedActorId === aid ? null : aid;
+        renderFactionRail();
+        renderStage();
+        if (state.view === "iso" && state.selectedActorId != null && state.zoomedRegionId == null && isoViewport) {
+          const firstReg = (state.world?.regions || []).find((r) => r.controller === state.selectedActorId);
+          if (firstReg) isoViewport.centerOnRegion(firstReg.id);
+        }
+      };
+    }
+  }
+
+  renderFreePowersRail();
+}
+
+function renderFreePowersRail() {
+  const rail = $("free-powers-rail");
+  const countEl = $("free-powers-count");
+  const w = state.world;
+  if (!rail || !w) return;
+
+  const freeActors = (w.actors || []).filter(isFreePowerActor);
+  if (countEl) countEl.textContent = `${freeActors.length}`;
+
+  if (!freeActors.length) {
+    rail.innerHTML = `<div class="empty-hint">No autonomous free powers active.</div>`;
     return;
   }
 
-  rail.innerHTML = actors.map((a) => {
-    const color = actorColor(a.id);
-    const rStatus = getRealmStatus(a, w);
-    const rLabel = realmStatusLabel(rStatus);
-    const act = getActorActivity(a);
-    const mind = formatMindStatus(a, act);
-    const cur = actorCurrency(a.id);
-    const totalPops = popByActor.get(a.id) || 0;
-    const isSel = state.selectedActorId === a.id;
+  const customsBySynd = new Map();
+  for (const sc of w.seized_customs || []) {
+    if (!customsBySynd.has(sc.syndicate_id)) customsBySynd.set(sc.syndicate_id, []);
+    customsBySynd.get(sc.syndicate_id).push(sc);
+  }
+  const contractByMerc = new Map();
+  for (const mc of w.merc_contracts || []) {
+    contractByMerc.set(mc.merc_actor_id, mc);
+  }
 
-    let curHtml = "";
-    if (cur) {
-      const frozen = (cur.credit_frozen_until || 0) > (w.tick ?? 0);
-      const cls = frozen || cur.fx_vs_salvage < 0.65
-        ? "deceived"
-        : cur.purity < 0.85 || (cur.debt_total || 0) > 0
-        ? "stale"
-        : "";
-      const txt = `${cur.code} fx ${cur.fx_vs_salvage.toFixed(2)} · pur ${Math.round(cur.purity * 100)}% · debt ${Math.round(cur.debt_total || 0)}${frozen ? " FRZ" : ""}`;
-      curHtml = `
-        <div class="fc-cur">
-          <span class="badge ${cls}" data-actor-id="${a.id}" data-tip="fx_rate">${esc(txt)}</span>
-        </div>`;
+  rail.innerHTML = freeActors.map((a) => {
+    const kind = String(a.actor_kind || "").toLowerCase();
+    const meta = freePowerMeta(kind);
+    const col = actorColor(a.id);
+    const cur = actorCurrency(a.id);
+    const isSel = state.selectedActorId === a.id;
+    const portraitUrl = getPortraitDataUrl({
+      id: a.id ?? 0,
+      name: a.name || "",
+      role: meta.role,
+      factionColor: col,
+      plotting: false,
+      vendetta: false,
+      stashing: false,
+      fearful: false,
+      fallen: a.active === false,
+    });
+
+    let statusLine = "";
+    let focusRegionId = null;
+    if (kind === "syndicate") {
+      const seizedList = customsBySynd.get(a.id) || [];
+      if (seizedList.length) focusRegionId = seizedList[0].region_id;
+      const treas = cur ? `${fmtInt(cur.treasury_coin)} ${cur.code}` : "Merchant House";
+      const portTxt = seizedList.length
+        ? `<span class="fp-pill fp-pill-gold" data-tip="customs_seized">⚖ ${seizedList.length} port${seizedList.length === 1 ? "" : "s"}</span>`
+        : `<span class="fp-muted">Arbitrage &amp; Credit</span>`;
+      statusLine = `<span>${esc(treas)}</span>${portTxt}`;
+    } else if (kind === "mercenary") {
+      const mc = contractByMerc.get(a.id);
+      if (mc) {
+        if (mc.target_region != null) focusRegionId = mc.target_region;
+        statusLine = `<span class="fp-contract">→ ${esc(mc.employer_name)}</span><span class="fp-pill">${Math.round(mc.coin_per_season)}/s · t${mc.until_tick}</span>`;
+      } else {
+        const treas = cur ? ` · ${fmtInt(cur.treasury_coin)} coin` : "";
+        statusLine = `<span class="fp-muted">Uncontracted${esc(treas)}</span>`;
+      }
+    } else {
+      // wandering cult
+      const doc = (a.doctrine_tags || []).slice(0, 2).join(" · ") || "Proselytizing";
+      statusLine = `<span class="fp-muted">${esc(doc)}</span>`;
     }
 
-    const portraitUrl = sovereignPortraitUrl(a, rStatus);
-
     return `
-      <div class="faction-card ${isSel ? "selected" : ""} realm-${esc(rStatus)}" data-actor-id="${a.id}" style="border-left-color:${color}">
-        <div class="fc-head-row">
-          <img class="portrait-img portrait-34 ${rStatus === "fallen" ? "portrait-fallen" : ""}" src="${portraitUrl}" width="34" height="34" alt="${esc(a.name)}" title="${esc(a.name)} (e${a.id})" />
-          <div class="fc-head-main">
-            <div class="fc-top">
-              <span class="fc-name-wrap">
-                <span class="swatch" style="background:${color}"></span>
-                <span class="fc-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
-              </span>
-              <span class="realm-badge st-${esc(rStatus)}" data-actor-id="${a.id}" data-tip="realm_status">${esc(rLabel)}</span>
-            </div>
-            <div class="fc-mind">
-              <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${esc(mind.badgeText)}</span>
-              <span class="mind-detail" title="${esc(mind.plainText)}${mind.model ? ` (${mind.model})` : ""}">${esc(mind.plainText)}</span>
-            </div>
+      <div class="free-power-card ${meta.cls} ${isSel ? "selected" : ""}" data-fp-actor="${a.id}" ${focusRegionId != null ? `data-fp-region="${focusRegionId}"` : ""} data-actor-id="${a.id}" data-tip="${esc(meta.tip)}">
+        <img class="portrait-img portrait-28 ${a.active === false ? "portrait-fallen" : ""}" src="${portraitUrl}" width="28" height="28" alt="${esc(a.name)}" />
+        <div class="fp-main">
+          <div class="fp-top">
+            <span class="fp-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
+            <span class="fp-kind-badge ${meta.cls}">${meta.emblem} ${esc(meta.label)}</span>
           </div>
+          <div class="fp-status">${statusLine}</div>
         </div>
-        <div class="fc-stats">
-          <span>${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtInt(totalPops)} pop</span>
-          <span>${(a.policies || []).length} pol${mind.model ? ` · ${esc(mind.model.slice(0, 8))}` : ""}</span>
-        </div>
-        ${curHtml}
       </div>`;
   }).join("");
 
-  for (const el of rail.querySelectorAll(".faction-card[data-actor-id]")) {
+  for (const el of rail.querySelectorAll(".free-power-card[data-fp-actor]")) {
     el.onclick = () => {
-      const aid = Number(el.dataset.actorId);
-      state.selectedActorId = state.selectedActorId === aid ? null : aid;
-      renderFactionRail();
-      renderStage();
-      if (state.view === "iso" && state.selectedActorId != null && state.zoomedRegionId == null && isoViewport) {
-        const firstReg = (state.world?.regions || []).find((r) => r.controller === state.selectedActorId);
-        if (firstReg) isoViewport.centerOnRegion(firstReg.id);
+      const aid = Number(el.dataset.fpActor);
+      const rid = el.dataset.fpRegion != null && el.dataset.fpRegion !== "" ? Number(el.dataset.fpRegion) : null;
+      if (rid != null && regionById(rid)) {
+        jumpToRegion(rid, { openInspect: true });
+      } else {
+        state.selectedActorId = state.selectedActorId === aid ? null : aid;
+        renderFactionRail();
+        switchTab("mint");
+        renderMintTab();
       }
     };
   }
@@ -1252,20 +1474,21 @@ const CRISIS_META = {
   blood_vendetta: { tag: "[VENDETTA]", sevCls: "critical", tip: "blood_vendetta", rank: 1 },
   army_mutiny: { tag: "[MUTINY]", sevCls: "critical", tip: "mutiny", rank: 2 },
   scarce_food: { tag: "[CRIT]", sevCls: "critical", tip: "Food Days", rank: 3 },
-  sovereign_default: { tag: "[CRIT]", sevCls: "critical", tip: "sovereign_debt", rank: 4 },
-  actor_exiled: { tag: "[EXILE]", sevCls: "critical", tip: "exile", rank: 5 },
-  agent_offline: { tag: "[OFFLINE]", sevCls: "high", tip: "agent_offline", rank: 6 },
-  contagion_outbreak: { tag: "[☣ BIO]", sevCls: "high", tip: "contagion_outbreak", rank: 7 },
-  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 8 },
-  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 9 },
-  world_scar: { tag: "[SCAR]", sevCls: "high", tip: "world_scar", rank: 10 },
-  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 11 },
-  intel_leak: { tag: "[LEAK]", sevCls: "fog", tip: "intel_leak", rank: 12 },
-  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 13 },
-  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 14 },
-  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 15 },
-  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 16 },
-  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 17 },
+  customs_seized: { tag: "[⚖ CUSTOMS]", sevCls: "critical", tip: "customs_seized", rank: 4 },
+  sovereign_default: { tag: "[CRIT]", sevCls: "critical", tip: "sovereign_debt", rank: 5 },
+  actor_exiled: { tag: "[EXILE]", sevCls: "critical", tip: "exile", rank: 6 },
+  agent_offline: { tag: "[OFFLINE]", sevCls: "high", tip: "agent_offline", rank: 7 },
+  contagion_outbreak: { tag: "[☣ BIO]", sevCls: "high", tip: "contagion_outbreak", rank: 8 },
+  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 9 },
+  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 10 },
+  world_scar: { tag: "[SCAR]", sevCls: "high", tip: "world_scar", rank: 11 },
+  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 12 },
+  intel_leak: { tag: "[LEAK]", sevCls: "fog", tip: "intel_leak", rank: 13 },
+  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 14 },
+  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 15 },
+  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 16 },
+  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 17 },
+  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 18 },
 };
 
 function renderCrisisRail() {
@@ -1368,14 +1591,95 @@ function formatRegionHoverHtml(r, hint) {
   );
 }
 
+function showGmToast(message, isError = false) {
+  const el = $("gm-toast");
+  if (!el) return;
+  el.textContent = message;
+  el.classList.remove("hidden", "error");
+  if (isError) el.classList.add("error");
+  if (state.gmToastTimer) clearTimeout(state.gmToastTimer);
+  state.gmToastTimer = setTimeout(() => {
+    el.classList.add("hidden");
+    state.gmToastTimer = null;
+  }, 3800);
+}
+
+function gmToolDisplayLabel(toolKind) {
+  switch (toolKind) {
+    case "glass_storm": return "⚡ Glass Storm";
+    case "unrest_spike": return "🔥 Unrest Spike";
+    case "forged_rumor": return "✉ Forged Rumor";
+    default: return "";
+  }
+}
+
+function setGmArmedTool(toolKind) {
+  state.gmArmedTool = toolKind || null;
+  if (state.gmArmedTool && state.view !== "iso") {
+    state.view = "iso";
+    updateChips();
+    renderStage();
+  }
+  const vp = ensureIsoViewport();
+  if (vp) vp.setGmTool(state.gmArmedTool);
+  const bar = $("iso-hover");
+  if (bar && state.gmArmedTool) {
+    bar.innerHTML = `<span class="hb-crit">[GM ARMED: ${esc(gmToolDisplayLabel(state.gmArmedTool))}]</span> · Click any region on the Basin map to inject · [Esc] Disarm`;
+  }
+  renderGmTab();
+}
+
+async function handleGmMapPaint(regionId, toolKind) {
+  const r = regionById(regionId);
+  const rname = r ? r.name : `e${regionId}`;
+  const defaultTexts = {
+    glass_storm: `GM painted silica glass storm over ${rname}.`,
+    unrest_spike: `GM painted sudden civic unrest spike in ${rname}.`,
+    forged_rumor: `Whispers spread through ${rname}'s bazaars that the granary seals were broken in the night.`,
+  };
+  try {
+    const res = await apiPost("/v1/gm/inject", {
+      kind: toolKind,
+      region_id: regionId,
+      text: defaultTexts[toolKind] || `GM painted ${toolKind} at ${rname}.`,
+    });
+    const note = res.note || `${gmToolDisplayLabel(toolKind)} injected at ${rname}`;
+    const tick = res.tick ?? state.world?.tick ?? "?";
+    const entry = `T${tick} · ${note}`;
+    state.gmFeedbackLog = [entry, ...(state.gmFeedbackLog || [])].slice(0, 8);
+    showGmToast(`✓ GM PAINTED: ${note}`, false);
+    const fb = $("gm-feedback");
+    if (fb) fb.textContent = entry;
+    await refreshAll();
+  } catch (err) {
+    const msg = `GM inject failed (${rname}): ${err.message}`;
+    showGmToast(`✖ ${msg}`, true);
+    const fb = $("gm-feedback");
+    if (fb) fb.textContent = msg;
+  }
+}
+
 function ensureIsoViewport() {
   if (isoViewport) return isoViewport;
   const canvas = $("iso-canvas");
   if (!canvas) return null;
   isoViewport = new IsoViewport(canvas, {
     getActorColor: actorColor,
+    onGmPaint: (regionId, toolKind) => {
+      handleGmMapPaint(regionId, toolKind);
+    },
     onHover: (hit, ev) => {
       const bar = $("iso-hover");
+      if (state.gmArmedTool) {
+        const r = hit?.regionId != null ? regionById(hit.regionId) : (state.zoomedRegionId != null ? regionById(state.zoomedRegionId) : null);
+        if (bar) {
+          bar.innerHTML = r
+            ? `<span class="hb-crit">[GM: ${esc(gmToolDisplayLabel(state.gmArmedTool))} → ${esc(r.name)}]</span> · Click to inject now · [Esc] Disarm`
+            : `<span class="hb-crit">[GM ARMED: ${esc(gmToolDisplayLabel(state.gmArmedTool))}]</span> · Hover &amp; click any region to inject · [Esc] Disarm`;
+        }
+        hideTooltip();
+        return;
+      }
       if (!hit) {
         if (bar) {
           bar.textContent = state.zoomedRegionId != null
@@ -1838,6 +2142,7 @@ function renderDramaSpotlight() {
 function renderActiveTabs() {
   renderStoryTab();
   renderInspectTab();
+  renderMintTab();
   renderConspiracyTab();
   renderArchivesTab();
   renderGmTab();
@@ -2104,6 +2409,7 @@ function renderInspectTab() {
       <span class="hstatus hs-${uSt.cls}" data-tip="Unrest"><span class="hs-k">Unrest:</span> ${esc(uSt.label)}</span>
       <span class="hstatus hs-${fogSt.cls}" data-tip="price_fog"><span class="hs-k">Price Fog:</span> ${esc(fogSt.label)}</span>
       ${regScars.length > 0 ? `<span class="hstatus hs-scar" data-tip="world_scar">☈ ${regScars.length} WORLD SCAR${regScars.length > 1 ? "S" : ""}</span>` : ""}
+      ${r.seized_by ? `<span class="hstatus hs-crit" data-tip="customs_seized">⚖ CUSTOMS SEIZED (${esc(r.seized_by.actor_name)})</span>` : ""}
       ${(r.contagion_ticks || 0) > 0 ? `<span class="hstatus hs-warn" style="border-color:#9e5ad4;background:#1c2614;color:#a8f06c" data-tip="contagion_outbreak">☣ SPORE CONTAGION (${r.contagion_ticks}t)</span>` : ""}
       ${state.lens === "god" && (r.secret_stash_food || 0) > 0 ? `<span class="hstatus hs-crit" data-tip="hidden_hoard">HOARD: ${fmtInt(r.secret_stash_food)}f</span>` : ""}
       ${r.governor?.plotting_coup ? `<span class="hstatus hs-crit" data-tip="✦">✦ COUP PLOT</span>` : ""}
@@ -3149,6 +3455,250 @@ function renderArchivesTab() {
   if (prevScroll > 12) el.scrollTop = prevScroll;
 }
 
+// === [MINT] TAB: SOVEREIGN & SYNDICATE MINTS, CUSTOMS, MERCENARIES & BAZAAR ===
+function renderMintTab() {
+  const el = $("tab-mint");
+  const w = state.world;
+  if (!el || !w) return;
+  const prevScroll = el.scrollTop;
+  const curTick = w.tick ?? 0;
+
+  const actorById = new Map((w.actors || []).map((a) => [a.id, a]));
+  const currencies = (w.currencies || []).slice().sort((a, b) => {
+    const ka = String(actorById.get(a.actor_id)?.actor_kind || "");
+    const kb = String(actorById.get(b.actor_id)?.actor_kind || "");
+    const syndA = ka === "syndicate" ? 0 : 1;
+    const syndB = kb === "syndicate" ? 0 : 1;
+    if (syndA !== syndB) return syndA - syndB;
+    return (b.treasury_coin ?? 0) - (a.treasury_coin ?? 0);
+  });
+
+  // 1. Sovereign & Syndicate Mints with Live Tarnishing Pixel Coins
+  const mintRowsHtml = currencies.length
+    ? currencies.map((c) => {
+        const actor = actorById.get(c.actor_id);
+        const kind = String(actor?.actor_kind || "sovereign").toLowerCase();
+        const isSynd = kind === "syndicate";
+        const col = actorColor(c.actor_id);
+        const purity = Number(c.purity ?? 1);
+        const purityPct = Math.round(purity * 100);
+        const fx = Number(c.fx_vs_salvage ?? 1);
+        const treas = Math.max(0, Number(c.treasury_coin ?? 0));
+        const debt = Math.max(0, Number(c.debt_total ?? 0));
+        const reserves = Math.max(0, Number(c.salvage_reserves ?? 0));
+        const frozen = (c.credit_frozen_until || 0) > curTick;
+        const coinUrl = getCoinDataUrl(purity, frozen);
+
+        const tierInfo = purity >= 0.85
+          ? { label: "PURE GOLD", cls: "mint-gold" }
+          : purity >= 0.60
+          ? { label: "OXIDIZED BRASS", cls: "mint-brass" }
+          : { label: "CHIPPED LEAD", cls: "mint-lead" };
+
+        const fxFrac = Math.max(0, Math.min(1, fx / 1.25));
+        const fxCls = fx < 0.65 ? "crit" : fx < 0.85 ? "warn" : "ok";
+
+        const balTotal = Math.max(1, treas + debt);
+        const treasPct = Math.round((treas / balTotal) * 100);
+        const debtPct = Math.round((debt / balTotal) * 100);
+
+        return `
+          <div class="mint-card ${frozen ? "mint-frozen" : ""} ${isSynd ? "mint-syndicate" : ""}" data-actor-id="${c.actor_id}" style="border-left-color:${col}">
+            <div class="mint-head">
+              <img class="coin-pixel-img" src="${coinUrl}" width="24" height="24" alt="${esc(c.code)} coin (${purityPct}%)" data-tip="debasement" />
+              <div class="mint-head-info">
+                <div class="mint-title-row">
+                  <strong class="mint-actor" style="color:${col}">${esc(c.actor_name || actorShortName(c.actor_id))}</strong>
+                  <span class="mint-code">${esc(c.code)}</span>
+                  ${isSynd ? `<span class="fp-kind-badge fp-syndicate" data-tip="syndicate">⚖ Syndicate</span>` : ""}
+                </div>
+                <div class="mint-sub-row">
+                  <span class="mint-purity-tag ${tierInfo.cls}" data-tip="debasement">${purityPct}% · ${tierInfo.label}</span>
+                  <span class="mint-debase">debased ${c.debase_count ?? 0}× · inf ${((c.inflation_rate ?? 0) * 100).toFixed(1)}%</span>
+                </div>
+              </div>
+              ${frozen ? `<span class="credit-frozen-stamp" data-tip="sovereign_debt">CREDIT FROZEN<br/>T${c.credit_frozen_until}</span>` : ""}
+            </div>
+
+            <div class="mint-meter-row" data-tip="fx_rate">
+              <span class="mint-m-lbl">FX vs Salvage</span>
+              <div class="mint-bar-track">
+                <div class="mint-bar-fill fx-${fxCls}" style="width:${Math.round(fxFrac * 100)}%"></div>
+                <span class="mint-parity-tick" style="left:80%" title="1.00 Parity"></span>
+              </div>
+              <span class="mint-m-val sem-${fxCls}">${fx.toFixed(2)}</span>
+            </div>
+
+            <div class="mint-meter-row" data-tip="sovereign_debt">
+              <span class="mint-m-lbl">Treasury / Debt</span>
+              <div class="mint-bar-track mint-dual-track">
+                <div class="mint-bar-treas" style="width:${treasPct}%"></div>
+                <div class="mint-bar-debt" style="width:${debtPct}%"></div>
+              </div>
+              <span class="mint-m-val">${fmtInt(treas)} / <span class="${debt > 0 ? "sem-crit" : "sem-ok"}">${fmtInt(debt)}</span></span>
+            </div>
+
+            <div class="mint-foot-meta">
+              <span>Salvage Backing: <strong>${fmtInt(reserves)}</strong></span>
+              <span>Money Supply: <strong>${fmtInt(c.money_supply ?? 0)}</strong></span>
+            </div>
+          </div>`;
+      }).join("")
+    : `<div class="empty-hint">No sovereign or syndicate currencies minted yet.</div>`;
+
+  // 2. Active Customs Seizures Card
+  const seizedList = w.seized_customs || [];
+  const customsHtml = seizedList.length
+    ? seizedList.map((sc) => `
+        <div class="entry-item deceived" data-region="${sc.region_id}" data-tip="customs_seized">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <span><strong style="color:var(--amber)">⚖ ${esc(sc.region_name)}</strong> · tariffs held by <strong style="color:${actorColor(sc.syndicate_id)}">${esc(sc.syndicate_name)}</strong></span>
+            ${regionById(sc.region_id) ? `<button class="jump-link" data-jump-region="${sc.region_id}">[→ Port]</button>` : ""}
+          </div>
+        </div>`).join("")
+    : `<div class="empty-hint">No regional port customs currently seized by syndicates.</div>`;
+
+  // 3. Active Mercenary Contracts Card
+  const contracts = w.merc_contracts || [];
+  const mercsHtml = contracts.length
+    ? contracts.map((mc) => {
+        const rem = Math.max(0, (mc.until_tick ?? 0) - curTick);
+        return `
+          <div class="entry-item historic" ${mc.target_region != null ? `data-region="${mc.target_region}"` : ""} data-tip="mercenary">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+              <span><strong style="color:#f5c96b">⚔ ${esc(mc.merc_name)}</strong> → <strong style="color:${actorColor(mc.employer_actor_id)}">${esc(mc.employer_name)}</strong></span>
+              ${mc.target_region != null && regionById(mc.target_region) ? `<button class="jump-link" data-jump-region="${mc.target_region}">[→ ${esc(regionName(mc.target_region))}]</button>` : ""}
+            </div>
+            <div style="color:var(--muted);margin-top:2px">${Math.round(mc.coin_per_season ?? 0)} coin/season · expires t${mc.until_tick ?? "?"} (${rem}t left)</div>
+          </div>`;
+      }).join("")
+    : `<div class="empty-hint">No active mercenary contracts across the basin.</div>`;
+
+  // 4. Sortable Basin Bazaar Price Board
+  const sortCol = state.mintSortCol || "food_price";
+  const sortDir = state.mintSortDir === "asc" ? 1 : -1;
+  const rowsData = (w.regions || []).map((r) => {
+    const m = r.market || {};
+    const food = m.food_price ?? numVal(r.measured?.["market.food_price"]) ?? 1.0;
+    const offFood = m.official_food_price ?? food;
+    const water = m.water_price ?? 1.0;
+    const salvage = m.salvage_price ?? 3.0;
+    const spores = m.spores_price ?? 2.5;
+    const inf = m.inflation_ema ?? 0.0;
+    const fogGap = Math.abs(food - offFood);
+    return {
+      region: r,
+      name: r.name,
+      food_price: food,
+      official_food_price: offFood,
+      water_price: water,
+      salvage_price: salvage,
+      spores_price: spores,
+      inflation_ema: inf,
+      fog_gap: fogGap,
+      lying: fogGap > 0.35,
+    };
+  });
+
+  rowsData.sort((a, b) => {
+    if (sortCol === "name") return a.name.localeCompare(b.name) * sortDir;
+    return ((a[sortCol] ?? 0) - (b[sortCol] ?? 0)) * sortDir;
+  });
+
+  const thBtn = (col, label, tip = "market_price") => {
+    const arrow = sortCol === col ? (sortDir > 0 ? " ▲" : " ▼") : "";
+    return `<th class="sortable-th ${sortCol === col ? "sorted" : ""}" data-mint-sort="${col}" data-tip="${tip}">${label}${arrow}</th>`;
+  };
+
+  const bazaarRows = rowsData.map((row) => {
+    const r = row.region;
+    const fCls = row.food_price > 2.2 ? "sem-crit" : row.food_price >= 1.3 ? "sem-warn" : "sem-ok";
+    const wCls = row.water_price > 2.2 ? "sem-crit" : row.water_price >= 1.3 ? "sem-warn" : "sem-ok";
+    const infPct = (row.inflation_ema * 100).toFixed(1);
+    const infCls = row.inflation_ema >= 0.15 ? "sem-crit" : row.inflation_ema >= 0.05 ? "sem-warn" : "sem-ok";
+    const fogHtml = row.lying
+      ? `<span class="badge deceived" data-tip="price_fog" data-tip-detail="Street $${row.food_price.toFixed(2)} vs Official $${row.official_food_price.toFixed(2)}">FOG!</span>`
+      : `<span class="badge ok" data-tip="price_fog">sync</span>`;
+    const seizedTag = r.seized_by ? `<span class="bazaar-seized-dot" data-tip="customs_seized" title="Customs seized by ${esc(r.seized_by.actor_name)}">⚖</span>` : "";
+    return `
+      <tr class="bazaar-row ${r.id === state.selectedRegionId ? "selected" : ""}" data-region="${r.id}">
+        <td><strong>${esc(r.name)}</strong>${seizedTag}</td>
+        <td class="${fCls}">$${row.food_price.toFixed(2)}</td>
+        <td class="${wCls}">$${row.water_price.toFixed(2)}</td>
+        <td>$${row.salvage_price.toFixed(2)}</td>
+        <td>$${row.spores_price.toFixed(2)}</td>
+        <td class="${infCls}">${infPct}%</td>
+        <td>${fogHtml}</td>
+      </tr>`;
+  }).join("");
+
+  el.innerHTML = `
+    <div class="card">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="fx_rate">Sovereign &amp; Syndicate Mints</span></h3>
+        <span class="rail-count">${currencies.length} mint${currencies.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="mint-list">${mintRowsHtml}</div>
+    </div>
+    <div class="card">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="customs_seized">⚖ Active Customs Seizures</span></h3>
+        <span class="rail-count">${seizedList.length}</span>
+      </div>
+      ${customsHtml}
+    </div>
+    <div class="card">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="mercenary">⚔ Mercenary Contracts</span></h3>
+        <span class="rail-count">${contracts.length}</span>
+      </div>
+      ${mercsHtml}
+    </div>
+    <div class="card">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="market_price">Basin Bazaar Price Board</span></h3>
+        <span class="rail-count">click header to sort</span>
+      </div>
+      <div class="bazaar-table-wrap">
+        <table class="diff-table bazaar-table">
+          <thead>
+            <tr>
+              ${thBtn("name", "Region", "market_price")}
+              ${thBtn("food_price", "Food", "market_price")}
+              ${thBtn("water_price", "Water", "market_price")}
+              ${thBtn("salvage_price", "Salv", "market_price")}
+              ${thBtn("spores_price", "Spore", "market_price")}
+              ${thBtn("inflation_ema", "Inf%", "inflation")}
+              ${thBtn("fog_gap", "Fog", "price_fog")}
+            </tr>
+          </thead>
+          <tbody>${bazaarRows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  for (const th of el.querySelectorAll("th[data-mint-sort]")) {
+    th.onclick = () => {
+      const col = th.dataset.mintSort;
+      if (state.mintSortCol === col) {
+        state.mintSortDir = state.mintSortDir === "desc" ? "asc" : "desc";
+      } else {
+        state.mintSortCol = col;
+        state.mintSortDir = col === "name" ? "asc" : "desc";
+      }
+      renderMintTab();
+    };
+  }
+  for (const tr of el.querySelectorAll("tr.bazaar-row[data-region]")) {
+    tr.onclick = () => jumpToRegion(Number(tr.dataset.region), { openInspect: true });
+  }
+  for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
+    jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+  }
+  if (prevScroll > 12) el.scrollTop = prevScroll;
+}
+
 // === [GM] TAB ===
 function renderGmTab() {
   const el = $("tab-gm");
@@ -3161,8 +3711,31 @@ function renderGmTab() {
 
   const regOpts = (w.regions || []).map((r) => `<option value="${r.id}">${esc(r.name)} (e${r.id})</option>`).join("");
   const actOpts = (w.actors || []).map((a) => `<option value="${a.id}">${esc(a.name)} (e${a.id})</option>`).join("");
+  const armed = state.gmArmedTool;
+  const logHtml = (state.gmFeedbackLog || []).length
+    ? `<div class="gm-log-list">${state.gmFeedbackLog.map((line) => `<div class="gm-log-row">${esc(line)}</div>`).join("")}</div>`
+    : "";
 
   el.innerHTML = `
+    <div class="card gm-toolbelt-card ${armed ? "is-armed" : ""}">
+      <div class="card-head-row">
+        <h3>⌖ Click-on-Map GM Toolbelt</h3>
+        <span class="badge ${armed ? "coup" : ""}">${armed ? `ARMED: ${esc(gmToolDisplayLabel(armed))}` : "IDLE"}</span>
+      </div>
+      <div class="gm-toolbelt-hint">
+        ${armed
+          ? "Click any region on the Isometric Basin Map to inject immediately. Press [Esc] or click [✖ Disarm] to return to normal inspect."
+          : "Arm a paint tool below, then click directly on any region on the Isometric Map to inject an event."}
+      </div>
+      <div class="gm-paint-grid">
+        <button id="btn-gm-paint-storm" class="tbtn gm-paint-btn ${armed === "glass_storm" ? "armed" : ""}">[⚡ Paint Glass Storm]</button>
+        <button id="btn-gm-paint-unrest" class="tbtn gm-paint-btn ${armed === "unrest_spike" ? "armed" : ""}">[🔥 Paint Unrest Spike]</button>
+        <button id="btn-gm-paint-rumor" class="tbtn gm-paint-btn ${armed === "forged_rumor" ? "armed" : ""}">[✉ Paint Forged Rumor]</button>
+        <button id="btn-gm-disarm" class="tbtn ${armed ? "danger" : ""}" ${armed ? "" : "disabled"}>[✖ Disarm]</button>
+      </div>
+      <div id="gm-feedback" class="empty-hint">${esc(state.gmFeedbackLog[0] || "")}</div>
+      ${logHtml}
+    </div>
     <div class="card">
       <h3>Spark Succession Crisis</h3>
       <div class="form-stack">
@@ -3179,20 +3752,28 @@ function renderGmTab() {
         <button id="btn-gm-forge" class="tbtn accent">[✉ DISPATCH FORGED COURIER]</button>
       </div>
     </div>
-    <div id="gm-feedback" class="empty-hint"></div>
   `;
 
   if (prevReg) $("gm-crisis-reg").value = prevReg;
   if (prevFrom) $("gm-forge-from").value = prevFrom;
   if (prevTo) $("gm-forge-to").value = prevTo;
 
+  $("btn-gm-paint-storm").onclick = () => setGmArmedTool(state.gmArmedTool === "glass_storm" ? null : "glass_storm");
+  $("btn-gm-paint-unrest").onclick = () => setGmArmedTool(state.gmArmedTool === "unrest_spike" ? null : "unrest_spike");
+  $("btn-gm-paint-rumor").onclick = () => setGmArmedTool(state.gmArmedTool === "forged_rumor" ? null : "forged_rumor");
+  $("btn-gm-disarm").onclick = () => setGmArmedTool(null);
+
   $("btn-gm-crisis").onclick = async () => {
     try {
       const r = await apiPost("/v1/gm/inject", { kind: "succession_crisis", region_id: Number($("gm-crisis-reg").value) });
-      $("gm-feedback").textContent = r.note || "Crisis injected.";
+      const msg = r.note || "Crisis injected.";
+      state.gmFeedbackLog = [`T${r.tick ?? w.tick} · ${msg}`, ...(state.gmFeedbackLog || [])].slice(0, 8);
+      $("gm-feedback").textContent = msg;
+      showGmToast(`✓ ${msg}`, false);
       refreshAll();
     } catch (err) {
       $("gm-feedback").textContent = `error: ${err.message}`;
+      showGmToast(`✖ ${err.message}`, true);
     }
   };
   $("btn-gm-forge").onclick = async () => {
@@ -3203,10 +3784,14 @@ function renderGmTab() {
         to_actor: Number($("gm-forge-to").value),
         text: $("gm-forge-body").value,
       });
-      $("gm-feedback").textContent = r.note || "Forged courier dispatched.";
+      const msg = r.note || "Forged courier dispatched.";
+      state.gmFeedbackLog = [`T${r.tick ?? w.tick} · ${msg}`, ...(state.gmFeedbackLog || [])].slice(0, 8);
+      $("gm-feedback").textContent = msg;
+      showGmToast(`✓ ${msg}`, false);
       refreshAll();
     } catch (err) {
       $("gm-feedback").textContent = `error: ${err.message}`;
+      showGmToast(`✖ ${err.message}`, true);
     }
   };
 }
@@ -3293,6 +3878,10 @@ window.addEventListener("keydown", (ev) => {
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (ev.key === "Escape") {
+    if (state.gmArmedTool) {
+      setGmArmedTool(null);
+      return;
+    }
     if (state.zoomedRegionId != null) exitSiteZoom();
     if (state.legendPinned) {
       state.legendPinned = false;

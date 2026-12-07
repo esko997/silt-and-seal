@@ -1403,6 +1403,240 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
                 .unwrap_or_else(|| "permanent world scar".to_string());
             format!("WORLD SCAR in {rname}: {summary}!")
         }
+        EventKind::CustomsSeized => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let synd_id = payload_entity(p, "syndicate")
+                .or_else(|| payload_entity(p, "syndicate_id"))
+                .or_else(|| payload_entity(p, "actor"))
+                .or_else(|| {
+                    if w.graph
+                        .actors
+                        .get(&prim)
+                        .map(|a| a.actor_kind == ActorKind::Syndicate)
+                        .unwrap_or(false)
+                    {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities.iter().copied().find(|id| {
+                            w.graph
+                                .actors
+                                .get(id)
+                                .map(|a| a.actor_kind == ActorKind::Syndicate)
+                                .unwrap_or(false)
+                        })
+                    }
+                })
+                .or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.actors.contains_key(id))
+                    }
+                });
+            let synd = payload_str_or_entity(
+                p,
+                &["syndicate_name", "syndicate", "syndicate_id", "actor_name", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| synd_id.map(|id| resolve_actor_name(w, id)))
+            .unwrap_or_else(|| "A Merchant Syndicate".into());
+            let defaulter = payload_str_or_entity(
+                p,
+                &[
+                    "defaulter_name",
+                    "defaulter",
+                    "debtor_name",
+                    "debtor",
+                    "debtor_actor_id",
+                    "prev_owner",
+                    "sovereign",
+                ],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| {
+                ev.secondary_entities
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != synd_id && w.graph.actors.contains_key(id))
+                    .map(|id| resolve_actor_name(w, id))
+            })
+            .unwrap_or_else(|| "the crown".into());
+            format!(
+                "CUSTOMS SEIZED: {synd} seized port tariffs in {rname} after {defaulter} defaulted!"
+            )
+        }
+        EventKind::MercenaryContracted => {
+            let merc_id = payload_entity(p, "merc")
+                .or_else(|| payload_entity(p, "merc_actor_id"))
+                .or_else(|| payload_entity(p, "mercenary"))
+                .or_else(|| {
+                    if w.graph
+                        .actors
+                        .get(&prim)
+                        .map(|a| a.actor_kind == ActorKind::Mercenary)
+                        .unwrap_or(false)
+                    {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities.iter().copied().find(|id| {
+                            w.graph
+                                .actors
+                                .get(id)
+                                .map(|a| a.actor_kind == ActorKind::Mercenary)
+                                .unwrap_or(false)
+                        })
+                    }
+                })
+                .or(sec0);
+            let merc = payload_str_or_entity(
+                p,
+                &["merc_name", "merc", "merc_actor_id", "mercenary"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| merc_id.map(|id| resolve_actor_name(w, id)))
+            .unwrap_or_else(|| "a mercenary company".into());
+            let employer = payload_str_or_entity(
+                p,
+                &["employer_name", "employer", "employer_actor_id", "patron", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| {
+                if Some(prim) != merc_id && w.graph.actors.contains_key(&prim) {
+                    Some(resolve_actor_name(w, prim))
+                } else {
+                    ev.secondary_entities
+                        .iter()
+                        .copied()
+                        .find(|id| Some(*id) != merc_id && w.graph.actors.contains_key(id))
+                        .map(|id| resolve_actor_name(w, id))
+                }
+            })
+            .unwrap_or_else(|| "A sovereign".into());
+            let pay = p
+                .get("coin_per_season")
+                .or_else(|| p.get("payment"))
+                .or_else(|| p.get("pay"))
+                .or_else(|| p.get("rate"))
+                .or_else(|| p.get("coin"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            format!("{employer} contracted {merc} for {pay:.0} coin/season.")
+        }
+        EventKind::MercenaryDefected => {
+            let merc_id = payload_entity(p, "merc")
+                .or_else(|| payload_entity(p, "merc_actor_id"))
+                .or_else(|| payload_entity(p, "mercenary"))
+                .or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        None
+                    }
+                });
+            let merc = payload_str_or_entity(
+                p,
+                &["merc_name", "merc", "merc_actor_id", "mercenary"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| merc_id.map(|id| resolve_actor_name(w, id)))
+            .unwrap_or_else(|| resolve_actor_name(w, prim));
+            let prev = payload_str_or_entity(
+                p,
+                &[
+                    "prev_employer_name",
+                    "prev_employer",
+                    "employer_name",
+                    "employer",
+                    "employer_actor_id",
+                    "from_actor",
+                    "from",
+                ],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| {
+                ev.secondary_entities
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != merc_id && w.graph.actors.contains_key(id))
+                    .map(|id| resolve_actor_name(w, id))
+            })
+            .unwrap_or_else(|| "their employer".into());
+            let reason = p
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .map(|s| s.replace('_', " "))
+                .unwrap_or_else(|| "unpaid contract".into());
+            format!("{merc} defected from {prev} ({reason})!")
+        }
+        EventKind::CultProselytized => {
+            let cult_id = payload_entity(p, "cult")
+                .or_else(|| payload_entity(p, "cult_actor_id"))
+                .or_else(|| payload_entity(p, "actor"))
+                .or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.actors.contains_key(id))
+                    }
+                });
+            let cult = payload_str_or_entity(
+                p,
+                &["cult_name", "cult", "cult_actor_id", "actor_name", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| cult_id.map(|id| resolve_actor_name(w, id)))
+            .unwrap_or_else(|| "A wandering cult".into());
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let conv = p
+                .get("converted")
+                .or_else(|| p.get("count"))
+                .or_else(|| p.get("size"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            format!("{cult} proselytized in {rname}, converting {conv} locals!")
+        }
         EventKind::PolicyFired => {
             let aname = resolve_actor_name(w, prim);
             let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
@@ -1802,6 +2036,28 @@ fn compute_crises_and_digest(
                 }),
             });
         }
+    }
+
+    // 4c2. Slice 4 (D4): Syndicate Customs Seizures
+    let mut customs_alerts: Vec<(String, String)> = Vec::new();
+    for (&rid, &synd_id) in &w.seized_customs {
+        let rname = resolve_region_name(w, rid);
+        let sname = resolve_actor_name(w, synd_id);
+        customs_alerts.push((sname.clone(), rname.clone()));
+        entries.push(CrisisEntry {
+            sev_rank: 0,
+            region_id: rid,
+            json: serde_json::json!({
+                "kind": "customs_seized",
+                "severity": "crit",
+                "label": format!("⚖ {} customs seized", rname),
+                "region_id": rid,
+                "detail": format!(
+                    "{} seized port tariffs & customs revenue in {} after sovereign default",
+                    sname, rname
+                ),
+            }),
+        });
     }
 
     // 4d. Active RefugeeWave flight crises
@@ -2204,7 +2460,17 @@ fn compute_crises_and_digest(
         ));
     }
 
-    // Bullet C2: Sovereign default / Currency collapse / Street price spikes / Price fog / Refugees
+    // Bullet C2: Syndicate customs seizures / Sovereign default / Currency collapse / Street price spikes / Price fog / Refugees
+    if let Some((sname, rname)) = customs_alerts.first() {
+        let extra = if customs_alerts.len() > 1 {
+            format!(" ({} ports seized)", customs_alerts.len())
+        } else {
+            String::new()
+        };
+        digest.push(format!(
+            "{sname} holds seized port customs in {rname}{extra}."
+        ));
+    }
     if let Some((aname, code, until)) = default_alerts.first() {
         digest.push(format!(
             "{aname} ({code}) is in sovereign default — credit frozen until tick {until}."
@@ -2706,6 +2972,13 @@ pub async fn get_world_snapshot(
                 serde_json::Value::Null
             };
 
+            let seized_by: Option<serde_json::Value> = w.seized_customs.get(&r.id).map(|&aid| {
+                serde_json::json!({
+                    "actor_id": aid,
+                    "actor_name": resolve_actor_name(w, aid),
+                })
+            });
+
             serde_json::json!({
                 "id": r.id,
                 "name": r.name,
@@ -2713,6 +2986,7 @@ pub async fn get_world_snapshot(
                 "biome_tag": r.biome_tag,
                 "coords": r.coords,
                 "controller": ctrl,
+                "seized_by": seized_by,
                 "governor": gov,
                 "officials": officials,
                 "secret_stash_food": secret_stash_food,
@@ -3157,6 +3431,84 @@ pub async fn get_world_snapshot(
         })
         .collect();
 
+    let seized_customs: Vec<serde_json::Value> = w
+        .seized_customs
+        .iter()
+        .map(|(&rid, &aid)| {
+            serde_json::json!({
+                "region_id": rid,
+                "region_name": resolve_region_name(w, rid),
+                "syndicate_id": aid,
+                "syndicate_name": resolve_actor_name(w, aid),
+            })
+        })
+        .collect();
+
+    let merc_contracts: Vec<serde_json::Value> = w
+        .merc_contracts
+        .values()
+        .map(|mc| {
+            serde_json::json!({
+                "merc_actor_id": mc.merc_actor_id,
+                "merc_name": resolve_actor_name(w, mc.merc_actor_id),
+                "employer_actor_id": mc.employer_actor_id,
+                "employer_name": resolve_actor_name(w, mc.employer_actor_id),
+                "coin_per_season": mc.coin_per_season,
+                "until_tick": mc.until_tick,
+                "target_region": mc.target_region,
+            })
+        })
+        .collect();
+
+    let live_w = &rt.engine.world;
+    let mut timeline_milestones: Vec<serde_json::Value> = rt
+        .engine
+        .bus
+        .history
+        .iter()
+        .rev()
+        .filter_map(|ev| {
+            let icon = match ev.kind {
+                EventKind::CoupLaunched => "✦",
+                EventKind::SovereignExiled | EventKind::ActorAbdicated => "☠",
+                EventKind::WorldScarFormed => "☈",
+                EventKind::DebtDefaulted | EventKind::CustomsSeized => "$",
+                EventKind::ArmyMutinied | EventKind::MercenaryDefected => "⚔",
+                EventKind::CreedSchism => "☽",
+                _ => return None,
+            };
+            let reg_id = payload_entity(&ev.payload, "region")
+                .or_else(|| payload_entity(&ev.payload, "region_id"))
+                .or_else(|| payload_entity(&ev.payload, "target_region"))
+                .or_else(|| {
+                    if live_w.graph.regions.contains_key(&ev.primary_entity) {
+                        Some(ev.primary_entity)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| live_w.graph.regions.contains_key(id))
+                    }
+                })
+                .or_else(|| {
+                    if live_w.graph.actors.contains_key(&ev.primary_entity) {
+                        live_w.graph.actor_capital_region(ev.primary_entity)
+                    } else {
+                        None
+                    }
+                });
+            Some(serde_json::json!({
+                "tick": ev.tick,
+                "kind": ev.kind,
+                "icon": icon,
+                "label": narrate_event(live_w, ev),
+                "region_id": reg_id,
+            }))
+        })
+        .take(40)
+        .collect();
+    timeline_milestones.reverse();
+
     let (crises, situation_digest) =
         compute_crises_and_digest(w, &rt.engine.bus.history, &activity_alerts);
 
@@ -3185,6 +3537,9 @@ pub async fn get_world_snapshot(
         "currencies": currencies,
         "debts": debts,
         "refugees": refugees,
+        "seized_customs": seized_customs,
+        "merc_contracts": merc_contracts,
+        "timeline_milestones": timeline_milestones,
         "relationships": relationships,
         "characters": characters,
         "recent_events": recent_events,
@@ -3310,7 +3665,34 @@ pub async fn post_gm_inject(
             );
             format!("injected forged courier {cid} claiming sender {from_a} -> {to_a}")
         }
-        "succession_crisis" => {
+        "glass_storm" => {
+            let rid = req
+                .region_id
+                .or_else(|| rt.engine.world.graph.regions.keys().next().copied())
+                .unwrap();
+            rt.engine.world.truth.add_symptom(rid, "sym:glass_storm");
+            let rname = resolve_region_name(&rt.engine.world, rid);
+            rt.engine.bus.emit(
+                tick,
+                "gm",
+                EventKind::StormFormed,
+                rid,
+                vec![],
+                serde_json::json!({ "duration": 6, "gm": true }),
+                ChronicleTier::Notable,
+            );
+            rt.engine.bus.emit(
+                tick,
+                "gm",
+                EventKind::GmInjection,
+                rid,
+                vec![],
+                serde_json::json!({ "kind": "glass_storm", "text": req.text }),
+                ChronicleTier::Historic,
+            );
+            format!("dropped glass storm over {rname} ({rid})")
+        }
+        "succession_crisis" | "unrest_spike" => {
             let rid = req
                 .region_id
                 .or_else(|| rt.engine.world.graph.regions.keys().next().copied())
@@ -3321,7 +3703,102 @@ pub async fn post_gm_inject(
                     est.loyalty = (est.loyalty - 0.25).max(0.05);
                 }
             }
-            format!("spiked unrest & disloyalty in {rid}")
+            let cur_unr = rt
+                .engine
+                .world
+                .truth
+                .get_measured(rid, "unrest")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.20);
+            let next_unr = (cur_unr + 0.35).min(0.98);
+            rt.engine
+                .world
+                .truth
+                .set_measured(rid, "unrest", FieldValue::Float(next_unr));
+            if next_unr >= 0.50 {
+                rt.engine.world.truth.add_symptom(rid, "sym:banner_restless");
+            }
+            let rname = resolve_region_name(&rt.engine.world, rid);
+            rt.engine.bus.emit(
+                tick,
+                "gm",
+                EventKind::UnrestSpike,
+                rid,
+                vec![],
+                serde_json::json!({ "unrest": next_unr, "gm": true }),
+                ChronicleTier::Notable,
+            );
+            format!("spiked unrest ({next_unr:.2}) & disloyalty in {rname} ({rid})")
+        }
+        "forged_rumor" => {
+            let rid = req
+                .region_id
+                .or_else(|| rt.engine.world.graph.regions.keys().next().copied())
+                .unwrap();
+            let rname = resolve_region_name(&rt.engine.world, rid);
+            let rumor_text = req
+                .text
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    format!("Forged rumor circulating in {rname}: granary seals were broken in the night.")
+                });
+            if let Some(ctrl_id) = rt
+                .engine
+                .world
+                .graph
+                .region_controller
+                .get(&rid)
+                .copied()
+                .flatten()
+            {
+                let claimed = rt
+                    .engine
+                    .world
+                    .graph
+                    .actors
+                    .keys()
+                    .copied()
+                    .find(|&aid| aid != ctrl_id)
+                    .unwrap_or(EntityId(0));
+                let cid = rt.engine.world.graph.alloc_id();
+                let pid = rt.engine.world.graph.alloc_id();
+                rt.engine.world.graph.couriers.insert(
+                    cid,
+                    Courier {
+                        id: cid,
+                        location: EntityLocation::InRegion { region_id: rid },
+                        path: Vec::new(),
+                        stealth: 0.90,
+                        payload: CourierPayload {
+                            payload_id: pid,
+                            true_sender: EntityId(0),
+                            claimed_sender: claimed,
+                            intended_recipient: ctrl_id,
+                            subject: format!("Urgent Rumor from {rname}"),
+                            body: rumor_text.clone(),
+                            attached_treatise: None,
+                            tampered: true,
+                            original_body: Some("[GM forged rumor]".into()),
+                            seal_integrity: SealState::Suspicious,
+                            dispatched_tick: tick,
+                        },
+                        active: true,
+                        is_bureaucratic: false,
+                        bureau_region_id: None,
+                    },
+                );
+            }
+            rt.engine.bus.emit(
+                tick,
+                "gm",
+                EventKind::GmInjection,
+                rid,
+                vec![],
+                serde_json::json!({ "kind": "forged_rumor", "text": rumor_text }),
+                ChronicleTier::Historic,
+            );
+            format!("planted forged rumor in {rname} ({rid})")
         }
         other => {
             let rid = req

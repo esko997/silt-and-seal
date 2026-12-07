@@ -486,6 +486,21 @@ impl SimModule for LogisticsV1 {
             let cur_r = new_loc.current_region();
             let cur_primary_site = ctx.world.graph.region_primary_site(cur_r);
             let cur_controller = ctx.world.graph.region_controller.get(&cur_r).copied().flatten();
+            let owner_kind = ctx
+                .world
+                .graph
+                .actors
+                .get(&army.owner_actor_id)
+                .map(|a| a.actor_kind);
+            let capture_owner: Option<ActorId> = match owner_kind {
+                Some(ActorKind::Sovereign) => Some(army.owner_actor_id),
+                Some(ActorKind::Mercenary) => ctx
+                    .world
+                    .merc_contracts
+                    .get(&army.owner_actor_id)
+                    .map(|c| c.employer_actor_id),
+                _ => None,
+            };
             let army_mut = ctx.world.graph.armies.get_mut(&aid).unwrap();
             army_mut.location = new_loc;
             army_mut.path = new_path;
@@ -511,8 +526,10 @@ impl SimModule for LogisticsV1 {
                 );
             }
 
-            // Resupply if at friendly site
-            if cur_controller == Some(army.owner_actor_id) {
+            // Resupply if at friendly site (or contracted employer's site for Mercenaries)
+            let is_friendly = cur_controller == Some(army.owner_actor_id)
+                || (capture_owner.is_some() && cur_controller == capture_owner);
+            if is_friendly {
                 if let Some(sid) = cur_primary_site {
                     if army_mut.food_supply < 120 && self.site_food(sid) > 80 {
                         self.add_stock(sid, ResourceKind::Food, -30);
@@ -520,53 +537,55 @@ impl SimModule for LogisticsV1 {
                     }
                 }
             } else if army_mut.path.is_empty() {
-                // Entered hostile/unclaimed region — resolve clash with local garrison!
-                let gar = self.region_garrisons.get(&cur_r).copied().unwrap_or(40);
-                let power_atk = (army_mut.strength as f64) * army_mut.morale;
-                let power_def = gar as f64;
-                if power_atk > power_def * 1.15 {
-                    let atk_loss = ((gar as f64) * 0.35).round() as i64;
-                    army_mut.strength = (army_mut.strength - atk_loss).max(10);
-                    self.region_garrisons.insert(cur_r, 35);
-                    let prev_owner = ctx.world.graph.region_controller.get(&cur_r).copied().flatten();
-                    ctx.world.graph.region_controller.insert(cur_r, Some(army.owner_actor_id));
-                    for &sid in &ctx.world.graph.regions[&cur_r].site_ids.clone() {
-                        ctx.world.graph.site_controller.insert(sid, Some(army.owner_actor_id));
+                if let Some(capturer) = capture_owner {
+                    // Entered hostile/unclaimed region — resolve clash with local garrison!
+                    let gar = self.region_garrisons.get(&cur_r).copied().unwrap_or(40);
+                    let power_atk = (army_mut.strength as f64) * army_mut.morale;
+                    let power_def = gar as f64;
+                    if power_atk > power_def * 1.15 {
+                        let atk_loss = ((gar as f64) * 0.35).round() as i64;
+                        army_mut.strength = (army_mut.strength - atk_loss).max(10);
+                        self.region_garrisons.insert(cur_r, 35);
+                        let prev_owner = ctx.world.graph.region_controller.get(&cur_r).copied().flatten();
+                        ctx.world.graph.region_controller.insert(cur_r, Some(capturer));
+                        for &sid in &ctx.world.graph.regions[&cur_r].site_ids.clone() {
+                            ctx.world.graph.site_controller.insert(sid, Some(capturer));
+                        }
+                        ctx.bus.emit(
+                            ctx.tick,
+                            "logistics.v1",
+                            EventKind::RegionCaptured,
+                            cur_r,
+                            vec![aid],
+                            serde_json::json!({
+                                "new_owner": capturer,
+                                "prev_owner": prev_owner,
+                                "attacker_losses": atk_loss,
+                            }),
+                            ChronicleTier::Historic,
+                        );
+                    } else {
+                        let atk_loss = ((army_mut.strength as f64) * 0.35).round() as i64;
+                        army_mut.strength = (army_mut.strength - atk_loss).max(0);
+                        army_mut.morale = (army_mut.morale - 0.15).max(0.15);
+                        if army_mut.strength == 0 {
+                            army_mut.active = false;
+                        }
+                        ctx.bus.emit(
+                            ctx.tick,
+                            "logistics.v1",
+                            EventKind::BattleResolved,
+                            cur_r,
+                            vec![aid],
+                            serde_json::json!({
+                                "army": aid,
+                                "owner": army.owner_actor_id,
+                                "attacker_losses": atk_loss,
+                                "repulsed": true,
+                            }),
+                            ChronicleTier::Notable,
+                        );
                     }
-                    ctx.bus.emit(
-                        ctx.tick,
-                        "logistics.v1",
-                        EventKind::RegionCaptured,
-                        cur_r,
-                        vec![aid],
-                        serde_json::json!({
-                            "new_owner": army.owner_actor_id,
-                            "prev_owner": prev_owner,
-                            "attacker_losses": atk_loss,
-                        }),
-                        ChronicleTier::Historic,
-                    );
-                } else {
-                    let atk_loss = ((army_mut.strength as f64) * 0.35).round() as i64;
-                    army_mut.strength = (army_mut.strength - atk_loss).max(0);
-                    army_mut.morale = (army_mut.morale - 0.15).max(0.15);
-                    if army_mut.strength == 0 {
-                        army_mut.active = false;
-                    }
-                    ctx.bus.emit(
-                        ctx.tick,
-                        "logistics.v1",
-                        EventKind::BattleResolved,
-                        cur_r,
-                        vec![aid],
-                        serde_json::json!({
-                            "army": aid,
-                            "owner": army.owner_actor_id,
-                            "attacker_losses": atk_loss,
-                            "repulsed": true,
-                        }),
-                        ChronicleTier::Notable,
-                    );
                 }
             }
         }
