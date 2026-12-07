@@ -372,6 +372,241 @@ input, select, textarea {
 .form-stack label { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
 .empty-hint { color: var(--muted); font-style: italic; padding: 12px 4px; }
 
+/* Executive Crisis Strip */
+.crisis-strip {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  overflow-x: auto;
+  padding: 5px 10px;
+  background: #14110d;
+  border-bottom: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.crisis-label {
+  color: var(--crimson);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+}
+.crisis-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--ink);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  transition: border-color 120ms ease, background 120ms ease;
+}
+.crisis-pill:hover { filter: brightness(1.16); }
+.crisis-pill.sev-critical {
+  background: #3d1514;
+  border-color: var(--crimson);
+  color: #ffd6d4;
+  font-weight: 700;
+}
+.crisis-pill.sev-high {
+  background: #382610;
+  border-color: var(--ochre);
+  color: #fce2ba;
+  font-weight: 600;
+}
+.crisis-pill.sev-medium {
+  background: #2e2915;
+  border-color: var(--amber);
+  color: #f6e19c;
+}
+.crisis-pill.sev-ok {
+  background: #16241a;
+  border-color: #467855;
+  color: #a9deb7;
+  cursor: default;
+}
+.crisis-zoom-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+  color: inherit;
+  font-size: 10px;
+}
+.crisis-zoom-icon:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* Interactive Legend Highlighting */
+.legend-item {
+  padding: 1px 4px;
+  border-radius: 3px;
+  border: 1px solid transparent;
+  cursor: help;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.legend-item:hover,
+.legend-item.legend-active {
+  background: #322719;
+  border-color: var(--ochre);
+  color: #fff3db;
+}
+
+.chip.zoom-btn {
+  border-color: #5c492d;
+  color: #f3d7a3;
+}
+.chip.zoom-btn:hover,
+.chip.zoom-btn.active {
+  background: #463116;
+  border-color: var(--ochre);
+  color: #fff5e0;
+}
+
+/* Local Region/Site Zoom Breadcrumb */
+.zoom-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  background: #211a12;
+  border-bottom: 1px solid #594326;
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+.zoom-breadcrumb.hidden { display: none; }
+.crumb-root {
+  color: var(--muted);
+  cursor: pointer;
+}
+.crumb-root:hover { color: var(--ochre); text-decoration: underline; }
+.crumb-sep { color: #6b5b44; }
+.crumb-region { color: #f6e3be; font-weight: 700; }
+.crumb-hint { color: var(--muted); font-size: 10.5px; margin-left: 4px; }
+.crumb-back { margin-left: auto; }
+
+/* Situation Digest Card */
+.card.digest-card {
+  background: linear-gradient(180deg, #241d14 0%, #1c1813 100%);
+  border-color: #523f25;
+}
+.digest-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.8px;
+  line-height: 1.38;
+  color: #efe5d1;
+}
+.digest-list li::marker { color: var(--ochre); }
+
+/* Visual Micro-Bars + Semantic Labels */
+.mbar {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+}
+.mbar-glyph { letter-spacing: -0.5px; }
+.sem-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 3px;
+  letter-spacing: 0.04em;
+}
+.sem-ok { color: #8ad19c; }
+.sem-ok.sem-tag { background: #192b1e; border: 1px solid #355e40; }
+.sem-mid { color: #c7c0a4; }
+.sem-mid.sem-tag { background: #26231b; border: 1px solid #4a4435; }
+.sem-warn { color: var(--amber); }
+.sem-warn.sem-tag { background: #382c12; border: 1px solid #755b22; }
+.sem-crit { color: #ff7a75; }
+.sem-crit.sem-tag { background: #451817; border: 1px solid var(--crimson); }
+
+.card-head-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+.card-head-row h3 { margin: 0; }
+
+/* Inspectable tooltip affordance */
+.kv-k[data-tip], .badge[data-tip], th[data-tip], .tip-term[data-tip] {
+  cursor: help;
+  text-decoration: underline dotted rgba(216, 143, 59, 0.55);
+  text-underline-offset: 2px;
+}
+
+/* CK3 / Caves of Qud Floating Hover Tooltip */
+.silt-tooltip {
+  position: fixed;
+  z-index: 9999;
+  pointer-events: none;
+  width: max-content;
+  max-width: 340px;
+  background: #17130f;
+  border: 1px solid #755830;
+  border-radius: 6px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(216, 143, 59, 0.16);
+  padding: 8px 10px;
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+.tt-head {
+  border-bottom: 1px solid #382e22;
+  padding-bottom: 5px;
+  margin-bottom: 6px;
+}
+.tt-title {
+  font-family: var(--mono);
+  font-weight: 700;
+  font-size: 12px;
+  color: #f4d299;
+}
+.tt-sub {
+  font-family: var(--mono);
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 1px;
+}
+.tt-body {
+  color: #dfd5c2;
+  margin-bottom: 5px;
+}
+.tt-live {
+  background: #231c13;
+  border-left: 2px solid var(--ochre);
+  padding: 4px 6px;
+  margin-bottom: 5px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: #f7e4be;
+}
+.tt-tip {
+  color: #9ed4ce;
+  font-size: 10.8px;
+}
+.tt-k {
+  font-family: var(--mono);
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ochre);
+}
+.tt-tip .tt-k { color: var(--teal); }
+
 @media (max-width: 980px) {
   .workspace { grid-template-columns: 1fr; grid-template-rows: 54vh 1fr; }
   .map-pane { border-right: none; border-bottom: 1px solid var(--border); }

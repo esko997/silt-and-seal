@@ -1,4 +1,5 @@
 pub mod handlers_actor;
+pub mod handlers_siltlang;
 pub mod handlers_spectator;
 pub mod state;
 
@@ -23,7 +24,10 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/actor/ledger", get(handlers_actor::get_ledger))
         .route("/v1/actor/court", get(handlers_actor::get_court))
         .route("/v1/actor/archives", get(handlers_actor::get_archives).post(handlers_actor::post_archive_write))
+        .route("/v1/actor/archives/search", get(handlers_siltlang::get_archive_search))
         .route("/v1/actor/archives/{entry_id}", get(handlers_actor::get_archive_read))
+        .route("/v1/actor/exec", post(handlers_siltlang::post_siltlang_exec))
+        .route("/v1/actor/agenda", get(handlers_siltlang::get_agenda).post(handlers_siltlang::post_agenda))
         .route("/v1/actor/policies", get(handlers_actor::get_policies).post(handlers_actor::post_policy_set))
         .route("/v1/actor/policies/validate", post(handlers_actor::post_policy_validate))
         .route("/v1/actor/policies/{name}", delete(handlers_actor::delete_policy))
@@ -40,6 +44,7 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/spectator/state", get(handlers_spectator::get_state))
         .route("/v1/spectator/world", get(handlers_spectator::get_world_snapshot))
         .route("/v1/spectator/ascii-map", get(handlers_spectator::get_ascii_map))
+        .route("/v1/spectator/ascii-site", get(handlers_spectator::get_ascii_site))
         .route("/v1/spectator/snapshots", get(handlers_spectator::get_snapshots))
         .route("/v1/spectator/epistemic-diff", get(handlers_spectator::get_epistemic_diff))
         .route("/v1/spectator/couriers", get(handlers_spectator::get_all_couriers))

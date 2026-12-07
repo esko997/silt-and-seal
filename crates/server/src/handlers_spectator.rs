@@ -203,6 +203,15 @@ pub struct AsciiMapQuery {
     pub tick: Option<u64>,
 }
 
+#[derive(Deserialize)]
+pub struct AsciiSiteQuery {
+    pub region: String,
+    pub actor: Option<String>,
+    pub w: Option<usize>,
+    pub h: Option<usize>,
+    pub tick: Option<u64>,
+}
+
 pub async fn get_snapshots(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -249,6 +258,522 @@ pub async fn get_ascii_map(
         lens,
         actor,
     )))
+}
+
+pub async fn get_ascii_site(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AsciiSiteQuery>,
+) -> Result<Json<sim_core::AsciiMapGrid>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let rid = parse_entity_id(&q.region).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "bad_region_id".into(),
+                message: format!("invalid region id '{}'", q.region),
+            }),
+        )
+    })?;
+    let actor = q.actor.as_deref().and_then(parse_entity_id);
+    let width = q.w.unwrap_or(72);
+    let height = q.h.unwrap_or(28);
+
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    if !w.graph.regions.contains_key(&rid) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                code: "not_found".into(),
+                message: format!("region {rid} not found"),
+            }),
+        ));
+    }
+
+    Ok(Json(sim_core::render_ascii_site(w, rid, width, height, actor)))
+}
+
+fn fmt_fv(fv: &FieldValue) -> String {
+    match fv {
+        FieldValue::Int(i) => i.to_string(),
+        FieldValue::Float(f) => format!("{f:.2}"),
+        FieldValue::Bool(b) => b.to_string(),
+        FieldValue::Text(s) => s.clone(),
+        FieldValue::Entity(id) => id.to_string(),
+        FieldValue::List(v) => v.join(","),
+        FieldValue::Map(m) => format!("{} keys", m.len()),
+    }
+}
+
+fn season_display(s: Season) -> &'static str {
+    match s {
+        Season::Dry => "Dry",
+        Season::AlkaliWind => "Alkali Wind",
+        Season::SporeRains => "Spore Rains",
+        Season::StaticCold => "Static Cold",
+    }
+}
+
+struct CrisisEntry {
+    sev_rank: u8,
+    region_id: RegionId,
+    json: serde_json::Value,
+}
+
+struct DeceptionFinding {
+    actor_name: String,
+    region_id: RegionId,
+    region_name: String,
+    field: String,
+    truth: FieldValue,
+    believed: FieldValue,
+    perpetrator_name: Option<String>,
+    motive: DeceptionMotive,
+    summary: String,
+    field_count: usize,
+}
+
+fn compute_crises_and_digest(
+    w: &sim_core::WorldState,
+) -> (Vec<serde_json::Value>, Vec<String>) {
+    let mut entries: Vec<CrisisEntry> = Vec::new();
+    let mut food_alerts: Vec<(i64, f64, String, String)> = Vec::new();
+    let mut coup_alerts: Vec<(String, String, f64)> = Vec::new();
+    let mut storm_regions: Vec<String> = Vec::new();
+    let mut sluice_alerts: Vec<(f64, String, String)> = Vec::new();
+
+    for r in w.graph.regions.values() {
+        let tdata = w.truth.entities.get(&r.id);
+        let ctrl_name = w
+            .graph
+            .region_controller
+            .get(&r.id)
+            .copied()
+            .flatten()
+            .and_then(|aid| w.graph.actors.get(&aid))
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| "Unclaimed".to_string());
+
+        let food_days = tdata
+            .and_then(|t| t.measured.get("reported_food_days"))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(99);
+        let unrest = tdata
+            .and_then(|t| t.measured.get("unrest"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+
+        // 1. Starving / scarce food
+        if food_days < 18 {
+            let (sev, rank) = if food_days < 8 {
+                ("critical", 0)
+            } else {
+                ("high", 1)
+            };
+            food_alerts.push((food_days, unrest, ctrl_name.clone(), r.name.clone()));
+            entries.push(CrisisEntry {
+                sev_rank: rank,
+                region_id: r.id,
+                json: serde_json::json!({
+                    "kind": "scarce_food",
+                    "severity": sev,
+                    "label": format!("{} ({}d food)", r.name, food_days),
+                    "region_id": r.id,
+                    "detail": format!(
+                        "{}'s {} is down to {}d food with {:.2} unrest",
+                        ctrl_name, r.name, food_days, unrest
+                    ),
+                }),
+            });
+        }
+
+        // 2. Active coup plots
+        if let Some(gov) = w
+            .graph
+            .office_assignment
+            .get(&(r.id, OfficeKind::Governor))
+            .and_then(|cid| w.graph.characters.get(cid))
+        {
+            if gov.plotting_coup {
+                coup_alerts.push((gov.name.clone(), r.name.clone(), gov.loyalty));
+                entries.push(CrisisEntry {
+                    sev_rank: 0,
+                    region_id: r.id,
+                    json: serde_json::json!({
+                        "kind": "coup_plot",
+                        "severity": "critical",
+                        "label": format!("{} coup plot", r.name),
+                        "region_id": r.id,
+                        "detail": format!(
+                            "Gov. {} is plotting a coup in {} (loyalty {:.2}, ambition {:.2})",
+                            gov.name, r.name, gov.loyalty, gov.ambition
+                        ),
+                    }),
+                });
+            }
+        }
+
+        // 3. Glass storms
+        if tdata.map(|t| t.symptoms.contains("sym:glass_storm")).unwrap_or(false) {
+            storm_regions.push(r.name.clone());
+            entries.push(CrisisEntry {
+                sev_rank: 2,
+                region_id: r.id,
+                json: serde_json::json!({
+                    "kind": "glass_storm",
+                    "severity": "medium",
+                    "label": format!("{} glass storm", r.name),
+                    "region_id": r.id,
+                    "detail": format!(
+                        "Active glass storm battering {} — caravan routes hazardous and fields scoured",
+                        r.name
+                    ),
+                }),
+            });
+        }
+
+        // 4. Failing sluices
+        let sluice_stress = tdata
+            .and_then(|t| t.hidden.get("eco.sluice_stress"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        for &sid in &r.site_ids {
+            if let Some(site) = w.graph.sites.get(&sid) {
+                if site.site_kind == SiteKind::Sluice && site.integrity < 0.45 {
+                    let (sev, rank) = if site.integrity < 0.25 {
+                        ("critical", 0)
+                    } else {
+                        ("high", 1)
+                    };
+                    sluice_alerts.push((site.integrity, site.name.clone(), r.name.clone()));
+                    entries.push(CrisisEntry {
+                        sev_rank: rank,
+                        region_id: r.id,
+                        json: serde_json::json!({
+                            "kind": "failing_sluice",
+                            "severity": sev,
+                            "label": format!("{} sluice {:.0}%", r.name, site.integrity * 100.0),
+                            "region_id": r.id,
+                            "detail": format!(
+                                "{} in {} is failing (integrity {:.2}, stress {:.2})",
+                                site.name, r.name, site.integrity, sluice_stress
+                            ),
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    // 5. Active Deceived discrepancies across controlled regions (checking each sovereign's ledger)
+    let mut deceptions: Vec<DeceptionFinding> = Vec::new();
+    for actor in w.graph.actors.values() {
+        let Some(ledger) = w.ledgers.get(&actor.id) else {
+            continue;
+        };
+        let diff = sim_core::compute_epistemic_diff(w.tick, actor.id, &w.graph, &w.truth, ledger);
+        let mut by_region: std::collections::BTreeMap<RegionId, Vec<EpistemicDiffItem>> =
+            std::collections::BTreeMap::new();
+        for item in diff.discrepancies {
+            if item.category == EpistemicDiffCategory::Deceived
+                && item.entity_kind == EntityKind::Region
+                && w.graph.region_controller.get(&item.entity_id).copied().flatten()
+                    == Some(actor.id)
+            {
+                by_region.entry(item.entity_id).or_default().push(item);
+            }
+        }
+        for (rid, mut items) in by_region {
+            items.sort_by_key(|it| match it.field.as_str() {
+                "stocks.food" => 0,
+                "reported_food_days" => 1,
+                "unrest" => 2,
+                "stocks.water" => 3,
+                _ => 4,
+            });
+            let field_count = items.len();
+            let top = &items[0];
+            let Some(believed) = top.believed.clone() else {
+                continue;
+            };
+            let Some(trace) = &top.deception else {
+                continue;
+            };
+            let reg_name = w
+                .graph
+                .regions
+                .get(&rid)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| rid.to_string());
+            let perp_name = w
+                .graph
+                .characters
+                .get(&trace.perpetrator)
+                .map(|c| c.name.clone());
+
+            let extra = if field_count > 1 {
+                format!(" (+{} other fields)", field_count - 1)
+            } else {
+                String::new()
+            };
+            entries.push(CrisisEntry {
+                sev_rank: 1,
+                region_id: rid,
+                json: serde_json::json!({
+                    "kind": "active_deception",
+                    "severity": "high",
+                    "label": format!("{} falsified ({})", reg_name, top.field),
+                    "region_id": rid,
+                    "detail": format!(
+                        "{} is deceived on {} in {} (truth {}, believed {}){} — {}",
+                        actor.name,
+                        top.field,
+                        reg_name,
+                        fmt_fv(&top.truth),
+                        fmt_fv(&believed),
+                        extra,
+                        trace.summary
+                    ),
+                }),
+            });
+
+            deceptions.push(DeceptionFinding {
+                actor_name: actor.name.clone(),
+                region_id: rid,
+                region_name: reg_name,
+                field: top.field.clone(),
+                truth: top.truth.clone(),
+                believed,
+                perpetrator_name: perp_name,
+                motive: trace.motive,
+                summary: trace.summary.clone(),
+                field_count,
+            });
+        }
+    }
+
+    entries.sort_by_key(|e| (e.sev_rank, e.region_id.0));
+    let crises: Vec<serde_json::Value> = entries.into_iter().map(|e| e.json).collect();
+
+    // Build 3-6 crisp plain-English Situation Digest bullets
+    let mut digest: Vec<String> = Vec::new();
+
+    // Bullet A: Worst food / unrest pressure
+    food_alerts.sort_by_key(|(fd, _, _, _)| *fd);
+    if let Some((fd, unr, ctrl, reg)) = food_alerts.first() {
+        let extra = if food_alerts.len() > 1 {
+            format!(" ({} regions below 18d food)", food_alerts.len())
+        } else {
+            String::new()
+        };
+        digest.push(format!(
+            "{ctrl}'s {reg} is down to {fd}d food with {unr:.2} unrest{extra}."
+        ));
+    }
+
+    // Bullet B: Active deception / skimming
+    if let Some(dec) = deceptions.first() {
+        let _ = dec.region_id;
+        let who = dec
+            .perpetrator_name
+            .as_deref()
+            .map(|n| format!("Gov. {n}"))
+            .unwrap_or_else(|| format!("An official under {}", dec.actor_name));
+        let line = if dec.field == "stocks.food" {
+            if let (Some(t), Some(b)) = (dec.truth.as_i64(), dec.believed.as_i64()) {
+                let delta = (b - t).abs();
+                format!(
+                    "{who} is concealing {delta} skimmed food in {} (truth {t}, reported {b}).",
+                    dec.region_name
+                )
+            } else {
+                format!(
+                    "{who} is falsifying {} in {} ({:?}: {}).",
+                    dec.field, dec.region_name, dec.motive, dec.summary
+                )
+            }
+        } else {
+            let more = if dec.field_count > 1 {
+                format!(" and {} other fields", dec.field_count - 1)
+            } else {
+                String::new()
+            };
+            format!(
+                "{who} is falsifying {}{more} in {} (truth {}, believed {}) — {}.",
+                dec.field,
+                dec.region_name,
+                fmt_fv(&dec.truth),
+                fmt_fv(&dec.believed),
+                dec.summary
+            )
+        };
+        digest.push(line);
+    }
+
+    // Bullet C: Active coup plot
+    if let Some((gov_name, reg_name, loy)) = coup_alerts.first() {
+        let extra = if coup_alerts.len() > 1 {
+            format!(" ({} total coup plots active)", coup_alerts.len())
+        } else {
+            String::new()
+        };
+        digest.push(format!(
+            "Gov. {gov_name} is plotting a coup in {reg_name} (loyalty {loy:.2}){extra}."
+        ));
+    }
+
+    // Bullet D: Failing sluices or glass storms or severe salinity
+    sluice_alerts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    if let Some((integ, sname, rname)) = sluice_alerts.first() {
+        digest.push(format!(
+            "{sname} in {rname} is critically worn at {:.0}% integrity.",
+            integ * 100.0
+        ));
+    } else if !storm_regions.is_empty() {
+        let joined = storm_regions.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+        digest.push(format!(
+            "Glass storms are sweeping {joined}, raising route hazards."
+        ));
+    } else if let Some((max_sal, rname, yld)) = w
+        .graph
+        .regions
+        .values()
+        .filter_map(|r| {
+            let td = w.truth.entities.get(&r.id)?;
+            let sal = td.hidden.get("eco.salinity")?.as_f64()?;
+            let yld = td
+                .measured
+                .get("eco.yield_ratio")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0);
+            Some((sal, r.name.clone(), yld))
+        })
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+    {
+        if max_sal >= 0.45 {
+            digest.push(format!(
+                "Alkali crusting is heaviest in {rname} (salinity {max_sal:.2}, crop yield {:.0}%).",
+                yld * 100.0
+            ));
+        }
+    }
+
+    // Bullet E: Moving couriers / caravans / armies / operatives pulse
+    let dip_couriers = w
+        .graph
+        .couriers
+        .values()
+        .filter(|c| c.active && !c.is_bureaucratic)
+        .count();
+    let tampered_couriers = w
+        .graph
+        .couriers
+        .values()
+        .filter(|c| c.active && c.payload.tampered)
+        .count();
+    let active_caravans = w.graph.caravans.values().filter(|c| c.active).count();
+    let active_armies = w.graph.armies.values().filter(|a| a.active).count();
+    let active_ops = w.graph.operatives.values().filter(|o| o.active).count();
+
+    if dip_couriers > 0 || active_armies > 0 || active_ops > 0 {
+        let mut parts = Vec::new();
+        if dip_couriers > 0 {
+            let t_note = if tampered_couriers > 0 {
+                format!(" ({tampered_couriers} forged)")
+            } else {
+                String::new()
+            };
+            parts.push(format!("{dip_couriers} diplomatic courier(s){t_note}"));
+        }
+        if active_caravans > 0 {
+            parts.push(format!("{active_caravans} caravan(s)"));
+        }
+        if active_armies > 0 {
+            parts.push(format!("{active_armies} field army/armies"));
+        }
+        if active_ops > 0 {
+            parts.push(format!("{active_ops} spy/auditor operative(s)"));
+        }
+        digest.push(format!("In motion right now: {}.", parts.join(", ")));
+    } else if active_caravans > 0 {
+        digest.push(format!(
+            "{active_caravans} supply caravan(s) are currently moving across regional routes."
+        ));
+    }
+
+    // Pad up to at least 3 useful bullets when the basin is calm
+    if digest.len() < 3 {
+        let active_actors = w.graph.actors.values().filter(|a| a.active).count();
+        digest.push(format!(
+            "Season is {} at tick {} across {} regions and {} active factions.",
+            season_display(w.season()),
+            w.tick,
+            w.graph.regions.len(),
+            active_actors
+        ));
+    }
+    if digest.len() < 3 {
+        if let Some((min_fd, rname, ctrl)) = w
+            .graph
+            .regions
+            .values()
+            .filter_map(|r| {
+                let fd = w
+                    .truth
+                    .entities
+                    .get(&r.id)?
+                    .measured
+                    .get("reported_food_days")?
+                    .as_i64()?;
+                let cname = w
+                    .graph
+                    .region_controller
+                    .get(&r.id)
+                    .copied()
+                    .flatten()
+                    .and_then(|aid| w.graph.actors.get(&aid))
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| "Unclaimed".into());
+                Some((fd, r.name.clone(), cname))
+            })
+            .min_by_key(|(fd, _, _)| *fd)
+        {
+            digest.push(format!(
+                "Tightest granary reserve is {rname} ({ctrl}) at {min_fd}d food."
+            ));
+        }
+    }
+    if digest.len() < 3 {
+        if let Some((max_unr, rname, sal)) = w
+            .graph
+            .regions
+            .values()
+            .filter_map(|r| {
+                let td = w.truth.entities.get(&r.id)?;
+                let unr = td.measured.get("unrest")?.as_f64()?;
+                let sal = td
+                    .hidden
+                    .get("eco.salinity")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                Some((unr, r.name.clone(), sal))
+            })
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            digest.push(format!(
+                "Highest civic tension is in {rname} (unrest {max_unr:.2}, salinity {sal:.2})."
+            ));
+        }
+    }
+
+    digest.truncate(6);
+    (crises, digest)
 }
 
 /// Full ground-truth world snapshot for the Web Spectator & TUI clients (live or historical `?tick=T`).
@@ -456,6 +981,8 @@ pub async fn get_world_snapshot(
         rt.engine.state_hash()
     };
 
+    let (crises, situation_digest) = compute_crises_and_digest(w);
+
     Ok(Json(serde_json::json!({
         "world_id": w.world_id,
         "seed": w.seed,
@@ -475,6 +1002,8 @@ pub async fn get_world_snapshot(
         "couriers": couriers,
         "operatives": operatives,
         "archives": archives,
+        "crises": crises,
+        "situation_digest": situation_digest,
     })))
 }
 

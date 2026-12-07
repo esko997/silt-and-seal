@@ -14,6 +14,68 @@ pub struct ApiErrorBody {
     pub message: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RoyalAgenda {
+    pub doing: String,
+    pub why: String,
+    pub next: String,
+    pub updated_tick: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RoyalAgendaUpdateRequest {
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default)]
+    pub doing: String,
+    #[serde(default)]
+    pub why: String,
+    #[serde(default)]
+    pub next: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoyalAgendaResponse {
+    pub tick: u64,
+    pub agenda: Option<RoyalAgenda>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiltLangExecRequest {
+    pub program: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiltLangStmtOutput {
+    pub stmt: String,
+    pub ok: bool,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SiltLangExecResponse {
+    pub tick: u64,
+    pub results: Vec<SiltLangStmtOutput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveSearchHit {
+    pub archive_id: ArchiveId,
+    pub site_id: SiteId,
+    pub entry_id: String,
+    pub title: String,
+    pub clarity: f64,
+    pub score: f64,
+    pub snippet: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArchiveSearchResponse {
+    pub tick: u64,
+    pub query: String,
+    pub hits: Vec<ArchiveSearchHit>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorStatusResponse {
     pub world_id: String,
@@ -34,6 +96,8 @@ pub struct ActorStatusResponse {
     pub alerts: Vec<WakeAlert>,
     pub contradictions: Vec<ContradictionFlag>,
     pub recent_experiments: Vec<String>,
+    #[serde(default)]
+    pub agenda: Option<RoyalAgenda>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

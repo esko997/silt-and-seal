@@ -1,0 +1,1691 @@
+use crate::ast::*;
+use protocol::EntityId;
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("siltlang parse error at col {col}: {message}")]
+pub struct SiltParseError {
+    pub col: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Collection {
+    Regions,   // @r
+    Sites,     // @s
+    Routes,    // @e
+    Caravans,  // @c
+    Armies,    // @a
+    Couriers,  // @k
+    Officials, // @o
+    Estates,   // @t
+    Archives,  // @arc
+}
+
+impl Collection {
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        match tag.to_ascii_lowercase().as_str() {
+            "r" | "reg" | "regions" => Some(Self::Regions),
+            "s" | "site" | "sites" => Some(Self::Sites),
+            "e" | "route" | "routes" => Some(Self::Routes),
+            "c" | "car" | "caravans" => Some(Self::Caravans),
+            "a" | "army" | "armies" => Some(Self::Armies),
+            "k" | "courier" | "couriers" | "inbox" => Some(Self::Couriers),
+            "o" | "off" | "officials" | "chars" => Some(Self::Officials),
+            "t" | "est" | "estates" => Some(Self::Estates),
+            "arc" | "archive" | "archives" => Some(Self::Archives),
+            _ => None,
+        }
+    }
+
+    pub fn tag(&self) -> &'static str {
+        match self {
+            Self::Regions => "@r",
+            Self::Sites => "@s",
+            Self::Routes => "@e",
+            Self::Caravans => "@c",
+            Self::Armies => "@a",
+            Self::Couriers => "@k",
+            Self::Officials => "@o",
+            Self::Estates => "@t",
+            Self::Archives => "@arc",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Selector {
+    pub collection: Collection,
+    pub filter: Option<FilterExpr>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FilterExpr {
+    Own,
+    Id(EntityId),
+    BorderAny,
+    Border(String),
+    Symptom(String),
+    Contradicted(Option<String>),
+    Unknown(String),
+    BoolFlag(String),
+    Compare {
+        metric: String,
+        op: CompOp,
+        value: ValueLit,
+    },
+    And(Box<FilterExpr>, Box<FilterExpr>),
+    Or(Box<FilterExpr>, Box<FilterExpr>),
+    Not(Box<FilterExpr>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReduceOp {
+    Sum,   // +/
+    Min,   // </
+    Max,   // >/
+    Avg,   // avg/
+    Count, // #/
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SiltAction {
+    pub name: String,
+    pub args: Vec<Arg>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AgendaOp {
+    Show,
+    Clear,
+    Set {
+        doing: Option<String>,
+        why: Option<String>,
+        next: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum SiltStmt {
+    Query {
+        selector: Selector,
+        fields: Vec<String>,
+    },
+    Reduce {
+        op: ReduceOp,
+        selector: Selector,
+        field: Option<String>,
+    },
+    Action {
+        selector: Selector,
+        actions: Vec<SiltAction>,
+    },
+    PolicySet {
+        ast: PolicyAst,
+        canonical: String,
+    },
+    PolicyRemove {
+        name: String,
+    },
+    Agenda(AgendaOp),
+}
+
+/// Split a SiltLang program into non-empty top-level statements separated by `;` outside quotes.
+pub fn split_statements(program: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = program.as_bytes();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b';' => {
+                let seg = program[start..i].trim();
+                if !seg.is_empty() {
+                    out.push(seg);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = program[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+/// Parse an entire semicolon-separated SiltLang program.
+pub fn parse_siltlang(program: &str) -> Result<Vec<SiltStmt>, SiltParseError> {
+    let stmts = split_statements(program);
+    let mut parsed = Vec::with_capacity(stmts.len());
+    for raw in stmts {
+        parsed.push(parse_siltlang_stmt(raw)?);
+    }
+    Ok(parsed)
+}
+
+/// Parse a single SiltLang statement (already split on `;`).
+pub fn parse_siltlang_stmt(raw: &str) -> Result<SiltStmt, SiltParseError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SiltParseError {
+            col: 1,
+            message: "empty statement".into(),
+        });
+    }
+
+    // Specialized Royal Agenda shorthand: `ag: doing=... | why=... | next=...` or `ag: clear` / `ag: show`
+    if let Some(rest) = strip_agenda_prefix(trimmed) {
+        return parse_agenda_stmt(rest);
+    }
+
+    let tokens = lex_siltlang(trimmed)?;
+    let mut p = SiltParser { tokens, pos: 0 };
+    let stmt = p.parse_stmt()?;
+    if !matches!(p.peek().kind, Tok::Eof) {
+        let t = p.peek();
+        return Err(SiltParseError {
+            col: t.col,
+            message: format!("unexpected trailing token {:?}", t.kind),
+        });
+    }
+    Ok(stmt)
+}
+
+fn strip_agenda_prefix(s: &str) -> Option<&str> {
+    if s.eq_ignore_ascii_case("ag") {
+        return Some("");
+    }
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && (bytes[0] == b'a' || bytes[0] == b'A')
+        && (bytes[1] == b'g' || bytes[1] == b'G')
+        && bytes[2] == b':'
+    {
+        return Some(&s[3..]);
+    }
+    None
+}
+
+fn parse_agenda_stmt(rest: &str) -> Result<SiltStmt, SiltParseError> {
+    let body = rest.trim();
+    if body.is_empty() || body.eq_ignore_ascii_case("show") {
+        return Ok(SiltStmt::Agenda(AgendaOp::Show));
+    }
+    if body.eq_ignore_ascii_case("clear") {
+        return Ok(SiltStmt::Agenda(AgendaOp::Clear));
+    }
+
+    let mut doing: Option<String> = None;
+    let mut why: Option<String> = None;
+    let mut next: Option<String> = None;
+
+    for part in body.split('|') {
+        let seg = part.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = seg.split_once('=') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = strip_quotes(v.trim()).to_string();
+            match key.as_str() {
+                "doing" | "do" | "goal" => doing = Some(val),
+                "why" | "reason" => why = Some(val),
+                "next" | "plan" => next = Some(val),
+                _ => {
+                    return Err(SiltParseError {
+                        col: 1,
+                        message: format!(
+                            "unknown agenda field '{key}' (expected doing=, why=, or next=)"
+                        ),
+                    });
+                }
+            }
+        } else if doing.is_none() {
+            doing = Some(strip_quotes(seg).to_string());
+        } else {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!(
+                    "expected key=value segment in agenda (doing=/why=/next=), got '{seg}'"
+                ),
+            });
+        }
+    }
+
+    if doing.is_none() && why.is_none() && next.is_none() {
+        return Err(SiltParseError {
+            col: 1,
+            message: "empty agenda update (use `ag: doing=... | why=... | next=...` or `ag: clear`)"
+                .into(),
+        });
+    }
+
+    Ok(SiltStmt::Agenda(AgendaOp::Set { doing, why, next }))
+}
+
+fn strip_quotes(s: &str) -> &str {
+    if s.len() >= 2
+        && ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
+    {
+        &s[1..s.len() - 1]
+    } else {
+        s
+    }
+}
+
+/// Map terse SiltLang metric aliases to canonical `EpistemicLedger` / `PolicySchemaRegistry` keys.
+pub fn canonical_metric(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "food_d" | "fd" | "food_days" | "reported_food_days" => "reported_food_days".into(),
+        "food" | "stocks.food" => "stocks.food".into(),
+        "water" | "stocks.water" => "stocks.water".into(),
+        "salvage" | "salv" | "stocks.salvage" => "stocks.salvage".into(),
+        "spores" | "stocks.spores" => "stocks.spores".into(),
+        "unr" | "unrest" => "unrest".into(),
+        "her" | "heresy" | "heresy_pressure" => "heresy_pressure".into(),
+        "age" | "report_age" => "report_age".into(),
+        "gap" | "manifest_gap" => "manifest_gap".into(),
+        "lit" | "literacy" => "literacy".into(),
+        "gar" | "garrison" | "garrison_strength" => "garrison_strength".into(),
+        "haz" | "hazard" | "route_hazard" => "route_hazard".into(),
+        "yield" | "yield_ratio" | "eco.yield_ratio" => "eco.yield_ratio".into(),
+        "clarity" | "archive_clarity" => "archive_clarity".into(),
+        "loy" | "loyalty" | "estate.loyalty" => "estate.loyalty".into(),
+        "inf" | "influence" | "estate.influence" => "estate.influence".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Map terse symptom aliases (`?crust`, `?bitter`, ...) to canonical symptom names (without `sym:`).
+pub fn canonical_symptom(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("sym:")
+        .or_else(|| trimmed.strip_prefix("SYM:"))
+        .unwrap_or(trimmed);
+    match stripped.to_ascii_lowercase().as_str() {
+        "crust" | "soil_crust_white" => "soil_crust_white".into(),
+        "bitter" | "water_bitter" => "water_bitter".into(),
+        "haze" | "spore_amber_haze" => "spore_amber_haze".into(),
+        "groan" | "sluice_groan" => "sluice_groan".into(),
+        "storm" | "glass_storm" => "glass_storm".into(),
+        "thin" | "granary_thin" => "granary_thin".into(),
+        "seal" | "seal_remelted" => "seal_remelted".into(),
+        "restless" | "banner_restless" => "banner_restless".into(),
+        "creed" | "whispered_creed" => "whispered_creed".into(),
+        other => other.to_string(),
+    }
+}
+
+fn canonical_policy_action(name: &str) -> String {
+    match name.to_ascii_lowercase().as_str() {
+        "ration" | "set_ration" => "set_ration".into(),
+        "tax" | "set_tax" => "set_tax".into(),
+        "tariff" => "tariff".into(),
+        "halt" | "halt_export" => "halt_export".into(),
+        "treat" | "apply_treatment" => "apply_treatment".into(),
+        "audit" | "dispatch_auditor" => "dispatch_auditor".into(),
+        "interval" | "set_report_interval" => "set_report_interval".into(),
+        "scribes" | "fund_scribes" => "fund_scribes".into(),
+        "recopy" | "recopy_archive" => "recopy_archive".into(),
+        "estate" | "fund_estate" => "fund_estate".into(),
+        "garrison" | "reinforce_garrison" => "reinforce_garrison".into(),
+        "patrol" | "patrol_route" => "patrol_route".into(),
+        "intercept" | "intercept_hostile" => "intercept_hostile".into(),
+        "inspect" | "inspect_couriers" => "inspect_couriers".into(),
+        "repair" | "repair_infra" => "repair_infra".into(),
+        "alert" => "alert".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Format a `PolicyAst` into canonical Policy DSL source that round-trips through `parse_policy`.
+pub fn format_policy_dsl(ast: &PolicyAst) -> String {
+    let mut s = format!(
+        "POLICY {} PRIORITY {} COOLDOWN {} SCOPE {}",
+        ast.name,
+        ast.priority,
+        ast.cooldown,
+        format_scope(&ast.scope)
+    );
+    if let Some(cond) = &ast.condition {
+        s.push_str(" WHERE ");
+        s.push_str(&format_bool_expr(cond));
+    }
+    s.push_str(" DO ");
+    let acts: Vec<String> = ast.actions.iter().map(format_action_call).collect();
+    s.push_str(&acts.join(", "));
+    s
+}
+
+fn format_scope(scope: &ScopeExpr) -> String {
+    match scope {
+        ScopeExpr::OwnRegions => "own.regions".into(),
+        ScopeExpr::OwnSites => "own.sites".into(),
+        ScopeExpr::OwnRoutes => "own.routes".into(),
+        ScopeExpr::BorderRoutes => "border.routes".into(),
+        ScopeExpr::OwnEstates => "own.estates".into(),
+        ScopeExpr::OwnArmies => "own.armies".into(),
+        ScopeExpr::OwnCaravans => "own.caravans".into(),
+        ScopeExpr::OwnArchives => "own.archives".into(),
+        ScopeExpr::NamedRegion(name) => format!("region(\"{}\")", escape_dsl_str(name)),
+        ScopeExpr::NamedRoute(name) => format!("route(\"{}\")", escape_dsl_str(name)),
+        ScopeExpr::NamedSite(name) => format!("site(\"{}\")", escape_dsl_str(name)),
+    }
+}
+
+fn format_bool_expr(expr: &BoolExpr) -> String {
+    match expr {
+        BoolExpr::Or(a, b) => format!("({} OR {})", format_bool_expr(a), format_bool_expr(b)),
+        BoolExpr::And(a, b) => format!("({} AND {})", format_bool_expr(a), format_bool_expr(b)),
+        BoolExpr::Not(inner) => format!("NOT ({})", format_bool_expr(inner)),
+        BoolExpr::Compare { metric, op, value } => {
+            let op_s = match op {
+                CompOp::Lt => "<",
+                CompOp::Le => "<=",
+                CompOp::Gt => ">",
+                CompOp::Ge => ">=",
+                CompOp::Eq => "==",
+                CompOp::Ne => "!=",
+            };
+            format!("{metric} {op_s} {}", format_value_lit(value))
+        }
+        BoolExpr::Predicate { name, args } => {
+            let a: Vec<String> = args.iter().map(format_arg).collect();
+            format!("{name}({})", a.join(", "))
+        }
+    }
+}
+
+fn format_action_call(act: &ActionCall) -> String {
+    let a: Vec<String> = act.args.iter().map(format_arg).collect();
+    format!("{}({})", act.name, a.join(", "))
+}
+
+fn format_arg(arg: &Arg) -> String {
+    match &arg.name {
+        Some(k) => format!("{k}={}", format_value_lit(&arg.value)),
+        None => format_value_lit(&arg.value),
+    }
+}
+
+fn format_value_lit(val: &ValueLit) -> String {
+    match val {
+        ValueLit::Int(i) => i.to_string(),
+        ValueLit::Float(f) => {
+            let s = f.to_string();
+            if s.contains('.') {
+                s
+            } else {
+                format!("{s}.0")
+            }
+        }
+        ValueLit::Bool(b) => b.to_string(),
+        ValueLit::Str(s) => format!("\"{}\"", escape_dsl_str(s)),
+        ValueLit::Ident(id) => {
+            let safe = !id.is_empty()
+                && (id.as_bytes()[0].is_ascii_alphabetic() || id.as_bytes()[0] == b'_')
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == ':');
+            if safe {
+                id.clone()
+            } else {
+                format!("\"{}\"", escape_dsl_str(id))
+            }
+        }
+    }
+}
+
+fn escape_dsl_str(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+// ---------------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    At,
+    LBracket,
+    RBracket,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Colon,
+    Bang,
+    Question,
+    Amp,
+    Pipe,
+    Plus,
+    Minus,
+    Slash,
+    Hash,
+    Arrow, // -> or =>
+    Eq,
+    EqEq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Str(String),
+    Ident(String),
+    Eof,
+}
+
+#[derive(Debug, Clone)]
+struct SToken {
+    kind: Tok,
+    col: usize,
+}
+
+fn lex_siltlang(input: &str) -> Result<Vec<SToken>, SiltParseError> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        let col = i + 1;
+        match c {
+            '@' => {
+                tokens.push(SToken { kind: Tok::At, col });
+                i += 1;
+            }
+            '[' => {
+                tokens.push(SToken { kind: Tok::LBracket, col });
+                i += 1;
+            }
+            ']' => {
+                tokens.push(SToken { kind: Tok::RBracket, col });
+                i += 1;
+            }
+            '{' => {
+                tokens.push(SToken { kind: Tok::LBrace, col });
+                i += 1;
+            }
+            '}' => {
+                tokens.push(SToken { kind: Tok::RBrace, col });
+                i += 1;
+            }
+            '(' => {
+                tokens.push(SToken { kind: Tok::LParen, col });
+                i += 1;
+            }
+            ')' => {
+                tokens.push(SToken { kind: Tok::RParen, col });
+                i += 1;
+            }
+            ',' => {
+                tokens.push(SToken { kind: Tok::Comma, col });
+                i += 1;
+            }
+            ':' => {
+                tokens.push(SToken { kind: Tok::Colon, col });
+                i += 1;
+            }
+            '?' => {
+                tokens.push(SToken { kind: Tok::Question, col });
+                i += 1;
+            }
+            '+' => {
+                tokens.push(SToken { kind: Tok::Plus, col });
+                i += 1;
+            }
+            '/' => {
+                tokens.push(SToken { kind: Tok::Slash, col });
+                i += 1;
+            }
+            '#' => {
+                tokens.push(SToken { kind: Tok::Hash, col });
+                i += 1;
+            }
+            '&' => {
+                if i + 1 < chars.len() && chars[i + 1] == '&' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                tokens.push(SToken { kind: Tok::Amp, col });
+            }
+            '|' => {
+                if i + 1 < chars.len() && chars[i + 1] == '|' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                tokens.push(SToken { kind: Tok::Pipe, col });
+            }
+            '!' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(SToken { kind: Tok::Ne, col });
+                    i += 2;
+                } else {
+                    tokens.push(SToken { kind: Tok::Bang, col });
+                    i += 1;
+                }
+            }
+            '=' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(SToken { kind: Tok::EqEq, col });
+                    i += 2;
+                } else if i + 1 < chars.len() && chars[i + 1] == '>' {
+                    tokens.push(SToken { kind: Tok::Arrow, col });
+                    i += 2;
+                } else {
+                    tokens.push(SToken { kind: Tok::Eq, col });
+                    i += 1;
+                }
+            }
+            '<' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(SToken { kind: Tok::Le, col });
+                    i += 2;
+                } else {
+                    tokens.push(SToken { kind: Tok::Lt, col });
+                    i += 1;
+                }
+            }
+            '>' => {
+                if i + 1 < chars.len() && chars[i + 1] == '=' {
+                    tokens.push(SToken { kind: Tok::Ge, col });
+                    i += 2;
+                } else {
+                    tokens.push(SToken { kind: Tok::Gt, col });
+                    i += 1;
+                }
+            }
+            '-' => {
+                if i + 1 < chars.len() && chars[i + 1] == '>' {
+                    tokens.push(SToken { kind: Tok::Arrow, col });
+                    i += 2;
+                } else if i + 1 < chars.len()
+                    && (chars[i + 1].is_ascii_digit()
+                        || (chars[i + 1] == '.'
+                            && i + 2 < chars.len()
+                            && chars[i + 2].is_ascii_digit()))
+                {
+                    let (tok, next_i) = lex_number(&chars, i, col)?;
+                    tokens.push(tok);
+                    i = next_i;
+                } else {
+                    tokens.push(SToken { kind: Tok::Minus, col });
+                    i += 1;
+                }
+            }
+            '.' => {
+                if i + 1 < chars.len() && chars[i + 1].is_ascii_digit() {
+                    let (tok, next_i) = lex_number(&chars, i, col)?;
+                    tokens.push(tok);
+                    i = next_i;
+                } else {
+                    tokens.push(SToken { kind: Tok::Dot, col });
+                    i += 1;
+                }
+            }
+            '"' | '\'' => {
+                let quote = c;
+                i += 1;
+                let mut s = String::new();
+                let mut closed = false;
+                while i < chars.len() {
+                    let ch = chars[i];
+                    if ch == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if ch == '\\' && i + 1 < chars.len() {
+                        i += 1;
+                        s.push(chars[i]);
+                        i += 1;
+                        continue;
+                    }
+                    s.push(ch);
+                    i += 1;
+                }
+                if !closed {
+                    return Err(SiltParseError {
+                        col,
+                        message: "unterminated string literal".into(),
+                    });
+                }
+                tokens.push(SToken { kind: Tok::Str(s), col });
+            }
+            ch if ch.is_ascii_digit() => {
+                let (tok, next_i) = lex_number(&chars, i, col)?;
+                tokens.push(tok);
+                i = next_i;
+            }
+            ch if ch.is_ascii_alphabetic() || ch == '_' || ch == '$' => {
+                let mut ident = String::new();
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+                {
+                    ident.push(chars[i]);
+                    i += 1;
+                }
+                let kind = match ident.as_str() {
+                    "true" | "TRUE" => Tok::Bool(true),
+                    "false" | "FALSE" => Tok::Bool(false),
+                    _ => Tok::Ident(ident),
+                };
+                tokens.push(SToken { kind, col });
+            }
+            other => {
+                return Err(SiltParseError {
+                    col,
+                    message: format!("unexpected character '{other}'"),
+                });
+            }
+        }
+    }
+
+    tokens.push(SToken {
+        kind: Tok::Eof,
+        col: chars.len() + 1,
+    });
+    Ok(tokens)
+}
+
+fn lex_number(chars: &[char], start: usize, col: usize) -> Result<(SToken, usize), SiltParseError> {
+    let mut i = start;
+    let mut buf = String::new();
+    let mut is_float = false;
+
+    if chars[i] == '-' {
+        buf.push('-');
+        i += 1;
+    }
+    if i < chars.len() && chars[i] == '.' {
+        buf.push('0');
+        buf.push('.');
+        is_float = true;
+        i += 1;
+    }
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            buf.push(chars[i]);
+            i += 1;
+        } else if chars[i] == '.' && !is_float && i + 1 < chars.len() && chars[i + 1].is_ascii_digit()
+        {
+            is_float = true;
+            buf.push('.');
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if is_float {
+        let f = buf.parse::<f64>().map_err(|_| SiltParseError {
+            col,
+            message: format!("invalid float literal '{buf}'"),
+        })?;
+        Ok((SToken { kind: Tok::Float(f), col }, i))
+    } else {
+        let n = buf.parse::<i64>().map_err(|_| SiltParseError {
+            col,
+            message: format!("invalid integer literal '{buf}'"),
+        })?;
+        Ok((SToken { kind: Tok::Int(n), col }, i))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent parser
+// ---------------------------------------------------------------------------
+
+struct SiltParser {
+    tokens: Vec<SToken>,
+    pos: usize,
+}
+
+impl SiltParser {
+    fn peek(&self) -> &SToken {
+        &self.tokens[self.pos.min(self.tokens.len() - 1)]
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&SToken> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn advance(&mut self) -> SToken {
+        let t = self.peek().clone();
+        if self.pos + 1 < self.tokens.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn expect(&mut self, expected: Tok, label: &str) -> Result<SToken, SiltParseError> {
+        let t = self.peek().clone();
+        if t.kind == expected {
+            self.advance();
+            Ok(t)
+        } else {
+            Err(SiltParseError {
+                col: t.col,
+                message: format!("expected {label}, found {:?}", t.kind),
+            })
+        }
+    }
+
+    fn expect_ident(&mut self, label: &str) -> Result<String, SiltParseError> {
+        let t = self.peek().clone();
+        if let Tok::Ident(s) = t.kind {
+            self.advance();
+            Ok(s)
+        } else {
+            Err(SiltParseError {
+                col: t.col,
+                message: format!("expected {label}, found {:?}", t.kind),
+            })
+        }
+    }
+
+    fn parse_dotted_ident(&mut self, label: &str) -> Result<String, SiltParseError> {
+        let mut s = self.expect_ident(label)?;
+        while matches!(self.peek().kind, Tok::Dot)
+            && matches!(self.peek_at(1).map(|t| &t.kind), Some(Tok::Ident(_)))
+        {
+            self.advance(); // '.'
+            let seg = self.expect_ident("field segment")?;
+            s.push('.');
+            s.push_str(&seg);
+        }
+        Ok(s)
+    }
+
+    fn parse_slug_ident(&mut self, label: &str) -> Result<String, SiltParseError> {
+        let mut s = self.expect_ident(label)?;
+        while matches!(self.peek().kind, Tok::Minus)
+            && matches!(self.peek_at(1).map(|t| &t.kind), Some(Tok::Ident(_) | Tok::Int(_)))
+        {
+            self.advance(); // '-'
+            s.push('-');
+            match self.advance().kind {
+                Tok::Ident(seg) => s.push_str(&seg),
+                Tok::Int(n) => s.push_str(&n.to_string()),
+                _ => unreachable!(),
+            }
+        }
+        Ok(s)
+    }
+
+    fn parse_stmt(&mut self) -> Result<SiltStmt, SiltParseError> {
+        // 1. Standing policy shorthand: `p:<name> ...`
+        if matches!(&self.peek().kind, Tok::Ident(id) if id.eq_ignore_ascii_case("p"))
+            && matches!(self.peek_at(1).map(|t| &t.kind), Some(Tok::Colon))
+        {
+            return self.parse_policy_stmt();
+        }
+
+        // 2. APL reduction: `+/`, `</`, `>/`, `avg/`, `#/`
+        if let Some(op) = self.try_consume_reduce_op() {
+            let selector = self.parse_selector()?;
+            let field = if matches!(self.peek().kind, Tok::Dot) {
+                self.advance();
+                Some(self.parse_dotted_ident("field name")?)
+            } else {
+                None
+            };
+            if op != ReduceOp::Count && field.is_none() {
+                return Err(SiltParseError {
+                    col: self.peek().col,
+                    message: "numeric reduction (+/, </, >/, avg/) requires a `.field` suffix (e.g. `+/ @r[own].food`)"
+                        .into(),
+                });
+            }
+            return Ok(SiltStmt::Reduce {
+                op,
+                selector,
+                field,
+            });
+        }
+
+        // 3. Selector-led statement: Query, Projection, or Immediate Action
+        let selector = self.parse_selector()?;
+        match self.peek().kind {
+            Tok::Bang => {
+                self.advance();
+                let mut actions = vec![self.parse_silt_action()?];
+                while matches!(self.peek().kind, Tok::Comma) {
+                    self.advance();
+                    actions.push(self.parse_silt_action()?);
+                }
+                Ok(SiltStmt::Action { selector, actions })
+            }
+            Tok::LBrace => {
+                self.advance();
+                let mut fields = Vec::new();
+                if !matches!(self.peek().kind, Tok::RBrace) {
+                    loop {
+                        fields.push(self.parse_dotted_ident("projection field")?);
+                        if matches!(self.peek().kind, Tok::Comma) {
+                            self.advance();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                self.expect(Tok::RBrace, "'}'")?;
+                Ok(SiltStmt::Query { selector, fields })
+            }
+            Tok::Dot => {
+                self.advance();
+                let field = self.parse_dotted_ident("projection field")?;
+                Ok(SiltStmt::Query {
+                    selector,
+                    fields: vec![field],
+                })
+            }
+            Tok::Eof => Ok(SiltStmt::Query {
+                selector,
+                fields: Vec::new(),
+            }),
+            _ => {
+                let t = self.peek();
+                Err(SiltParseError {
+                    col: t.col,
+                    message: format!(
+                        "expected `{{fields}}`, `.field`, or `! action` after selector, found {:?}",
+                        t.kind
+                    ),
+                })
+            }
+        }
+    }
+
+    fn try_consume_reduce_op(&mut self) -> Option<ReduceOp> {
+        let is_slash_next = matches!(self.peek_at(1).map(|t| &t.kind), Some(Tok::Slash));
+        if !is_slash_next {
+            return None;
+        }
+        let op = match &self.peek().kind {
+            Tok::Plus => Some(ReduceOp::Sum),
+            Tok::Lt => Some(ReduceOp::Min),
+            Tok::Gt => Some(ReduceOp::Max),
+            Tok::Hash => Some(ReduceOp::Count),
+            Tok::Ident(s) if s.eq_ignore_ascii_case("avg") => Some(ReduceOp::Avg),
+            _ => None,
+        }?;
+        self.advance();
+        self.advance();
+        Some(op)
+    }
+
+    fn parse_selector(&mut self) -> Result<Selector, SiltParseError> {
+        self.expect(Tok::At, "'@' collection prefix")?;
+        let col_tok = self.peek().clone();
+        let tag = self.expect_ident("collection tag (r, s, e, c, a, k, o, t, arc)")?;
+        let Some(collection) = Collection::from_tag(&tag) else {
+            return Err(SiltParseError {
+                col: col_tok.col,
+                message: format!(
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc)"
+                ),
+            });
+        };
+        let filter = if matches!(self.peek().kind, Tok::LBracket) {
+            self.advance();
+            let expr = if matches!(self.peek().kind, Tok::RBracket) {
+                None
+            } else {
+                Some(self.parse_filter_or()?)
+            };
+            self.expect(Tok::RBracket, "']'")?;
+            expr
+        } else {
+            None
+        };
+        Ok(Selector { collection, filter })
+    }
+
+    fn parse_filter_or(&mut self) -> Result<FilterExpr, SiltParseError> {
+        let mut lhs = self.parse_filter_and()?;
+        while matches!(self.peek().kind, Tok::Pipe) {
+            self.advance();
+            let rhs = self.parse_filter_and()?;
+            lhs = FilterExpr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_filter_and(&mut self) -> Result<FilterExpr, SiltParseError> {
+        let mut lhs = self.parse_filter_not()?;
+        while matches!(self.peek().kind, Tok::Amp) {
+            self.advance();
+            let rhs = self.parse_filter_not()?;
+            lhs = FilterExpr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_filter_not(&mut self) -> Result<FilterExpr, SiltParseError> {
+        if matches!(self.peek().kind, Tok::Bang) {
+            self.advance();
+            let inner = self.parse_filter_not()?;
+            return Ok(FilterExpr::Not(Box::new(inner)));
+        }
+        self.parse_filter_atom()
+    }
+
+    fn parse_filter_atom(&mut self) -> Result<FilterExpr, SiltParseError> {
+        match self.peek().kind.clone() {
+            Tok::LParen => {
+                self.advance();
+                let inner = self.parse_filter_or()?;
+                self.expect(Tok::RParen, "')'")?;
+                Ok(inner)
+            }
+            Tok::Question => {
+                self.advance();
+                let mut sym = self.expect_ident("symptom name")?;
+                // Allow `?sym:soil_crust_white`
+                if sym.eq_ignore_ascii_case("sym") && matches!(self.peek().kind, Tok::Colon) {
+                    self.advance();
+                    sym = self.expect_ident("symptom name")?;
+                }
+                if sym.eq_ignore_ascii_case("contra") {
+                    return Ok(FilterExpr::Contradicted(None));
+                }
+                Ok(FilterExpr::Symptom(canonical_symptom(&sym)))
+            }
+            Tok::Ident(_) => {
+                let start_col = self.peek().col;
+                let ident = self.parse_dotted_ident("filter predicate or metric")?;
+                let lower = ident.to_ascii_lowercase();
+
+                if lower == "own" {
+                    return Ok(FilterExpr::Own);
+                }
+
+                if lower == "contra" || lower == "contradicted" {
+                    if matches!(self.peek().kind, Tok::LParen) {
+                        self.advance();
+                        let field = match self.advance().kind {
+                            Tok::Str(s) => s,
+                            Tok::Ident(s) => {
+                                let mut full = s;
+                                while matches!(self.peek().kind, Tok::Dot) {
+                                    self.advance();
+                                    full.push('.');
+                                    full.push_str(&self.expect_ident("field segment")?);
+                                }
+                                full
+                            }
+                            other => {
+                                return Err(SiltParseError {
+                                    col: start_col,
+                                    message: format!("expected field name in contra(...), got {other:?}"),
+                                });
+                            }
+                        };
+                        self.expect(Tok::RParen, "')'")?;
+                        return Ok(FilterExpr::Contradicted(Some(canonical_metric(&field))));
+                    }
+                    return Ok(FilterExpr::Contradicted(None));
+                }
+
+                if lower == "unknown" || lower == "blind" {
+                    self.expect(Tok::LParen, "'('")?;
+                    let field = match self.peek().kind.clone() {
+                        Tok::Str(s) => {
+                            self.advance();
+                            s
+                        }
+                        _ => self.parse_dotted_ident("field name")?,
+                    };
+                    self.expect(Tok::RParen, "')'")?;
+                    return Ok(FilterExpr::Unknown(canonical_metric(&field)));
+                }
+
+                if lower == "border" {
+                    if matches!(self.peek().kind, Tok::Colon) {
+                        self.advance();
+                        let target = match self.advance() {
+                            SToken { kind: Tok::Ident(s), .. } => s,
+                            SToken { kind: Tok::Str(s), .. } => s,
+                            SToken { kind: Tok::Int(n), .. } if n >= 0 => format!("e{n}"),
+                            other => {
+                                return Err(SiltParseError {
+                                    col: other.col,
+                                    message: format!(
+                                        "expected actor id/name after `border:`, found {:?}",
+                                        other.kind
+                                    ),
+                                });
+                            }
+                        };
+                        return Ok(FilterExpr::Border(target));
+                    }
+                    return Ok(FilterExpr::BorderAny);
+                }
+
+                if lower == "id" && matches!(self.peek().kind, Tok::Eq | Tok::EqEq) {
+                    self.advance();
+                    let eid = self.parse_entity_id_val()?;
+                    return Ok(FilterExpr::Id(eid));
+                }
+
+                // Comparison: `<metric> <op> <value>`
+                let op = match self.peek().kind {
+                    Tok::Lt => Some(CompOp::Lt),
+                    Tok::Le => Some(CompOp::Le),
+                    Tok::Gt => Some(CompOp::Gt),
+                    Tok::Ge => Some(CompOp::Ge),
+                    Tok::Eq | Tok::EqEq => Some(CompOp::Eq),
+                    Tok::Ne => Some(CompOp::Ne),
+                    _ => None,
+                };
+                if let Some(op) = op {
+                    self.advance();
+                    let value = self.parse_value_lit()?;
+                    return Ok(FilterExpr::Compare {
+                        metric: ident,
+                        op,
+                        value,
+                    });
+                }
+
+                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`)
+                if matches!(lower.as_str(), "unread" | "read" | "intercepted" | "alive") {
+                    return Ok(FilterExpr::BoolFlag(lower));
+                }
+
+                Err(SiltParseError {
+                    col: start_col,
+                    message: format!(
+                        "expected comparison operator (<, <=, >, >=, =, !=) after '{ident}'"
+                    ),
+                })
+            }
+            other => Err(SiltParseError {
+                col: self.peek().col,
+                message: format!("unexpected token in filter: {other:?}"),
+            }),
+        }
+    }
+
+    fn parse_entity_id_val(&mut self) -> Result<EntityId, SiltParseError> {
+        let t = self.advance();
+        match t.kind {
+            Tok::Int(n) if n >= 0 => Ok(EntityId(n as u64)),
+            Tok::Ident(s) | Tok::Str(s) => parse_entity_str(&s).ok_or_else(|| SiltParseError {
+                col: t.col,
+                message: format!("invalid entity id '{s}' (expected e.g. e5 or 5)"),
+            }),
+            other => Err(SiltParseError {
+                col: t.col,
+                message: format!("expected entity id (e.g. e5 or 5), found {other:?}"),
+            }),
+        }
+    }
+
+    fn parse_silt_action(&mut self) -> Result<SiltAction, SiltParseError> {
+        let name = self.expect_ident("action name")?;
+        let args = if matches!(self.peek().kind, Tok::LParen) {
+            self.parse_arg_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(SiltAction { name, args })
+    }
+
+    fn parse_policy_stmt(&mut self) -> Result<SiltStmt, SiltParseError> {
+        self.advance(); // 'p'
+        self.expect(Tok::Colon, "':'")?;
+        let raw_name = self.parse_slug_ident("policy name")?;
+        let name = raw_name.replace('-', "_");
+
+        // Optional removal shorthand: `p:<name> rm`
+        if matches!(&self.peek().kind, Tok::Ident(s) if matches!(s.to_ascii_lowercase().as_str(), "rm" | "del" | "delete"))
+        {
+            self.advance();
+            return Ok(SiltStmt::PolicyRemove { name });
+        }
+
+        let mut priority: u32 = 15;
+        let mut cooldown: u64 = 10;
+
+        while let Tok::Ident(k) = self.peek().kind.clone() {
+            let kl = k.to_ascii_lowercase();
+            if kl == "prio" || kl == "priority" {
+                self.advance();
+                self.expect(Tok::Eq, "'='")?;
+                priority = self.expect_u64("prio")? as u32;
+            } else if kl == "cd" || kl == "cooldown" {
+                self.advance();
+                self.expect(Tok::Eq, "'='")?;
+                cooldown = self.expect_u64("cd")?;
+            } else {
+                break;
+            }
+        }
+
+        let selector = self.parse_selector()?;
+        self.expect(Tok::Arrow, "'->'")?;
+
+        let mut actions = vec![self.parse_policy_action_item()?];
+        while matches!(self.peek().kind, Tok::Comma) {
+            self.advance();
+            actions.push(self.parse_policy_action_item()?);
+        }
+
+        let (scope, condition) = compile_selector_to_policy(&selector)?;
+        let ast = PolicyAst {
+            name,
+            priority,
+            cooldown,
+            scope,
+            condition,
+            actions,
+        };
+        let canonical = format_policy_dsl(&ast);
+        Ok(SiltStmt::PolicySet { ast, canonical })
+    }
+
+    fn parse_policy_action_item(&mut self) -> Result<ActionCall, SiltParseError> {
+        // Alert shorthand: `!H:tag` | `!M:tag` | `!L:tag`
+        if matches!(self.peek().kind, Tok::Bang) {
+            self.advance();
+            let sev_tok = self.peek().clone();
+            let sev_raw = self.expect_ident("alert severity (H, M, L)")?;
+            let sev = match sev_raw.to_ascii_uppercase().as_str() {
+                "H" | "HIGH" => "HIGH",
+                "M" | "MED" | "MEDIUM" => "MED",
+                "L" | "LOW" => "LOW",
+                _ => {
+                    return Err(SiltParseError {
+                        col: sev_tok.col,
+                        message: format!(
+                            "unknown alert severity '!{sev_raw}' (expected !H:tag, !M:tag, or !L:tag)"
+                        ),
+                    });
+                }
+            };
+            self.expect(Tok::Colon, "':' after alert severity")?;
+            let tag = match self.peek().kind.clone() {
+                Tok::Str(s) => {
+                    self.advance();
+                    s
+                }
+                _ => self.parse_slug_ident("alert tag")?,
+            };
+            return Ok(ActionCall {
+                name: "alert".into(),
+                args: vec![
+                    Arg {
+                        name: None,
+                        value: ValueLit::Ident(sev.into()),
+                    },
+                    Arg {
+                        name: None,
+                        value: ValueLit::Str(tag),
+                    },
+                ],
+            });
+        }
+
+        let raw_name = self.expect_ident("policy action name")?;
+        let args = if matches!(self.peek().kind, Tok::LParen) {
+            self.parse_arg_list()?
+        } else {
+            Vec::new()
+        };
+        Ok(ActionCall {
+            name: canonical_policy_action(&raw_name),
+            args,
+        })
+    }
+
+    fn parse_arg_list(&mut self) -> Result<Vec<Arg>, SiltParseError> {
+        self.expect(Tok::LParen, "'('")?;
+        let mut args = Vec::new();
+        if !matches!(self.peek().kind, Tok::RParen) {
+            loop {
+                args.push(self.parse_arg()?);
+                if matches!(self.peek().kind, Tok::Comma) {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(Tok::RParen, "')'")?;
+        Ok(args)
+    }
+
+    fn parse_arg(&mut self) -> Result<Arg, SiltParseError> {
+        if let Tok::Ident(ref name) = self.peek().kind {
+            if matches!(self.peek_at(1).map(|t| &t.kind), Some(Tok::Eq)) {
+                let key = name.clone();
+                self.advance();
+                self.advance();
+                let value = self.parse_value_lit()?;
+                return Ok(Arg {
+                    name: Some(key),
+                    value,
+                });
+            }
+        }
+        let value = self.parse_value_lit()?;
+        Ok(Arg { name: None, value })
+    }
+
+    fn parse_value_lit(&mut self) -> Result<ValueLit, SiltParseError> {
+        let t = self.advance();
+        match t.kind {
+            Tok::Int(i) => Ok(ValueLit::Int(i)),
+            Tok::Float(f) => Ok(ValueLit::Float(f)),
+            Tok::Bool(b) => Ok(ValueLit::Bool(b)),
+            Tok::Str(s) => Ok(ValueLit::Str(s)),
+            Tok::Ident(s) => Ok(ValueLit::Ident(s)),
+            other => Err(SiltParseError {
+                col: t.col,
+                message: format!("expected literal value, found {other:?}"),
+            }),
+        }
+    }
+
+    fn expect_u64(&mut self, label: &str) -> Result<u64, SiltParseError> {
+        let t = self.advance();
+        if let Tok::Int(n) = t.kind {
+            if n >= 0 {
+                return Ok(n as u64);
+            }
+        }
+        Err(SiltParseError {
+            col: t.col,
+            message: format!("expected non-negative integer for {label}, found {:?}", t.kind),
+        })
+    }
+}
+
+pub fn parse_entity_str(raw: &str) -> Option<EntityId> {
+    let trimmed = raw.trim();
+    let num = trimmed
+        .strip_prefix('e')
+        .or_else(|| trimmed.strip_prefix('E'))
+        .unwrap_or(trimmed);
+    num.parse::<u64>().ok().map(EntityId)
+}
+
+fn flatten_and<'a>(expr: &'a FilterExpr, out: &mut Vec<&'a FilterExpr>) {
+    if let FilterExpr::And(a, b) = expr {
+        flatten_and(a, out);
+        flatten_and(b, out);
+    } else {
+        out.push(expr);
+    }
+}
+
+fn compile_selector_to_policy(
+    sel: &Selector,
+) -> Result<(ScopeExpr, Option<BoolExpr>), SiltParseError> {
+    let mut conjuncts: Vec<&FilterExpr> = Vec::new();
+    if let Some(f) = &sel.filter {
+        flatten_and(f, &mut conjuncts);
+    }
+
+    let mut named_id: Option<EntityId> = None;
+    let mut has_border = false;
+    for c in &conjuncts {
+        match c {
+            FilterExpr::Id(eid) if named_id.is_none() => named_id = Some(*eid),
+            FilterExpr::BorderAny | FilterExpr::Border(_) => has_border = true,
+            _ => {}
+        }
+    }
+
+    let scope = match sel.collection {
+        Collection::Regions => match named_id {
+            Some(eid) => ScopeExpr::NamedRegion(eid.to_string()),
+            None => ScopeExpr::OwnRegions,
+        },
+        Collection::Sites => match named_id {
+            Some(eid) => ScopeExpr::NamedSite(eid.to_string()),
+            None => ScopeExpr::OwnSites,
+        },
+        Collection::Routes => match named_id {
+            Some(eid) => ScopeExpr::NamedRoute(eid.to_string()),
+            None if has_border => ScopeExpr::BorderRoutes,
+            None => ScopeExpr::OwnRoutes,
+        },
+        Collection::Estates => ScopeExpr::OwnEstates,
+        Collection::Armies => ScopeExpr::OwnArmies,
+        Collection::Caravans => ScopeExpr::OwnCaravans,
+        Collection::Archives => ScopeExpr::OwnArchives,
+        Collection::Couriers | Collection::Officials => {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!(
+                    "standing policies cannot target {} (use @r, @s, @e, @t, @a, @c, or @arc)",
+                    sel.collection.tag()
+                ),
+            });
+        }
+    };
+
+    let mut compiled_parts: Vec<BoolExpr> = Vec::new();
+    let mut consumed_id = false;
+    for c in conjuncts {
+        match c {
+            FilterExpr::Own => continue,
+            FilterExpr::BorderAny if matches!(scope, ScopeExpr::BorderRoutes) => continue,
+            FilterExpr::Id(_)
+                if !consumed_id
+                    && matches!(
+                        scope,
+                        ScopeExpr::NamedRegion(_)
+                            | ScopeExpr::NamedRoute(_)
+                            | ScopeExpr::NamedSite(_)
+                    ) =>
+            {
+                consumed_id = true;
+                continue;
+            }
+            other => {
+                compiled_parts.push(compile_filter_expr(other)?);
+            }
+        }
+    }
+
+    let condition = compiled_parts
+        .into_iter()
+        .reduce(|acc, item| BoolExpr::And(Box::new(acc), Box::new(item)));
+
+    Ok((scope, condition))
+}
+
+fn compile_filter_expr(expr: &FilterExpr) -> Result<BoolExpr, SiltParseError> {
+    match expr {
+        FilterExpr::And(a, b) => Ok(BoolExpr::And(
+            Box::new(compile_filter_expr(a)?),
+            Box::new(compile_filter_expr(b)?),
+        )),
+        FilterExpr::Or(a, b) => Ok(BoolExpr::Or(
+            Box::new(compile_filter_expr(a)?),
+            Box::new(compile_filter_expr(b)?),
+        )),
+        FilterExpr::Not(inner) => Ok(BoolExpr::Not(Box::new(compile_filter_expr(inner)?))),
+        FilterExpr::Compare { metric, op, value } => Ok(BoolExpr::Compare {
+            metric: canonical_metric(metric),
+            op: *op,
+            value: value.clone(),
+        }),
+        FilterExpr::Symptom(sym) => Ok(BoolExpr::Predicate {
+            name: "has_symptom".into(),
+            args: vec![Arg {
+                name: None,
+                value: ValueLit::Str(canonical_symptom(sym)),
+            }],
+        }),
+        FilterExpr::Contradicted(field_opt) => Ok(BoolExpr::Predicate {
+            name: "is_contradicted".into(),
+            args: vec![Arg {
+                name: None,
+                value: ValueLit::Str(
+                    field_opt
+                        .as_deref()
+                        .map(canonical_metric)
+                        .unwrap_or_else(|| "stocks.food".into()),
+                ),
+            }],
+        }),
+        FilterExpr::Unknown(field) => Ok(BoolExpr::Predicate {
+            name: "is_unknown".into(),
+            args: vec![Arg {
+                name: None,
+                value: ValueLit::Str(canonical_metric(field)),
+            }],
+        }),
+        FilterExpr::Border(target) => Ok(BoolExpr::Predicate {
+            name: "border_with".into(),
+            args: vec![Arg {
+                name: None,
+                value: ValueLit::Str(target.clone()),
+            }],
+        }),
+        FilterExpr::Own | FilterExpr::Id(_) | FilterExpr::BorderAny | FilterExpr::BoolFlag(_) => {
+            Err(SiltParseError {
+                col: 1,
+                message: format!(
+                    "filter atom `{expr:?}` cannot appear inside a standing policy WHERE clause"
+                ),
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_policy;
+    use crate::validator::PolicySchemaRegistry;
+
+    #[test]
+    fn parses_query_projection_and_filters() {
+        let prog = "@r[own & (food_d<20 | ?crust) & !contra]{id,name,food_d,unr,sym,ep}";
+        let stmts = parse_siltlang(prog).expect("query should parse");
+        assert_eq!(stmts.len(), 1);
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert!(selector.filter.is_some());
+                assert_eq!(fields, &["id", "name", "food_d", "unr", "sym", "ep"]);
+            }
+            other => panic!("expected Query, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_all_apl_reductions() {
+        let prog = "+/ @r[own].food; </ @r[own].food_d; >/ @r[own].unr; avg/ @r[own].unr; #/ @r[own & unr>.5]";
+        let stmts = parse_siltlang(prog).expect("reductions should parse");
+        assert_eq!(stmts.len(), 5);
+        assert!(matches!(
+            &stmts[0],
+            SiltStmt::Reduce {
+                op: ReduceOp::Sum,
+                field: Some(f),
+                ..
+            } if f == "food"
+        ));
+        assert!(matches!(
+            &stmts[1],
+            SiltStmt::Reduce {
+                op: ReduceOp::Min,
+                field: Some(f),
+                ..
+            } if f == "food_d"
+        ));
+        assert!(matches!(
+            &stmts[2],
+            SiltStmt::Reduce {
+                op: ReduceOp::Max,
+                field: Some(f),
+                ..
+            } if f == "unr"
+        ));
+        assert!(matches!(
+            &stmts[3],
+            SiltStmt::Reduce {
+                op: ReduceOp::Avg,
+                field: Some(f),
+                ..
+            } if f == "unr"
+        ));
+        assert!(matches!(
+            &stmts[4],
+            SiltStmt::Reduce {
+                op: ReduceOp::Count,
+                field: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parses_batch_immediate_actions() {
+        let prog = concat!(
+            "@r[id=e5] ! audit; ",
+            "@r[id=2] ! exp(silt_leach); ",
+            "@r[id=e3] ! spy(watch_route); ",
+            "@r[id=e1] ! caravan(to=e2,food=50,salvage=10); ",
+            "@o[id=e119] ! purge; ",
+            "@a[own] ! march(e4)"
+        );
+        let stmts = parse_siltlang(prog).expect("batch actions should parse");
+        assert_eq!(stmts.len(), 6);
+
+        match &stmts[0] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(5))));
+                assert_eq!(actions[0].name, "audit");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(2))));
+                assert_eq!(actions[0].name, "exp");
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("silt_leach".into()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "caravan");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].name.as_deref(), Some("to"));
+                assert_eq!(actions[0].args[1].value, ValueLit::Int(50));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Officials);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(119))));
+                assert_eq!(actions[0].name, "purge");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Armies);
+                assert_eq!(actions[0].name, "march");
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e4".into()));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn compiles_standing_policy_and_roundtrips_through_policy_dsl() {
+        let prog = "p:drought prio=20 cd=12 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought";
+        let stmts = parse_siltlang(prog).expect("policy shorthand should parse");
+        assert_eq!(stmts.len(), 1);
+        let SiltStmt::PolicySet { ast, canonical } = &stmts[0] else {
+            panic!("expected PolicySet");
+        };
+        assert_eq!(ast.name, "drought");
+        assert_eq!(ast.priority, 20);
+        assert_eq!(ast.cooldown, 12);
+        assert_eq!(ast.scope, ScopeExpr::OwnRegions);
+        assert_eq!(ast.actions.len(), 2);
+        assert_eq!(ast.actions[0].name, "set_ration");
+        assert_eq!(ast.actions[1].name, "alert");
+
+        // Must validate against PolicySchemaRegistry and round-trip through standard parse_policy!
+        let reg = PolicySchemaRegistry::with_core_defaults();
+        let rep = reg.validate(ast);
+        assert!(rep.valid, "validation errors: {:?}", rep.errors);
+
+        let reparsed = parse_policy(canonical).expect("canonical policy DSL must reparse");
+        assert_eq!(&reparsed, ast);
+    }
+
+    #[test]
+    fn compiles_border_route_policy_and_all_action_aliases() {
+        let prog = concat!(
+            "p:border_watch @e[border:e115] -> tariff(salvage, .2), inspect(.5), !M:border; ",
+            "p:audit_gap prio=25 cd=20 @r[own & (age>12 | gap>.15 | contra)] -> audit(), !H:audit; ",
+            "p:civic @r[own & (unr>.5 | her>.5 | loy<.6)] -> tax(.15), treat(silt_leach), scribes(20), estate(peasantry, 25), garrison(90), repair(10), !L:civic"
+        );
+        let stmts = parse_siltlang(prog).expect("policies should parse");
+        assert_eq!(stmts.len(), 3);
+        let reg = PolicySchemaRegistry::with_core_defaults();
+
+        for stmt in &stmts {
+            let SiltStmt::PolicySet { ast, canonical } = stmt else {
+                panic!("expected PolicySet");
+            };
+            let rep = reg.validate(ast);
+            assert!(rep.valid, "policy {} invalid: {:?}", ast.name, rep.errors);
+            let reparsed = parse_policy(canonical).expect("canonical DSL must reparse");
+            assert_eq!(&reparsed, ast);
+        }
+
+        if let SiltStmt::PolicySet { ast, .. } = &stmts[0] {
+            assert_eq!(ast.scope, ScopeExpr::BorderRoutes);
+        }
+    }
+
+    #[test]
+    fn parses_agenda_shorthand_and_semicolons() {
+        let prog = "ag: doing=stabilize south | why=alkali crust on e2 | next=audit e5; ag: clear; ag: show";
+        let stmts = parse_siltlang(prog).expect("agenda stmts should parse");
+        assert_eq!(stmts.len(), 3);
+        assert_eq!(
+            stmts[0],
+            SiltStmt::Agenda(AgendaOp::Set {
+                doing: Some("stabilize south".into()),
+                why: Some("alkali crust on e2".into()),
+                next: Some("audit e5".into()),
+            })
+        );
+        assert_eq!(stmts[1], SiltStmt::Agenda(AgendaOp::Clear));
+        assert_eq!(stmts[2], SiltStmt::Agenda(AgendaOp::Show));
+    }
+
+    #[test]
+    fn symptom_aliases_resolve_cleanly() {
+        assert_eq!(canonical_symptom("crust"), "soil_crust_white");
+        assert_eq!(canonical_symptom("bitter"), "water_bitter");
+        assert_eq!(canonical_symptom("haze"), "spore_amber_haze");
+        assert_eq!(canonical_symptom("groan"), "sluice_groan");
+        assert_eq!(canonical_symptom("thin"), "granary_thin");
+        assert_eq!(canonical_symptom("restless"), "banner_restless");
+        assert_eq!(canonical_symptom("creed"), "whispered_creed");
+        assert_eq!(canonical_symptom("sym:soil_crust_white"), "soil_crust_white");
+    }
+}

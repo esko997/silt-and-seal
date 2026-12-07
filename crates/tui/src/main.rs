@@ -59,7 +59,7 @@ impl RightTab {
     }
     fn title(self, lens: &str) -> String {
         match self {
-            RightTab::Map => format!("DF/Qud World Map [lens={lens}, press 'l'] [Tab]"),
+            RightTab::Map => format!("DF/Qud World Map [lens={lens}, 'l'] [z/Enter zoom] [Tab]"),
             RightTab::Chronicle => "Chronicle [Tab]".into(),
             RightTab::Thoughts => "Private Thoughts [Tab]".into(),
             RightTab::Diff => "Truth vs Belief Diff [Tab]".into(),
@@ -75,10 +75,13 @@ struct TuiApp {
     agent: ureq::Agent,
     world: Option<serde_json::Value>,
     ascii_map: Option<AsciiMapDto>,
+    ascii_site: Option<AsciiMapDto>,
     chronicle: Vec<WorldEvent>,
     thoughts: Vec<ThoughtRecord>,
     diff: Option<EpistemicDiffReport>,
     selected_actor_idx: usize,
+    selected_region_idx: usize,
+    zoomed_region_id: Option<u64>,
     lens_idx: usize,
     right_tab: RightTab,
     last_error: Option<String>,
@@ -95,10 +98,13 @@ impl TuiApp {
             agent: cfg.into(),
             world: None,
             ascii_map: None,
+            ascii_site: None,
             chronicle: Vec::new(),
             thoughts: Vec::new(),
             diff: None,
             selected_actor_idx: 0,
+            selected_region_idx: 0,
+            zoomed_region_id: None,
             lens_idx: 0,
             right_tab: RightTab::Map,
             last_error: None,
@@ -153,6 +159,82 @@ impl TuiApp {
         actors[idx].get("id")?.as_u64()
     }
 
+    fn regions_len(&self) -> usize {
+        self.world
+            .as_ref()
+            .and_then(|w| w["regions"].as_array())
+            .map(|a| a.len())
+            .unwrap_or(0)
+    }
+
+    fn selected_region_info(&self) -> Option<(u64, String)> {
+        let regions = self.world.as_ref()?.get("regions")?.as_array()?;
+        if regions.is_empty() {
+            return None;
+        }
+        let idx = self.selected_region_idx.min(regions.len() - 1);
+        let r = &regions[idx];
+        Some((
+            r.get("id")?.as_u64()?,
+            r.get("name").and_then(|v| v.as_str()).unwrap_or("?").to_string(),
+        ))
+    }
+
+    fn region_name_by_id(&self, rid: u64) -> String {
+        self.world
+            .as_ref()
+            .and_then(|w| w["regions"].as_array())
+            .and_then(|arr| arr.iter().find(|r| r["id"].as_u64() == Some(rid)))
+            .and_then(|r| r["name"].as_str())
+            .unwrap_or("Region")
+            .to_string()
+    }
+
+    fn refresh_site(&mut self) {
+        let Some(rid) = self.zoomed_region_id else {
+            self.ascii_site = None;
+            return;
+        };
+        let actor_param = self
+            .selected_actor_id()
+            .map(|id| format!("&actor=e{id}"))
+            .unwrap_or_default();
+        if let Ok(m) = self.get_json::<AsciiMapDto>(&format!(
+            "/v1/spectator/ascii-site?region=e{rid}&w=72&h=28{actor_param}"
+        )) {
+            self.ascii_site = Some(m);
+        }
+    }
+
+    fn toggle_zoom(&mut self) {
+        if self.zoomed_region_id.is_some() {
+            self.zoomed_region_id = None;
+            self.ascii_site = None;
+        } else if let Some((rid, _)) = self.selected_region_info() {
+            self.zoomed_region_id = Some(rid);
+            self.right_tab = RightTab::Map;
+            self.refresh_site();
+        }
+    }
+
+    fn cycle_region(&mut self, forward: bool) {
+        let len = self.regions_len();
+        if len == 0 {
+            return;
+        }
+        if forward {
+            self.selected_region_idx = (self.selected_region_idx + 1) % len;
+        } else {
+            self.selected_region_idx = (self.selected_region_idx + len - 1) % len;
+        }
+        if self.zoomed_region_id.is_some() {
+            if let Some((rid, _)) = self.selected_region_info() {
+                self.zoomed_region_id = Some(rid);
+                self.refresh_site();
+            }
+        }
+    }
+
     fn refresh(&mut self) {
         match self.get_json::<serde_json::Value>("/v1/spectator/world") {
             Ok(w) => {
@@ -173,6 +255,9 @@ impl TuiApp {
             "/v1/spectator/ascii-map?lens={lens}&w=84&h=34{actor_param}"
         )) {
             self.ascii_map = Some(m);
+        }
+        if self.zoomed_region_id.is_some() {
+            self.refresh_site();
         }
         if let Ok(ch) = self.get_json::<Vec<WorldEvent>>("/v1/spectator/chronicle?limit=60") {
             self.chronicle = ch;
@@ -277,6 +362,15 @@ fn run_loop(
                         app.selected_actor_idx = app.selected_actor_idx.saturating_sub(1);
                         app.refresh();
                     }
+                    KeyCode::Char('n') => app.cycle_region(true),
+                    KeyCode::Char('N') => app.cycle_region(false),
+                    KeyCode::Char('z') | KeyCode::Enter => app.toggle_zoom(),
+                    KeyCode::Esc => {
+                        if app.zoomed_region_id.is_some() {
+                            app.zoomed_region_id = None;
+                            app.ascii_site = None;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -285,9 +379,14 @@ fn run_loop(
 }
 
 fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
+    let digest_h = if f.area().height >= 36 { 5 } else { 4 };
     let root = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(10)])
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Length(digest_h),
+            Constraint::Min(10),
+        ])
         .split(f.area());
 
     let (title_line, paused_tag) = if let Some(w) = &app.world {
@@ -296,7 +395,7 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
         let season = w["season"].as_str().unwrap_or("?");
         let paused = w["paused"].as_bool().unwrap_or(false);
         (
-            format!(" SILT & SEAL | {wid} | t{tick} | {season} | [p]ause [s/S]+1/+10 [l]ens [j/k]actor [Tab]view [q]uit "),
+            format!(" SILT & SEAL | {wid} | t{tick} | {season} | [p]ause [s/S]+1/+10 [l]ens [j/k]actor [n/N]reg [z/Enter]zoom [Esc]back [Tab]view [q]uit "),
             if paused { "PAUSED" } else { "LIVE" },
         )
     } else {
@@ -319,10 +418,48 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
     .block(Block::default().borders(Borders::ALL));
     f.render_widget(header, root[0]);
 
+    // Top Situation Digest + Crises strip
+    let max_digest = (digest_h.saturating_sub(2)) as usize;
+    let crisis_count = app
+        .world
+        .as_ref()
+        .and_then(|w| w["crises"].as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    let digest_title = if crisis_count > 0 {
+        format!("Situation Digest · ⚠ {crisis_count} Active Crises")
+    } else {
+        "Situation Digest · Basin Stable".to_string()
+    };
+    let digest_lines: Vec<Line> = app
+        .world
+        .as_ref()
+        .and_then(|w| w["situation_digest"].as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str())
+                .take(max_digest)
+                .map(|s| {
+                    Line::from(vec![
+                        Span::styled(" • ", Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+                        Span::raw(s.to_string()),
+                    ])
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![Line::from(" Awaiting live situation digest...")]);
+    let digest_widget = Paragraph::new(digest_lines).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(digest_title)
+            .border_style(Style::default().fg(if crisis_count > 0 { Color::LightRed } else { Color::DarkGray })),
+    );
+    f.render_widget(digest_widget, root[1]);
+
     let body = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
-        .split(root[1]);
+        .split(root[2]);
 
     let left = Layout::default()
         .direction(Direction::Vertical)
@@ -364,10 +501,11 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
     .block(Block::default().borders(Borders::ALL).title("Factions (j/k)"));
     f.render_widget(actors_tbl, left[0]);
 
-    // Dense Regions table with sparklines
+    // Dense Regions table with sparklines & selection highlight
     let mut reg_rows = Vec::new();
     if let Some(regions) = app.world.as_ref().and_then(|w| w["regions"].as_array()) {
-        for r in regions {
+        let sel_reg = app.selected_region_idx.min(regions.len().saturating_sub(1));
+        for (i, r) in regions.iter().enumerate() {
             let food_days = r["measured"]["reported_food_days"]["val"]
                 .as_i64()
                 .map(|v| v.to_string())
@@ -378,13 +516,21 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
                 .unwrap_or_else(|| "-".into());
             let spark = r["spark_food"].as_str().unwrap_or("");
             let tail_spark: String = spark.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
-            reg_rows.push(Row::new(vec![
-                Cell::from(format!("e{}", r["id"].as_u64().unwrap_or(0))),
-                Cell::from(r["name"].as_str().unwrap_or("?").to_string()),
-                Cell::from(food_days),
-                Cell::from(tail_spark),
-                Cell::from(unrest),
-            ]));
+            let style = if i == sel_reg {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            reg_rows.push(
+                Row::new(vec![
+                    Cell::from(format!("e{}", r["id"].as_u64().unwrap_or(0))),
+                    Cell::from(r["name"].as_str().unwrap_or("?").to_string()),
+                    Cell::from(food_days),
+                    Cell::from(tail_spark),
+                    Cell::from(unrest),
+                ])
+                .style(style),
+            );
         }
     }
     let reg_tbl = Table::new(
@@ -398,14 +544,28 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
         ],
     )
     .header(Row::new(["ID", "Region", "FD", "Trend", "Unr"]).style(Style::default().fg(Color::Cyan)))
-    .block(Block::default().borders(Borders::ALL).title("Regions Matrix"));
+    .block(Block::default().borders(Borders::ALL).title("Regions Matrix (n/N, z/Enter zoom)"));
     f.render_widget(reg_tbl, left[1]);
 
-    // Right panel: Shared DF/Qud Glyph Map OR Chronicle / Thoughts / Diff
-    let title = app.right_tab.title(app.current_lens());
+    // Right panel: Shared DF/Qud Glyph Map (Macro or 72x28 Local Site Zoom) OR Chronicle / Thoughts / Diff
+    let title = if app.right_tab == RightTab::Map {
+        if let Some(rid) = app.zoomed_region_id {
+            let rname = app.region_name_by_id(rid);
+            format!("Local Site Zoom: World > e{rid} {rname} [72x28] [n/N]region [Esc/z]back")
+        } else {
+            app.right_tab.title(app.current_lens())
+        }
+    } else {
+        app.right_tab.title(app.current_lens())
+    };
     if app.right_tab == RightTab::Map {
         let mut lines = Vec::new();
-        if let Some(m) = &app.ascii_map {
+        let active_grid = if app.zoomed_region_id.is_some() {
+            app.ascii_site.as_ref()
+        } else {
+            app.ascii_map.as_ref()
+        };
+        if let Some(m) = active_grid {
             let _ = (m.width, m.height, &m.lens);
             for row in &m.rows {
                 let spans: Vec<Span> = row
@@ -421,6 +581,8 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
                     .collect();
                 lines.push(Line::from(spans));
             }
+        } else if app.zoomed_region_id.is_some() {
+            lines.push(Line::from("Awaiting /v1/spectator/ascii-site..."));
         } else {
             lines.push(Line::from("Awaiting /v1/spectator/ascii-map..."));
         }

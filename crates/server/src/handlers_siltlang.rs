@@ -1,0 +1,1436 @@
+use crate::state::{AppState, ServerRuntime};
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::Json;
+use policy_dsl::{
+    canonical_metric, canonical_symptom, parse_entity_str, parse_siltlang_stmt, split_statements,
+    AgendaOp, Arg, Collection, CompOp, FilterExpr, ReduceOp, Selector, SiltAction, SiltStmt,
+    ValueLit,
+};
+use protocol::*;
+use serde::Deserialize;
+use sim_core::{EntityLocation, WorldState};
+use std::collections::{BTreeMap, BTreeSet};
+
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let raw = headers.get("authorization")?.to_str().ok()?;
+    raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer "))
+}
+
+async fn auth_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ActorId, (StatusCode, Json<ApiErrorBody>)> {
+    let Some(tok) = bearer_token(headers) else {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorBody {
+                code: "unauthorized".into(),
+                message: "missing Authorization: Bearer <token>".into(),
+            }),
+        ));
+    };
+    let rt = state.inner.read().await;
+    rt.token_to_actor.get(tok).copied().ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(ApiErrorBody {
+                code: "unauthorized".into(),
+                message: "invalid actor token".into(),
+            }),
+        )
+    })
+}
+
+/// Execute one or more semicolon-separated SiltLang statements strictly against the actor's
+/// `EpistemicLedger` (never `TruthRegistry`; all `DeceptionTrace` and secret fields redacted).
+pub async fn post_siltlang_exec(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<SiltLangExecRequest>,
+) -> Result<Json<SiltLangExecResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    let aid = auth_actor(&state, &headers).await?;
+    let mut rt = state.inner.write().await;
+    let tick = rt.engine.world.tick;
+
+    let raw_stmts = split_statements(&req.program);
+    if raw_stmts.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "empty_program".into(),
+                message: "program contains no SiltLang statements".into(),
+            }),
+        ));
+    }
+
+    let mut results = Vec::with_capacity(raw_stmts.len());
+    for raw in raw_stmts {
+        match parse_siltlang_stmt(raw) {
+            Err(err) => {
+                results.push(SiltLangStmtOutput {
+                    stmt: raw.to_string(),
+                    ok: false,
+                    output: format!("syntax_error: {err}"),
+                });
+            }
+            Ok(stmt) => match exec_stmt(&mut rt, aid, stmt) {
+                Ok(out) => results.push(SiltLangStmtOutput {
+                    stmt: raw.to_string(),
+                    ok: true,
+                    output: out,
+                }),
+                Err(err) => results.push(SiltLangStmtOutput {
+                    stmt: raw.to_string(),
+                    ok: false,
+                    output: err,
+                }),
+            },
+        }
+    }
+
+    Ok(Json(SiltLangExecResponse { tick, results }))
+}
+
+/// Read the actor's compaction-safe Royal Agenda ("working brief").
+pub async fn get_agenda(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<RoyalAgendaResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    let aid = auth_actor(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let tick = rt.engine.world.tick;
+    let agenda = rt.engine.world.actor_agendas.get(&aid).cloned();
+    Ok(Json(RoyalAgendaResponse { tick, agenda }))
+}
+
+/// Set or clear the actor's compaction-safe Royal Agenda.
+pub async fn post_agenda(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<RoyalAgendaUpdateRequest>,
+) -> Result<Json<RoyalAgendaResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    let aid = auth_actor(&state, &headers).await?;
+    let mut rt = state.inner.write().await;
+    let tick = rt.engine.world.tick;
+
+    if req.clear {
+        rt.engine.world.actor_agendas.remove(&aid);
+        return Ok(Json(RoyalAgendaResponse { tick, agenda: None }));
+    }
+
+    let ag = apply_agenda_update(
+        &mut rt.engine.world,
+        aid,
+        if req.doing.trim().is_empty() { None } else { Some(req.doing) },
+        if req.why.trim().is_empty() { None } else { Some(req.why) },
+        if req.next.trim().is_empty() { None } else { Some(req.next) },
+    );
+    Ok(Json(RoyalAgendaResponse {
+        tick,
+        agenda: Some(ag),
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ArchiveSearchQuery {
+    pub q: String,
+    pub limit: Option<usize>,
+}
+
+/// Hybrid BM25 + recency search across the actor's controlled Archives.
+/// Strictly searches `entry.rendered_body()` (respecting institutional clarity blur!).
+pub async fn get_archive_search(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ArchiveSearchQuery>,
+) -> Result<Json<ArchiveSearchResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    let aid = auth_actor(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+    let limit = q.limit.unwrap_or(8).clamp(1, 50);
+    let hits = search_actor_archives(w, aid, &q.q, limit);
+    Ok(Json(ArchiveSearchResponse {
+        tick: w.tick,
+        query: q.q,
+        hits,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// SiltLang Execution Engine
+// ---------------------------------------------------------------------------
+
+fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<String, String> {
+    match stmt {
+        SiltStmt::Agenda(op) => exec_agenda(&mut rt.engine.world, aid, op),
+        SiltStmt::PolicyRemove { name } => {
+            if rt.engine.remove_policy(aid, &name) {
+                Ok(format!("policy '{name}' removed"))
+            } else {
+                Err(format!("policy '{name}' not found"))
+            }
+        }
+        SiltStmt::PolicySet { ast, canonical } => {
+            let (rep, matches) = rt
+                .engine
+                .validate_policy(aid, &canonical)
+                .map_err(|e| format!("policy_syntax_error: {e}"))?;
+            if !rep.valid {
+                let load = rt.engine.world.policies.get(&aid).map(|v| v.len()).unwrap_or(0);
+                let cap = rt.engine.world.bureaucratic_capacity(aid);
+                return Err(format!(
+                    "policy_validation_error: {} (load {load}/{cap})",
+                    rep.errors.join("; ")
+                ));
+            }
+            rt.consume_decree_budget(aid).map_err(|(u, l)| {
+                format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+            })?;
+            let _ = rt.engine.set_policy(aid, &canonical);
+            let load = rt.engine.world.policies.get(&aid).map(|v| v.len()).unwrap_or(0);
+            let cap = rt.engine.world.bureaucratic_capacity(aid);
+            let mlist: Vec<String> = matches.iter().map(|e| e.to_string()).collect();
+            let warn = if rep.warnings.is_empty() {
+                String::new()
+            } else {
+                format!(" warnings=[{}]", rep.warnings.join("; "))
+            };
+            Ok(format!(
+                "policy '{}' installed (load {}/{}, matches=[{}]){}",
+                ast.name,
+                load,
+                cap,
+                mlist.join(","),
+                warn
+            ))
+        }
+        SiltStmt::Query { selector, fields } => {
+            let w = &rt.engine.world;
+            let ids = resolve_selector(w, aid, &selector);
+            let cols: Vec<String> = if fields.is_empty() {
+                default_fields(selector.collection)
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect()
+            } else {
+                fields
+            };
+
+            let mut lines = Vec::with_capacity(ids.len() + 1);
+            lines.push(cols.join("\t"));
+            if ids.is_empty() {
+                lines.push("(0 rows)".into());
+            } else {
+                for eid in ids {
+                    let row: Vec<String> = cols
+                        .iter()
+                        .map(|f| format_field_cell(w, aid, selector.collection, eid, f))
+                        .collect();
+                    lines.push(row.join("\t"));
+                }
+            }
+            Ok(lines.join("\n"))
+        }
+        SiltStmt::Reduce {
+            op,
+            selector,
+            field,
+        } => {
+            let w = &rt.engine.world;
+            let ids = resolve_selector(w, aid, &selector);
+            if op == ReduceOp::Count {
+                let count = match &field {
+                    None => ids.len(),
+                    Some(f) => ids
+                        .iter()
+                        .filter(|&&eid| get_field_value(w, aid, selector.collection, eid, f).is_some())
+                        .count(),
+                };
+                return Ok(count.to_string());
+            }
+
+            let f = field.as_deref().unwrap_or("");
+            let mut vals = Vec::new();
+            for eid in &ids {
+                if let Some(v) = get_field_value(w, aid, selector.collection, *eid, f)
+                    .and_then(|fv| fv.as_f64())
+                {
+                    vals.push(v);
+                }
+            }
+            if vals.is_empty() {
+                return Ok(format!("null (0/{} observed)", ids.len()));
+            }
+            let scalar = match op {
+                ReduceOp::Sum => vals.iter().sum::<f64>(),
+                ReduceOp::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
+                ReduceOp::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+                ReduceOp::Avg => vals.iter().sum::<f64>() / (vals.len() as f64),
+                ReduceOp::Count => vals.len() as f64,
+            };
+            let formatted = if (scalar - scalar.round()).abs() < 1e-6 && op != ReduceOp::Avg {
+                format!("{}", scalar.round() as i64)
+            } else {
+                format!("{scalar:.2}")
+            };
+            if vals.len() < ids.len() {
+                Ok(format!("{formatted} ({}/{} observed)", vals.len(), ids.len()))
+            } else {
+                Ok(formatted)
+            }
+        }
+        SiltStmt::Action { selector, actions } => {
+            let targets = resolve_selector(&rt.engine.world, aid, &selector);
+            if targets.is_empty() {
+                return Err(format!(
+                    "no matching entities in {} for action",
+                    selector.collection.tag()
+                ));
+            }
+            let mut notes = Vec::new();
+            for eid in targets {
+                for act in &actions {
+                    let (verb, params) =
+                        build_order_from_action(&rt.engine.world, selector.collection, eid, act)?;
+                    let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
+                        format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+                    })?;
+                    let oid = rt.engine.submit_order(aid, verb.clone(), params);
+                    let next_tick = rt.engine.world.tick + 1;
+                    notes.push(format!(
+                        "order#{oid} {verb}@{eid} queued(t{next_tick}, decrees {used}/{limit})"
+                    ));
+                }
+            }
+            Ok(notes.join("; "))
+        }
+    }
+}
+
+fn clamp_str(s: String, max_chars: usize) -> String {
+    s.trim().chars().take(max_chars).collect()
+}
+
+fn apply_agenda_update(
+    w: &mut WorldState,
+    aid: ActorId,
+    doing: Option<String>,
+    why: Option<String>,
+    next: Option<String>,
+) -> RoyalAgenda {
+    let tick = w.tick;
+    let ag = if let Some(d) = doing {
+        RoyalAgenda {
+            doing: clamp_str(d, 240),
+            why: clamp_str(why.unwrap_or_default(), 240),
+            next: clamp_str(next.unwrap_or_default(), 240),
+            updated_tick: tick,
+        }
+    } else {
+        let mut cur = w.actor_agendas.get(&aid).cloned().unwrap_or_default();
+        if let Some(w_str) = why {
+            cur.why = clamp_str(w_str, 240);
+        }
+        if let Some(n_str) = next {
+            cur.next = clamp_str(n_str, 240);
+        }
+        cur.updated_tick = tick;
+        cur
+    };
+    w.actor_agendas.insert(aid, ag.clone());
+    ag
+}
+
+fn exec_agenda(w: &mut WorldState, aid: ActorId, op: AgendaOp) -> Result<String, String> {
+    match op {
+        AgendaOp::Show => match w.actor_agendas.get(&aid) {
+            Some(ag) => Ok(format!(
+                "doing={} | why={} | next={} (t{})",
+                ag.doing, ag.why, ag.next, ag.updated_tick
+            )),
+            None => Ok("(no agenda set)".into()),
+        },
+        AgendaOp::Clear => {
+            w.actor_agendas.remove(&aid);
+            Ok("agenda cleared".into())
+        }
+        AgendaOp::Set { doing, why, next } => {
+            let ag = apply_agenda_update(w, aid, doing, why, next);
+            Ok(format!(
+                "agenda set (t{}): doing={} | why={} | next={}",
+                ag.updated_tick, ag.doing, ag.why, ag.next
+            ))
+        }
+    }
+}
+
+fn resolve_selector(w: &WorldState, aid: ActorId, sel: &Selector) -> Vec<EntityId> {
+    let candidates = collection_candidates(w, aid, sel.collection);
+    match &sel.filter {
+        None => candidates,
+        Some(f) => candidates
+            .into_iter()
+            .filter(|&eid| eval_filter(w, aid, sel.collection, eid, f))
+            .collect(),
+    }
+}
+
+fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<EntityId> {
+    let ledger = w.ledgers.get(&aid);
+    match col {
+        Collection::Regions => w.graph.regions.keys().copied().collect(),
+        Collection::Sites => w.graph.sites.keys().copied().collect(),
+        Collection::Routes => w.graph.routes.keys().copied().collect(),
+        Collection::Caravans => w
+            .graph
+            .caravans
+            .values()
+            .filter(|c| {
+                c.active
+                    && (c.owner_actor_id == aid
+                        || ledger.map(|l| l.entities.contains_key(&c.id)).unwrap_or(false))
+            })
+            .map(|c| c.id)
+            .collect(),
+        Collection::Armies => w
+            .graph
+            .armies
+            .values()
+            .filter(|a| {
+                a.active
+                    && (a.owner_actor_id == aid
+                        || ledger.map(|l| l.entities.contains_key(&a.id)).unwrap_or(false))
+            })
+            .map(|a| a.id)
+            .collect(),
+        Collection::Couriers => ledger
+            .map(|l| l.courier_inbox.iter().map(|c| c.courier_id).collect())
+            .unwrap_or_default(),
+        Collection::Officials => w
+            .graph
+            .characters
+            .values()
+            .filter(|c| c.home_actor_id == aid && c.alive)
+            .map(|c| c.id)
+            .collect(),
+        Collection::Estates => {
+            let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
+            w.graph
+                .estates
+                .values()
+                .filter(|e| own_regions.contains(&e.region_id))
+                .map(|e| e.id)
+                .collect()
+        }
+        Collection::Archives => {
+            let own_sites: BTreeSet<SiteId> = w.graph.actor_sites(aid).into_iter().collect();
+            w.graph
+                .archives
+                .values()
+                .filter(|a| own_sites.contains(&a.site_id))
+                .map(|a| a.id)
+                .collect()
+        }
+    }
+}
+
+fn eval_filter(
+    w: &WorldState,
+    aid: ActorId,
+    col: Collection,
+    eid: EntityId,
+    expr: &FilterExpr,
+) -> bool {
+    let ledger = w.ledgers.get(&aid);
+    match expr {
+        FilterExpr::And(a, b) => {
+            eval_filter(w, aid, col, eid, a) && eval_filter(w, aid, col, eid, b)
+        }
+        FilterExpr::Or(a, b) => {
+            eval_filter(w, aid, col, eid, a) || eval_filter(w, aid, col, eid, b)
+        }
+        FilterExpr::Not(inner) => !eval_filter(w, aid, col, eid, inner),
+        FilterExpr::Id(target) => eid == *target,
+        FilterExpr::Own => match col {
+            Collection::Regions => {
+                w.graph.region_controller.get(&eid).copied().flatten() == Some(aid)
+            }
+            Collection::Sites => w.graph.site_controller.get(&eid).copied().flatten() == Some(aid),
+            Collection::Routes => {
+                let Some(r) = w.graph.routes.get(&eid) else {
+                    return false;
+                };
+                w.graph.region_controller.get(&r.from_region).copied().flatten() == Some(aid)
+                    || w.graph.region_controller.get(&r.to_region).copied().flatten() == Some(aid)
+            }
+            Collection::Caravans => w
+                .graph
+                .caravans
+                .get(&eid)
+                .map(|c| c.owner_actor_id == aid)
+                .unwrap_or(false),
+            Collection::Armies => w
+                .graph
+                .armies
+                .get(&eid)
+                .map(|a| a.owner_actor_id == aid)
+                .unwrap_or(false),
+            Collection::Couriers
+            | Collection::Officials
+            | Collection::Estates
+            | Collection::Archives => true,
+        },
+        FilterExpr::BorderAny => match col {
+            Collection::Routes => {
+                let Some(r) = w.graph.routes.get(&eid) else {
+                    return false;
+                };
+                let a =
+                    w.graph.region_controller.get(&r.from_region).copied().flatten() == Some(aid);
+                let b = w.graph.region_controller.get(&r.to_region).copied().flatten() == Some(aid);
+                a ^ b
+            }
+            Collection::Regions => {
+                let own = w.graph.region_controller.get(&eid).copied().flatten() == Some(aid);
+                own && w
+                    .graph
+                    .neighbor_regions(eid)
+                    .into_iter()
+                    .any(|nb| w.graph.region_controller.get(&nb).copied().flatten() != Some(aid))
+            }
+            _ => false,
+        },
+        FilterExpr::Border(target_str) => {
+            let Some(ta) = resolve_actor_ref(w, target_str) else {
+                return false;
+            };
+            match col {
+                Collection::Routes => {
+                    let Some(r) = w.graph.routes.get(&eid) else {
+                        return false;
+                    };
+                    let ca = w.graph.region_controller.get(&r.from_region).copied().flatten();
+                    let cb = w.graph.region_controller.get(&r.to_region).copied().flatten();
+                    (ca == Some(aid) && cb == Some(ta)) || (cb == Some(aid) && ca == Some(ta))
+                }
+                Collection::Regions => w
+                    .graph
+                    .neighbor_regions(eid)
+                    .into_iter()
+                    .any(|nb| w.graph.region_controller.get(&nb).copied().flatten() == Some(ta)),
+                _ => false,
+            }
+        }
+        FilterExpr::Symptom(sym) => {
+            let norm = canonical_symptom(sym);
+            ledger.map(|l| l.has_symptom(eid, &norm)).unwrap_or(false)
+        }
+        FilterExpr::Contradicted(field_opt) => {
+            let Some(l) = ledger else {
+                return false;
+            };
+            if let Some(f) = field_opt {
+                l.is_contradicted(eid, &canonical_metric(f))
+            } else {
+                l.contradictions.iter().any(|c| c.entity_id == eid)
+                    || l.entities
+                        .get(&eid)
+                        .map(|eb| {
+                            eb.fields
+                                .values()
+                                .any(|r| r.audit_status == AuditStatus::Contradicted)
+                        })
+                        .unwrap_or(false)
+            }
+        }
+        FilterExpr::Unknown(field) => {
+            let key = canonical_metric(field);
+            ledger.and_then(|l| l.get_field(eid, &key)).is_none()
+        }
+        FilterExpr::BoolFlag(flag) => get_field_value(w, aid, col, eid, flag)
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        FilterExpr::Compare { metric, op, value } => {
+            let Some(actual) = get_field_value(w, aid, col, eid, metric) else {
+                return false;
+            };
+            compare_field(&actual, *op, value)
+        }
+    }
+}
+
+fn resolve_actor_ref(w: &WorldState, raw: &str) -> Option<ActorId> {
+    if let Some(eid) = parse_entity_str(raw) {
+        if w.graph.actors.contains_key(&eid) {
+            return Some(eid);
+        }
+    }
+    let q = raw.trim().to_ascii_lowercase();
+    w.graph
+        .actors
+        .values()
+        .find(|a| a.name.to_ascii_lowercase() == q)
+        .or_else(|| {
+            w.graph
+                .actors
+                .values()
+                .find(|a| a.name.to_ascii_lowercase().contains(&q))
+        })
+        .map(|a| a.id)
+}
+
+fn compare_field(actual: &FieldValue, op: CompOp, rhs: &ValueLit) -> bool {
+    if let (Some(a), Some(b)) = (actual.as_f64(), rhs.as_f64()) {
+        return match op {
+            CompOp::Lt => a < b,
+            CompOp::Le => a <= b,
+            CompOp::Gt => a > b,
+            CompOp::Ge => a >= b,
+            CompOp::Eq => (a - b).abs() < 1e-6,
+            CompOp::Ne => (a - b).abs() >= 1e-6,
+        };
+    }
+    if let Some(a_eid) = actual.as_entity() {
+        let b_eid = match rhs {
+            ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+            ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+            _ => None,
+        };
+        if let Some(b) = b_eid {
+            return match op {
+                CompOp::Eq => a_eid == b,
+                CompOp::Ne => a_eid != b,
+                _ => false,
+            };
+        }
+    }
+    if let (Some(a), ValueLit::Bool(b)) = (actual.as_bool(), rhs) {
+        return match op {
+            CompOp::Eq => a == *b,
+            CompOp::Ne => a != *b,
+            _ => false,
+        };
+    }
+    if let (Some(a), Some(b)) = (actual.as_str(), rhs.as_str()) {
+        return match op {
+            CompOp::Eq => a.eq_ignore_ascii_case(b),
+            CompOp::Ne => !a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+    }
+    false
+}
+
+fn default_fields(col: Collection) -> &'static [&'static str] {
+    match col {
+        Collection::Regions => &["id", "name", "ctrl", "food_d", "unr", "sym", "ep"],
+        Collection::Sites => &["id", "name", "region", "kind", "integrity"],
+        Collection::Routes => &["id", "name", "from", "to", "kind", "ticks", "haz"],
+        Collection::Caravans => &["id", "owner", "loc", "dest", "cargo"],
+        Collection::Armies => &["id", "name", "owner", "loc", "str", "mor", "food"],
+        Collection::Couriers => &["id", "from", "tick", "read", "seal", "subj"],
+        Collection::Officials => &["id", "name", "office", "region", "loy"],
+        Collection::Estates => &["id", "region", "kind", "inf", "loy", "wealth", "unr"],
+        Collection::Archives => &["id", "site", "region", "entries", "slots", "clarity"],
+    }
+}
+
+fn get_field_value(
+    w: &WorldState,
+    aid: ActorId,
+    col: Collection,
+    eid: EntityId,
+    raw_field: &str,
+) -> Option<FieldValue> {
+    let f = raw_field.trim().to_ascii_lowercase();
+    let ledger = w.ledgers.get(&aid);
+
+    match col {
+        Collection::Regions => {
+            let reg = w.graph.regions.get(&eid)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(eid)),
+                "name" => Some(FieldValue::Text(reg.name.clone())),
+                "basin" | "basin_id" => Some(FieldValue::Int(reg.basin_id as i64)),
+                "biome" => Some(FieldValue::Text(reg.biome_tag.clone())),
+                "coords" => Some(FieldValue::Text(format!("{},{}", reg.coords.0, reg.coords.1))),
+                "ctrl" | "controller" | "owner" => w
+                    .graph
+                    .region_controller
+                    .get(&eid)
+                    .copied()
+                    .flatten()
+                    .map(FieldValue::Entity),
+                "gov" | "governor" => w
+                    .graph
+                    .office_assignment
+                    .get(&(eid, OfficeKind::Governor))
+                    .copied()
+                    .map(FieldValue::Entity),
+                "age" | "report_age" => ledger
+                    .and_then(|l| l.max_report_age(eid, w.tick))
+                    .map(|a| FieldValue::Int(a as i64)),
+                "ep" => ledger
+                    .and_then(|l| l.entities.get(&eid))
+                    .and_then(|b| b.fields.get("stocks.food").or_else(|| b.fields.values().next()))
+                    .map(|r| FieldValue::Text(r.ep_stamp(w.tick))),
+                "sym" | "symptoms" => {
+                    let syms: Vec<String> = ledger
+                        .and_then(|l| l.entities.get(&eid))
+                        .map(|b| {
+                            b.symptoms
+                                .keys()
+                                .map(|s| s.strip_prefix("sym:").unwrap_or(s).to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if syms.is_empty() {
+                        None
+                    } else {
+                        Some(FieldValue::Text(syms.join(",")))
+                    }
+                }
+                "contra" => {
+                    let cnt = ledger
+                        .map(|l| l.contradictions.iter().filter(|c| c.entity_id == eid).count())
+                        .unwrap_or(0);
+                    Some(FieldValue::Int(cnt as i64))
+                }
+                "loy" | "loyalty" | "estate.loyalty" => {
+                    if let Some(rec) = ledger.and_then(|l| l.get_field(eid, "estate.loyalty")) {
+                        return Some(rec.value.clone());
+                    }
+                    // For controlled regions, court estate loyalty is already visible via `silt court estates`.
+                    if w.graph.region_controller.get(&eid).copied().flatten() == Some(aid) {
+                        let (sum, cnt) = w.graph.estates.values().filter(|e| e.region_id == eid).fold(
+                            (0.0, 0usize),
+                            |(s, c), e| (s + e.loyalty, c + 1),
+                        );
+                        if cnt > 0 {
+                            return Some(FieldValue::Float(sum / cnt as f64));
+                        }
+                    }
+                    None
+                }
+                _ => {
+                    let key = canonical_metric(&f);
+                    ledger
+                        .and_then(|l| l.get_field(eid, &key))
+                        .map(|r| r.value.clone())
+                }
+            }
+        }
+        Collection::Sites => {
+            let s = w.graph.sites.get(&eid)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(s.id)),
+                "name" => Some(FieldValue::Text(s.name.clone())),
+                "region" | "region_id" => Some(FieldValue::Entity(s.region_id)),
+                "kind" | "site_kind" => Some(FieldValue::Text(format!("{:?}", s.site_kind))),
+                "tier" => Some(FieldValue::Int(s.tier as i64)),
+                "integrity" | "int" => Some(FieldValue::Float(s.integrity)),
+                "ctrl" | "owner" => w
+                    .graph
+                    .site_controller
+                    .get(&eid)
+                    .copied()
+                    .flatten()
+                    .map(FieldValue::Entity),
+                _ => ledger
+                    .and_then(|l| l.get_field(eid, &canonical_metric(&f)))
+                    .map(|r| r.value.clone()),
+            }
+        }
+        Collection::Routes => {
+            let r = w.graph.routes.get(&eid)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(r.id)),
+                "name" => Some(FieldValue::Text(r.name.clone())),
+                "from" | "from_region" => Some(FieldValue::Entity(r.from_region)),
+                "to" | "to_region" => Some(FieldValue::Entity(r.to_region)),
+                "kind" | "route_kind" => Some(FieldValue::Text(format!("{:?}", r.route_kind))),
+                "ticks" | "travel" | "base_travel_ticks" => {
+                    Some(FieldValue::Int(r.base_travel_ticks as i64))
+                }
+                "haz" | "hazard" | "route_hazard" => ledger
+                    .and_then(|l| l.get_field(r.id, "route_hazard"))
+                    .map(|rec| rec.value.clone()),
+                "ep" => ledger
+                    .and_then(|l| l.get_field(r.id, "route_hazard"))
+                    .map(|rec| FieldValue::Text(rec.ep_stamp(w.tick))),
+                _ => ledger
+                    .and_then(|l| l.get_field(r.id, &canonical_metric(&f)))
+                    .map(|rec| rec.value.clone()),
+            }
+        }
+        Collection::Caravans => {
+            let c = w.graph.caravans.get(&eid)?;
+            let is_own = c.owner_actor_id == aid;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(c.id)),
+                "owner" => Some(FieldValue::Entity(c.owner_actor_id)),
+                "loc" | "location" => {
+                    if is_own {
+                        Some(FieldValue::Text(format_loc(&c.location)))
+                    } else {
+                        ledger
+                            .and_then(|l| l.get_field(c.id, "location_region"))
+                            .map(|r| r.value.clone())
+                    }
+                }
+                "region" => {
+                    if is_own {
+                        Some(FieldValue::Entity(c.location.current_region()))
+                    } else {
+                        ledger
+                            .and_then(|l| l.get_field(c.id, "location_region"))
+                            .map(|r| r.value.clone())
+                    }
+                }
+                "dest" | "dest_site" => {
+                    if is_own {
+                        Some(FieldValue::Entity(c.dest_site_id))
+                    } else {
+                        None
+                    }
+                }
+                "cargo" => {
+                    if is_own {
+                        // Declared cargo manifest ONLY (never leak smuggled cargo!)
+                        let items: Vec<String> = c
+                            .declared_cargo
+                            .iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect();
+                        Some(FieldValue::Text(items.join(",")))
+                    } else {
+                        None
+                    }
+                }
+                "food" | "water" | "salvage" | "salv" | "spores" => {
+                    if is_own {
+                        let rk = ResourceKind::parse(if f == "salv" { "salvage" } else { &f })?;
+                        Some(FieldValue::Int(
+                            c.declared_cargo.get(&rk).copied().unwrap_or(0),
+                        ))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        Collection::Armies => {
+            let a = w.graph.armies.get(&eid)?;
+            let is_own = a.owner_actor_id == aid;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(a.id)),
+                "name" => Some(FieldValue::Text(a.name.clone())),
+                "owner" => Some(FieldValue::Entity(a.owner_actor_id)),
+                "loc" | "location" => {
+                    if is_own {
+                        Some(FieldValue::Text(format_loc(&a.location)))
+                    } else {
+                        ledger
+                            .and_then(|l| l.get_field(a.id, "location_region"))
+                            .map(|r| r.value.clone())
+                    }
+                }
+                "region" => {
+                    if is_own {
+                        Some(FieldValue::Entity(a.location.current_region()))
+                    } else {
+                        ledger
+                            .and_then(|l| l.get_field(a.id, "location_region"))
+                            .map(|r| r.value.clone())
+                    }
+                }
+                "str" | "strength" | "army.strength" => {
+                    if is_own {
+                        Some(FieldValue::Int(a.strength))
+                    } else {
+                        ledger
+                            .and_then(|l| l.get_field(a.id, "army.strength"))
+                            .map(|r| r.value.clone())
+                    }
+                }
+                "mor" | "morale" | "army.morale" => {
+                    if is_own {
+                        Some(FieldValue::Float(a.morale))
+                    } else {
+                        ledger
+                            .and_then(|l| l.get_field(a.id, "army.morale"))
+                            .map(|r| r.value.clone())
+                    }
+                }
+                "food" | "food_supply" => {
+                    if is_own {
+                        Some(FieldValue::Int(a.food_supply))
+                    } else {
+                        None
+                    }
+                }
+                "water" | "water_supply" => {
+                    if is_own {
+                        Some(FieldValue::Int(a.water_supply))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        Collection::Couriers => {
+            let c = ledger?.courier_inbox.iter().find(|c| c.courier_id == eid)?;
+            // Strictly redact true_sender / original_body / tampered!
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(c.courier_id)),
+                "from" | "sender" => Some(FieldValue::Entity(c.payload.claimed_sender)),
+                "tick" => Some(FieldValue::Int(c.delivered_tick as i64)),
+                "read" => Some(FieldValue::Bool(c.read)),
+                "unread" => Some(FieldValue::Bool(!c.read)),
+                "intercepted" => Some(FieldValue::Bool(c.intercepted_copy)),
+                "seal" => Some(FieldValue::Text(format!("{:?}", c.payload.seal_integrity))),
+                "subj" | "subject" => Some(FieldValue::Text(sanitize_tsv(&c.payload.subject))),
+                "body" => Some(FieldValue::Text(sanitize_tsv(&c.payload.body))),
+                "attach" => c
+                    .payload
+                    .attached_treatise
+                    .as_ref()
+                    .map(|t| FieldValue::Text(t.entry_id.clone())),
+                _ => None,
+            }
+        }
+        Collection::Officials => {
+            let c = w.graph.characters.get(&eid)?;
+            if c.home_actor_id != aid || !c.alive {
+                return None;
+            }
+            // Never leak plotting_coup, greed, ambition, audit_fear, or true loyalty!
+            let perceived_loy = if c.plotting_coup {
+                (c.loyalty + 0.25).min(0.85)
+            } else {
+                c.loyalty
+            };
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(c.id)),
+                "name" => Some(FieldValue::Text(c.name.clone())),
+                "office" => Some(FieldValue::Text(format!("{:?}", c.office))),
+                "region" | "location" => Some(FieldValue::Entity(c.location_region_id)),
+                "loy" | "loyalty" | "perceived_loyalty" | "estate.loyalty" => {
+                    Some(FieldValue::Float(perceived_loy))
+                }
+                "alive" => Some(FieldValue::Bool(c.alive)),
+                _ => None,
+            }
+        }
+        Collection::Estates => {
+            let e = w.graph.estates.get(&eid)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(e.id)),
+                "region" | "region_id" => Some(FieldValue::Entity(e.region_id)),
+                "kind" | "estate_kind" => Some(FieldValue::Text(e.estate_kind.as_str().into())),
+                "inf" | "influence" | "estate.influence" => Some(FieldValue::Float(e.influence)),
+                "loy" | "loyalty" | "estate.loyalty" => Some(FieldValue::Float(e.loyalty)),
+                "wealth" => Some(FieldValue::Int(e.wealth)),
+                "unr" | "unrest" => Some(FieldValue::Float(e.unrest)),
+                _ => None,
+            }
+        }
+        Collection::Archives => {
+            let a = w.graph.archives.get(&eid)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Entity(a.id)),
+                "site" | "site_id" => Some(FieldValue::Entity(a.site_id)),
+                "region" | "region_id" => Some(FieldValue::Entity(a.region_id)),
+                "entries" => Some(FieldValue::Int(a.entries.len() as i64)),
+                "slots" | "capacity" => Some(FieldValue::Int(a.capacity_slots as i64)),
+                "clarity" | "archive_clarity" => {
+                    let avg = if a.entries.is_empty() {
+                        1.0
+                    } else {
+                        a.entries.values().map(|e| e.clarity).sum::<f64>()
+                            / (a.entries.len() as f64)
+                    };
+                    Some(FieldValue::Float(avg))
+                }
+                "ids" => {
+                    let keys: Vec<&str> = a.entries.keys().map(|k| k.as_str()).collect();
+                    Some(FieldValue::Text(keys.join(",")))
+                }
+                _ => None,
+            }
+        }
+    }
+}
+
+fn format_field_cell(
+    w: &WorldState,
+    aid: ActorId,
+    col: Collection,
+    eid: EntityId,
+    raw_field: &str,
+) -> String {
+    let f = raw_field.trim().to_ascii_lowercase();
+    match get_field_value(w, aid, col, eid, raw_field) {
+        None => match f.as_str() {
+            "ep" => "ep:blind".into(),
+            "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" => "-".into(),
+            _ => "?".into(),
+        },
+        Some(fv) => match fv {
+            FieldValue::Int(i) => i.to_string(),
+            FieldValue::Float(x) => format!("{x:.2}"),
+            FieldValue::Bool(b) => if b { "true" } else { "false" }.into(),
+            FieldValue::Text(s) => sanitize_tsv(&s),
+            FieldValue::Entity(id) => id.to_string(),
+            FieldValue::List(v) => v.join(","),
+            FieldValue::Map(m) => m
+                .iter()
+                .map(|(k, v)| format!("{k}:{v}"))
+                .collect::<Vec<_>>()
+                .join(","),
+        },
+    }
+}
+
+fn format_loc(loc: &EntityLocation) -> String {
+    match loc {
+        EntityLocation::AtSite { site_id, region_id } => format!("{region_id}/{site_id}"),
+        EntityLocation::InRegion { region_id } => format!("{region_id}"),
+        EntityLocation::OnRoute {
+            from,
+            to,
+            progress,
+            total,
+            ..
+        } => format!("{from}->{to}({progress}/{total})"),
+    }
+}
+
+fn sanitize_tsv(s: &str) -> String {
+    s.replace(['\t', '\r', '\n'], " ")
+}
+
+fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Option<RegionId> {
+    match col {
+        Collection::Regions => Some(eid),
+        Collection::Sites => w.graph.sites.get(&eid).map(|s| s.region_id),
+        Collection::Estates => w.graph.estates.get(&eid).map(|e| e.region_id),
+        Collection::Archives => w.graph.archives.get(&eid).map(|a| a.region_id),
+        _ => None,
+    }
+}
+
+fn arg_str<'a>(args: &'a [Arg], idx: usize, names: &[&str]) -> Option<&'a str> {
+    for n in names {
+        if let Some(a) = args
+            .iter()
+            .find(|a| a.name.as_deref().map(|k| k.eq_ignore_ascii_case(n)).unwrap_or(false))
+        {
+            return a.value.as_str();
+        }
+    }
+    let pos: Vec<&Arg> = args.iter().filter(|a| a.name.is_none()).collect();
+    pos.get(idx).and_then(|a| a.value.as_str())
+}
+
+fn arg_entity(args: &[Arg], idx: usize, names: &[&str]) -> Option<EntityId> {
+    let extract = |v: &ValueLit| -> Option<EntityId> {
+        match v {
+            ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+            ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+            _ => None,
+        }
+    };
+    for n in names {
+        if let Some(a) = args
+            .iter()
+            .find(|a| a.name.as_deref().map(|k| k.eq_ignore_ascii_case(n)).unwrap_or(false))
+        {
+            return extract(&a.value);
+        }
+    }
+    let pos: Vec<&Arg> = args.iter().filter(|a| a.name.is_none()).collect();
+    pos.get(idx).and_then(|a| extract(&a.value))
+}
+
+fn arg_i64(args: &[Arg], names: &[&str]) -> Option<i64> {
+    for n in names {
+        if let Some(a) = args
+            .iter()
+            .find(|a| a.name.as_deref().map(|k| k.eq_ignore_ascii_case(n)).unwrap_or(false))
+        {
+            return match &a.value {
+                ValueLit::Int(i) => Some(*i),
+                ValueLit::Float(f) => Some(f.round() as i64),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn build_order_from_action(
+    w: &WorldState,
+    col: Collection,
+    eid: EntityId,
+    act: &SiltAction,
+) -> Result<(String, BTreeMap<String, FieldValue>), String> {
+    let mut params = BTreeMap::new();
+    match act.name.to_ascii_lowercase().as_str() {
+        "audit" => {
+            let rid = resolve_target_region(w, col, eid)
+                .ok_or_else(|| format!("audit requires a region selector, got {}", col.tag()))?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("audit".into(), params))
+        }
+        "exp" | "experiment" => {
+            let rid = resolve_target_region(w, col, eid)
+                .ok_or_else(|| format!("exp requires a region selector, got {}", col.tag()))?;
+            let tag = arg_str(&act.args, 0, &["action", "tag"])
+                .ok_or_else(|| "exp requires a treatment tag, e.g. `exp(silt_leach)`".to_string())?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("action".into(), FieldValue::Text(tag.to_string()));
+            Ok(("experiment".into(), params))
+        }
+        "spy" => {
+            let rid = resolve_target_region(w, col, eid)
+                .ok_or_else(|| format!("spy requires a region selector, got {}", col.tag()))?;
+            let mode = arg_str(&act.args, 0, &["mode"]).unwrap_or("watch_route");
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("mode".into(), FieldValue::Text(mode.to_string()));
+            Ok(("spy".into(), params))
+        }
+        "caravan" => {
+            let from_r = resolve_target_region(w, col, eid)
+                .ok_or_else(|| format!("caravan requires an origin region selector, got {}", col.tag()))?;
+            let to_r = arg_entity(&act.args, 0, &["to", "to_region"]).ok_or_else(|| {
+                "caravan requires destination `to=eN` (e.g. `caravan(to=e2,food=50)`)".to_string()
+            })?;
+            params.insert("from_region".into(), FieldValue::Entity(from_r));
+            params.insert("to_region".into(), FieldValue::Entity(to_r));
+            for (canon, aliases) in [
+                ("food", &["food"][..]),
+                ("water", &["water"][..]),
+                ("salvage", &["salvage", "salv"][..]),
+                ("spores", &["spores", "spore"][..]),
+            ] {
+                if let Some(amt) = arg_i64(&act.args, aliases) {
+                    if amt > 0 {
+                        params.insert(canon.into(), FieldValue::Int(amt));
+                    }
+                }
+            }
+            Ok(("caravan".into(), params))
+        }
+        "purge" => {
+            let cid = match col {
+                Collection::Officials => Some(eid),
+                Collection::Regions => w
+                    .graph
+                    .office_assignment
+                    .get(&(eid, OfficeKind::Governor))
+                    .copied(),
+                _ => None,
+            }
+            .ok_or_else(|| {
+                format!("purge requires an official (@o[id=eN]) or region with governor, got {eid}")
+            })?;
+            params.insert("character".into(), FieldValue::Entity(cid));
+            Ok(("purge".into(), params))
+        }
+        "march" | "army_march" => {
+            if col != Collection::Armies {
+                return Err(format!("march requires an army selector (@a), got {}", col.tag()));
+            }
+            let to_r = arg_entity(&act.args, 0, &["to", "to_region"]).ok_or_else(|| {
+                "march requires a destination region, e.g. `march(e4)`".to_string()
+            })?;
+            params.insert("army".into(), FieldValue::Entity(eid));
+            params.insert("to_region".into(), FieldValue::Entity(to_r));
+            Ok(("army_march".into(), params))
+        }
+        other => Err(format!(
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN))"
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hybrid BM25 + Recency Archive Search (strictly on rendered/blurred text!)
+// ---------------------------------------------------------------------------
+
+struct IndexedDoc<'a> {
+    archive_id: ArchiveId,
+    site_id: SiteId,
+    entry: &'a ArchiveEntry,
+    rendered: String,
+    tokens: Vec<String>,
+}
+
+fn search_actor_archives(
+    w: &WorldState,
+    aid: ActorId,
+    query: &str,
+    limit: usize,
+) -> Vec<ArchiveSearchHit> {
+    let query_terms: Vec<String> = {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for tok in tokenize_terms(query) {
+            if seen.insert(tok.clone()) {
+                out.push(tok);
+            }
+        }
+        out
+    };
+    if query_terms.is_empty() {
+        return Vec::new();
+    }
+
+    let own_sites: BTreeSet<SiteId> = w.graph.actor_sites(aid).into_iter().collect();
+    let mut docs: Vec<IndexedDoc<'_>> = Vec::new();
+
+    for arc in w.graph.archives.values() {
+        if !own_sites.contains(&arc.site_id) {
+            continue;
+        }
+        for entry in arc.entries.values() {
+            // Strictly search rendered_body() so blurred words remain unsearchable!
+            let rendered = entry.rendered_body();
+            let mut tokens = Vec::new();
+            // Boost title & tags by indexing them twice
+            let title_toks = tokenize_terms(&entry.title);
+            tokens.extend(title_toks.iter().cloned());
+            tokens.extend(title_toks);
+            for tag in &entry.tags {
+                let tt = tokenize_terms(tag);
+                tokens.extend(tt.iter().cloned());
+                tokens.extend(tt);
+            }
+            tokens.extend(tokenize_terms(&rendered));
+
+            docs.push(IndexedDoc {
+                archive_id: arc.id,
+                site_id: arc.site_id,
+                entry,
+                rendered,
+                tokens,
+            });
+        }
+    }
+
+    if docs.is_empty() {
+        return Vec::new();
+    }
+
+    let n = docs.len() as f64;
+    let avgdl = (docs.iter().map(|d| d.tokens.len()).sum::<usize>() as f64 / n).max(1.0);
+    let k1 = 1.2_f64;
+    let b = 0.75_f64;
+
+    // Document frequency per query term
+    let mut dfs: Vec<f64> = Vec::with_capacity(query_terms.len());
+    for qt in &query_terms {
+        let df = docs
+            .iter()
+            .filter(|d| term_freq(&d.tokens, qt) > 0.0)
+            .count() as f64;
+        dfs.push(df);
+    }
+
+    let mut hits: Vec<ArchiveSearchHit> = Vec::new();
+    for doc in &docs {
+        let dl = (doc.tokens.len() as f64).max(1.0);
+        let mut bm25 = 0.0_f64;
+        for (qt, &df) in query_terms.iter().zip(dfs.iter()) {
+            let tf = term_freq(&doc.tokens, qt);
+            if tf <= 0.0 {
+                continue;
+            }
+            let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
+            bm25 += idf * (tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avgdl));
+        }
+        if bm25 <= 0.0 {
+            continue;
+        }
+        let latest_tick = doc.entry.last_recopied_tick.max(doc.entry.authored_tick);
+        let age = w.tick.saturating_sub(latest_tick) as f64;
+        let recency_boost = 1.0 + 0.25 / (1.0 + age / 60.0);
+        let clarity_factor = 0.5 + 0.5 * doc.entry.clarity.clamp(0.0, 1.0);
+        let score = (bm25 * recency_boost * clarity_factor * 1000.0).round() / 1000.0;
+
+        hits.push(ArchiveSearchHit {
+            archive_id: doc.archive_id,
+            site_id: doc.site_id,
+            entry_id: doc.entry.entry_id.clone(),
+            title: doc.entry.title.clone(),
+            clarity: doc.entry.clarity,
+            score,
+            snippet: build_snippet(&doc.rendered, &query_terms, 140),
+        });
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.entry_id.cmp(&b.entry_id))
+    });
+    hits.truncate(limit);
+    hits
+}
+
+fn tokenize_terms(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch.to_ascii_lowercase());
+        } else if !cur.is_empty() {
+            if cur.len() >= 2 && cur != "blurred" {
+                out.push(std::mem::take(&mut cur));
+            } else {
+                cur.clear();
+            }
+        }
+    }
+    if cur.len() >= 2 && cur != "blurred" {
+        out.push(cur);
+    }
+    out
+}
+
+fn term_freq(tokens: &[String], query_term: &str) -> f64 {
+    let mut tf = 0.0_f64;
+    for tok in tokens {
+        if tok == query_term {
+            tf += 1.0;
+        } else if query_term.len() >= 4 && tok.starts_with(query_term) {
+            tf += 0.5;
+        }
+    }
+    tf
+}
+
+fn build_snippet(rendered: &str, query_terms: &[String], max_chars: usize) -> String {
+    let clean = sanitize_tsv(rendered);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= max_chars {
+        return clean;
+    }
+
+    let lower = clean.to_ascii_lowercase();
+    let match_byte = query_terms
+        .iter()
+        .filter_map(|qt| lower.find(qt.as_str()))
+        .min();
+
+    let start_char = match match_byte {
+        Some(bidx) => {
+            let match_c = clean[..bidx].chars().count();
+            match_c.saturating_sub(max_chars / 3)
+        }
+        None => 0,
+    };
+    let end_char = (start_char + max_chars).min(chars.len());
+    let mut snip: String = chars[start_char..end_char].iter().collect();
+    if start_char > 0 {
+        snip.insert_str(0, "...");
+    }
+    if end_char < chars.len() {
+        snip.push_str("...");
+    }
+    snip
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn siltlang_exec_query_reduce_policy_and_agenda() {
+        let (state, bundle) =
+            AppState::bootstrap("siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let entry = bundle.actors.values().next().unwrap();
+        let aid = entry.actor_id;
+
+        let rt_lock = state.inner.try_write().unwrap();
+        let mut rt = rt_lock;
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+
+        // Query + Reduction + Policy + Agenda
+        let prog = format!(
+            "@r[own]{{id,food_d,ep}}; +/ @r[own].food; p:drought @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought; ag: doing=stabilize {own_rid} | why=test | next=audit {own_rid}"
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec");
+            assert!(!out.is_empty());
+        }
+
+        // Verify agenda persisted on WorldState
+        let ag = rt.engine.world.actor_agendas.get(&aid).expect("agenda stored");
+        assert!(ag.doing.contains(&own_rid.to_string()));
+        assert_eq!(ag.why, "test");
+
+        // Verify policy installed
+        let pols = rt.engine.world.policies.get(&aid).expect("policy stored");
+        assert_eq!(pols.len(), 1);
+        assert_eq!(pols[0].ast.name, "drought");
+    }
+
+    #[test]
+    fn archive_bm25_respects_rendered_blur_and_recency() {
+        let (state, bundle) =
+            AppState::bootstrap("arc_search_unit", 99, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        rt.engine.world.tick = 120;
+
+        let own_sites: BTreeSet<SiteId> = rt.engine.world.graph.actor_sites(aid).into_iter().collect();
+        let arc = rt
+            .engine
+            .world
+            .graph
+            .archives
+            .values_mut()
+            .find(|a| own_sites.contains(&a.site_id))
+            .expect("actor should have an archive");
+        arc.entries.insert(
+            "tr_old".into(),
+            ArchiveEntry {
+                entry_id: "tr_old".into(),
+                kind: EntryKind::Treatise,
+                tags: vec!["soil".into()],
+                title: "Alkali Note".into(),
+                body: "silt_leach neutralizes white alkali crust reliably".into(),
+                authored_tick: 5,
+                last_recopied_tick: 5,
+                clarity: 1.0,
+                provenance: EntryProvenance::Authored,
+            },
+        );
+        arc.entries.insert(
+            "tr_new".into(),
+            ArchiveEntry {
+                entry_id: "tr_new".into(),
+                kind: EntryKind::Treatise,
+                tags: vec!["soil".into()],
+                title: "Alkali Note".into(),
+                body: "silt_leach neutralizes white alkali crust reliably".into(),
+                authored_tick: 118,
+                last_recopied_tick: 118,
+                clarity: 1.0,
+                provenance: EntryProvenance::Authored,
+            },
+        );
+
+        let hits = search_actor_archives(&rt.engine.world, aid, "silt_leach alkali", 5);
+        assert!(hits.len() >= 2);
+        assert_eq!(hits[0].entry_id, "tr_new", "newer identical treatise should rank higher");
+        assert!(hits[0].score > hits[1].score);
+    }
+}

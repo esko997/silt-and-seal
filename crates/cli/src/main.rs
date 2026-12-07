@@ -35,6 +35,16 @@ struct Cli {
 enum Cmd {
     /// Executive snapshot: tick, season, alerts, unread couriers, decree budget
     Status,
+    /// Execute a SiltLang program (queries, reductions, actions, policies, agenda)
+    X {
+        /// Semicolon-separated SiltLang program string
+        program: String,
+    },
+    /// Compaction-safe Royal Agenda (working brief persisted across wake-ups)
+    Agenda {
+        #[command(subcommand)]
+        sub: AgendaSub,
+    },
     /// Known world geography
     Map {
         #[command(subcommand)]
@@ -96,6 +106,20 @@ enum Cmd {
 }
 
 #[derive(Subcommand, Debug)]
+enum AgendaSub {
+    Show,
+    Set {
+        #[arg(long)]
+        doing: String,
+        #[arg(long, default_value = "")]
+        why: String,
+        #[arg(long, default_value = "")]
+        next: String,
+    },
+    Clear,
+}
+
+#[derive(Subcommand, Debug)]
 enum MapSub {
     Regions,
     Routes,
@@ -122,6 +146,11 @@ enum ArchiveSub {
     },
     Read {
         entry_id: String,
+    },
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 8)]
+        limit: usize,
     },
     Write {
         entry_id: String,
@@ -311,6 +340,20 @@ fn parse_entity(s: &str) -> Result<EntityId, u8> {
     })
 }
 
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push_str("%20");
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn parse_kv_params(pairs: &[String]) -> Result<BTreeMap<String, FieldValue>, u8> {
     let mut map = BTreeMap::new();
     for item in pairs {
@@ -347,6 +390,58 @@ fn run(cli: Cli) -> Result<(), u8> {
             let st: ActorStatusResponse = client.get_json("/v1/actor/status")?;
             emit(cli.format, &st);
         }
+        Cmd::X { program } => {
+            let resp: SiltLangExecResponse =
+                client.post_json("/v1/actor/exec", &SiltLangExecRequest { program })?;
+            let any_err = resp.results.iter().any(|r| !r.ok);
+            if cli.format == OutputFormat::Json {
+                emit(cli.format, &resp);
+            } else if resp.results.len() == 1 {
+                let r = &resp.results[0];
+                if r.ok {
+                    println!("{}", r.output);
+                } else {
+                    eprintln!("ERR [{}]: {}", r.stmt, r.output);
+                }
+            } else {
+                for r in &resp.results {
+                    let tag = if r.ok { "OK" } else { "ERR" };
+                    println!(">> [{tag}] {}", r.stmt);
+                    println!("{}", r.output);
+                }
+            }
+            if any_err {
+                return Err(2);
+            }
+        }
+        Cmd::Agenda { sub } => match sub {
+            AgendaSub::Show => {
+                let resp: RoyalAgendaResponse = client.get_json("/v1/actor/agenda")?;
+                emit(cli.format, &resp);
+            }
+            AgendaSub::Set { doing, why, next } => {
+                let resp: RoyalAgendaResponse = client.post_json(
+                    "/v1/actor/agenda",
+                    &RoyalAgendaUpdateRequest {
+                        clear: false,
+                        doing,
+                        why,
+                        next,
+                    },
+                )?;
+                emit(cli.format, &resp);
+            }
+            AgendaSub::Clear => {
+                let resp: RoyalAgendaResponse = client.post_json(
+                    "/v1/actor/agenda",
+                    &RoyalAgendaUpdateRequest {
+                        clear: true,
+                        ..Default::default()
+                    },
+                )?;
+                emit(cli.format, &resp);
+            }
+        },
         Cmd::Map { sub } => {
             let m: MapResponse = client.get_json("/v1/actor/map")?;
             match (cli.format, sub) {
@@ -446,6 +541,24 @@ fn run(cli: Cli) -> Result<(), u8> {
                 let resp: ArchiveReadResponse =
                     client.get_json(&format!("/v1/actor/archives/{entry_id}"))?;
                 emit(cli.format, &resp);
+            }
+            ArchiveSub::Search { query, limit } => {
+                let path = format!(
+                    "/v1/actor/archives/search?q={}&limit={limit}",
+                    url_encode(&query)
+                );
+                let resp: ArchiveSearchResponse = client.get_json(&path)?;
+                if cli.format == OutputFormat::Tsv {
+                    println!("entry_id\tsite\tclarity\tscore\ttitle\tsnippet");
+                    for h in &resp.hits {
+                        println!(
+                            "{}\t{}\t{:.2}\t{:.3}\t{}\t{}",
+                            h.entry_id, h.site_id, h.clarity, h.score, h.title, h.snippet
+                        );
+                    }
+                } else {
+                    emit(cli.format, &resp);
+                }
             }
             ArchiveSub::Write {
                 entry_id,

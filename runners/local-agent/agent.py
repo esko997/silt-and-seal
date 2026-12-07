@@ -21,6 +21,7 @@ import urllib.request
 from pathlib import Path
 
 PRIMER_PATH = Path(__file__).parent / "PRIMER.md"
+PRIMER_SILTLANG_PATH = Path(__file__).parent / "PRIMER_SILTLANG.md"
 
 TOOLS = [
     {
@@ -63,10 +64,74 @@ TOOLS = [
     },
 ]
 
+TOOLS_SILTLANG = [
+    {
+        "type": "function",
+        "function": {
+            "name": "run_silt_x",
+            "description": (
+                "Execute a batched SiltLang program (semicolon-separated queries, APL reductions, "
+                "orders, standing policies, and Royal Agenda updates) in a single call. "
+                "Example: '@r[own]{id,food_d,unr,sym,ep}; @o{id,name,region,loy}; "
+                "p:drought prio=20 cd=10 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought; "
+                "ag: doing=stabilize south | why=salinity | next=audit e5'"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "program": {
+                        "type": "string",
+                        "description": "One or more SiltLang statements separated by `;`.",
+                    }
+                },
+                "required": ["program"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_silt",
+            "description": (
+                "Run a prose/archive `silt` CLI command (e.g. 'archive search \"alkali crust\"', "
+                "'archive read ruin_39', 'archive write tr_1 --site e116 --title \"Soil\" --tags soil --body \"...\"', "
+                "'courier send --to e123 --subject \"Pact\" --body \"...\"', 'thought \"strategy\"'). "
+                "Do NOT include the leading 'silt'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "args": {
+                        "type": "string",
+                        "description": "Arguments passed to the `silt` binary.",
+                    }
+                },
+                "required": ["args"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "done",
+            "description": "End this wake-up session and return to sleep until the next WakeTicket.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "One-sentence summary of actions taken this wake-up.",
+                    }
+                },
+                "required": ["summary"],
+            },
+        },
+    },
+]
 
-def exec_silt(silt_bin: str, server: str, token: str, arg_str: str) -> tuple[int, str]:
-    argv = [silt_bin]
-    argv.extend(shlex.split(arg_str))
+
+def exec_silt_argv(silt_bin: str, server: str, token: str, argv_tail: list[str]) -> tuple[int, str]:
+    argv = [silt_bin] + argv_tail
     env = os.environ.copy()
     env["SILT_SERVER"] = server
     env["SILT_TOKEN"] = token
@@ -82,6 +147,14 @@ def exec_silt(silt_bin: str, server: str, token: str, arg_str: str) -> tuple[int
     if len(combined) > 6000:
         combined = combined[:6000] + "\n...[truncated]..."
     return proc.returncode, combined
+
+
+def exec_silt(silt_bin: str, server: str, token: str, arg_str: str) -> tuple[int, str]:
+    try:
+        parts = shlex.split(arg_str)
+    except ValueError as exc:
+        return 2, f"syntax_error: shell quote parsing failed: {exc}"
+    return exec_silt_argv(silt_bin, server, token, parts)
 
 
 def post_activity(
@@ -122,12 +195,13 @@ def chat_completion(
     model: str,
     messages: list[dict],
     temperature: float,
+    tools: list[dict] | None = None,
 ) -> dict:
     url = f"{api_base.rstrip('/')}/chat/completions"
     payload = {
         "model": model,
         "messages": messages,
-        "tools": TOOLS,
+        "tools": tools if tools is not None else TOOLS,
         "tool_choice": "auto",
         "temperature": temperature,
     }
@@ -140,35 +214,111 @@ def chat_completion(
         return json.loads(resp.read().decode("utf-8"))
 
 
-def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> None:
+def _count_valid_actions_in_silt_x(output: str) -> int:
+    count = 0
+    for line in output.splitlines():
+        s = line.strip()
+        if (
+            s.startswith("order#")
+            or ("policy '" in s and "installed" in s)
+            or ("policy '" in s and "removed" in s)
+            or s.startswith("agenda set")
+            or s == "agenda cleared"
+        ):
+            count += 1
+    return count
+
+
+def _is_mutating_silt_cmd(cli_args: str) -> bool:
+    head = cli_args.strip().split()[:2]
+    if not head:
+        return False
+    if head[0] in ("order", "thought"):
+        return True
+    if head[0] == "policy" and len(head) > 1 and head[1] in ("set", "rm"):
+        return True
+    if head[0] == "courier" and len(head) > 1 and head[1] == "send":
+        return True
+    if head[0] == "archive" and len(head) > 1 and head[1] == "write":
+        return True
+    if head[0] == "agenda" and len(head) > 1 and head[1] in ("set", "clear"):
+        return True
+    return False
+
+
+def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> dict:
+    use_siltlang = bool(getattr(args, "siltlang", False))
+    tools = TOOLS_SILTLANG if use_siltlang else TOOLS
+
     _, status_out = exec_silt(args.silt_bin, args.server, args.token, "status")
-    _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
-    _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
     _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
+    if use_siltlang:
+        _, brief_x = exec_silt_argv(
+            args.silt_bin,
+            args.server,
+            args.token,
+            [
+                "x",
+                "@r[own]{id,name,food_d,unr,sym,ep}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}",
+            ],
+        )
+        boot_brief = (
+            f"WAKE TRIGGER:\n{wake_note}\n\n"
+            f"=== silt status ===\n{status_out}\n\n"
+            f"=== silt x snapshot ===\n{brief_x}\n\n"
+            f"=== silt archive list ===\n{archive_out}\n"
+        )
+    else:
+        _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
+        _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
+        boot_brief = (
+            f"WAKE TRIGGER:\n{wake_note}\n\n"
+            f"=== silt status ===\n{status_out}\n\n"
+            f"=== silt map regions --format tsv ===\n{map_out}\n\n"
+            f"=== silt courier inbox --unread ===\n{inbox_out}\n\n"
+            f"=== silt archive list ===\n{archive_out}\n"
+        )
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
     system_prompt = primer + persona_block
 
-    boot_brief = (
-        f"WAKE TRIGGER:\n{wake_note}\n\n"
-        f"=== silt status ===\n{status_out}\n\n"
-        f"=== silt map regions --format tsv ===\n{map_out}\n\n"
-        f"=== silt courier inbox --unread ===\n{inbox_out}\n\n"
-        f"=== silt archive list ===\n{archive_out}\n"
-    )
+    metrics = {
+        "mode": "siltlang" if use_siltlang else "verbose",
+        "model": args.model,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "llm_rounds": 0,
+        "cli_calls": 0,
+        "silt_x_calls": 0,
+        "syntax_errors": 0,
+        "valid_actions": 0,
+        "finished": False,
+        "wall_seconds": 0.0,
+    }
+
     if args.dry_run:
         print("=== DRY-RUN CONTEXT BRIEF ===")
         print(boot_brief)
-        return
+        return metrics
 
     messages: list[dict] = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": boot_brief},
     ]
 
+    t0 = time.monotonic()
     for step in range(1, args.max_steps + 1):
         post_activity(args.server, args.token, "thinking", "deliberating", step, args.max_steps, args.model)
-        resp = chat_completion(args.api_base, args.api_key, args.model, messages, args.temperature)
+        resp = chat_completion(
+            args.api_base, args.api_key, args.model, messages, args.temperature, tools=tools
+        )
+        metrics["llm_rounds"] += 1
+        usage = resp.get("usage") or {}
+        metrics["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
+        metrics["completion_tokens"] += int(usage.get("completion_tokens") or 0)
+        metrics["total_tokens"] = metrics["prompt_tokens"] + metrics["completion_tokens"]
+
         choice = resp["choices"][0]["message"]
         messages.append(choice)
         tool_calls = choice.get("tool_calls") or []
@@ -189,15 +339,39 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
             if fn == "done":
                 print(f"[step {step}] done: {parsed.get('summary', '')}")
                 finished = True
+                metrics["finished"] = True
                 messages.append(
                     {"role": "tool", "tool_call_id": tc["id"], "content": "ok"}
+                )
+            elif fn == "run_silt_x":
+                program = str(parsed.get("program", "")).strip()
+                metrics["cli_calls"] += 1
+                metrics["silt_x_calls"] += 1
+                post_activity(args.server, args.token, "tool", f"silt x {program}", step, args.max_steps, args.model)
+                rc, output = exec_silt_argv(args.silt_bin, args.server, args.token, ["x", program])
+                if rc != 0 or "syntax_error:" in output or ">> [ERR]" in output:
+                    metrics["syntax_errors"] += 1
+                metrics["valid_actions"] += _count_valid_actions_in_silt_x(output)
+                preview = output.replace("\n", " | ")[:180]
+                print(f"[step {step}] silt x {program[:90]} -> rc={rc} :: {preview}")
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc["id"],
+                        "content": f"exit_code={rc}\n{output}",
+                    }
                 )
             elif fn == "run_silt":
                 cli_args = str(parsed.get("args", "")).strip()
                 if cli_args.startswith("silt "):
                     cli_args = cli_args[5:].strip()
+                metrics["cli_calls"] += 1
                 post_activity(args.server, args.token, "tool", f"silt {cli_args}", step, args.max_steps, args.model)
                 rc, output = exec_silt(args.silt_bin, args.server, args.token, cli_args)
+                if rc != 0:
+                    metrics["syntax_errors"] += 1
+                elif _is_mutating_silt_cmd(cli_args):
+                    metrics["valid_actions"] += 1
                 preview = output.replace("\n", " | ")[:180]
                 print(f"[step {step}] silt {cli_args} -> rc={rc} :: {preview}")
                 messages.append(
@@ -208,6 +382,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
                     }
                 )
             else:
+                metrics["syntax_errors"] += 1
                 messages.append(
                     {
                         "role": "tool",
@@ -218,7 +393,9 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
 
         if finished:
             break
+    metrics["wall_seconds"] = round(time.monotonic() - t0, 2)
     post_activity(args.server, args.token, "sleeping", "awaiting next wake ticket", None, None, args.model)
+    return metrics
 
 
 def main() -> int:
@@ -239,13 +416,19 @@ def main() -> int:
     ap.add_argument("--wait-timeout", type=int, default=30)
     ap.add_argument("--once", action="store_true", help="Run a single wake-up immediately and exit")
     ap.add_argument("--dry-run", action="store_true", help="Print wake-up brief without calling LLM")
+    ap.add_argument(
+        "--siltlang",
+        action="store_true",
+        help="Use SiltLang micro-language mode (PRIMER_SILTLANG.md + run_silt_x batch tool)",
+    )
     args = ap.parse_args()
 
     if not args.token:
         print("error: --token (or SILT_TOKEN) is required", file=sys.stderr)
         return 2
 
-    primer = PRIMER_PATH.read_text(encoding="utf-8")
+    primer_path = PRIMER_SILTLANG_PATH if args.siltlang else PRIMER_PATH
+    primer = primer_path.read_text(encoding="utf-8")
 
     if args.once:
         run_wakeup_turn(args, primer, "manual --once wake-up")

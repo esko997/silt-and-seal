@@ -100,6 +100,7 @@ pub async fn get_status(
         alerts,
         contradictions,
         recent_experiments,
+        agenda: w.actor_agendas.get(&aid).cloned(),
     }))
 }
 

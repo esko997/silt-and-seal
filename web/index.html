@@ -55,6 +55,11 @@
 
   <main class="workspace">
     <section class="map-pane">
+      <div class="crisis-strip" id="crisis-strip">
+        <span class="crisis-label">CRISES</span>
+        <span class="subline">awaiting basin telemetry…</span>
+      </div>
+
       <div class="map-toolbar">
         <div class="overlay-group">
           <span>View:</span>
@@ -67,25 +72,36 @@
           <button class="chip" data-overlay="salinity">Salinity</button>
           <button class="chip" data-overlay="water">Aquifer</button>
           <button class="chip" data-overlay="unrest">Unrest</button>
-          <button class="chip" data-overlay="belief">Belief Diff</button>
+          <button class="chip" data-overlay="belief" data-tip="Belief Diff">Belief Diff</button>
+          <span class="sep">|</span>
+          <button class="chip zoom-btn" id="btn-zoom-region" title="Double-click a region on the DF map or click here to open 72×28 Local Site Zoom">⌖ Zoom Into Region</button>
         </div>
         <div class="legend" id="map-legend">
-          <span>⌂Hold</span>
-          <span>≡Sluice</span>
-          <span>▤Arch</span>
-          <span>ΩRuin</span>
-          <span style="color:#d6c89e">░▒▓Salt</span>
-          <span style="color:#f2c64d">♦Car</span>
-          <span style="color:#8cb8ff">⚔Army</span>
-          <span style="color:#ff5959">✉Cour</span>
-          <span style="color:#ff4d4d">✦Coup</span>
+          <span class="legend-item" data-glyphs="⌂" data-tip="⌂">⌂Hold</span>
+          <span class="legend-item" data-glyphs="≡" data-tip="≡">≡Sluice</span>
+          <span class="legend-item" data-glyphs="▤" data-tip="▤">▤Arch</span>
+          <span class="legend-item" data-glyphs="Ω" data-tip="Ω">ΩRuin</span>
+          <span class="legend-item" data-glyphs="†" data-tip="†" style="color:#9fd175">†Shrine</span>
+          <span class="legend-item" data-glyphs="░▒▓" data-tip="░" style="color:#d6c89e">░▒▓Salt</span>
+          <span class="legend-item" data-glyphs="♦" data-tip="♦" style="color:#f2c64d">♦Car</span>
+          <span class="legend-item" data-glyphs="⚔" data-tip="⚔" style="color:#8cb8ff">⚔Army</span>
+          <span class="legend-item" data-glyphs="✉" data-tip="✉" style="color:#ff5959">✉Cour</span>
+          <span class="legend-item" data-glyphs="✦" data-tip="✦" style="color:#ff4d4d">✦Coup</span>
+          <span class="legend-item" data-glyphs="⚡" data-tip="⚡" style="color:#ffd56b">⚡Storm</span>
         </div>
       </div>
 
       <div class="stage-wrap">
         <div class="df-stage active" id="view-df">
+          <div class="zoom-breadcrumb hidden" id="zoom-breadcrumb">
+            <span class="crumb-root" id="crumb-world">World Map</span>
+            <span class="crumb-sep">›</span>
+            <span class="crumb-region" id="crumb-region">e1 Region</span>
+            <span class="crumb-hint">72×28 Local District Schematic (Esc to return)</span>
+            <button class="btn accent crumb-back" id="btn-back-world">← Back to World</button>
+          </div>
           <canvas id="df-canvas"></canvas>
-          <div class="hover-bar" id="df-hover">Click any terrain patch, settlement, or courier glyph to inspect.</div>
+          <div class="hover-bar" id="df-hover">Click any region to inspect · Double-click to zoom into 72×28 local schematic.</div>
         </div>
         <div class="matrix-stage" id="view-matrix"></div>
         <div class="svg-stage" id="view-svg">

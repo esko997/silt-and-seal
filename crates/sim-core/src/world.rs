@@ -144,6 +144,9 @@ pub struct WorldState {
     pub region_treatments: BTreeMap<RegionId, Vec<String>>,
     /// Regions with halted exports for specific resources.
     pub halted_exports: BTreeMap<RegionId, Vec<ResourceKind>>,
+    /// Per-actor compaction-safe Royal Agenda ("working brief"), persisted in snapshots.
+    #[serde(default)]
+    pub actor_agendas: BTreeMap<ActorId, RoyalAgenda>,
 }
 
 impl WorldState {
@@ -169,6 +172,7 @@ impl WorldState {
             actor_purge_count: BTreeMap::new(),
             region_treatments: BTreeMap::new(),
             halted_exports: BTreeMap::new(),
+            actor_agendas: BTreeMap::new(),
         }
     }
 
