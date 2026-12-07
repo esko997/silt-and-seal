@@ -347,6 +347,10 @@ fn compute_crises_and_digest(
     let mut coup_alerts: Vec<(String, String, f64)> = Vec::new();
     let mut storm_regions: Vec<String> = Vec::new();
     let mut sluice_alerts: Vec<(f64, String, String)> = Vec::new();
+    let mut price_alerts: Vec<(f64, String, String)> = Vec::new();
+    let mut fog_alerts: Vec<(f64, f64, String)> = Vec::new();
+    let mut default_alerts: Vec<(String, String, u64)> = Vec::new();
+    let mut fx_alerts: Vec<(f64, String, String)> = Vec::new();
 
     for r in w.graph.regions.values() {
         let tdata = w.truth.entities.get(&r.id);
@@ -469,6 +473,172 @@ fn compute_crises_and_digest(
                 }
             }
         }
+
+        // 4b. Price spike & Official-vs-Street Price Fog
+        let primary_mkt = w
+            .graph
+            .region_primary_site(r.id)
+            .and_then(|sid| w.markets.get(&sid));
+        let street_food = primary_mkt
+            .and_then(|m| m.prices.get(&ResourceKind::Food).copied())
+            .or_else(|| {
+                tdata
+                    .and_then(|t| t.measured.get("market.food_price"))
+                    .and_then(|v| v.as_f64())
+            });
+        let official_food = primary_mkt
+            .and_then(|m| m.official_prices.get(&ResourceKind::Food).copied())
+            .or(street_food);
+
+        if let Some(fp) = street_food {
+            if fp >= 2.5 {
+                let (sev, rank) = if fp >= 3.5 {
+                    ("critical", 0)
+                } else {
+                    ("high", 1)
+                };
+                price_alerts.push((fp, r.name.clone(), ctrl_name.clone()));
+                entries.push(CrisisEntry {
+                    sev_rank: rank,
+                    region_id: r.id,
+                    json: serde_json::json!({
+                        "kind": "price_spike",
+                        "severity": sev,
+                        "label": format!("{} $fd {:.2}", r.name, fp),
+                        "region_id": r.id,
+                        "detail": format!(
+                            "Street food price in {} ({}) spiked to ${:.2} (base $1.00)",
+                            r.name, ctrl_name, fp
+                        ),
+                    }),
+                });
+            }
+            if let Some(off_fp) = official_food {
+                if fp - off_fp > 0.40 {
+                    fog_alerts.push((fp, off_fp, r.name.clone()));
+                    entries.push(CrisisEntry {
+                        sev_rank: 1,
+                        region_id: r.id,
+                        json: serde_json::json!({
+                            "kind": "price_fog",
+                            "severity": "high",
+                            "label": format!("{} price fog (${:.2} vs ${:.2})", r.name, fp, off_fp),
+                            "region_id": r.id,
+                            "detail": format!(
+                                "Official-vs-street price fog in {}: street food is ${:.2} while official ledgers report ${:.2}",
+                                r.name, fp, off_fp
+                            ),
+                        }),
+                    });
+                }
+            }
+        }
+    }
+
+    // 4c. Currency hyperinflation / FX collapse & Sovereign default crises
+    for cur in w.currencies.values() {
+        let aname = w
+            .graph
+            .actors
+            .get(&cur.actor_id)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| cur.actor_id.to_string());
+        let cap_rid = w
+            .graph
+            .actor_capital_region(cur.actor_id)
+            .or_else(|| w.graph.actor_regions(cur.actor_id).into_iter().next())
+            .or_else(|| w.graph.regions.keys().next().copied())
+            .unwrap_or(EntityId(0));
+
+        if cur.fx_vs_salvage < 0.65 {
+            let (sev, rank) = if cur.fx_vs_salvage < 0.45 {
+                ("critical", 0)
+            } else {
+                ("high", 1)
+            };
+            fx_alerts.push((cur.fx_vs_salvage, cur.code.clone(), aname.clone()));
+            entries.push(CrisisEntry {
+                sev_rank: rank,
+                region_id: cap_rid,
+                json: serde_json::json!({
+                    "kind": "price_spike",
+                    "severity": sev,
+                    "label": format!("{} FX {:.2}", cur.code, cur.fx_vs_salvage),
+                    "region_id": cap_rid,
+                    "detail": format!(
+                        "{}'s {} currency collapsed to FX {:.2} (purity {:.0}%, inflation {:+.1}%)",
+                        aname,
+                        cur.code,
+                        cur.fx_vs_salvage,
+                        cur.purity * 100.0,
+                        cur.inflation_rate * 100.0
+                    ),
+                }),
+            });
+        }
+        if cur.credit_frozen_until > w.tick {
+            default_alerts.push((aname.clone(), cur.code.clone(), cur.credit_frozen_until));
+            entries.push(CrisisEntry {
+                sev_rank: 0,
+                region_id: cap_rid,
+                json: serde_json::json!({
+                    "kind": "sovereign_default",
+                    "severity": "critical",
+                    "label": format!("{} credit frozen", cur.code),
+                    "region_id": cap_rid,
+                    "detail": format!(
+                        "{} ({}) defaulted on sovereign debt — Merchant Houses froze credit until t{}",
+                        aname, cur.code, cur.credit_frozen_until
+                    ),
+                }),
+            });
+        }
+    }
+
+    // 4d. Active RefugeeWave flight crises
+    let active_refugees: Vec<_> = w
+        .graph
+        .refugees
+        .values()
+        .filter(|rw| rw.active)
+        .collect();
+    let total_fleeing: i64 = active_refugees.iter().map(|rw| rw.size).sum();
+    for rw in &active_refugees {
+        let orig_name = w
+            .graph
+            .regions
+            .get(&rw.origin_region)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| rw.origin_region.to_string());
+        let dest_name = w
+            .graph
+            .regions
+            .get(&rw.dest_region)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| rw.dest_region.to_string());
+        let (sev, rank) = if rw.size >= 150 || total_fleeing >= 250 {
+            ("crit", 0)
+        } else {
+            ("warn", 1)
+        };
+        entries.push(CrisisEntry {
+            sev_rank: rank,
+            region_id: rw.origin_region,
+            json: serde_json::json!({
+                "kind": "refugee_flight",
+                "severity": sev,
+                "label": format!("☻ {} {} {}→{}", rw.size, rw.profession.as_str(), orig_name, dest_name),
+                "region_id": rw.origin_region,
+                "detail": format!(
+                    "{} {} ({}) fleeing {} toward {}",
+                    rw.size,
+                    rw.profession.as_str(),
+                    rw.creed,
+                    orig_name,
+                    dest_name
+                ),
+            }),
+        });
     }
 
     // 5. Active Deceived discrepancies across controlled regions (checking each sovereign's ledger)
@@ -625,6 +795,55 @@ fn compute_crises_and_digest(
         };
         digest.push(format!(
             "Gov. {gov_name} is plotting a coup in {reg_name} (loyalty {loy:.2}){extra}."
+        ));
+    }
+
+    // Bullet C2: Sovereign default / Currency collapse / Street price spikes / Price fog / Refugees
+    if let Some((aname, code, until)) = default_alerts.first() {
+        digest.push(format!(
+            "{aname} ({code}) is in sovereign default — credit frozen until tick {until}."
+        ));
+    } else {
+        price_alerts.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        fx_alerts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        if let Some((fp, rname, ctrl)) = price_alerts.first() {
+            let extra = if price_alerts.len() > 1 {
+                format!(" ({} regions >= $2.50)", price_alerts.len())
+            } else {
+                String::new()
+            };
+            digest.push(format!(
+                "Street food prices spiked to ${fp:.2} in {rname} ({ctrl}){extra}."
+            ));
+        } else if let Some((fx, code, aname)) = fx_alerts.first() {
+            digest.push(format!(
+                "{aname}'s {code} currency has fallen to FX {fx:.2} vs salvage."
+            ));
+        }
+    }
+    if !active_refugees.is_empty() {
+        let first = active_refugees[0];
+        let orig = w
+            .graph
+            .regions
+            .get(&first.origin_region)
+            .map(|r| r.name.as_str())
+            .unwrap_or("?");
+        let dest = w
+            .graph
+            .regions
+            .get(&first.dest_region)
+            .map(|r| r.name.as_str())
+            .unwrap_or("?");
+        digest.push(format!(
+            "{} refugee wave(s) ({total_fleeing} POPs) on the roads — {} {} fleeing {orig} → {dest}.",
+            active_refugees.len(),
+            first.size,
+            first.profession.as_str()
+        ));
+    } else if let Some((street, official, rname)) = fog_alerts.first() {
+        digest.push(format!(
+            "Price fog in {rname}: street food is ${street:.2} while official ledgers report ${official:.2}."
         ));
     }
 
@@ -860,6 +1079,135 @@ pub async fn get_world_snapshot(
                 (String::new(), String::new(), String::new())
             };
 
+            // Wave 2A: POP cohorts & creeds aggregation for this region
+            let mut cohorts_raw: Vec<&PopCohort> = Vec::new();
+            let mut pop_total: i64 = 0;
+            let mut creed_totals: std::collections::BTreeMap<&str, i64> =
+                std::collections::BTreeMap::new();
+            let mut surv_wsum = 0.0_f64;
+            let mut mil_wsum = 0.0_f64;
+            for &sid in &r.site_ids {
+                if let Some(list) = w.pops.get(&sid) {
+                    for c in list {
+                        if c.size > 0 {
+                            cohorts_raw.push(c);
+                            pop_total += c.size;
+                            *creed_totals.entry(c.creed.as_str()).or_insert(0) += c.size;
+                            surv_wsum += c.need_survival * c.size as f64;
+                            mil_wsum += c.militancy * c.size as f64;
+                        }
+                    }
+                }
+            }
+            cohorts_raw.sort_by(|a, b| b.size.cmp(&a.size));
+
+            let (dominant_creed, minority_share, pop_survival, pop_militancy) = if pop_total > 0 {
+                let (dom, dom_sz) = creed_totals
+                    .into_iter()
+                    .max_by_key(|&(_, sz)| sz)
+                    .unwrap_or(("", pop_total));
+                let min_sh = ((pop_total - dom_sz) as f64 / pop_total as f64).clamp(0.0, 1.0);
+                (
+                    dom.to_string(),
+                    min_sh,
+                    (surv_wsum / pop_total as f64).clamp(0.0, 1.0),
+                    (mil_wsum / pop_total as f64).clamp(0.0, 1.0),
+                )
+            } else {
+                pop_total = tdata
+                    .and_then(|t| t.measured.get("pop.total"))
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let dom = tdata
+                    .and_then(|t| t.measured.get("pop.dominant_creed"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let min_sh = tdata
+                    .and_then(|t| t.measured.get("pop.minority_share"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                let surv = tdata
+                    .and_then(|t| t.measured.get("pop.need_survival"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let mil = tdata
+                    .and_then(|t| t.measured.get("pop.militancy"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                (dom, min_sh, surv, mil)
+            };
+
+            let pop_cohorts: Vec<serde_json::Value> = cohorts_raw
+                .into_iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "profession": c.profession.as_str(),
+                        "creed": c.creed,
+                        "size": c.size,
+                        "need_survival": c.need_survival,
+                        "militancy": c.militancy,
+                        "wealth": c.wealth,
+                        "literacy": c.literacy,
+                    })
+                })
+                .collect();
+
+            // Wave 2A: Local SiteMarket summary
+            let market_json: serde_json::Value = if let Some(mkt) = w
+                .graph
+                .region_primary_site(r.id)
+                .and_then(|sid| w.markets.get(&sid))
+            {
+                let fp = mkt.prices.get(&ResourceKind::Food).copied().unwrap_or(1.0);
+                let off_fp = mkt
+                    .official_prices
+                    .get(&ResourceKind::Food)
+                    .copied()
+                    .unwrap_or(fp);
+                let wp = mkt.prices.get(&ResourceKind::Water).copied().unwrap_or(1.0);
+                let svp = mkt.prices.get(&ResourceKind::Salvage).copied().unwrap_or(3.0);
+                let spp = mkt.prices.get(&ResourceKind::Spores).copied().unwrap_or(2.5);
+                serde_json::json!({
+                    "food_price": fp,
+                    "official_food_price": off_fp,
+                    "water_price": wp,
+                    "salvage_price": svp,
+                    "spores_price": spp,
+                    "inflation_ema": mkt.inflation_ema,
+                })
+            } else if let Some(fp) = tdata
+                .and_then(|t| t.measured.get("market.food_price"))
+                .and_then(|v| v.as_f64())
+            {
+                let wp = tdata
+                    .and_then(|t| t.measured.get("market.water_price"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0);
+                let svp = tdata
+                    .and_then(|t| t.measured.get("market.salvage_price"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(3.0);
+                let spp = tdata
+                    .and_then(|t| t.measured.get("market.spores_price"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(2.5);
+                let inf = tdata
+                    .and_then(|t| t.measured.get("market.inflation"))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0);
+                serde_json::json!({
+                    "food_price": fp,
+                    "official_food_price": fp,
+                    "water_price": wp,
+                    "salvage_price": svp,
+                    "spores_price": spp,
+                    "inflation_ema": inf,
+                })
+            } else {
+                serde_json::Value::Null
+            };
+
             serde_json::json!({
                 "id": r.id,
                 "name": r.name,
@@ -876,6 +1224,13 @@ pub async fn get_world_snapshot(
                 "spark_food": sp_food,
                 "spark_unrest": sp_unr,
                 "spark_salinity": sp_sal,
+                "pop_total": pop_total,
+                "dominant_creed": dominant_creed,
+                "minority_share": minority_share,
+                "pop_survival": pop_survival,
+                "pop_militancy": pop_militancy,
+                "pop_cohorts": pop_cohorts,
+                "market": market_json,
             })
         })
         .collect();
@@ -924,6 +1279,27 @@ pub async fn get_world_snapshot(
                         .collect()
                 })
                 .unwrap_or_default();
+            let actor_currency = w.currencies.get(&a.id).map(|c| {
+                let debt_total: f64 = w
+                    .debts
+                    .iter()
+                    .filter(|d| d.debtor_actor_id == a.id && !d.defaulted)
+                    .map(|d| d.principal)
+                    .sum();
+                serde_json::json!({
+                    "actor_id": c.actor_id,
+                    "code": c.code,
+                    "treasury_coin": c.treasury_coin,
+                    "salvage_reserves": c.salvage_reserves,
+                    "money_supply": c.money_supply,
+                    "purity": c.purity,
+                    "fx_vs_salvage": c.fx_vs_salvage,
+                    "inflation_rate": c.inflation_rate,
+                    "debase_count": c.debase_count,
+                    "credit_frozen_until": c.credit_frozen_until,
+                    "debt_total": debt_total,
+                })
+            });
             serde_json::json!({
                 "id": a.id,
                 "name": a.name,
@@ -934,6 +1310,7 @@ pub async fn get_world_snapshot(
                 "policies": policies,
                 "bureaucratic_capacity": w.bureaucratic_capacity(a.id),
                 "activity": rt.actor_activities.get(&a.id),
+                "currency": actor_currency,
             })
         })
         .collect();
@@ -942,6 +1319,100 @@ pub async fn get_world_snapshot(
     let armies: Vec<_> = w.graph.armies.values().filter(|a| a.active).collect();
     let couriers: Vec<_> = w.graph.couriers.values().filter(|c| c.active).collect();
     let operatives: Vec<_> = w.graph.operatives.values().filter(|o| o.active).collect();
+    let currencies: Vec<serde_json::Value> = w
+        .currencies
+        .values()
+        .map(|c| {
+            let actor_name = w
+                .graph
+                .actors
+                .get(&c.actor_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| c.actor_id.to_string());
+            let debt_total: f64 = w
+                .debts
+                .iter()
+                .filter(|d| d.debtor_actor_id == c.actor_id && !d.defaulted)
+                .map(|d| d.principal)
+                .sum();
+            serde_json::json!({
+                "actor_id": c.actor_id,
+                "actor_name": actor_name,
+                "code": c.code,
+                "treasury_coin": c.treasury_coin,
+                "salvage_reserves": c.salvage_reserves,
+                "money_supply": c.money_supply,
+                "purity": c.purity,
+                "fx_vs_salvage": c.fx_vs_salvage,
+                "inflation_rate": c.inflation_rate,
+                "debase_count": c.debase_count,
+                "credit_frozen_until": c.credit_frozen_until,
+                "debt_total": debt_total,
+            })
+        })
+        .collect();
+    let debts: Vec<serde_json::Value> = w
+        .debts
+        .iter()
+        .filter(|d| !d.defaulted && d.principal > 0.01)
+        .map(|d| {
+            let debtor_name = w
+                .graph
+                .actors
+                .get(&d.debtor_actor_id)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| d.debtor_actor_id.to_string());
+            let creditor_region_name = w
+                .graph
+                .regions
+                .get(&d.creditor_region_id)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| d.creditor_region_id.to_string());
+            serde_json::json!({
+                "debt_id": d.debt_id,
+                "debtor_actor_id": d.debtor_actor_id,
+                "debtor_name": debtor_name,
+                "creditor_region_id": d.creditor_region_id,
+                "creditor_region_name": creditor_region_name,
+                "principal": d.principal,
+                "interest_rate_per_season": d.interest_rate_per_season,
+                "issued_tick": d.issued_tick,
+                "defaulted": d.defaulted,
+            })
+        })
+        .collect();
+    let refugees: Vec<serde_json::Value> = w
+        .graph
+        .refugees
+        .values()
+        .filter(|rw| rw.active)
+        .map(|rw| {
+            let origin_name = w
+                .graph
+                .regions
+                .get(&rw.origin_region)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| rw.origin_region.to_string());
+            let dest_name = w
+                .graph
+                .regions
+                .get(&rw.dest_region)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| rw.dest_region.to_string());
+            serde_json::json!({
+                "id": rw.id,
+                "origin_region": rw.origin_region,
+                "origin_name": origin_name,
+                "dest_region": rw.dest_region,
+                "dest_name": dest_name,
+                "location": rw.location,
+                "profession": rw.profession.as_str(),
+                "creed": rw.creed,
+                "size": rw.size,
+                "active": rw.active,
+            })
+        })
+        .collect();
     let archives: Vec<serde_json::Value> = w
         .graph
         .archives
@@ -1002,6 +1473,9 @@ pub async fn get_world_snapshot(
         "couriers": couriers,
         "operatives": operatives,
         "archives": archives,
+        "currencies": currencies,
+        "debts": debts,
+        "refugees": refugees,
         "crises": crises,
         "situation_digest": situation_digest,
     })))

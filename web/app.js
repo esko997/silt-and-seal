@@ -30,7 +30,7 @@ const state = {
   replayTick: null, // null = LIVE
   lens: "god", // "god" or "e137"
   view: "df", // "df" | "matrix" | "svg"
-  overlay: "terrain", // "terrain" | "salinity" | "water" | "unrest" | "belief"
+  overlay: "terrain", // "terrain" | "salinity" | "water" | "unrest" | "market" | "creed" | "belief"
   selectedRegionId: null,
   zoomedRegionId: null, // null = Macro World Map, number = 72x28 Local Site Zoom
   selectedCourierId: null,
@@ -178,6 +178,51 @@ function riskTraitBar(v, highLbl) {
     v >= 0.45 ? ["MOD", "warn"] :
     ["LOW", "ok"];
   return microBar(v, v.toFixed(2), lbl, cls, 5);
+}
+
+function survivalBar(v) {
+  if (v == null) return "—";
+  const [lbl, cls] =
+    v < 0.45 ? ["FAMINE", "crit"] :
+    v < 0.70 ? ["STRAINED", "warn"] :
+    v < 0.85 ? ["STABLE", "mid"] :
+    ["FED", "ok"];
+  return microBar(v, `${Math.round(v * 100)}%`, lbl, cls, 5);
+}
+
+function militancyBar(v) {
+  if (v == null) return "—";
+  const [lbl, cls] =
+    v >= 0.65 ? ["REBELLIOUS", "crit"] :
+    v >= 0.40 ? ["AGITATED", "warn"] :
+    v >= 0.20 ? ["WARY", "mid"] :
+    ["CALM", "ok"];
+  return microBar(v, v.toFixed(2), lbl, cls, 5);
+}
+
+function creedShort(creed) {
+  const s = String(creed || "").toLowerCase();
+  if (s.includes("spore") || s.includes("mystic")) return { code: "S", label: "Spore Mystic", color: "#d182e8" };
+  if (s.includes("salt") || s.includes("ascetic")) return { code: "A", label: "Salt Ascetic", color: "#e8bc54" };
+  if (s.includes("cistern") || s.includes("orthodox")) return { code: "C", label: "Cistern Orthodox", color: "#62c7e6" };
+  return { code: "?", label: creed || "—", color: "var(--muted)" };
+}
+
+function priceBadge(fp, offFp) {
+  if (fp == null) return "—";
+  const cls = fp > 2.2 ? "crit" : fp >= 1.3 ? "warn" : "ok";
+  const fog = offFp != null && Math.abs(fp - offFp) > 0.35
+    ? ` <span class="badge deceived" data-tip="price_fog">FOG</span>`
+    : "";
+  return `<span class="sem-tag sem-${cls}">$${fp.toFixed(2)}</span>${fog}`;
+}
+
+function actorCurrency(actorId) {
+  if (!state.world || actorId == null) return null;
+  const fromTop = (state.world.currencies || []).find((c) => c.actor_id === actorId);
+  if (fromTop) return fromTop;
+  const a = (state.world.actors || []).find((x) => x.id === actorId);
+  return a?.currency || null;
 }
 
 async function apiGet(path) {
@@ -393,9 +438,13 @@ function renderActivityStrip() {
 const CRISIS_META = {
   scarce_food: { icon: "⚠", title: "SCARCE FOOD", tip: "Food Days", rank: 0 },
   coup_plot: { icon: "✦", title: "COUP PLOT", tip: "✦", rank: 1 },
-  active_deception: { icon: "⊘", title: "ACTIVE LIES", tip: "Belief Diff", rank: 2 },
-  failing_sluice: { icon: "≡", title: "SLUICE RISK", tip: "≡", rank: 3 },
-  glass_storm: { icon: "⚡", title: "STORM", tip: "⚡", rank: 4 },
+  sovereign_default: { icon: "⊘", title: "DEFAULT", tip: "sovereign_debt", rank: 2 },
+  price_spike: { icon: "$", title: "PRICE SPIKE", tip: "market_price", rank: 3 },
+  refugee_flight: { icon: "☻", title: "REFUGEE", tip: "refugees", rank: 4 },
+  price_fog: { icon: "?", title: "PRICE FOG", tip: "price_fog", rank: 5 },
+  active_deception: { icon: "⊘", title: "ACTIVE LIES", tip: "Belief Diff", rank: 6 },
+  failing_sluice: { icon: "≡", title: "SLUICE RISK", tip: "≡", rank: 7 },
+  glass_storm: { icon: "⚡", title: "STORM", tip: "⚡", rank: 8 },
 };
 
 function renderCrisisStrip() {
@@ -416,7 +465,7 @@ function renderCrisisStrip() {
     byKind.get(c.kind).push(c);
   }
 
-  const sevRank = (s) => (s === "critical" ? 0 : s === "high" ? 1 : 2);
+  const sevRank = (s) => (s === "critical" || s === "crit" ? 0 : s === "high" || s === "warn" ? 1 : 2);
   const groups = [...byKind.entries()].sort((a, b) => {
     const ra = Math.min(...a[1].map((x) => sevRank(x.severity)));
     const rb = Math.min(...b[1].map((x) => sevRank(x.severity)));
@@ -427,12 +476,13 @@ function renderCrisisStrip() {
   const html = groups
     .map(([kind, list]) => {
       const meta = CRISIS_META[kind] || { icon: "!", title: kind.toUpperCase(), tip: "Belief Diff" };
-      const worstSev = list.some((x) => x.severity === "critical")
+      const worstSev = list.some((x) => x.severity === "critical" || x.severity === "crit")
         ? "critical"
-        : list.some((x) => x.severity === "high")
+        : list.some((x) => x.severity === "high" || x.severity === "warn")
         ? "high"
         : "medium";
-      const label = `${meta.icon} ${list.length} ${meta.title}${list.length > 1 && !meta.title.endsWith("S") && meta.title !== "SCARCE FOOD" && meta.title !== "SLUICE RISK" ? "S" : ""}`;
+      const noPlural = meta.title.endsWith("S") || meta.title === "SCARCE FOOD" || meta.title === "SLUICE RISK" || meta.title === "PRICE FOG";
+      const label = `${meta.icon} ${list.length} ${meta.title}${list.length > 1 && !noPlural ? "S" : ""}`;
       const detailSummary = list.map((x) => x.detail).join(" | ");
       return `
         <button class="crisis-pill sev-${worstSev}" data-crisis-kind="${esc(kind)}" data-tip="${esc(meta.tip)}" data-tip-detail="${esc(detailSummary)}">
@@ -521,11 +571,24 @@ function renderFactionStrip() {
     .map((a) => {
       const sel = state.lens === `e${a.id}` ? "selected" : "";
       const exile = a.actor_kind === "exile" ? "exile" : "";
+      const cur = actorCurrency(a.id);
+      let curBadge = "";
+      if (cur) {
+        const frozen = cur.credit_frozen_until > (w.tick ?? 0);
+        const cls = frozen || cur.fx_vs_salvage < 0.65
+          ? "deceived"
+          : cur.purity < 0.85 || (cur.debt_total || 0) > 0
+          ? "stale"
+          : "";
+        const txt = `${cur.code} fx ${cur.fx_vs_salvage.toFixed(2)} | pur ${Math.round(cur.purity * 100)}% | debt ${Math.round(cur.debt_total || 0)}${frozen ? " FRZ" : ""}`;
+        curBadge = `<span class="badge ${cls}" data-actor-id="${a.id}" data-tip="fx_rate">${esc(txt)}</span>`;
+      }
       return `
-        <div class="faction-card ${sel} ${exile}" data-actor="e${a.id}">
+        <div class="faction-card ${sel} ${exile}" data-actor="e${a.id}" data-actor-id="${a.id}">
           <span class="swatch" style="background:${actorColor(a.id)}"></span>
           <strong>${esc(a.name)}</strong>
           <span style="color:var(--muted)">${esc(a.actor_kind)} · ${a.region_count}r · ${a.policies.length}p</span>
+          ${curBadge}
         </div>`;
     })
     .join("");
@@ -692,6 +755,14 @@ function renderMatrixView() {
       const sal = numVal(r.hidden?.["eco.salinity"]);
       const unr = numVal(r.measured?.["unrest"]);
       const her = numVal(r.measured?.["heresy_pressure"]);
+      const popTotal = r.pop_total ?? numVal(r.measured?.["pop.total"]);
+      const cs = creedShort(r.dominant_creed);
+      const minStar = (r.minority_share || 0) > 0.2 ? "*" : "";
+      const popCell = popTotal != null && popTotal > 0
+        ? `<span>${popTotal}</span> <span class="badge" style="color:${cs.color}" data-tip="creed_schism">${cs.code}${minStar}</span>`
+        : "—";
+      const mktFp = r.market?.food_price ?? numVal(r.measured?.["market.food_price"]);
+      const mktOff = r.market?.official_food_price ?? null;
       const sel = r.id === state.selectedRegionId ? "selected" : "";
       const decCls = dec.length ? "has-deceived" : "";
 
@@ -700,6 +771,8 @@ function renderMatrixView() {
           <td><strong>e${r.id}</strong></td>
           <td>${esc(r.name)} ${r.governor?.plotting_coup ? '<span class="badge coup" data-tip="✦">✦</span>' : ""}</td>
           <td style="color:${actorColor(r.controller)}">${esc(actorName(r.controller).split(" (")[0])}</td>
+          <td data-tip="pops">${popCell}</td>
+          <td data-tip="market_price">${priceBadge(mktFp, mktOff)}</td>
           <td data-tip="Food Days">${foodBar(fd)} <span class="spark">${esc(r.spark_food || "")}</span></td>
           <td data-tip="Water Table">${waterBar(h2o)}</td>
           <td data-tip="Salinity">${salinityBar(sal)} <span class="spark warn">${esc(r.spark_salinity || "")}</span></td>
@@ -716,6 +789,8 @@ function renderMatrixView() {
       <thead>
         <tr>
           <th>ID</th><th>Region</th><th>Controller</th>
+          <th data-tip="pops">POP</th>
+          <th data-tip="market_price">$FD</th>
           <th data-tip="Food Days">Food(d) Trend</th>
           <th data-tip="Water Table">Aquifer</th>
           <th data-tip="Salinity">Salinity Trend</th>
@@ -850,6 +925,83 @@ function renderInspectTab() {
   const stress = numVal(r.hidden?.["eco.sluice_stress"]);
   const isZoomedHere = state.zoomedRegionId === r.id;
 
+  // Wave 2A: POPs & Creeds cohort breakdown card
+  const cohorts = r.pop_cohorts || [];
+  const cs = creedShort(r.dominant_creed);
+  const minPct = Math.round((r.minority_share || 0) * 100);
+  const localRefs = (w.refugees || []).filter(
+    (rw) => rw.origin_region === r.id || rw.dest_region === r.id
+  );
+  const cohortTable = cohorts.length
+    ? `<table class="diff-table" style="margin-top:6px">
+        <thead><tr><th>Prof</th><th>Creed</th><th>Size</th><th>Surv</th><th>Mil</th><th>Lit</th><th>Wlth</th></tr></thead>
+        <tbody>
+          ${cohorts.map((c) => {
+            const cInfo = creedShort(c.creed);
+            const sCls = c.need_survival < 0.45 ? "sem-crit" : c.need_survival < 0.70 ? "sem-warn" : "sem-ok";
+            const mCls = c.militancy >= 0.60 ? "sem-crit" : c.militancy >= 0.35 ? "sem-warn" : "sem-ok";
+            return `<tr>
+              <td>${esc(c.profession)}</td>
+              <td style="color:${cInfo.color}" data-tip="creed_schism">${esc(cInfo.code)}</td>
+              <td>${c.size}</td>
+              <td class="${sCls}">${Math.round(c.need_survival * 100)}%</td>
+              <td class="${mCls}">${c.militancy.toFixed(2)}</td>
+              <td>${Math.round(c.literacy * 100)}%</td>
+              <td>${c.wealth.toFixed(1)}</td>
+            </tr>`;
+          }).join("")}
+        </tbody>
+      </table>`
+    : `<div class="empty-hint">No POP cohorts recorded for this region.</div>`;
+  const refHtml = localRefs.length
+    ? `<div style="margin-top:6px">${localRefs.map((rw) => {
+        const dir = rw.origin_region === r.id
+          ? `departing → ${esc(rw.dest_name || `e${rw.dest_region}`)}`
+          : `arriving ← ${esc(rw.origin_name || `e${rw.origin_region}`)}`;
+        return `<div class="entry-item deceived" data-tip="refugees"><strong style="color:#ff9e3d">☻ ${rw.size} ${esc(rw.profession)}</strong> (${esc(rw.creed)}) ${dir}</div>`;
+      }).join("")}</div>`
+    : "";
+  const popsCard = `
+    <div class="card" data-region="${r.id}">
+      <h3><span class="tip-term" data-tip="pops">POPs &amp; Creeds</span></h3>
+      <div class="kv-grid">
+        <div class="kv-row"><span class="kv-k" data-tip="pops">Total POP</span><span>${r.pop_total ?? 0}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="creed_schism">Creed</span><span style="color:${cs.color}">${esc(cs.label)} (${minPct}% min${minPct > 20 ? "*" : ""})</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="pops">Survival</span><span>${survivalBar(r.pop_survival)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="pops">Militancy</span><span>${militancyBar(r.pop_militancy)}</span></div>
+      </div>
+      ${cohortTable}
+      ${refHtml}
+    </div>`;
+
+  // Wave 2A: Local Market & Currency card
+  const mkt = r.market;
+  const ctrlCur = actorCurrency(r.controller);
+  const priceFog = mkt && Math.abs((mkt.food_price ?? 1) - (mkt.official_food_price ?? mkt.food_price ?? 1)) > 0.35;
+  const mktHtml = mkt
+    ? `<div class="kv-grid">
+        <div class="kv-row"><span class="kv-k" data-tip="market_price">Street $Food</span><span>${priceBadge(mkt.food_price, mkt.official_food_price)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="price_fog">Official $Food</span><span>$${(mkt.official_food_price ?? mkt.food_price).toFixed(2)} ${priceFog ? '<span class="badge deceived" data-tip="price_fog">PRICE FOG!</span>' : '<span class="badge">sync</span>'}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="market_price">$Water / $Salv</span><span>$${mkt.water_price.toFixed(2)} / $${mkt.salvage_price.toFixed(2)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="inflation">$Spore / Inf</span><span>$${mkt.spores_price.toFixed(2)} · ${(mkt.inflation_ema * 100).toFixed(1)}%</span></div>
+      </div>`
+    : `<div class="empty-hint">No local market telemetry.</div>`;
+  const curFrozen = ctrlCur && ctrlCur.credit_frozen_until > (w.tick ?? 0);
+  const curHtml = ctrlCur
+    ? `<div class="kv-grid" style="margin-top:6px" data-actor-id="${r.controller}">
+        <div class="kv-row"><span class="kv-k" data-tip="fx_rate">Currency</span><span><strong>${esc(ctrlCur.code)}</strong> · FX <span class="${ctrlCur.fx_vs_salvage < 0.65 ? "sem-crit" : "sem-ok"}">${ctrlCur.fx_vs_salvage.toFixed(2)}</span></span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="debasement">Purity / Debase</span><span>${Math.round(ctrlCur.purity * 100)}% (${ctrlCur.debase_count}×)</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="fx_rate">Treasury / Res</span><span>${Math.round(ctrlCur.treasury_coin)} / ${Math.round(ctrlCur.salvage_reserves)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="sovereign_debt">Sovereign Debt</span><span>${Math.round(ctrlCur.debt_total || 0)} ${curFrozen ? `<span class="badge deceived" data-tip="sovereign_debt">FROZEN t${ctrlCur.credit_frozen_until}</span>` : ""}</span></div>
+      </div>`
+    : "";
+  const marketCard = `
+    <div class="card" data-region="${r.id}">
+      <h3><span class="tip-term" data-tip="market_price">Local Market &amp; Currency</span></h3>
+      ${mktHtml}
+      ${curHtml}
+    </div>`;
+
   el.innerHTML = `
     ${digestCard}
     <div class="card">
@@ -872,6 +1024,8 @@ function renderInspectTab() {
       </div>
     </div>
     ${diffCard}
+    ${marketCard}
+    ${popsCard}
     <div class="card">
       <h3>Hidden Ecology (God-Eye)</h3>
       <div class="kv-grid">
@@ -1075,8 +1229,11 @@ $("df-canvas").onmousemove = (ev) => {
   const r = hit.cell.region_id != null ? regionById(hit.cell.region_id) : null;
   const ent = hit.cell.entity_id != null ? ` | entity e${hit.cell.entity_id}` : "";
   const hint = state.zoomedRegionId != null ? " · [Esc] back to World" : " · dbl-click to zoom";
+  const econStr = r
+    ? `${r.pop_total != null ? ` pop=${r.pop_total}` : ""}${r.market?.food_price != null ? ` $fd=${r.market.food_price.toFixed(2)}` : ""}`
+    : "";
   $("df-hover").textContent = r
-    ? `[${hit.gx},${hit.gy}] '${hit.cell.ch}' — ${r.name} (e${r.id}) · ${actorName(r.controller)} · food=${fmtVal(r.measured?.["reported_food_days"])}d sal=${fmtVal(r.hidden?.["eco.salinity"])} unr=${fmtVal(r.measured?.["unrest"])}${ent}${hint}`
+    ? `[${hit.gx},${hit.gy}] '${hit.cell.ch}' — ${r.name} (e${r.id}) · ${actorName(r.controller)} · food=${fmtVal(r.measured?.["reported_food_days"])}d sal=${fmtVal(r.hidden?.["eco.salinity"])} unr=${fmtVal(r.measured?.["unrest"])}${econStr}${ent}${hint}`
     : `[${hit.gx},${hit.gy}] wasteland`;
 
   if (GLOSSARY[hit.cell.ch]) {
@@ -1143,10 +1300,13 @@ for (const item of document.querySelectorAll("#map-legend .legend-item[data-glyp
 bindTooltips(document.body, (el) => {
   const rowEl = el.closest?.("[data-region]");
   const rid = rowEl ? Number(rowEl.dataset.region) : state.selectedRegionId;
+  const actEl = el.closest?.("[data-actor-id]");
+  const actorId = actEl ? Number(actEl.dataset.actorId) : null;
   return {
     region: regionById(rid),
     world: state.world,
     diff: state.diff,
+    actorId,
   };
 });
 

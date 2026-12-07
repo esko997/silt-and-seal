@@ -102,6 +102,16 @@ pub enum EventKind {
     ArchiveCaptured,
     ArchiveBurned,
     ArchiveStolen,
+    // Wave 2A: POPs, Migration, Markets, Currency & Debt
+    RefugeeWaveSpawned,
+    RefugeeArrived,
+    CreedSchism,
+    PriceSpike,
+    MerchantArbitrageDispatched,
+    CurrencyDebased,
+    DebtBorrowed,
+    DebtRepaid,
+    DebtDefaulted,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

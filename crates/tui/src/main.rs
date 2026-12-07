@@ -67,7 +67,7 @@ impl RightTab {
     }
 }
 
-const LENSES: &[&str] = &["terrain", "salinity", "water", "unrest", "belief"];
+const LENSES: &[&str] = &["terrain", "salinity", "water", "unrest", "market", "creed", "belief"];
 
 struct TuiApp {
     base: String,
@@ -501,11 +501,21 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
     .block(Block::default().borders(Borders::ALL).title("Factions (j/k)"));
     f.render_widget(actors_tbl, left[0]);
 
-    // Dense Regions table with sparklines & selection highlight
+    // Dense Regions table with POP, $FD, sparklines & selection highlight
     let mut reg_rows = Vec::new();
     if let Some(regions) = app.world.as_ref().and_then(|w| w["regions"].as_array()) {
         let sel_reg = app.selected_region_idx.min(regions.len().saturating_sub(1));
         for (i, r) in regions.iter().enumerate() {
+            let pop_str = r["pop_total"]
+                .as_i64()
+                .or_else(|| r["measured"]["pop.total"]["val"].as_i64())
+                .map(|v| v.to_string())
+                .unwrap_or_else(|| "-".into());
+            let mkt_fd = r["market"]["food_price"]
+                .as_f64()
+                .or_else(|| r["measured"]["market.food_price"]["val"].as_f64())
+                .map(|v| format!("${v:.1}"))
+                .unwrap_or_else(|| "-".into());
             let food_days = r["measured"]["reported_food_days"]["val"]
                 .as_i64()
                 .map(|v| v.to_string())
@@ -525,6 +535,8 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
                 Row::new(vec![
                     Cell::from(format!("e{}", r["id"].as_u64().unwrap_or(0))),
                     Cell::from(r["name"].as_str().unwrap_or("?").to_string()),
+                    Cell::from(pop_str),
+                    Cell::from(mkt_fd),
                     Cell::from(food_days),
                     Cell::from(tail_spark),
                     Cell::from(unrest),
@@ -537,13 +549,15 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
         reg_rows,
         [
             Constraint::Length(4),
-            Constraint::Min(12),
-            Constraint::Length(4),
-            Constraint::Length(7),
+            Constraint::Min(9),
             Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(3),
+            Constraint::Length(6),
+            Constraint::Length(4),
         ],
     )
-    .header(Row::new(["ID", "Region", "FD", "Trend", "Unr"]).style(Style::default().fg(Color::Cyan)))
+    .header(Row::new(["ID", "Region", "POP", "$FD", "FD", "Trend", "Unr"]).style(Style::default().fg(Color::Cyan)))
     .block(Block::default().borders(Borders::ALL).title("Regions Matrix (n/N, z/Enter zoom)"));
     f.render_widget(reg_tbl, left[1]);
 

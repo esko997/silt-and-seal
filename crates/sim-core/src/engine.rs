@@ -127,6 +127,24 @@ impl SimEngine {
                     ledger.set_symptoms(rid, EntityKind::Region, &tdata.symptoms, 0, src);
                 }
             }
+            // Seed own Actor-level direct truth (e.g., own currency treasury/FX/purity)
+            if let Some(tdata) = self.world.truth.entities.get(&aid) {
+                for (k, v) in &tdata.measured {
+                    ledger.upsert_field(
+                        aid,
+                        EntityKind::Actor,
+                        k.clone(),
+                        BeliefRecord {
+                            value: v.clone(),
+                            observed_tick: 0,
+                            received_tick: 0,
+                            source: InfoSource::DirectCapital,
+                            audit_status: AuditStatus::Audited,
+                            deception_trace: None,
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -255,8 +273,8 @@ impl SimEngine {
             TickPhase::EconomyAndProduction,
             TickPhase::SocietyAndPolitics,
         ] {
-            if phase == TickPhase::SocietyAndPolitics {
-                // Ensure politics/archives observe current tick's post-harvest & post-logistics stocks
+            if matches!(phase, TickPhase::EconomyAndProduction | TickPhase::SocietyAndPolitics) {
+                // Ensure economy, POPs, politics & archives observe current tick's fresh truth
                 self.publish_all_truth();
             }
             for m in &mut self.modules {

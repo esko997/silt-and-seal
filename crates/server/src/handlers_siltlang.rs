@@ -207,7 +207,7 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
         }
         SiltStmt::Query { selector, fields } => {
             let w = &rt.engine.world;
-            let ids = resolve_selector(w, aid, &selector);
+            let rows = resolve_selector(w, aid, &selector);
             let cols: Vec<String> = if fields.is_empty() {
                 default_fields(selector.collection)
                     .iter()
@@ -217,17 +217,17 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                 fields
             };
 
-            let mut lines = Vec::with_capacity(ids.len() + 1);
+            let mut lines = Vec::with_capacity(rows.len() + 1);
             lines.push(cols.join("\t"));
-            if ids.is_empty() {
+            if rows.is_empty() {
                 lines.push("(0 rows)".into());
             } else {
-                for eid in ids {
-                    let row: Vec<String> = cols
+                for row in rows {
+                    let cells: Vec<String> = cols
                         .iter()
-                        .map(|f| format_field_cell(w, aid, selector.collection, eid, f))
+                        .map(|f| format_field_cell(w, aid, selector.collection, row, f))
                         .collect();
-                    lines.push(row.join("\t"));
+                    lines.push(cells.join("\t"));
                 }
             }
             Ok(lines.join("\n"))
@@ -238,13 +238,13 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             field,
         } => {
             let w = &rt.engine.world;
-            let ids = resolve_selector(w, aid, &selector);
+            let rows = resolve_selector(w, aid, &selector);
             if op == ReduceOp::Count {
                 let count = match &field {
-                    None => ids.len(),
-                    Some(f) => ids
+                    None => rows.len(),
+                    Some(f) => rows
                         .iter()
-                        .filter(|&&eid| get_field_value(w, aid, selector.collection, eid, f).is_some())
+                        .filter(|&&row| get_field_value(w, aid, selector.collection, row, f).is_some())
                         .count(),
                 };
                 return Ok(count.to_string());
@@ -252,15 +252,15 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
 
             let f = field.as_deref().unwrap_or("");
             let mut vals = Vec::new();
-            for eid in &ids {
-                if let Some(v) = get_field_value(w, aid, selector.collection, *eid, f)
+            for row in &rows {
+                if let Some(v) = get_field_value(w, aid, selector.collection, *row, f)
                     .and_then(|fv| fv.as_f64())
                 {
                     vals.push(v);
                 }
             }
             if vals.is_empty() {
-                return Ok(format!("null (0/{} observed)", ids.len()));
+                return Ok(format!("null (0/{} observed)", rows.len()));
             }
             let scalar = match op {
                 ReduceOp::Sum => vals.iter().sum::<f64>(),
@@ -274,8 +274,8 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             } else {
                 format!("{scalar:.2}")
             };
-            if vals.len() < ids.len() {
-                Ok(format!("{formatted} ({}/{} observed)", vals.len(), ids.len()))
+            if vals.len() < rows.len() {
+                Ok(format!("{formatted} ({}/{} observed)", vals.len(), rows.len()))
             } else {
                 Ok(formatted)
             }
@@ -289,7 +289,8 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                 ));
             }
             let mut notes = Vec::new();
-            for eid in targets {
+            for row in targets {
+                let eid = row.entity_id();
                 for act in &actions {
                     let (verb, params) =
                         build_order_from_action(&rt.engine.world, selector.collection, eid, act)?;
@@ -365,23 +366,50 @@ fn exec_agenda(w: &mut WorldState, aid: ActorId, op: AgendaOp) -> Result<String,
     }
 }
 
-fn resolve_selector(w: &WorldState, aid: ActorId, sel: &Selector) -> Vec<EntityId> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowRef {
+    Entity(EntityId),
+    Pop { site_id: SiteId, idx: usize },
+}
+
+impl RowRef {
+    fn entity_id(&self) -> EntityId {
+        match *self {
+            RowRef::Entity(id) => id,
+            RowRef::Pop { site_id, .. } => site_id,
+        }
+    }
+
+    fn ledger_entity(&self, w: &WorldState) -> EntityId {
+        match *self {
+            RowRef::Entity(id) => id,
+            RowRef::Pop { site_id, idx } => w
+                .pops
+                .get(&site_id)
+                .and_then(|v| v.get(idx))
+                .map(|c| c.region_id)
+                .unwrap_or(site_id),
+        }
+    }
+}
+
+fn resolve_selector(w: &WorldState, aid: ActorId, sel: &Selector) -> Vec<RowRef> {
     let candidates = collection_candidates(w, aid, sel.collection);
     match &sel.filter {
         None => candidates,
         Some(f) => candidates
             .into_iter()
-            .filter(|&eid| eval_filter(w, aid, sel.collection, eid, f))
+            .filter(|&row| eval_filter(w, aid, sel.collection, row, f))
             .collect(),
     }
 }
 
-fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<EntityId> {
+fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<RowRef> {
     let ledger = w.ledgers.get(&aid);
     match col {
-        Collection::Regions => w.graph.regions.keys().copied().collect(),
-        Collection::Sites => w.graph.sites.keys().copied().collect(),
-        Collection::Routes => w.graph.routes.keys().copied().collect(),
+        Collection::Regions => w.graph.regions.keys().copied().map(RowRef::Entity).collect(),
+        Collection::Sites => w.graph.sites.keys().copied().map(RowRef::Entity).collect(),
+        Collection::Routes => w.graph.routes.keys().copied().map(RowRef::Entity).collect(),
         Collection::Caravans => w
             .graph
             .caravans
@@ -391,7 +419,7 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<E
                     && (c.owner_actor_id == aid
                         || ledger.map(|l| l.entities.contains_key(&c.id)).unwrap_or(false))
             })
-            .map(|c| c.id)
+            .map(|c| RowRef::Entity(c.id))
             .collect(),
         Collection::Armies => w
             .graph
@@ -402,17 +430,22 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<E
                     && (a.owner_actor_id == aid
                         || ledger.map(|l| l.entities.contains_key(&a.id)).unwrap_or(false))
             })
-            .map(|a| a.id)
+            .map(|a| RowRef::Entity(a.id))
             .collect(),
         Collection::Couriers => ledger
-            .map(|l| l.courier_inbox.iter().map(|c| c.courier_id).collect())
+            .map(|l| {
+                l.courier_inbox
+                    .iter()
+                    .map(|c| RowRef::Entity(c.courier_id))
+                    .collect()
+            })
             .unwrap_or_default(),
         Collection::Officials => w
             .graph
             .characters
             .values()
             .filter(|c| c.home_actor_id == aid && c.alive)
-            .map(|c| c.id)
+            .map(|c| RowRef::Entity(c.id))
             .collect(),
         Collection::Estates => {
             let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
@@ -420,7 +453,7 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<E
                 .estates
                 .values()
                 .filter(|e| own_regions.contains(&e.region_id))
-                .map(|e| e.id)
+                .map(|e| RowRef::Entity(e.id))
                 .collect()
         }
         Collection::Archives => {
@@ -429,9 +462,42 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<E
                 .archives
                 .values()
                 .filter(|a| own_sites.contains(&a.site_id))
-                .map(|a| a.id)
+                .map(|a| RowRef::Entity(a.id))
                 .collect()
         }
+        Collection::Pops => {
+            let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
+            let mut out = Vec::new();
+            for (&site_id, cohorts) in &w.pops {
+                for (idx, c) in cohorts.iter().enumerate() {
+                    if c.size <= 0 {
+                        continue;
+                    }
+                    if own_regions.contains(&c.region_id)
+                        || ledger
+                            .map(|l| l.entities.contains_key(&c.region_id))
+                            .unwrap_or(false)
+                    {
+                        out.push(RowRef::Pop { site_id, idx });
+                    }
+                }
+            }
+            out
+        }
+        Collection::Markets => {
+            let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
+            w.graph
+                .regions
+                .keys()
+                .copied()
+                .filter(|rid| {
+                    own_regions.contains(rid)
+                        || ledger.map(|l| l.entities.contains_key(rid)).unwrap_or(false)
+                })
+                .map(RowRef::Entity)
+                .collect()
+        }
+        Collection::Currency => vec![RowRef::Entity(aid)],
     }
 }
 
@@ -439,24 +505,43 @@ fn eval_filter(
     w: &WorldState,
     aid: ActorId,
     col: Collection,
-    eid: EntityId,
+    row: RowRef,
     expr: &FilterExpr,
 ) -> bool {
     let ledger = w.ledgers.get(&aid);
+    let eid = row.entity_id();
+    let ledger_eid = row.ledger_entity(w);
     match expr {
         FilterExpr::And(a, b) => {
-            eval_filter(w, aid, col, eid, a) && eval_filter(w, aid, col, eid, b)
+            eval_filter(w, aid, col, row, a) && eval_filter(w, aid, col, row, b)
         }
         FilterExpr::Or(a, b) => {
-            eval_filter(w, aid, col, eid, a) || eval_filter(w, aid, col, eid, b)
+            eval_filter(w, aid, col, row, a) || eval_filter(w, aid, col, row, b)
         }
-        FilterExpr::Not(inner) => !eval_filter(w, aid, col, eid, inner),
-        FilterExpr::Id(target) => eid == *target,
+        FilterExpr::Not(inner) => !eval_filter(w, aid, col, row, inner),
+        FilterExpr::Id(target) => match row {
+            RowRef::Pop { site_id, idx } => {
+                site_id == *target
+                    || w.pops
+                        .get(&site_id)
+                        .and_then(|v| v.get(idx))
+                        .map(|c| c.region_id == *target)
+                        .unwrap_or(false)
+            }
+            RowRef::Entity(id) => {
+                id == *target
+                    || (col == Collection::Markets
+                        && w.graph.region_primary_site(id) == Some(*target))
+            }
+        },
         FilterExpr::Own => match col {
-            Collection::Regions => {
+            Collection::Regions | Collection::Markets => {
                 w.graph.region_controller.get(&eid).copied().flatten() == Some(aid)
             }
             Collection::Sites => w.graph.site_controller.get(&eid).copied().flatten() == Some(aid),
+            Collection::Pops => {
+                w.graph.region_controller.get(&ledger_eid).copied().flatten() == Some(aid)
+            }
             Collection::Routes => {
                 let Some(r) = w.graph.routes.get(&eid) else {
                     return false;
@@ -479,7 +564,8 @@ fn eval_filter(
             Collection::Couriers
             | Collection::Officials
             | Collection::Estates
-            | Collection::Archives => true,
+            | Collection::Archives
+            | Collection::Currency => true,
         },
         FilterExpr::BorderAny => match col {
             Collection::Routes => {
@@ -491,7 +577,7 @@ fn eval_filter(
                 let b = w.graph.region_controller.get(&r.to_region).copied().flatten() == Some(aid);
                 a ^ b
             }
-            Collection::Regions => {
+            Collection::Regions | Collection::Markets => {
                 let own = w.graph.region_controller.get(&eid).copied().flatten() == Some(aid);
                 own && w
                     .graph
@@ -514,7 +600,7 @@ fn eval_filter(
                     let cb = w.graph.region_controller.get(&r.to_region).copied().flatten();
                     (ca == Some(aid) && cb == Some(ta)) || (cb == Some(aid) && ca == Some(ta))
                 }
-                Collection::Regions => w
+                Collection::Regions | Collection::Markets => w
                     .graph
                     .neighbor_regions(eid)
                     .into_iter()
@@ -524,18 +610,18 @@ fn eval_filter(
         }
         FilterExpr::Symptom(sym) => {
             let norm = canonical_symptom(sym);
-            ledger.map(|l| l.has_symptom(eid, &norm)).unwrap_or(false)
+            ledger.map(|l| l.has_symptom(ledger_eid, &norm)).unwrap_or(false)
         }
         FilterExpr::Contradicted(field_opt) => {
             let Some(l) = ledger else {
                 return false;
             };
             if let Some(f) = field_opt {
-                l.is_contradicted(eid, &canonical_metric(f))
+                l.is_contradicted(ledger_eid, &canonical_metric(f))
             } else {
-                l.contradictions.iter().any(|c| c.entity_id == eid)
+                l.contradictions.iter().any(|c| c.entity_id == ledger_eid)
                     || l.entities
-                        .get(&eid)
+                        .get(&ledger_eid)
                         .map(|eb| {
                             eb.fields
                                 .values()
@@ -546,13 +632,13 @@ fn eval_filter(
         }
         FilterExpr::Unknown(field) => {
             let key = canonical_metric(field);
-            ledger.and_then(|l| l.get_field(eid, &key)).is_none()
+            ledger.and_then(|l| l.get_field(ledger_eid, &key)).is_none()
         }
-        FilterExpr::BoolFlag(flag) => get_field_value(w, aid, col, eid, flag)
+        FilterExpr::BoolFlag(flag) => get_field_value(w, aid, col, row, flag)
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
         FilterExpr::Compare { metric, op, value } => {
-            let Some(actual) = get_field_value(w, aid, col, eid, metric) else {
+            let Some(actual) = get_field_value(w, aid, col, row, metric) else {
                 return false;
             };
             compare_field(&actual, *op, value)
@@ -633,6 +719,11 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
         Collection::Officials => &["id", "name", "office", "region", "loy"],
         Collection::Estates => &["id", "region", "kind", "inf", "loy", "wealth", "unr"],
         Collection::Archives => &["id", "site", "region", "entries", "slots", "clarity"],
+        Collection::Pops => &["region", "prof", "creed", "sz", "surv", "mil", "lit", "wealth"],
+        Collection::Markets => &["id", "name", "$food", "$water", "$salvage", "$spores", "inf", "ep"],
+        Collection::Currency => &[
+            "code", "treasury", "reserves", "supply", "purity", "fx", "inf", "debt", "frozen",
+        ],
     }
 }
 
@@ -640,11 +731,12 @@ fn get_field_value(
     w: &WorldState,
     aid: ActorId,
     col: Collection,
-    eid: EntityId,
+    row: RowRef,
     raw_field: &str,
 ) -> Option<FieldValue> {
     let f = raw_field.trim().to_ascii_lowercase();
     let ledger = w.ledgers.get(&aid);
+    let eid = row.entity_id();
 
     match col {
         Collection::Regions => {
@@ -962,6 +1054,121 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Pops => {
+            let RowRef::Pop { site_id, idx } = row else {
+                return None;
+            };
+            let c = w.pops.get(&site_id)?.get(idx)?;
+            match f.as_str() {
+                "id" | "site" | "site_id" => Some(FieldValue::Entity(c.site_id)),
+                "region" | "region_id" => Some(FieldValue::Entity(c.region_id)),
+                "name" => w
+                    .graph
+                    .regions
+                    .get(&c.region_id)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "prof" | "profession" => Some(FieldValue::Text(c.profession.as_str().into())),
+                "estate" => Some(FieldValue::Text(c.profession.estate_kind().as_str().into())),
+                "creed" => Some(FieldValue::Text(c.creed.clone())),
+                "sz" | "size" => Some(FieldValue::Int(c.size)),
+                "surv" | "need_survival" | "survival" => Some(FieldValue::Float(c.need_survival)),
+                "everyday" | "need_everyday" => Some(FieldValue::Float(c.need_everyday)),
+                "status" | "need_status" => Some(FieldValue::Float(c.need_status)),
+                "mil" | "militancy" => Some(FieldValue::Float(c.militancy)),
+                "lit" | "literacy" => Some(FieldValue::Float(c.literacy)),
+                "health" | "hp" => Some(FieldValue::Float(c.health)),
+                "wealth" => Some(FieldValue::Float(c.wealth)),
+                _ => None,
+            }
+        }
+        Collection::Markets => {
+            let reg = w.graph.regions.get(&eid)?;
+            let is_own = w.graph.region_controller.get(&eid).copied().flatten() == Some(aid);
+            let site_mkt = w
+                .graph
+                .region_primary_site(eid)
+                .and_then(|sid| w.markets.get(&sid));
+            // Strictly use EpistemicLedger reported prices when present; fallback to official_prices
+            // (never raw street prices!) for owned regions so Official-vs-Street Price Fog is preserved.
+            let reported_price = |ledger_key: &str, rk: ResourceKind| -> Option<FieldValue> {
+                if let Some(rec) = ledger.and_then(|l| l.get_field(eid, ledger_key)) {
+                    return Some(rec.value.clone());
+                }
+                if is_own {
+                    if let Some(p) = site_mkt.and_then(|m| m.official_prices.get(&rk)).copied() {
+                        return Some(FieldValue::Float(p));
+                    }
+                }
+                None
+            };
+            match f.as_str() {
+                "id" | "region" | "region_id" => Some(FieldValue::Entity(eid)),
+                "name" => Some(FieldValue::Text(reg.name.clone())),
+                "food" | "$food" | "food_price" | "market.food_price" => {
+                    reported_price("market.food_price", ResourceKind::Food)
+                }
+                "water" | "$water" | "water_price" | "market.water_price" => {
+                    reported_price("market.water_price", ResourceKind::Water)
+                }
+                "salvage" | "$salvage" | "salv" | "$salv" | "salvage_price"
+                | "market.salvage_price" => {
+                    reported_price("market.salvage_price", ResourceKind::Salvage)
+                }
+                "spores" | "$spores" | "spores_price" | "market.spores_price" => {
+                    reported_price("market.spores_price", ResourceKind::Spores)
+                }
+                "inf" | "inflation" | "market.inflation" => ledger
+                    .and_then(|l| l.get_field(eid, "market.inflation"))
+                    .map(|r| r.value.clone())
+                    .or_else(|| {
+                        if is_own {
+                            site_mkt.map(|m| FieldValue::Float(m.inflation_ema))
+                        } else {
+                            None
+                        }
+                    }),
+                "ep" => ledger
+                    .and_then(|l| l.get_field(eid, "market.food_price"))
+                    .map(|r| FieldValue::Text(r.ep_stamp(w.tick))),
+                _ => ledger
+                    .and_then(|l| l.get_field(eid, &canonical_metric(&f)))
+                    .map(|r| r.value.clone()),
+            }
+        }
+        Collection::Currency => {
+            let cur = w.currencies.get(&aid);
+            let debt_total: f64 = w
+                .debts
+                .iter()
+                .filter(|d| d.debtor_actor_id == aid && !d.defaulted)
+                .map(|d| d.principal)
+                .sum();
+            match f.as_str() {
+                "id" | "actor" => Some(FieldValue::Entity(aid)),
+                "code" => cur.map(|c| FieldValue::Text(c.code.clone())),
+                "treasury" | "treasury_coin" | "coin" => {
+                    cur.map(|c| FieldValue::Float(c.treasury_coin))
+                }
+                "reserves" | "salvage_reserves" => {
+                    cur.map(|c| FieldValue::Float(c.salvage_reserves))
+                }
+                "supply" | "money_supply" => cur.map(|c| FieldValue::Float(c.money_supply)),
+                "purity" | "pur" => cur.map(|c| FieldValue::Float(c.purity)),
+                "fx" | "fx_vs_salvage" => cur.map(|c| FieldValue::Float(c.fx_vs_salvage)),
+                "inf" | "inflation" | "inflation_rate" => {
+                    cur.map(|c| FieldValue::Float(c.inflation_rate))
+                }
+                "debase" | "debase_count" => cur.map(|c| FieldValue::Int(c.debase_count as i64)),
+                "debt" | "debt_total" => Some(FieldValue::Float(debt_total)),
+                "frozen" => Some(FieldValue::Bool(
+                    cur.map(|c| c.credit_frozen_until > w.tick).unwrap_or(false),
+                )),
+                "frozen_until" | "credit_frozen_until" => {
+                    cur.map(|c| FieldValue::Int(c.credit_frozen_until as i64))
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -969,11 +1176,11 @@ fn format_field_cell(
     w: &WorldState,
     aid: ActorId,
     col: Collection,
-    eid: EntityId,
+    row: RowRef,
     raw_field: &str,
 ) -> String {
     let f = raw_field.trim().to_ascii_lowercase();
-    match get_field_value(w, aid, col, eid, raw_field) {
+    match get_field_value(w, aid, col, row, raw_field) {
         None => match f.as_str() {
             "ep" => "ep:blind".into(),
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" => "-".into(),
@@ -981,7 +1188,10 @@ fn format_field_cell(
         },
         Some(fv) => match fv {
             FieldValue::Int(i) => i.to_string(),
-            FieldValue::Float(x) => format!("{x:.2}"),
+            FieldValue::Float(x) => {
+                let clean = if x.abs() < 1e-9 { 0.0 } else { x };
+                format!("{clean:.2}")
+            }
             FieldValue::Bool(b) => if b { "true" } else { "false" }.into(),
             FieldValue::Text(s) => sanitize_tsv(&s),
             FieldValue::Entity(id) => id.to_string(),
@@ -1015,7 +1225,7 @@ fn sanitize_tsv(s: &str) -> String {
 
 fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Option<RegionId> {
     match col {
-        Collection::Regions => Some(eid),
+        Collection::Regions | Collection::Markets => Some(eid),
         Collection::Sites => w.graph.sites.get(&eid).map(|s| s.region_id),
         Collection::Estates => w.graph.estates.get(&eid).map(|e| e.region_id),
         Collection::Archives => w.graph.archives.get(&eid).map(|a| a.region_id),
@@ -1070,6 +1280,19 @@ fn arg_i64(args: &[Arg], names: &[&str]) -> Option<i64> {
         }
     }
     None
+}
+
+fn arg_f64(args: &[Arg], idx: usize, names: &[&str]) -> Option<f64> {
+    for n in names {
+        if let Some(a) = args
+            .iter()
+            .find(|a| a.name.as_deref().map(|k| k.eq_ignore_ascii_case(n)).unwrap_or(false))
+        {
+            return a.value.as_f64();
+        }
+    }
+    let pos: Vec<&Arg> = args.iter().filter(|a| a.name.is_none()).collect();
+    pos.get(idx).and_then(|a| a.value.as_f64())
 }
 
 fn build_order_from_action(
@@ -1152,8 +1375,78 @@ fn build_order_from_action(
             params.insert("to_region".into(), FieldValue::Entity(to_r));
             Ok(("army_march".into(), params))
         }
+        "debase" => {
+            let rate = arg_f64(&act.args, 0, &["rate"]).ok_or_else(|| {
+                "debase requires a rate, e.g. `! debase(0.15)`".to_string()
+            })?;
+            params.insert("rate".into(), FieldValue::Float(rate));
+            Ok(("debase".into(), params))
+        }
+        "borrow" => {
+            let amt = arg_f64(&act.args, 0, &["amount", "amt"]).ok_or_else(|| {
+                "borrow requires an amount, e.g. `! borrow(300)`".to_string()
+            })?;
+            params.insert("amount".into(), FieldValue::Float(amt));
+            if let Some(rid) =
+                arg_entity(&act.args, 1, &["region"]).or_else(|| resolve_target_region(w, col, eid))
+            {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("borrow".into(), params))
+        }
+        "repay" => {
+            let amt = arg_f64(&act.args, 0, &["amount", "amt"]).ok_or_else(|| {
+                "repay requires an amount, e.g. `! repay(200)`".to_string()
+            })?;
+            params.insert("amount".into(), FieldValue::Float(amt));
+            Ok(("repay".into(), params))
+        }
+        "default" => Ok(("default".into(), params)),
+        "subsidize" | "sub" => {
+            let sel_region = resolve_target_region(w, col, eid);
+            let pos_count = act.args.iter().filter(|a| a.name.is_none()).count();
+            let has_named_region = act.args.iter().any(|a| {
+                a.name
+                    .as_deref()
+                    .map(|k| k.eq_ignore_ascii_case("region"))
+                    .unwrap_or(false)
+            });
+            let (rid, res_raw, amt) = if sel_region.is_some() && pos_count == 2 && !has_named_region
+            {
+                let rid = sel_region.unwrap();
+                let res = arg_str(&act.args, 0, &["resource", "res"]).ok_or_else(|| {
+                    "subsidize requires a resource (food|water|salvage|spores)".to_string()
+                })?;
+                let amt = arg_f64(&act.args, 1, &["amount", "amt"]).ok_or_else(|| {
+                    "subsidize requires an amount, e.g. `subsidize(food, 50)`".to_string()
+                })?;
+                (rid, res, amt)
+            } else {
+                let rid = arg_entity(&act.args, 0, &["region"])
+                    .or(sel_region)
+                    .ok_or_else(|| {
+                        "subsidize requires a region, e.g. `! subsidize(e5, food, 50)`".to_string()
+                    })?;
+                let res = arg_str(&act.args, 1, &["resource", "res"]).ok_or_else(|| {
+                    "subsidize requires a resource (food|water|salvage|spores)".to_string()
+                })?;
+                let amt = arg_f64(&act.args, 2, &["amount", "amt"]).ok_or_else(|| {
+                    "subsidize requires an amount, e.g. `! subsidize(e5, food, 50)`".to_string()
+                })?;
+                (rid, res, amt)
+            };
+            let rk = ResourceKind::parse(res_raw).ok_or_else(|| {
+                format!(
+                    "unknown resource '{res_raw}' in subsidize (expected food, water, salvage, or spores)"
+                )
+            })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("resource".into(), FieldValue::Text(rk.as_str().to_string()));
+            params.insert("amount".into(), FieldValue::Float(amt));
+            Ok(("subsidize".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt))"
         )),
     }
 }

@@ -134,6 +134,12 @@ export const GLOSSARY = {
     what: "Auditors verify true ground stocks and expose governor skimming; Spies watch routes, embed in courts, or copy enemy archives.",
     counterplay: "Check the Plots tab to see operative targets and active spy modes (watch_route, embed, copy_archive).",
   },
+  "☻": {
+    title: "☻ Refugee Wave",
+    subtitle: "Displaced POP Cohort in Transit",
+    what: "Physical column of starving, militant, or persecuted POPs fleeing a distressed region along basin routes toward a safer settlement.",
+    counterplay: "Stabilize food prices and survival needs at the origin, or prepare granaries and creed integration at the destination.",
+  },
 
   // === SYMPTOMS ===
   "sym:soil_crust_white": {
@@ -308,6 +314,62 @@ export const GLOSSARY = {
     what: "Appetite for independent rule. High ambition accelerates coup plotting when loyalty erodes.",
     counterplay: "Keep ambitious governors loyal, watched, or out of strategic military hubs.",
   },
+
+  // === WAVE 2A: POPs, MARKETS, MONETARY POLICY & REFUGEES ===
+  "pops": {
+    title: "POP Cohorts (Multi-Creed × Profession)",
+    subtitle: "Living Regional Population Strata",
+    what: "Physical population cohorts grouped by Profession (farmers, water-keepers, salvagers, scribes, soldiers, clergy) and Creed. They produce goods, buy from local markets, pay taxes, and radicalize if survival needs go unmet.",
+    counterplay: "Watch survival need satisfaction and militancy; subsidize staples or route food caravans before cohorts strike or flee as refugees.",
+  },
+  "refugees": {
+    title: "☻ Physical Refugee Waves",
+    subtitle: "Forced Migration & Creed Mixing",
+    what: "When survival collapses or unrest spikes, portions of a cohort abandon their settlement and walk physically across routes to calmer, cheaper neighbors — draining origin labor and introducing new creeds at the destination.",
+    counterplay: "Relieve famine and price spikes early; receiving regions gain labor but may face rising minority_share and creed tension.",
+  },
+  "market_price": {
+    title: "Local Street Market Price ($)",
+    subtitle: "Clearing Supply-and-Demand Price",
+    what: "Real street price for Food, Water, Salvage, and Spores clearing at a settlement's market. Scarcity, broken trade routes, or currency debasement drive street prices sharply above the $1.00 baseline.",
+    counterplay: "Ship surplus caravans, subsidize distressed markets (`subsidize(region, food, amt)`), or defend currency FX.",
+  },
+  "inflation": {
+    title: "Price Inflation",
+    subtitle: "Trailing Seasonal Price Drift",
+    what: "Rate at which local street prices and faction-wide coin prices are rising. Driven by chronic resource shortages and excessive money_supply expansion from coin debasement.",
+    counterplay: "Avoid repeated debasement, restore physical supply chains, and keep salvage reserves backing your mint.",
+  },
+  "debasement": {
+    title: "Currency Debasement (Purity)",
+    subtitle: "Emergency Minting Trade-off",
+    what: "Minting diluted coin (`! debase(rate)`) injects immediate treasury coin at the cost of lowering coin purity, expanding money supply, eroding FX vs salvage, and stoking street inflation.",
+    counterplay: "Use debasement only as a last resort; restore salvage reserves or borrow responsibly from Merchant Houses instead.",
+  },
+  "fx_rate": {
+    title: "FX Rate vs Salvage",
+    subtitle: "Sovereign Currency Credibility",
+    what: "Exchange strength of a faction's coin against hard Pre-Collapse Salvage (1.00 = parity). Drops when coin purity falls, inflation spikes, or the crown defaults on sovereign debt.",
+    counterplay: "Defend FX above 0.65 by keeping purity high, servicing debts, and avoiding reckless debasement.",
+  },
+  "sovereign_debt": {
+    title: "Sovereign Debt & Default",
+    subtitle: "Merchant House / Water-Guild Credit",
+    what: "Loans borrowed from regional creditors (`! borrow(amt)`) accrue seasonal interest. Repay with `! repay(amt)` — or declare `! default` to wipe principal at the cost of a severe FX crash and a multi-season credit freeze.",
+    counterplay: "Borrow to bridge acute famine or war shocks, then repay before interest compounds into a solvency trap.",
+  },
+  "creed_schism": {
+    title: "Creed Composition & Schism",
+    subtitle: "Dominant Creed & Minority Share",
+    what: "Regions host mixed Cistern Orthodox (C), Spore Mystic (S), and Salt Ascetic (A) cohorts. When minority_share exceeds 20% (*) alongside low survival or high heresy, doctrinal friction amplifies unrest and militancy.",
+    counterplay: "Keep rations and survival high in multi-creed hubs, and track incoming refugee waves that shift local creed balance.",
+  },
+  "price_fog": {
+    title: "Official vs. Street Price Fog",
+    subtitle: "Epistemic Market Distortion",
+    what: "Governors report stale or artificially smoothed official market prices while actual street prices surge on black markets. Sovereign ledgers only see the true street gap after a Direct Audit or fresh courier.",
+    counterplay: "Dispatch an Auditor whenever granaries thin or unrest climbs despite calm official `$food` reports.",
+  },
 };
 
 const ALIASES = {
@@ -350,6 +412,35 @@ const ALIASES = {
   loyalty: "Loyalty",
   greed: "Greed",
   ambition: "Ambition",
+  // Wave 2A aliases
+  pop: "pops",
+  pop_total: "pops",
+  cohorts: "pops",
+  refugee: "refugees",
+  refugee_wave: "refugees",
+  refugee_flight: "refugees",
+  "$fd": "market_price",
+  "$food": "market_price",
+  food_price: "market_price",
+  "market.food_price": "market_price",
+  price_spike: "market_price",
+  inflation_ema: "inflation",
+  inflation_rate: "inflation",
+  "market.inflation": "inflation",
+  purity: "debasement",
+  debase: "debasement",
+  fx: "fx_rate",
+  fx_vs_salvage: "fx_rate",
+  currency: "fx_rate",
+  debt: "sovereign_debt",
+  debt_total: "sovereign_debt",
+  sovereign_default: "sovereign_debt",
+  default: "sovereign_debt",
+  creed: "creed_schism",
+  dominant_creed: "creed_schism",
+  minority_share: "creed_schism",
+  official_price: "price_fog",
+  street_price: "price_fog",
 };
 
 function resolveKey(rawKey) {
@@ -363,22 +454,28 @@ function resolveKey(rawKey) {
 }
 
 function unwrapContext(regionOrWorld) {
-  if (!regionOrWorld) return { region: null, world: null, diff: null, entityId: null };
-  // Detect if passed a context envelope { region, world, diff, entityId }
-  if ("region" in regionOrWorld || "world" in regionOrWorld || "entityId" in regionOrWorld) {
+  if (!regionOrWorld) return { region: null, world: null, diff: null, entityId: null, actorId: null };
+  // Detect if passed a context envelope { region, world, diff, entityId, actorId }
+  if (
+    "region" in regionOrWorld ||
+    "world" in regionOrWorld ||
+    "entityId" in regionOrWorld ||
+    "actorId" in regionOrWorld
+  ) {
     return {
       region: regionOrWorld.region || null,
       world: regionOrWorld.world || null,
       diff: regionOrWorld.diff || null,
       entityId: regionOrWorld.entityId ?? null,
+      actorId: regionOrWorld.actorId ?? null,
     };
   }
   // Detect if passed a world object directly
   if (Array.isArray(regionOrWorld.regions) && Array.isArray(regionOrWorld.actors)) {
-    return { region: null, world: regionOrWorld, diff: null, entityId: null };
+    return { region: null, world: regionOrWorld, diff: null, entityId: null, actorId: null };
   }
   // Otherwise treat as a Region object
-  return { region: regionOrWorld, world: null, diff: null, entityId: null };
+  return { region: regionOrWorld, world: null, diff: null, entityId: null, actorId: null };
 }
 
 /**
@@ -389,7 +486,7 @@ function unwrapContext(regionOrWorld) {
 export function explainContext(key, regionOrWorld) {
   const canonical = resolveKey(key);
   const base = canonical ? GLOSSARY[canonical] : null;
-  const { region, world, diff, entityId } = unwrapContext(regionOrWorld);
+  const { region, world, diff, entityId, actorId } = unwrapContext(regionOrWorld);
 
   if (!base) {
     return {
@@ -516,6 +613,52 @@ export function explainContext(key, regionOrWorld) {
       whyHere = active
         ? `A glass storm is actively battering ${region.name} right now!`
         : `Skies over ${region.name} are currently clear of glass storms.`;
+    } else if (canonical === "pops") {
+      if (region.pop_total != null) {
+        const cohorts = region.pop_cohorts || [];
+        const dom = region.dominant_creed || "—";
+        const minPct = region.minority_share != null ? pct(region.minority_share) : "0%";
+        const surv = region.pop_survival != null ? pct(region.pop_survival) : "?";
+        const mil = region.pop_militancy != null ? region.pop_militancy.toFixed(2) : "?";
+        whyHere = `${region.name} holds ${region.pop_total} POPs across ${cohorts.length} cohort(s): dominant ${dom} (${minPct} minority), survival ${surv}, militancy ${mil}.`;
+      }
+    } else if (canonical === "creed_schism") {
+      const dom = region.dominant_creed || "—";
+      const minPct = region.minority_share != null ? pct(region.minority_share) : "0%";
+      const warn = (region.minority_share || 0) > 0.2 ? " Significant minority tension (*)." : "";
+      whyHere = `${region.name} is led by ${dom} with ${minPct} minority share.${warn}`;
+    } else if (canonical === "market_price" || canonical === "price_fog") {
+      const m = region.market;
+      if (m) {
+        const gap = (m.food_price ?? 1) - (m.official_food_price ?? m.food_price ?? 1);
+        const fogNote = Math.abs(gap) > 0.35
+          ? ` ⚠ PRICE FOG: street $${m.food_price.toFixed(2)} vs official $${m.official_food_price.toFixed(2)}!`
+          : ` Street & official prices aligned ($${m.food_price.toFixed(2)}).`;
+        whyHere = `${region.name} market: $Food ${m.food_price.toFixed(2)}, $Water ${m.water_price.toFixed(2)}, $Salv ${m.salvage_price.toFixed(2)}, $Spore ${m.spores_price.toFixed(2)}.${fogNote}`;
+      }
+    } else if (canonical === "inflation") {
+      const m = region.market;
+      const cur = (world?.currencies || []).find((c) => c.actor_id === region.controller);
+      const mStr = m ? `Local market inflation ${(m.inflation_ema * 100).toFixed(1)}%` : "No local market data";
+      const cStr = cur ? `; ${cur.code} currency inflation ${(cur.inflation_rate * 100).toFixed(1)}%.` : ".";
+      whyHere = `${region.name}: ${mStr}${cStr}`;
+    }
+  }
+
+  // Live currency / sovereign debt breakdown (actorId or selected region's controller)
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "fx_rate" || canonical === "debasement" || canonical === "sovereign_debt" || canonical === "inflation")
+  ) {
+    const targetActor = actorId ?? region?.controller ?? null;
+    const cur = targetActor != null
+      ? (world.currencies || []).find((c) => c.actor_id === targetActor)
+      : (world.currencies || [])[0];
+    if (cur) {
+      const frozen = cur.credit_frozen_until > (world.tick ?? 0);
+      const frzStr = frozen ? ` ⚠ CREDIT FROZEN until t${cur.credit_frozen_until}!` : "";
+      whyHere = `${cur.actor_name} (${cur.code}): FX ${cur.fx_vs_salvage.toFixed(2)}, purity ${pct(cur.purity)}, treasury ${Math.round(cur.treasury_coin)}, reserves ${Math.round(cur.salvage_reserves)}, debt ${Math.round(cur.debt_total ?? 0)}, debased ${cur.debase_count}×.${frzStr}`;
     }
   }
 
@@ -546,6 +689,20 @@ export function explainContext(key, regionOrWorld) {
       if (op) {
         whyHere = `${op.kind} e${op.id} targeting region e${op.target_region_id}${op.spy_mode ? ` [mode: ${op.spy_mode}]` : ""} (skill ${op.skill.toFixed(2)}).`;
       }
+    } else if (canonical === "☻" || canonical === "refugees") {
+      const rw = (world.refugees || []).find((x) => x.id === entityId);
+      if (rw) {
+        whyHere = `Refugee wave e${rw.id}: ${rw.size} ${rw.profession} (${rw.creed}) fleeing ${rw.origin_name || `e${rw.origin_region}`} → ${rw.dest_name || `e${rw.dest_region}`}.`;
+      }
+    }
+  }
+  if (!whyHere && world && (canonical === "☻" || canonical === "refugees")) {
+    const waves = world.refugees || [];
+    if (waves.length) {
+      const total = waves.reduce((acc, w) => acc + (w.size || 0), 0);
+      whyHere = `${waves.length} active refugee wave(s) totaling ${total} POPs moving across the basin.`;
+    } else {
+      whyHere = "No active refugee waves on basin roads right now.";
     }
   }
 

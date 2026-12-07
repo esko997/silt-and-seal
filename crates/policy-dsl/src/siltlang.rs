@@ -21,6 +21,9 @@ pub enum Collection {
     Officials, // @o
     Estates,   // @t
     Archives,  // @arc
+    Pops,      // @p
+    Markets,   // @m
+    Currency,  // @cur
 }
 
 impl Collection {
@@ -35,6 +38,9 @@ impl Collection {
             "o" | "off" | "officials" | "chars" => Some(Self::Officials),
             "t" | "est" | "estates" => Some(Self::Estates),
             "arc" | "archive" | "archives" => Some(Self::Archives),
+            "p" | "pop" | "pops" | "cohorts" => Some(Self::Pops),
+            "m" | "mkt" | "market" | "markets" => Some(Self::Markets),
+            "cur" | "currency" | "coin" | "mint" => Some(Self::Currency),
             _ => None,
         }
     }
@@ -50,6 +56,9 @@ impl Collection {
             Self::Officials => "@o",
             Self::Estates => "@t",
             Self::Archives => "@arc",
+            Self::Pops => "@p",
+            Self::Markets => "@m",
+            Self::Currency => "@cur",
         }
     }
 }
@@ -308,6 +317,19 @@ pub fn canonical_metric(raw: &str) -> String {
         "clarity" | "archive_clarity" => "archive_clarity".into(),
         "loy" | "loyalty" | "estate.loyalty" => "estate.loyalty".into(),
         "inf" | "influence" | "estate.influence" => "estate.influence".into(),
+        "$food" | "food_price" | "market.food_price" => "market.food_price".into(),
+        "$water" | "water_price" | "market.water_price" => "market.water_price".into(),
+        "$salvage" | "$salv" | "salvage_price" | "market.salvage_price" => {
+            "market.salvage_price".into()
+        }
+        "$spores" | "spores_price" | "market.spores_price" => "market.spores_price".into(),
+        "market.inflation" | "mkt_inf" => "market.inflation".into(),
+        "pop.total" | "pop_total" => "pop.total".into(),
+        "pop.dominant_creed" | "dominant_creed" => "pop.dominant_creed".into(),
+        "pop.minority_share" | "minority_share" => "pop.minority_share".into(),
+        "surv" | "need_survival" | "pop.need_survival" => "pop.need_survival".into(),
+        "mil" | "militancy" | "pop.militancy" => "pop.militancy".into(),
+        "pop.literacy" => "pop.literacy".into(),
         other => other.to_string(),
     }
 }
@@ -350,6 +372,7 @@ fn canonical_policy_action(name: &str) -> String {
         "intercept" | "intercept_hostile" => "intercept_hostile".into(),
         "inspect" | "inspect_couriers" => "inspect_couriers".into(),
         "repair" | "repair_infra" => "repair_infra".into(),
+        "sub" | "subsidize" => "subsidize".into(),
         "alert" => "alert".into(),
         other => other.to_string(),
     }
@@ -871,6 +894,42 @@ impl SiltParser {
             });
         }
 
+        // 2b. Selector-less sovereign immediate action: `! debase(0.15)` or bare `borrow(300)`
+        if matches!(self.peek().kind, Tok::Bang) {
+            self.advance();
+            let mut actions = vec![self.parse_silt_action()?];
+            while matches!(self.peek().kind, Tok::Comma) {
+                self.advance();
+                actions.push(self.parse_silt_action()?);
+            }
+            return Ok(SiltStmt::Action {
+                selector: Selector {
+                    collection: Collection::Currency,
+                    filter: None,
+                },
+                actions,
+            });
+        }
+        if let Tok::Ident(ref id) = self.peek().kind {
+            if matches!(
+                id.to_ascii_lowercase().as_str(),
+                "debase" | "borrow" | "repay" | "default" | "subsidize" | "sub"
+            ) {
+                let mut actions = vec![self.parse_silt_action()?];
+                while matches!(self.peek().kind, Tok::Comma) {
+                    self.advance();
+                    actions.push(self.parse_silt_action()?);
+                }
+                return Ok(SiltStmt::Action {
+                    selector: Selector {
+                        collection: Collection::Currency,
+                        filter: None,
+                    },
+                    actions,
+                });
+            }
+        }
+
         // 3. Selector-led statement: Query, Projection, or Immediate Action
         let selector = self.parse_selector()?;
         match self.peek().kind {
@@ -945,12 +1004,12 @@ impl SiltParser {
     fn parse_selector(&mut self) -> Result<Selector, SiltParseError> {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
-        let tag = self.expect_ident("collection tag (r, s, e, c, a, k, o, t, arc)")?;
+        let tag = self.expect_ident("collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur)")?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur)"
                 ),
             });
         };
@@ -1116,8 +1175,9 @@ impl SiltParser {
                     });
                 }
 
-                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`)
-                if matches!(lower.as_str(), "unread" | "read" | "intercepted" | "alive") {
+                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`, `@cur[frozen]`)
+                if matches!(lower.as_str(), "unread" | "read" | "intercepted" | "alive" | "frozen")
+                {
                     return Ok(FilterExpr::BoolFlag(lower));
                 }
 
@@ -1384,7 +1444,11 @@ fn compile_selector_to_policy(
         Collection::Armies => ScopeExpr::OwnArmies,
         Collection::Caravans => ScopeExpr::OwnCaravans,
         Collection::Archives => ScopeExpr::OwnArchives,
-        Collection::Couriers | Collection::Officials => {
+        Collection::Couriers
+        | Collection::Officials
+        | Collection::Pops
+        | Collection::Markets
+        | Collection::Currency => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -1687,5 +1751,90 @@ mod tests {
         assert_eq!(canonical_symptom("restless"), "banner_restless");
         assert_eq!(canonical_symptom("creed"), "whispered_creed");
         assert_eq!(canonical_symptom("sym:soil_crust_white"), "soil_crust_white");
+    }
+
+    #[test]
+    fn parses_wave2a_pops_markets_currency_and_monetary_actions() {
+        let prog = concat!(
+            "@p[mil>0.5]{region,prof,creed,sz}; ",
+            "@m[food>2]{id,food,inf}; ",
+            "@cur{code,fx,purity,debt}; ",
+            "! debase(0.15); borrow(300); ",
+            "! repay(200); default; ",
+            "! subsidize(e5, food, 50); ",
+            "p:sub_food @r[own & $food>2] -> sub(food, 40)"
+        );
+        let stmts = parse_siltlang(prog).expect("wave2a siltlang should parse");
+        assert_eq!(stmts.len(), 9);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Pops);
+                assert!(selector.filter.is_some());
+                assert_eq!(fields, &["region", "prof", "creed", "sz"]);
+            }
+            other => panic!("expected @p Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Markets);
+                assert!(selector.filter.is_some());
+                assert_eq!(fields, &["id", "food", "inf"]);
+            }
+            other => panic!("expected @m Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(fields, &["code", "fx", "purity", "debt"]);
+            }
+            other => panic!("expected @cur Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "debase");
+                assert_eq!(actions[0].args[0].value, ValueLit::Float(0.15));
+            }
+            other => panic!("expected debase Action, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "borrow");
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(300));
+            }
+            other => panic!("expected borrow Action, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "repay");
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(200));
+            }
+            other => panic!("expected repay Action, got {other:?}"),
+        }
+        match &stmts[6] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "default");
+                assert!(actions[0].args.is_empty());
+            }
+            other => panic!("expected default Action, got {other:?}"),
+        }
+        match &stmts[7] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "subsidize");
+                assert_eq!(actions[0].args.len(), 3);
+            }
+            other => panic!("expected subsidize Action, got {other:?}"),
+        }
+        match &stmts[8] {
+            SiltStmt::PolicySet { ast, canonical } => {
+                assert_eq!(ast.name, "sub_food");
+                assert_eq!(ast.actions[0].name, "subsidize");
+                let reparsed = parse_policy(canonical).expect("canonical policy must reparse");
+                assert_eq!(&reparsed, ast);
+            }
+            other => panic!("expected PolicySet, got {other:?}"),
+        }
     }
 }

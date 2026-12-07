@@ -147,6 +147,23 @@ pub struct WorldState {
     /// Per-actor compaction-safe Royal Agenda ("working brief"), persisted in snapshots.
     #[serde(default)]
     pub actor_agendas: BTreeMap<ActorId, RoyalAgenda>,
+    /// Multi-Creed x Multi-Profession POP cohorts living at each primary Site.
+    #[serde(default)]
+    pub pops: BTreeMap<SiteId, Vec<PopCohort>>,
+    /// Local clearing market prices & supply/demand at each Site.
+    #[serde(default)]
+    pub markets: BTreeMap<SiteId, SiteMarket>,
+    /// Sovereign faction currencies (salvage-backed mint, purity, FX, inflation).
+    #[serde(default)]
+    pub currencies: BTreeMap<ActorId, CurrencyState>,
+    /// Sovereign debts owed to regional Merchant Houses / Water-Guilds.
+    #[serde(default)]
+    pub debts: Vec<DebtRecord>,
+    #[serde(default)]
+    pub next_debt_id: u64,
+    /// Per-site resource subsidy amounts set by standing Policy DSL or orders.
+    #[serde(default, with = "protocol::vec_map")]
+    pub site_subsidies: BTreeMap<(SiteId, ResourceKind), f64>,
 }
 
 impl WorldState {
@@ -173,6 +190,12 @@ impl WorldState {
             region_treatments: BTreeMap::new(),
             halted_exports: BTreeMap::new(),
             actor_agendas: BTreeMap::new(),
+            pops: BTreeMap::new(),
+            markets: BTreeMap::new(),
+            currencies: BTreeMap::new(),
+            debts: Vec::new(),
+            next_debt_id: 1,
+            site_subsidies: BTreeMap::new(),
         }
     }
 

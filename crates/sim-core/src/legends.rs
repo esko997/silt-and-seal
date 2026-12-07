@@ -45,6 +45,8 @@ const ACTOR_NAMES: &[&str] = &[
     "Glass Basin Concord",
 ];
 
+const CURRENCY_CODES: &[&str] = &["OCH", "SLT", "CST", "SLW", "SPR", "GLS"];
+
 const CHAR_FIRST: &[&str] = &[
     "Kestrel", "Vane", "Orrin", "Maren", "Sable", "Corvus", "Tala", "Bram",
     "Vesper", "Daro", "Ilsa", "Nox", "Harrow", "Pell", "Riven", "Yara",
@@ -311,6 +313,10 @@ impl LegendsGenerator {
                 },
             );
             world.ledgers.insert(aid, EpistemicLedger::new(aid));
+            world.currencies.insert(
+                aid,
+                CurrencyState::new(aid, CURRENCY_CODES[a_idx % CURRENCY_CODES.len()]),
+            );
 
             // Claim capital + 1-2 adjacent unclaimed regions
             let mut owned = vec![cap_rid];
@@ -463,6 +469,114 @@ impl LegendsGenerator {
                 .graph
                 .office_assignment
                 .insert((army_id, OfficeKind::General), gen_id);
+        }
+
+        // 6. Seed SiteMarkets and Multi-Creed x Multi-Profession POP cohorts at every region's primary settlement
+        for &rid in &region_ids {
+            let Some(primary_sid) = world.graph.region_primary_site(rid) else {
+                continue;
+            };
+            world
+                .markets
+                .insert(primary_sid, SiteMarket::default_for(primary_sid, rid));
+
+            let biome = world.graph.regions[&rid].biome_tag.as_str();
+            let controller = world.graph.region_controller.get(&rid).copied().flatten();
+            let maj_creed: &str = if let Some(aid) = controller {
+                let tags = &world.graph.actors[&aid].doctrine_tags;
+                if tags.iter().any(|t| t.contains("spore")) {
+                    "spore_mystic"
+                } else {
+                    "cistern_orthodox"
+                }
+            } else {
+                match biome {
+                    "spore_fen" => "spore_mystic",
+                    "dried_sea" | "glass_badlands" => "salt_ascetic",
+                    _ => "cistern_orthodox",
+                }
+            };
+            let min_creed: &str = match maj_creed {
+                "cistern_orthodox" => {
+                    if biome == "spore_fen" {
+                        "spore_mystic"
+                    } else {
+                        "salt_ascetic"
+                    }
+                }
+                "spore_mystic" => "salt_ascetic",
+                _ => "cistern_orthodox",
+            };
+
+            let scale: f64 = rng.gen_range(0.85..1.20);
+            let lit = world.region_literacy.get(&rid).copied().unwrap_or(0.35);
+            let base_counts: [(Profession, i64, f64, f64); 7] = [
+                (Profession::Farmers, (520.0 * scale) as i64, 14.0, (lit * 0.7).clamp(0.08, 0.9)),
+                (Profession::WaterKeepers, (170.0 * scale) as i64, 24.0, (lit * 1.1).clamp(0.15, 0.95)),
+                (Profession::Salvagers, (110.0 * scale) as i64, 22.0, (lit * 0.95).clamp(0.12, 0.9)),
+                (Profession::SporeTenders, (90.0 * scale) as i64, 18.0, (lit * 0.85).clamp(0.10, 0.9)),
+                (Profession::Scribes, (55.0 * scale) as i64, 34.0, (lit * 1.6).clamp(0.45, 0.98)),
+                (Profession::Soldiers, (95.0 * scale) as i64, 20.0, (lit * 0.8).clamp(0.12, 0.85)),
+                (Profession::Clergy, (60.0 * scale) as i64, 28.0, (lit * 1.4).clamp(0.35, 0.95)),
+            ];
+
+            let mut cohorts = Vec::new();
+            for (prof, total_sz, wealth, prof_lit) in base_counts {
+                let split_minority = matches!(
+                    prof,
+                    Profession::Farmers | Profession::WaterKeepers | Profession::SporeTenders
+                );
+                if split_minority {
+                    let min_frac = rng.gen_range(0.18..0.28);
+                    let min_sz = ((total_sz as f64) * min_frac).round().max(15.0) as i64;
+                    let maj_sz = (total_sz - min_sz).max(20);
+                    cohorts.push(PopCohort {
+                        site_id: primary_sid,
+                        region_id: rid,
+                        profession: prof,
+                        creed: maj_creed.to_string(),
+                        size: maj_sz,
+                        wealth,
+                        literacy: prof_lit,
+                        health: rng.gen_range(0.76..0.90),
+                        need_survival: rng.gen_range(0.72..0.88),
+                        need_everyday: rng.gen_range(0.55..0.75),
+                        need_status: rng.gen_range(0.35..0.60),
+                        militancy: rng.gen_range(0.06..0.16),
+                    });
+                    cohorts.push(PopCohort {
+                        site_id: primary_sid,
+                        region_id: rid,
+                        profession: prof,
+                        creed: min_creed.to_string(),
+                        size: min_sz,
+                        wealth: wealth * 0.88,
+                        literacy: prof_lit,
+                        health: rng.gen_range(0.72..0.86),
+                        need_survival: rng.gen_range(0.66..0.82),
+                        need_everyday: rng.gen_range(0.48..0.68),
+                        need_status: rng.gen_range(0.28..0.50),
+                        militancy: rng.gen_range(0.10..0.22),
+                    });
+                } else {
+                    cohorts.push(PopCohort {
+                        site_id: primary_sid,
+                        region_id: rid,
+                        profession: prof,
+                        creed: maj_creed.to_string(),
+                        size: total_sz.max(15),
+                        wealth,
+                        literacy: prof_lit,
+                        health: rng.gen_range(0.78..0.92),
+                        need_survival: rng.gen_range(0.74..0.90),
+                        need_everyday: rng.gen_range(0.58..0.78),
+                        need_status: rng.gen_range(0.42..0.68),
+                        militancy: rng.gen_range(0.05..0.15),
+                    });
+                }
+            }
+            cohorts.sort_by(|a, b| a.profession.cmp(&b.profession).then_with(|| a.creed.cmp(&b.creed)));
+            world.pops.insert(primary_sid, cohorts);
         }
 
         (world, bus)

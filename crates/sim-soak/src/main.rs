@@ -25,6 +25,12 @@ struct SeedReport {
     couriers_intercepted: usize,
     regions_captured: usize,
     deceived_records_seen: usize,
+    pop_end: i64,
+    refugee_waves: usize,
+    price_spikes: usize,
+    arbitrage: usize,
+    creed_schisms: usize,
+    avg_food_price: f64,
 }
 
 impl SeedReport {
@@ -289,8 +295,40 @@ fn run_seed(seed: u64, ticks: u64) -> SeedReport {
             EventKind::CourierDelivered => rep.couriers_delivered += 1,
             EventKind::CourierIntercepted => rep.couriers_intercepted += 1,
             EventKind::RegionCaptured => rep.regions_captured += 1,
+            EventKind::RefugeeWaveSpawned => rep.refugee_waves += 1,
+            EventKind::PriceSpike => rep.price_spikes += 1,
+            EventKind::MerchantArbitrageDispatched => rep.arbitrage += 1,
+            EventKind::CreedSchism => rep.creed_schisms += 1,
             _ => {}
         }
+    }
+
+    let settled_pop: i64 = engine
+        .world
+        .pops
+        .values()
+        .flat_map(|v| v.iter())
+        .map(|c| c.size.max(0))
+        .sum();
+    let transit_pop: i64 = engine
+        .world
+        .graph
+        .refugees
+        .values()
+        .filter(|w| w.active)
+        .map(|w| w.size.max(0))
+        .sum();
+    rep.pop_end = settled_pop + transit_pop;
+
+    let mkt_count = engine.world.markets.len();
+    if mkt_count > 0 {
+        let food_sum: f64 = engine
+            .world
+            .markets
+            .values()
+            .map(|m| m.prices.get(&ResourceKind::Food).copied().unwrap_or(1.0))
+            .sum();
+        rep.avg_food_price = food_sum / mkt_count as f64;
     }
 
     // Verify SQLite snapshot + event persistence on first seed
@@ -330,7 +368,8 @@ fn main() {
         println!(
             "Seed {} ({:>4} ms) | pillars={pillars}/5 | hash={} | \
              eco_fail={} skim={} contra={} audit_catch={} raid={} tariff_ev={} \
-             heresy={} coup={} exile={} exp={} arc_w={} arc_dec={} cour_ok={} cour_int={} cap={} dec_diff={}",
+             heresy={} coup={} exile={} exp={} arc_w={} arc_dec={} cour_ok={} cour_int={} cap={} dec_diff={} | \
+             pop={} ref={} spike={} arb={} schism={} avg_fp={:.2}",
             rep.seed,
             rep.elapsed_ms,
             &rep.final_hash[..12],
@@ -350,9 +389,23 @@ fn main() {
             rep.couriers_intercepted,
             rep.regions_captured,
             rep.deceived_records_seen,
+            rep.pop_end,
+            rep.refugee_waves,
+            rep.price_spikes,
+            rep.arbitrage,
+            rep.creed_schisms,
+            rep.avg_food_price,
         );
         if pillars < 4 {
             eprintln!("  [FAIL] Seed {seed} only activated {pillars}/5 pillars (required >= 4)");
+            all_ok = false;
+        }
+        if rep.pop_end <= 2000 {
+            eprintln!("  [FAIL] Seed {seed} ended with degenerate pop_end={} (required > 2000)", rep.pop_end);
+            all_ok = false;
+        }
+        if !rep.avg_food_price.is_finite() || rep.avg_food_price >= 11.5 || rep.avg_food_price <= 0.25 {
+            eprintln!("  [FAIL] Seed {seed} ended with degenerate avg_food_price={:.2}", rep.avg_food_price);
             all_ok = false;
         }
     }

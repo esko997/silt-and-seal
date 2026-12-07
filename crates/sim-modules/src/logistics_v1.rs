@@ -582,6 +582,23 @@ impl SimModule for LogisticsV1 {
             om.location = new_loc;
             om.path = new_path;
         }
+
+        // 6. Advance physical RefugeeWaves along routes (standard pace)
+        let ref_ids: Vec<EntityId> = ctx.world.graph.refugees.keys().copied().collect();
+        for wid in ref_ids {
+            let Some(wave) = ctx.world.graph.refugees.get(&wid).cloned() else { continue };
+            if !wave.active {
+                continue;
+            }
+            if wave.path.is_empty() && !matches!(wave.location, EntityLocation::OnRoute { .. }) {
+                continue;
+            }
+            let (new_loc, new_path, _, _) =
+                advance_entity_along_path(&wave.location, &wave.path, &ctx.world, ctx.rng, false);
+            let wm = ctx.world.graph.refugees.get_mut(&wid).unwrap();
+            wm.location = new_loc;
+            wm.path = new_path;
+        }
     }
 
     fn publish_truth(&self, world: &mut WorldState) {

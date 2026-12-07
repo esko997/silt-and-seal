@@ -315,13 +315,16 @@ pub fn render_ascii_site(
         canvas.write_str(bx, 1, &badge, badge.chars().count(), bfg, bbg, rid_u64, None);
     }
 
-    // Quarter geometry
+    // Quarter + middle POPs/Market strip geometry (fits cleanly in 72x28 and >=64x24)
     let mid_x = w / 2;
     let right_w = w - mid_x;
     let top_y = 3;
-    let top_h = (h - top_y) / 2; // 12 at h=28
-    let bot_y = top_y + top_h;   // 15 at h=28
-    let bot_h = h - bot_y;       // 13 at h=28
+    let mid_h = 5;
+    let avail_h = h.saturating_sub(top_y + mid_h);
+    let top_h = avail_h / 2;       // 10 at h=28
+    let mid_y = top_y + top_h;     // 13 at h=28
+    let bot_y = mid_y + mid_h;     // 18 at h=28
+    let bot_h = h - bot_y;         // 10 at h=28
 
     // =========================================================================
     // 2. GRANARY & CISTERN QUARTER (top-left)
@@ -585,7 +588,7 @@ pub fn render_ascii_site(
         .find(|s| s.site_kind == SiteKind::Sluice);
 
     // Irrigated field patch: rows top_y+1 .. top_y+1+field_h
-    let field_h = top_h.saturating_sub(6).max(3); // 6 rows at top_h=12
+    let field_h = top_h.saturating_sub(5).max(2); // 5 rows at top_h=10
     let canal_row = top_y + 1 + field_h / 2;
     let sluice_x = rx0 + 1 + r_inner_w / 2;
 
@@ -709,6 +712,254 @@ pub fn render_ascii_site(
                 None,
             );
         }
+    }
+
+    // =========================================================================
+    // 3B. POPs, LOCAL MARKET, CURRENCY & REFUGEES STRIP (middle, full width)
+    // =========================================================================
+    let mut pop_total: i64 = 0;
+    let mut creed_counts: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut surv_wsum = 0.0_f64;
+    let mut mil_wsum = 0.0_f64;
+    for &sid in &reg.site_ids {
+        if let Some(cohorts) = world.pops.get(&sid) {
+            for c in cohorts {
+                if c.size > 0 {
+                    pop_total += c.size;
+                    *creed_counts.entry(c.creed.as_str()).or_insert(0) += c.size;
+                    surv_wsum += c.need_survival * c.size as f64;
+                    mil_wsum += c.militancy * c.size as f64;
+                }
+            }
+        }
+    }
+    let (dom_creed, minority_share, avg_surv, avg_mil) = if pop_total > 0 {
+        let (dom, dom_sz) = creed_counts
+            .into_iter()
+            .max_by_key(|&(_, sz)| sz)
+            .unwrap_or(("cistern_orthodox", pop_total));
+        let min_sh = ((pop_total - dom_sz) as f64 / pop_total as f64).clamp(0.0, 1.0);
+        (
+            dom.to_string(),
+            min_sh,
+            (surv_wsum / pop_total as f64).clamp(0.0, 1.0),
+            (mil_wsum / pop_total as f64).clamp(0.0, 1.0),
+        )
+    } else {
+        pop_total = get_m_i64("pop.total", 0);
+        let dom = tdata
+            .and_then(|t| t.measured.get("pop.dominant_creed"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("—")
+            .to_string();
+        let min_sh = get_m_f64("pop.minority_share", 0.0);
+        let surv = get_m_f64("pop.need_survival", 1.0);
+        let mil = get_m_f64("pop.militancy", 0.0);
+        (dom, min_sh, surv, mil)
+    };
+
+    let primary_mkt = world
+        .graph
+        .region_primary_site(region_id)
+        .and_then(|sid| world.markets.get(&sid));
+    let street_food = primary_mkt
+        .and_then(|m| m.prices.get(&ResourceKind::Food).copied())
+        .unwrap_or_else(|| get_m_f64("market.food_price", 1.0));
+    let official_food = primary_mkt
+        .and_then(|m| m.official_prices.get(&ResourceKind::Food).copied())
+        .unwrap_or(street_food);
+    let street_water = primary_mkt
+        .and_then(|m| m.prices.get(&ResourceKind::Water).copied())
+        .unwrap_or_else(|| get_m_f64("market.water_price", 1.0));
+    let mkt_inf = primary_mkt
+        .map(|m| m.inflation_ema)
+        .unwrap_or_else(|| get_m_f64("market.inflation", 0.0));
+    let price_fog = (street_food - official_food).abs() > 0.35;
+
+    let mkt_title = if price_fog {
+        "POPs & LOCAL MARKET [PRICE FOG!]"
+    } else {
+        "POPs & LOCAL MARKET"
+    };
+    canvas.draw_box(
+        0,
+        mid_y,
+        w,
+        mid_h,
+        mkt_title,
+        if price_fog { FG_CRIT } else { FG_BORDER },
+        if price_fog { FG_CRIT } else { "#d6b85a" },
+        BG_PANEL,
+        rid_u64,
+    );
+
+    // Row 1: Total POPs, dominant creed + minority %, survival & militancy bars
+    let my1 = mid_y + 1;
+    let m_inner_w = w.saturating_sub(2);
+    let creed_short = short_creed_label(&dom_creed);
+    let min_pct = (minority_share * 100.0).round() as i64;
+    let surv_fg = if avg_surv < 0.45 {
+        FG_CRIT
+    } else if avg_surv < 0.70 {
+        FG_WARN
+    } else {
+        FG_OK
+    };
+    let mil_fg = if avg_mil >= 0.60 {
+        FG_CRIT
+    } else if avg_mil >= 0.35 {
+        FG_WARN
+    } else {
+        FG_OK
+    };
+    canvas.write_str(1, my1, &format!("POP:{pop_total:<5}"), 10, FG_INK, BG_PANEL, rid_u64, None);
+    canvas.write_str(
+        11,
+        my1,
+        &format!("│{creed_short:<7} {min_pct:>2}%m"),
+        14,
+        if minority_share > 0.25 { FG_WARN } else { "#62c7e6" },
+        BG_PANEL,
+        rid_u64,
+        None,
+    );
+    canvas.write_str(25, my1, "│Srv", 4, FG_MUTED, BG_PANEL, rid_u64, None);
+    canvas.draw_bar(30, my1, 4, avg_surv, surv_fg, "#3a3329", BG_PANEL, rid_u64, None);
+    canvas.write_str(37, my1, &format!("{avg_surv:.2}"), 4, surv_fg, BG_PANEL, rid_u64, None);
+    canvas.write_str(42, my1, "Mil", 3, FG_MUTED, BG_PANEL, rid_u64, None);
+    canvas.draw_bar(46, my1, 4, avg_mil, mil_fg, "#3a3329", BG_PANEL, rid_u64, None);
+    canvas.write_str(53, my1, &format!("{avg_mil:.2}"), 4, mil_fg, BG_PANEL, rid_u64, None);
+
+    // Row 2: Street $food vs official $food (with FOG! highlight), $water, inflation %
+    let my2 = mid_y + 2;
+    let fp_fg = if street_food > 2.2 {
+        FG_CRIT
+    } else if street_food >= 1.3 {
+        FG_WARN
+    } else {
+        FG_OK
+    };
+    canvas.write_str(1, my2, "Mkt:", 4, FG_MUTED, BG_PANEL, rid_u64, None);
+    canvas.write_str(6, my2, &format!("$Fd {street_food:.2}"), 9, fp_fg, BG_PANEL, rid_u64, None);
+    canvas.write_str(
+        15,
+        my2,
+        &format!("(Off {official_food:.2})"),
+        11,
+        FG_MUTED,
+        BG_PANEL,
+        rid_u64,
+        None,
+    );
+    if price_fog {
+        canvas.write_str(26, my2, " FOG! ", 6, FG_CRIT, BG_ALERT, rid_u64, None);
+    } else {
+        canvas.write_str(26, my2, " sync ", 6, FG_OK, BG_PANEL, rid_u64, None);
+    }
+    let inf_fg = if mkt_inf > 0.12 {
+        FG_CRIT
+    } else if mkt_inf > 0.05 {
+        FG_WARN
+    } else {
+        FG_INK
+    };
+    canvas.write_str(
+        33,
+        my2,
+        &format!("│ $H2O {street_water:.2} │ Inf {:+.1}%", mkt_inf * 100.0),
+        m_inner_w.saturating_sub(32),
+        inf_fg,
+        BG_PANEL,
+        rid_u64,
+        None,
+    );
+
+    // Row 3: Controller Currency (CODE FX PUR Debt) + Active RefugeeWaves touching this region
+    let my3 = mid_y + 3;
+    if let Some(cur) = ctrl.and_then(|aid| world.currencies.get(&aid)) {
+        let debt_total: f64 = world
+            .debts
+            .iter()
+            .filter(|d| d.debtor_actor_id == cur.actor_id && !d.defaulted)
+            .map(|d| d.principal)
+            .sum();
+        let frozen = cur.credit_frozen_until > world.tick;
+        let cur_fg = if frozen || cur.fx_vs_salvage < 0.65 {
+            FG_CRIT
+        } else if cur.purity < 0.85 || debt_total > 0.0 {
+            FG_WARN
+        } else {
+            "#63bdb3"
+        };
+        let cur_txt = format!(
+            "Cur:{} FX={:.2} PUR={:.0}%{}",
+            cur.code,
+            cur.fx_vs_salvage,
+            cur.purity * 100.0,
+            if frozen {
+                " FRZ!".to_string()
+            } else if debt_total > 0.0 {
+                format!(" D:{debt_total:.0}")
+            } else {
+                String::new()
+            }
+        );
+        canvas.write_str(1, my3, &cur_txt, 35, cur_fg, BG_PANEL, rid_u64, None);
+    } else {
+        canvas.write_str(1, my3, "Cur: none", 35, FG_MUTED, BG_PANEL, rid_u64, None);
+    }
+
+    let local_refs: Vec<_> = world
+        .graph
+        .refugees
+        .values()
+        .filter(|rw| {
+            rw.active
+                && (rw.origin_region == region_id
+                    || rw.dest_region == region_id
+                    || location_touches_region(&rw.location, region_id))
+        })
+        .collect();
+    if let Some(first_rw) = local_refs.first() {
+        let dir = if first_rw.origin_region == region_id {
+            format!("→e{}", first_rw.dest_region.0)
+        } else if first_rw.dest_region == region_id {
+            format!("←e{}", first_rw.origin_region.0)
+        } else {
+            format!("e{}→e{}", first_rw.origin_region.0, first_rw.dest_region.0)
+        };
+        let more = if local_refs.len() > 1 {
+            format!(" +{}", local_refs.len() - 1)
+        } else {
+            String::new()
+        };
+        canvas.write_str(36, my3, "│", 1, FG_BORDER, BG_PANEL, rid_u64, None);
+        canvas.put(38, my3, '☻', "#ff9e3d", BG_PANEL, rid_u64, Some(first_rw.id.0));
+        canvas.write_str(
+            40,
+            my3,
+            &format!(
+                "Ref {} {} {dir}{more}",
+                first_rw.size,
+                short_trunc(first_rw.profession.as_str(), 6)
+            ),
+            w.saturating_sub(41),
+            "#ff9e3d",
+            BG_PANEL,
+            rid_u64,
+            Some(first_rw.id.0),
+        );
+    } else {
+        canvas.write_str(
+            36,
+            my3,
+            "│ ☻ Refugees: none",
+            w.saturating_sub(37),
+            FG_MUTED,
+            BG_PANEL,
+            rid_u64,
+            None,
+        );
     }
 
     // =========================================================================
@@ -1073,6 +1324,31 @@ pub fn render_ascii_site(
             ));
         }
     }
+    for rw in world.graph.refugees.values().filter(|r| r.active) {
+        if rw.origin_region == region_id
+            || rw.dest_region == region_id
+            || location_touches_region(&rw.location, region_id)
+        {
+            let dir = if rw.origin_region == region_id {
+                format!("→e{}", rw.dest_region.0)
+            } else if rw.dest_region == region_id {
+                format!("←e{}", rw.origin_region.0)
+            } else {
+                transit_tag(&rw.location, region_id)
+            };
+            traffic.push((
+                '☻',
+                "#ff9e3d",
+                format!(
+                    "Ref e{} ({} {}) {dir}",
+                    rw.id.0,
+                    rw.size,
+                    short_trunc(rw.profession.as_str(), 5)
+                ),
+                Some(rw.id.0),
+            ));
+        }
+    }
 
     let remaining_slots = a_max_y.saturating_sub(ay);
     for (idx, (gch, gfg, desc, eid)) in traffic.iter().enumerate() {
@@ -1197,6 +1473,21 @@ fn estate_short(k: EstateKind) -> &'static str {
         EstateKind::IronLevy => "IronLevy",
         EstateKind::Scribes => "Scribes ",
         EstateKind::Peasantry => "Peasants",
+    }
+}
+
+fn short_creed_label(creed: &str) -> &'static str {
+    let lower = creed.to_ascii_lowercase();
+    if lower.contains("cistern") || lower.contains("orthodox") {
+        "Cistern"
+    } else if lower.contains("spore") || lower.contains("mystic") {
+        "Spore"
+    } else if lower.contains("salt") || lower.contains("ascetic") {
+        "SaltAsc"
+    } else if creed == "—" || creed.is_empty() {
+        "—"
+    } else {
+        "Other"
     }
 }
 

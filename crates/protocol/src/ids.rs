@@ -37,6 +37,7 @@ pub enum EntityKind {
     Courier,
     Archive,
     Anomaly,
+    RefugeeWave,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

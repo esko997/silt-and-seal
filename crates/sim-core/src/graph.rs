@@ -185,6 +185,19 @@ pub struct Anomaly {
     pub mobile: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RefugeeWave {
+    pub id: EntityId,
+    pub origin_region: RegionId,
+    pub dest_region: RegionId,
+    pub location: EntityLocation,
+    pub path: Vec<RegionId>,
+    pub profession: Profession,
+    pub creed: String,
+    pub size: i64,
+    pub active: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EntityGraph {
     pub next_id: u64,
@@ -200,6 +213,8 @@ pub struct EntityGraph {
     pub archives: BTreeMap<ArchiveId, Archive>,
     pub operatives: BTreeMap<EntityId, Operative>,
     pub anomalies: BTreeMap<AnomalyId, Anomaly>,
+    #[serde(default)]
+    pub refugees: BTreeMap<EntityId, RefugeeWave>,
 
     // Mutable kernel-owned relations (territory is optional for any Actor)
     pub region_controller: BTreeMap<RegionId, Option<ActorId>>,
@@ -237,6 +252,8 @@ impl EntityGraph {
             Some(EntityKind::Archive)
         } else if self.anomalies.contains_key(&id) {
             Some(EntityKind::Anomaly)
+        } else if self.refugees.contains_key(&id) {
+            Some(EntityKind::RefugeeWave)
         } else {
             None
         }

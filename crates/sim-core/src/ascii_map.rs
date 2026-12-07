@@ -116,6 +116,20 @@ pub fn render_ascii_world(
         }
     }
 
+    // Precompute street food price & dominant creed per region for `market` & `creed` lenses
+    let region_food_prices: BTreeMap<RegionId, f64> = world
+        .graph
+        .regions
+        .keys()
+        .map(|&rid| (rid, region_street_food_price(world, rid)))
+        .collect();
+    let region_creeds: BTreeMap<RegionId, (String, f64)> = world
+        .graph
+        .regions
+        .keys()
+        .map(|&rid| (rid, region_creed_summary(world, rid)))
+        .collect();
+
     // Map region world coords onto grid coordinates with comfortable margin
     let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
     for r in world.graph.regions.values() {
@@ -220,6 +234,28 @@ pub fn render_ascii_world(
                 "unrest" => {
                     bg = if unr > 0.60 { "#341414".into() } else if unr > 0.35 { "#2c2112".into() } else { "#142118".into() };
                     fg = if unr > 0.60 { "#f0625d".into() } else if unr > 0.35 { "#e6b44c".into() } else { "#77ad7e".into() };
+                }
+                "market" => {
+                    let fp = region_food_prices.get(&rid).copied().unwrap_or(1.0);
+                    if fp > 2.2 {
+                        bg = "#3b1312".into();
+                        fg = "#ff6b66".into();
+                    } else if fp >= 1.3 {
+                        bg = "#2d2412".into();
+                        fg = "#ebc059".into();
+                    } else {
+                        bg = "#142419".into();
+                        fg = "#74c98b".into();
+                    }
+                }
+                "creed" => {
+                    let (dom, _) = region_creeds
+                        .get(&rid)
+                        .map(|(d, m)| (d.as_str(), *m))
+                        .unwrap_or(("cistern_orthodox", 0.0));
+                    let (_, cfg, cbg) = creed_palette(dom);
+                    fg = cfg.into();
+                    bg = cbg.into();
                 }
                 "belief" => {
                     match region_belief_cat.get(&rid) {
@@ -379,23 +415,71 @@ pub fn render_ascii_world(
             rows[cy - 1][cx - 1].fg = "#ff4d4d".into();
         }
 
-        // Crisp short label directly below settlement (e.g. "e1:Silt")
-        let short_name: String = reg.name.split_whitespace().next().unwrap_or("").chars().take(6).collect();
-        let label = format!("e{}:{}", rid.0, short_name);
+        // Crisp short label directly below settlement (lens-aware for `market` and `creed`)
+        let (label, label_fg): (String, &str) = match lens {
+            "market" => {
+                let fp = region_food_prices.get(&rid).copied().unwrap_or(1.0);
+                let short_name: String = reg
+                    .name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(4)
+                    .collect();
+                let lfg = if fp > 2.2 {
+                    "#ff8c87"
+                } else if fp >= 1.3 {
+                    "#ffd56b"
+                } else {
+                    "#a8ebb8"
+                };
+                (format!("e{}:{short_name}${fp:.1}", rid.0), lfg)
+            }
+            "creed" => {
+                let (dom, min_sh) = region_creeds
+                    .get(&rid)
+                    .map(|(d, m)| (d.as_str(), *m))
+                    .unwrap_or(("cistern_orthodox", 0.0));
+                let (ctag, cfg, _) = creed_palette(dom);
+                let short_name: String = reg
+                    .name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(4)
+                    .collect();
+                let star = if min_sh > 0.20 { "*" } else { "" };
+                (format!("e{}:{short_name}[{ctag}{star}]", rid.0), cfg)
+            }
+            _ => {
+                let short_name: String = reg
+                    .name
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .chars()
+                    .take(6)
+                    .collect();
+                (format!("e{}:{short_name}", rid.0), "#f0e6d2")
+            }
+        };
         if cy + 1 < h {
-            let start_x = cx.saturating_sub(label.len() / 2);
+            let label_len = label.chars().count();
+            let start_x = cx.saturating_sub(label_len / 2);
             for (i, ch) in label.chars().enumerate() {
                 let lx = start_x + i;
                 if lx < w {
                     rows[cy + 1][lx].ch = ch;
-                    rows[cy + 1][lx].fg = "#f0e6d2".into();
+                    rows[cy + 1][lx].fg = label_fg.into();
                     rows[cy + 1][lx].region_id = Some(rid.0);
                 }
             }
         }
     }
 
-    // 5. Stamp Moving Entities (Caravans ♦, Armies ⚔, Couriers ✉)
+    // 5. Stamp Moving Entities (Caravans ♦, Armies ⚔, Couriers ✉, Refugees ☻)
     for car in world.graph.caravans.values().filter(|c| c.active) {
         if let Some((ex, ey)) = entity_grid_pos(&car.location, &reg_grid_pos) {
             let y = ey.saturating_sub(1);
@@ -420,6 +504,17 @@ pub fn render_ascii_world(
             rows[ey][x].entity_id = Some(co.id.0);
         }
     }
+    for rw in world.graph.refugees.values().filter(|r| r.active) {
+        if let Some((ex, ey)) = entity_grid_pos(&rw.location, &reg_grid_pos) {
+            let (rx, ry) = match rw.location {
+                EntityLocation::OnRoute { .. } => (ex, ey),
+                _ => ((ex + 1).min(w - 1), ey.saturating_sub(1)),
+            };
+            rows[ry][rx].ch = '☻';
+            rows[ry][rx].fg = "#ff9e3d".into();
+            rows[ry][rx].entity_id = Some(rw.id.0);
+        }
+    }
 
     AsciiMapGrid {
         width: w,
@@ -427,6 +522,71 @@ pub fn render_ascii_world(
         tick: world.tick,
         lens: lens.to_string(),
         rows,
+    }
+}
+
+fn region_street_food_price(world: &WorldState, rid: RegionId) -> f64 {
+    if let Some(sid) = world.graph.region_primary_site(rid) {
+        if let Some(mkt) = world.markets.get(&sid) {
+            if let Some(&p) = mkt.prices.get(&ResourceKind::Food) {
+                return p;
+            }
+        }
+    }
+    world
+        .truth
+        .get_measured(rid, "market.food_price")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0)
+}
+
+fn region_creed_summary(world: &WorldState, rid: RegionId) -> (String, f64) {
+    let mut by_creed: BTreeMap<&str, i64> = BTreeMap::new();
+    let mut total: i64 = 0;
+    if let Some(reg) = world.graph.regions.get(&rid) {
+        for &sid in &reg.site_ids {
+            if let Some(cohorts) = world.pops.get(&sid) {
+                for c in cohorts {
+                    if c.size > 0 {
+                        *by_creed.entry(c.creed.as_str()).or_insert(0) += c.size;
+                        total += c.size;
+                    }
+                }
+            }
+        }
+    }
+    if total > 0 {
+        let (dom, dom_sz) = by_creed
+            .into_iter()
+            .max_by_key(|&(_, sz)| sz)
+            .unwrap_or(("cistern_orthodox", total));
+        let minority_share = ((total - dom_sz) as f64 / total as f64).clamp(0.0, 1.0);
+        return (dom.to_string(), minority_share);
+    }
+    let dom = world
+        .truth
+        .get_measured(rid, "pop.dominant_creed")
+        .and_then(|v| v.as_str())
+        .unwrap_or("cistern_orthodox")
+        .to_string();
+    let min_sh = world
+        .truth
+        .get_measured(rid, "pop.minority_share")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
+    (dom, min_sh)
+}
+
+fn creed_palette(creed: &str) -> (&'static str, &'static str, &'static str) {
+    let lower = creed.to_ascii_lowercase();
+    if lower.contains("spore") || lower.contains("mystic") {
+        ("S", "#d182e8", "#26142c")
+    } else if lower.contains("salt") || lower.contains("ascetic") {
+        ("A", "#e8bc54", "#2b2211")
+    } else if lower.contains("cistern") || lower.contains("orthodox") {
+        ("C", "#62c7e6", "#10232b")
+    } else {
+        ("?", "#b8b0a0", "#1e1c1a")
     }
 }
 

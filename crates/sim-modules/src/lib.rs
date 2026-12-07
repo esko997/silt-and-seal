@@ -1,8 +1,10 @@
 pub mod archives_v1;
 pub mod ecology_v1;
+pub mod economy_v1;
 pub mod epistemic_v1;
 pub mod logistics_v1;
 pub mod politics_v1;
+pub mod pops_v1;
 
 use sim_core::SimModule;
 
@@ -11,6 +13,8 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
     vec![
         Box::new(ecology_v1::EcologyV1::default()),
         Box::new(logistics_v1::LogisticsV1::default()),
+        Box::new(economy_v1::EconomyV1::default()),
+        Box::new(pops_v1::PopsV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
         Box::new(archives_v1::ArchivesV1::default()),
         Box::new(epistemic_v1::EpistemicV1::default()),
@@ -75,5 +79,195 @@ mod tests {
         };
         let rendered = degraded.rendered_body();
         assert!(rendered.contains("[...blurred...]"));
+    }
+
+    #[test]
+    fn economy_debasement_and_debt_default() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("econ_test", 1234, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        let actor_id = *engine.world.graph.actors.keys().next().unwrap();
+        let cap_r = engine.world.graph.actor_capital_region(actor_id).unwrap();
+
+        let init_curr = engine.world.currencies[&actor_id].clone();
+
+        // 1. Debase currency: lowers purity & FX, mints coin into treasury
+        let mut debase_params = BTreeMap::new();
+        debase_params.insert("rate".into(), FieldValue::Float(0.20));
+        engine.submit_order(actor_id, "debase", debase_params);
+        engine.step_n(1);
+
+        let after_debase = engine.world.currencies[&actor_id].clone();
+        assert!(after_debase.purity < init_curr.purity - 0.10, "expected purity drop after debase");
+        assert!(after_debase.fx_vs_salvage < init_curr.fx_vs_salvage, "expected FX drop after debase");
+        assert!(after_debase.treasury_coin > init_curr.treasury_coin + 40.0, "expected coin minting");
+        assert_eq!(after_debase.debase_count, 1);
+        assert!(
+            engine.bus.history.iter().any(|e| e.kind == EventKind::CurrencyDebased && e.primary_entity == actor_id),
+            "expected CurrencyDebased event"
+        );
+
+        // 2. Borrow coin: creates DebtRecord and boosts treasury
+        let mut borrow_params = BTreeMap::new();
+        borrow_params.insert("amount".into(), FieldValue::Float(400.0));
+        borrow_params.insert("region".into(), FieldValue::Entity(cap_r));
+        engine.submit_order(actor_id, "borrow", borrow_params);
+        engine.step_n(1);
+
+        let active_debts: Vec<&DebtRecord> = engine
+            .world
+            .debts
+            .iter()
+            .filter(|d| d.debtor_actor_id == actor_id && !d.defaulted)
+            .collect();
+        assert_eq!(active_debts.len(), 1, "expected 1 active debt record");
+        assert!((active_debts[0].principal - 400.0).abs() < 1e-6);
+        assert!(engine.world.currencies[&actor_id].treasury_coin > after_debase.treasury_coin + 350.0);
+        assert!(
+            engine.bus.history.iter().any(|e| e.kind == EventKind::DebtBorrowed && e.primary_entity == actor_id),
+            "expected DebtBorrowed event"
+        );
+
+        // 3. Default on debt: freezes credit, slashes FX, lowers creditor estate loyalty
+        let fx_before_default = engine.world.currencies[&actor_id].fx_vs_salvage;
+        let loyalty_before: f64 = engine
+            .world
+            .graph
+            .estates
+            .values()
+            .filter(|e| e.region_id == cap_r)
+            .map(|e| e.loyalty)
+            .sum();
+        engine.submit_order(actor_id, "default", BTreeMap::new());
+        engine.step_n(1);
+
+        let after_default = engine.world.currencies[&actor_id].clone();
+        assert!(
+            after_default.credit_frozen_until > engine.world.tick,
+            "expected credit freeze after default"
+        );
+        assert!(
+            after_default.fx_vs_salvage < fx_before_default * 0.70,
+            "expected sharp FX slash after default"
+        );
+        assert!(
+            engine
+                .world
+                .debts
+                .iter()
+                .filter(|d| d.debtor_actor_id == actor_id)
+                .all(|d| d.defaulted && d.principal == 0.0),
+            "expected all debts marked defaulted with zero principal"
+        );
+        let loyalty_after: f64 = engine
+            .world
+            .graph
+            .estates
+            .values()
+            .filter(|e| e.region_id == cap_r)
+            .map(|e| e.loyalty)
+            .sum();
+        assert!(loyalty_after < loyalty_before - 0.50, "expected creditor estate loyalty drop");
+        assert!(
+            engine.bus.history.iter().any(|e| e.kind == EventKind::DebtDefaulted && e.primary_entity == actor_id),
+            "expected DebtDefaulted event"
+        );
+
+        // Borrowing while credit is frozen must be rejected
+        let mut blocked_borrow = BTreeMap::new();
+        blocked_borrow.insert("amount".into(), FieldValue::Float(200.0));
+        engine.submit_order(actor_id, "borrow", blocked_borrow);
+        engine.step_n(1);
+        assert!(
+            engine
+                .world
+                .debts
+                .iter()
+                .filter(|d| d.debtor_actor_id == actor_id && !d.defaulted)
+                .count()
+                == 0,
+            "expected borrow during credit freeze to be rejected"
+        );
+    }
+
+    #[test]
+    fn pops_refugee_migration_and_arrival() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("pop_test", 5678, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let origin_r = engine
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&rid| !engine.world.graph.neighbor_regions(rid).is_empty())
+            .expect("expected region with neighbor");
+        let origin_sid = engine.world.graph.region_primary_site(origin_r).unwrap();
+        let neighbors = engine.world.graph.neighbor_regions(origin_r);
+
+        // Advance to tick 24 so tick 25 triggers the 25-tick refugee spawn check
+        engine.step_n(24);
+
+        // Force severe food scarcity & militancy in origin, calm & cheap food in neighbors
+        if let Some(cohorts) = engine.world.pops.get_mut(&origin_sid) {
+            for c in cohorts.iter_mut() {
+                c.need_survival = 0.20;
+                c.militancy = 0.88;
+                if c.size < 100 {
+                    c.size = 120;
+                }
+            }
+        }
+        if let Some(mkt) = engine.world.markets.get_mut(&origin_sid) {
+            mkt.prices.insert(ResourceKind::Food, 3.2);
+        }
+        for &nb in &neighbors {
+            if let Some(ns) = engine.world.graph.region_primary_site(nb) {
+                if let Some(mkt) = engine.world.markets.get_mut(&ns) {
+                    mkt.prices.insert(ResourceKind::Food, 0.85);
+                }
+                if let Some(cohorts) = engine.world.pops.get_mut(&ns) {
+                    for c in cohorts.iter_mut() {
+                        c.need_survival = 0.90;
+                        c.militancy = 0.08;
+                    }
+                }
+            }
+        }
+
+        // Tick 15 spawns the RefugeeWave
+        engine.step_n(1);
+        let spawned_wave_id = engine
+            .world
+            .graph
+            .refugees
+            .values()
+            .find(|w| w.origin_region == origin_r)
+            .map(|w| w.id)
+            .expect("expected a physical RefugeeWave to spawn from distressed origin");
+        assert!(
+            engine
+                .bus
+                .history
+                .iter()
+                .any(|e| e.kind == EventKind::RefugeeWaveSpawned && e.primary_entity == spawned_wave_id),
+            "expected RefugeeWaveSpawned event"
+        );
+
+        // Step enough ticks for LogisticsV1 to move the wave along the route and PopsV1 to merge it
+        engine.step_n(20);
+        let wave = &engine.world.graph.refugees[&spawned_wave_id];
+        assert!(!wave.active, "expected RefugeeWave to arrive and merge at destination");
+        assert_eq!(wave.location.current_region(), wave.dest_region);
+        assert!(
+            engine
+                .bus
+                .history
+                .iter()
+                .any(|e| e.kind == EventKind::RefugeeArrived && e.primary_entity == spawned_wave_id),
+            "expected RefugeeArrived event"
+        );
     }
 }

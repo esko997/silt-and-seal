@@ -3,7 +3,9 @@ Every report carries `ep:source/age/status`: distant data ages, and greedy/fearf
 World physics are black-box (test remedies with `exp(...)` and record findings in Archives); diplomacy is pure prose via couriers.
 
 USE `run_silt_x(program)` TO BATCH QUERIES, REDUCTIONS, ORDERS, POLICIES & AGENDA IN ONE CALL (separate with `;`):
-- Collections: `@r` regions, `@s` sites, `@e` routes, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives.
+- Collections: `@r` regions, `@s` sites, `@e` routes, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@p` POPs, `@m` markets, `@cur` currency.
+- Economy & POP queries: `@p[mil>0.5]{region,prof,creed,sz,surv,mil}` | `@m[own]{id,name,$food,$water,inf,ep}` (ledger-reported prices; audit for street Price Fog) | `@cur{code,treasury,purity,fx,inf,debt,frozen}`.
+- Monetary & subsidy orders: `! debase(0.15); borrow(300); repay(200); default` | `! subsidize(e5, food, 50)` (or `@r[id=e5] ! subsidize(food, 50)`; policy alias `sub(res, amt)`).
 - Filters `[...]`: `own`, `id=e5`, `border:e115`, `contra`, `&`, `|`, `!` (NOT, e.g. `!own`, `!?crust`), parens `(...)`.
   Metrics: `food_d<20`, `unr>.5`, `her>.5`, `age>12`, `gap>.15`, `food<100`, `water<120`, `loy<.6`, `haz>.3`.
   Symptoms: `?crust` (soil_crust_white), `?bitter` (water_bitter), `?haze` (spore_amber_haze), `?groan`, `?thin`, `?restless`, `?creed`.
