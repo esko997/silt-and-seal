@@ -5,6 +5,7 @@ import {
   showTooltipAt,
   hideTooltip,
 } from "./tooltips.js";
+import { IsoViewport } from "./iso/renderer.js";
 
 const FACTION_PALETTE = [
   "#e09a3e",
@@ -30,10 +31,11 @@ const state = {
   snapshotTicks: [],
   replayTick: null, // null = LIVE
   lens: "god", // "god" or "e137"
-  view: "df", // "df" | "matrix" | "svg"
+  view: "iso", // "iso" | "df" | "matrix" | "svg"
   overlay: "terrain", // "terrain" | "salinity" | "water" | "unrest" | "market" | "creed" | "belief"
   selectedRegionId: null,
-  zoomedRegionId: null, // null = Macro World Map, number = 72x28 Local Site Zoom
+  zoomedRegionId: null, // null = Macro World Map, number = Local District / 72x28 Zoom
+  isoUnderground: false, // SC2K [U] Underground Cutaway toggle in ISO district mode
   selectedCourierId: null,
   selectedActorId: null, // Left-rail faction highlight/filter on map
   highlightedGlyphs: null, // Set<string> | null for interactive legend highlighting
@@ -46,6 +48,8 @@ const state = {
   storyShowMinor: false,
   dfLayout: { cellW: 8, cellH: 14, offX: 0, offY: 0 },
 };
+
+let isoViewport = null;
 
 const $ = (id) => document.getElementById(id);
 
@@ -456,6 +460,16 @@ async function enterSiteZoom(regionId) {
   state.selectedRegionId = regionId;
   state.selectedCourierId = null;
   state.zoomedRegionId = regionId;
+  if (state.view === "iso") {
+    ensureIsoViewport();
+    syncIsoState();
+    isoViewport.setMode("district", regionId);
+    updateChips();
+    updateZoomBreadcrumb();
+    renderStage();
+    renderInspectTab();
+    return;
+  }
   if (state.view !== "df") state.view = "df";
   updateChips();
   updateZoomBreadcrumb();
@@ -467,6 +481,10 @@ async function enterSiteZoom(regionId) {
 function exitSiteZoom() {
   state.zoomedRegionId = null;
   state.asciiSite = null;
+  state.isoUnderground = false;
+  if (isoViewport && isoViewport.mode !== "world") {
+    isoViewport.setMode("world", null);
+  }
   hideTooltip();
   updateChips();
   updateZoomBreadcrumb();
@@ -483,6 +501,9 @@ function jumpToRegion(regionId, { zoom = false, openInspect = true } = {}) {
     enterSiteZoom(regionId);
   } else {
     renderStage();
+    if (state.view === "iso" && isoViewport) {
+      isoViewport.centerOnRegion(regionId);
+    }
     renderInspectTab();
   }
 }
@@ -490,16 +511,45 @@ function jumpToRegion(regionId, { zoom = false, openInspect = true } = {}) {
 function updateZoomBreadcrumb() {
   const bar = $("zoom-breadcrumb");
   const zBtn = $("btn-zoom-region");
+  const isoBar = $("iso-breadcrumb");
+  const isoSep = $("iso-crumb-sep");
+  const isoReg = $("iso-crumb-region");
+  const isoHint = $("iso-crumb-hint");
+  const isoBack = $("btn-iso-back");
+  const isoUnd = $("btn-iso-underground");
+
   if (state.zoomedRegionId != null) {
     const r = regionById(state.zoomedRegionId);
-    $("crumb-region").textContent = r ? `${r.name} (e${r.id})` : `e${state.zoomedRegionId}`;
+    const rText = r ? `${r.name} (e${r.id})` : `e${state.zoomedRegionId}`;
+    $("crumb-region").textContent = rText;
     bar.classList.remove("hidden");
     zBtn.classList.add("active");
-    zBtn.textContent = "[← WORLD]";
+    zBtn.textContent = state.view === "iso" ? "[← BASIN]" : "[← WORLD]";
+
+    isoReg.textContent = rText;
+    isoSep.classList.remove("hidden");
+    isoReg.classList.remove("hidden");
+    isoBack.classList.remove("hidden");
+    isoBar.classList.add("district-mode");
+    isoBar.classList.toggle("strata-mode", state.isoUnderground);
+    isoHint.textContent = state.isoUnderground
+      ? "16×16 UNDERGROUND STRATA · [U] Surface · [Esc] Basin"
+      : "16×16 DISTRICT DIORAMA · [U] Strata · [Esc] Basin";
   } else {
     bar.classList.add("hidden");
     zBtn.classList.remove("active");
     zBtn.textContent = "[⌖ ZOOM]";
+
+    isoSep.classList.add("hidden");
+    isoReg.classList.add("hidden");
+    isoBack.classList.add("hidden");
+    isoBar.classList.remove("district-mode", "strata-mode");
+    isoHint.textContent = "Drag pan · Scroll zoom · Dbl-click 16×16 district · [R] reset";
+  }
+
+  if (isoUnd) {
+    isoUnd.classList.toggle("strata-on", state.isoUnderground);
+    isoUnd.textContent = state.isoUnderground ? "[U: SURFACE]" : "[U: STRATA]";
   }
 }
 
@@ -723,13 +773,57 @@ function connectWs() {
         renderStoryTab();
         return;
       }
+      if (msg.type === "auto_paused") {
+        if (state.world) {
+          state.world.paused = true;
+          state.world.pause_reason = msg.reason || "all_agents_offline";
+          renderHeader();
+        }
+      }
+      if (msg.type === "auto_resumed") {
+        if (state.world) {
+          state.world.paused = false;
+          state.world.pause_reason = null;
+          renderHeader();
+        }
+      }
     } catch {}
     if (state.replayTick == null) refreshAll();
   };
   state.ws = ws;
 }
 
-// === Header & Controls Rendering ===
+// === Header, Auto-Pause Safety Banner & Controls Rendering ===
+function renderAutoPauseBanner() {
+  const banner = $("autopause-banner");
+  const msgEl = $("autopause-msg");
+  const btn = $("btn-autopause-resume");
+  const w = state.world;
+  if (!banner || !msgEl || !btn) return;
+
+  const reason = w?.pause_reason;
+  const show = Boolean(w?.paused && reason && reason !== "manual");
+  if (!show) {
+    banner.classList.add("hidden");
+    banner.classList.remove("reason-all_agents_offline", "reason-era_ended");
+    return;
+  }
+
+  banner.classList.remove("hidden", "reason-all_agents_offline", "reason-era_ended");
+  if (reason === "all_agents_offline") {
+    banner.classList.add("reason-all_agents_offline");
+    msgEl.textContent = "⏸ WORLD AUTO-PAUSED — ALL AGENT RUNNERS OFFLINE/ERROR (protecting world from unplayed ticks)";
+    btn.textContent = "[▶ RESUME ANYWAY]";
+  } else if (reason === "era_ended") {
+    banner.classList.add("reason-era_ended");
+    msgEl.textContent = "⏸ ERA ENDED — ALL PLAYABLE REALMS HAVE FALLEN";
+    btn.textContent = "[▶ RESUME HEADLESS]";
+  } else {
+    msgEl.textContent = `⏸ WORLD AUTO-PAUSED — ${String(reason).replaceAll("_", " ").toUpperCase()}`;
+    btn.textContent = "[▶ RESUME ANYWAY]";
+  }
+}
+
 function renderHeader() {
   const w = state.world;
   if (!w) return;
@@ -738,6 +832,7 @@ function renderHeader() {
   $("world-meta").innerHTML = `<span class="rd-tick">T${w.tick}</span> · <span class="rd-season">${esc(season)}</span> · seed ${esc(w.seed)}${hist}`;
   $("btn-pause").textContent = w.paused ? "[▶ RESUME]" : "[|| PAUSE]";
   $("sel-speed").value = String(w.tick_ms);
+  renderAutoPauseBanner();
 }
 
 function renderLensDropdown() {
@@ -863,6 +958,10 @@ function renderFactionRail() {
       state.selectedActorId = state.selectedActorId === aid ? null : aid;
       renderFactionRail();
       renderStage();
+      if (state.view === "iso" && state.selectedActorId != null && state.zoomedRegionId == null && isoViewport) {
+        const firstReg = (state.world?.regions || []).find((r) => r.controller === state.selectedActorId);
+        if (firstReg) isoViewport.centerOnRegion(firstReg.id);
+      }
     };
   }
 }
@@ -940,7 +1039,9 @@ function renderCrisisRail() {
       const zoomEl = ev.target.closest?.("[data-crisis-zoom]");
       const rid = c.region_id != null && regionById(c.region_id) ? c.region_id : null;
       if (rid != null) {
-        $("df-hover").textContent = `CRISIS: ${c.detail || c.label || c.kind}`;
+        const msg = `CRISIS: ${c.detail || c.label || c.kind}`;
+        $("df-hover").textContent = msg;
+        if ($("iso-hover")) $("iso-hover").textContent = msg;
         jumpToRegion(rid, { zoom: Boolean(zoomEl || ev.shiftKey), openInspect: true });
       } else if (c.actor_id != null) {
         state.selectedActorId = c.actor_id;
@@ -951,18 +1052,141 @@ function renderCrisisRail() {
   }
 }
 
-// === CENTER STAGE: ASCII CANVAS, MATRIX & SVG ===
+// === CENTER STAGE: SC2K ISOMETRIC, ASCII CANVAS, MATRIX & SVG ===
+function formatRegionHoverHtml(r, hint) {
+  const fd = numVal(r.measured?.["reported_food_days"]);
+  const sal = numVal(r.hidden?.["eco.salinity"]);
+  const unr = numVal(r.measured?.["unrest"]);
+  const fSt = foodStatus(fd);
+  const sSt = salinityStatus(sal);
+  const uSt = unrestStatus(unr);
+  const fp = r.market?.food_price != null ? ` · $${r.market.food_price.toFixed(2)}` : "";
+  const pop = r.pop_total != null ? ` · ${fmtInt(r.pop_total)} pop` : "";
+  return (
+    `<span class="hb-name">${esc(r.name)}</span>` +
+    ` · <span style="color:${actorColor(r.controller)}">${esc(actorShortName(r.controller))}</span>` +
+    ` · Food: <span class="hb-${fSt.cls}">${esc(fSt.short)}</span>` +
+    ` · Salinity: <span class="hb-${sSt.cls}">${esc(sSt.label)}</span>` +
+    ` · Unrest: <span class="hb-${uSt.cls}">${esc(uSt.label)}</span>` +
+    `${esc(fp)}${esc(pop)}<span style="color:var(--dim)">${hint}</span>`
+  );
+}
+
+function ensureIsoViewport() {
+  if (isoViewport) return isoViewport;
+  const canvas = $("iso-canvas");
+  if (!canvas) return null;
+  isoViewport = new IsoViewport(canvas, {
+    getActorColor: actorColor,
+    onHover: (hit, ev) => {
+      const bar = $("iso-hover");
+      if (!hit) {
+        if (bar) {
+          bar.textContent = state.zoomedRegionId != null
+            ? "16×16 District Diorama · Hover buildings/strata · [U] Underground Cutaway · [Esc] Back to Basin"
+            : "Drag to pan · Scroll to zoom · Click a region to inspect · Double-click for 16×16 District Diorama.";
+        }
+        hideTooltip();
+        return;
+      }
+
+      const r = hit.regionId != null ? regionById(hit.regionId) : null;
+      if (hit.kind === "region" && r) {
+        if (bar) bar.innerHTML = formatRegionHoverHtml(r, " · dbl-click 16×16 district");
+        hideTooltip();
+        return;
+      }
+
+      if (hit.kind === "district_tile") {
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">${esc(hit.label)}</span>` +
+            ` · ${esc(hit.detail || "")}` +
+            `<span style="color:var(--dim)"> · [U] ${state.isoUnderground ? "surface" : "strata"} · [Esc] basin</span>`;
+        }
+      } else {
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">${esc(hit.label)}</span>` +
+            (hit.detail ? ` · ${esc(hit.detail)}` : "") +
+            (r ? ` · near ${esc(r.name)}` : "");
+        }
+      }
+
+      if (ev && hit.glyph && GLOSSARY[hit.glyph]) {
+        const card = explainContext(hit.glyph, {
+          region: r,
+          world: state.world,
+          diff: state.diff,
+          entityId: hit.entityId,
+        });
+        showTooltipAt(ev.clientX, ev.clientY, card);
+      } else {
+        hideTooltip();
+      }
+    },
+    onSelect: (hit) => {
+      if (!hit) return;
+      if (hit.kind === "courier" && hit.entityId != null) {
+        state.selectedCourierId = hit.entityId;
+        switchTab("inspect");
+        renderInspectTab();
+        return;
+      }
+      if (hit.regionId != null) {
+        state.selectedRegionId = hit.regionId;
+        state.selectedCourierId = null;
+        switchTab("inspect");
+        syncIsoState();
+        renderInspectTab();
+      }
+    },
+    onZoom: (regionId) => {
+      enterSiteZoom(regionId);
+    },
+    onModeChange: (mode, regionId, underground) => {
+      state.isoUnderground = Boolean(underground);
+      state.zoomedRegionId = mode === "district" ? regionId : null;
+      updateZoomBreadcrumb();
+      renderInspectTab();
+    },
+  });
+  return isoViewport;
+}
+
+function syncIsoState() {
+  const vp = ensureIsoViewport();
+  if (!vp) return;
+  vp.setState({
+    world: state.world,
+    diff: state.diff,
+    overlay: state.overlay,
+    lens: state.lens,
+    selectedRegionId: state.selectedRegionId,
+    selectedActorId: state.selectedActorId,
+    highlightedGlyphs: state.highlightedGlyphs,
+  });
+}
+
 function activeDfGrid() {
   return state.zoomedRegionId != null ? state.asciiSite : state.asciiMap;
 }
 
 function renderStage() {
-  for (const v of ["df", "matrix", "svg"]) {
-    $(`view-${v}`).classList.toggle("active", state.view === v);
+  for (const v of ["iso", "df", "matrix", "svg"]) {
+    const el = $(`view-${v}`);
+    if (el) el.classList.toggle("active", state.view === v);
   }
-  if (state.view === "df") renderDfCanvas(performance.now());
-  else if (state.view === "matrix") renderMatrixView();
-  else renderSvgMap();
+  if (state.view === "iso") {
+    syncIsoState();
+    isoViewport?.resize();
+  } else if (state.view === "df") {
+    renderDfCanvas(performance.now());
+  } else if (state.view === "matrix") {
+    renderMatrixView();
+  } else {
+    renderSvgMap();
+  }
 }
 
 function renderDfCanvas(now = 0) {
@@ -1516,10 +1740,13 @@ function renderInspectTab() {
   }
 
   const r = state.selectedRegionId != null ? regionById(state.selectedRegionId) : null;
+  const zoomBtnLbl = state.zoomedRegionId === r?.id
+    ? (state.view === "iso" ? "[← Basin Atlas]" : "[← World Map]")
+    : (state.view === "iso" ? "[⌖ Zoom 16×16 District]" : "[⌖ Zoom 72×28 Schematic]");
   const navBar = `
     <div class="inspect-nav">
       <button class="tbtn" id="btn-back-story">[← Back to Story]</button>
-      ${r ? `<button class="tbtn accent" id="btn-inspect-zoom">${state.zoomedRegionId === r.id ? "[← World Map]" : "[⌖ Zoom 72×28 Schematic]"}</button>` : ""}
+      ${r ? `<button class="tbtn accent" id="btn-inspect-zoom">${zoomBtnLbl}</button>` : ""}
     </div>`;
 
   if (!r) {
@@ -1943,10 +2170,14 @@ $("df-canvas").ondblclick = (ev) => {
 };
 
 window.addEventListener("resize", () => {
-  if (state.view === "df") renderDfCanvas();
+  if (state.view === "iso") isoViewport?.resize();
+  else if (state.view === "df") renderDfCanvas();
 });
 
 window.addEventListener("keydown", (ev) => {
+  const tag = ev.target?.tagName;
+  const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+
   if (ev.key === "Escape") {
     if (state.zoomedRegionId != null) exitSiteZoom();
     if (state.legendPinned) {
@@ -1954,6 +2185,20 @@ window.addEventListener("keydown", (ev) => {
       $("legend-popover").classList.add("hidden");
       $("btn-legend-toggle").classList.remove("active");
     }
+    return;
+  }
+
+  if (typing || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+
+  if ((ev.key === "u" || ev.key === "U") && state.view === "iso") {
+    const vp = ensureIsoViewport();
+    if (vp) {
+      syncIsoState();
+      vp.toggleUnderground();
+      updateZoomBreadcrumb();
+    }
+  } else if ((ev.key === "r" || ev.key === "R") && state.view === "iso") {
+    isoViewport?.resetCamera(true);
   }
 });
 
@@ -1990,11 +2235,13 @@ for (const item of document.querySelectorAll("#map-legend .legend-item[data-glyp
   item.addEventListener("mouseenter", () => {
     item.classList.add("legend-active");
     state.highlightedGlyphs = new Set([...item.dataset.glyphs]);
+    if (state.view === "iso") syncIsoState();
     startHighlightLoop();
   });
   item.addEventListener("mouseleave", () => {
     item.classList.remove("legend-active");
     stopHighlightLoop();
+    if (state.view === "iso") syncIsoState();
   });
 }
 
@@ -2024,6 +2271,24 @@ $("btn-zoom-region").onclick = () => {
 };
 $("btn-back-world").onclick = () => exitSiteZoom();
 $("crumb-world").onclick = () => exitSiteZoom();
+$("btn-iso-back").onclick = () => exitSiteZoom();
+$("iso-crumb-world").onclick = () => {
+  if (state.zoomedRegionId != null) exitSiteZoom();
+  else isoViewport?.resetCamera(true);
+};
+$("btn-iso-reset").onclick = () => isoViewport?.resetCamera(true);
+$("btn-iso-underground").onclick = () => {
+  const vp = ensureIsoViewport();
+  if (vp) {
+    syncIsoState();
+    vp.toggleUnderground();
+    updateZoomBreadcrumb();
+  }
+};
+$("btn-autopause-resume").onclick = async () => {
+  await apiPost("/v1/gm/clock", { action: "resume" });
+  refreshAll();
+};
 
 $("btn-auth-toggle").onclick = (ev) => {
   ev.stopPropagation();
@@ -2083,10 +2348,19 @@ $("scrub-range").oninput = (e) => {
 };
 
 for (const c of document.querySelectorAll(".chip[data-view]")) {
-  c.onclick = () => {
+  c.onclick = async () => {
     state.view = c.dataset.view;
+    if (state.view === "iso" && state.zoomedRegionId != null) {
+      ensureIsoViewport();
+      syncIsoState();
+      isoViewport.setMode("district", state.zoomedRegionId);
+    } else if (state.view === "df" && state.zoomedRegionId != null && !state.asciiSite) {
+      state.asciiSite = await fetchSiteGrid(state.zoomedRegionId);
+    }
     updateChips();
+    updateZoomBreadcrumb();
     renderStage();
+    renderInspectTab();
   };
 }
 for (const c of document.querySelectorAll(".chip[data-overlay]")) {
@@ -2101,6 +2375,7 @@ for (const t of document.querySelectorAll(".tab")) {
 }
 
 // === Boot ===
+ensureIsoViewport();
 const qsToken = new URLSearchParams(location.search).get("token");
 if (qsToken) {
   state.token = qsToken;

@@ -231,6 +231,38 @@ input:focus, select:focus, textarea:focus {
   width: 190px;
 }
 
+/* ======================== AUTO-PAUSE SAFETY BANNER ======================== */
+.autopause-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 5px 12px;
+  background: linear-gradient(90deg, #3b1914 0%, #2b180e 50%, #3b1914 100%);
+  border-bottom: 1px solid var(--cinnabar);
+  border-top: 1px solid #6e2d26;
+  color: #ffe2cc;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  flex-shrink: 0;
+}
+.autopause-banner.reason-era_ended {
+  background: linear-gradient(90deg, #33250e 0%, #24190c 50%, #33250e 100%);
+  border-bottom-color: var(--amber);
+  border-top-color: #6b5220;
+  color: #fff0c4;
+}
+.ap-msg {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ======================== 3-COLUMN COMMAND DESK ======================== */
 .workspace {
   display: grid;
@@ -650,14 +682,57 @@ input:focus, select:focus, textarea:focus {
   overflow: hidden;
 }
 
-.df-stage, .matrix-stage, .svg-stage {
+.iso-stage, .df-stage, .matrix-stage, .svg-stage {
   display: none;
   width: 100%;
   height: 100%;
 }
+.iso-stage.active,
 .df-stage.active {
   display: flex;
   flex-direction: column;
+}
+.iso-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 10px;
+  background: #17130d;
+  border-bottom: 1px solid var(--border-hi);
+  font-size: 11px;
+  flex-shrink: 0;
+}
+.iso-breadcrumb.district-mode {
+  background: #1d160d;
+  border-bottom-color: var(--ochre);
+}
+.iso-breadcrumb.strata-mode {
+  background: #0d161d;
+  border-bottom-color: #49b8c9;
+}
+.iso-crumb-actions {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+#btn-iso-underground.strata-on {
+  color: #8bf5ff;
+  border-color: #49b8c9;
+  background: #102a33;
+  font-weight: 700;
+}
+#iso-canvas {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  display: block;
+  cursor: grab;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+#iso-canvas.grabbing {
+  cursor: grabbing;
 }
 .matrix-stage.active {
   display: block;

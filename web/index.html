@@ -56,6 +56,11 @@
     </div>
   </header>
 
+  <div class="autopause-banner hidden" id="autopause-banner" role="alert">
+    <span class="ap-msg" id="autopause-msg"></span>
+    <button id="btn-autopause-resume" class="tbtn danger">[▶ RESUME ANYWAY]</button>
+  </div>
+
   <main class="workspace">
     <!-- LEFT RAIL: REALMS & ALERTS -->
     <aside class="left-rail">
@@ -84,7 +89,8 @@
     <section class="center-stage">
       <div class="map-toolbar">
         <div class="toolbar-group">
-          <button class="chip active" data-view="df">[ASCII]</button>
+          <button class="chip active" data-view="iso">[ISO]</button>
+          <button class="chip" data-view="df">[ASCII]</button>
           <button class="chip" data-view="matrix">[MATRIX]</button>
           <button class="chip" data-view="svg">[SVG]</button>
           <span class="tsep">│</span>
@@ -123,7 +129,22 @@
       </div>
 
       <div class="stage-wrap">
-        <div class="df-stage active" id="view-df">
+        <div class="iso-stage active" id="view-iso">
+          <div class="iso-breadcrumb" id="iso-breadcrumb">
+            <span class="crumb-root" id="iso-crumb-world">BASIN ATLAS</span>
+            <span class="crumb-sep hidden" id="iso-crumb-sep">›</span>
+            <span class="crumb-region hidden" id="iso-crumb-region">e1 Region</span>
+            <span class="crumb-hint" id="iso-crumb-hint">Drag pan · Scroll zoom · Dbl-click 16×16 district · [R] reset</span>
+            <div class="iso-crumb-actions">
+              <button class="tbtn" id="btn-iso-underground" title="Toggle SimCity 2000 Underground Strata Cutaway [U]">[U: STRATA]</button>
+              <button class="tbtn" id="btn-iso-reset" title="Reset isometric camera [R]">[Reset Cam]</button>
+              <button class="tbtn accent hidden" id="btn-iso-back">[← Back to Basin]</button>
+            </div>
+          </div>
+          <canvas id="iso-canvas"></canvas>
+          <div class="hover-bar" id="iso-hover">Drag to pan · Scroll to zoom · Click a region to inspect · Double-click for 16×16 District Diorama.</div>
+        </div>
+        <div class="df-stage" id="view-df">
           <div class="zoom-breadcrumb hidden" id="zoom-breadcrumb">
             <span class="crumb-root" id="crumb-world">WORLD</span>
             <span class="crumb-sep">›</span>

@@ -190,3 +190,81 @@ async fn end_to_end_actor_gm_epistemic_redaction_and_wakeups() {
     handle.await.unwrap();
     server_task.abort();
 }
+
+#[tokio::test]
+async fn auto_pause_on_all_agents_offline_and_era_ended() {
+    let (state, bundle) = AppState::bootstrap("autopause_test", 2026, None, 1000, false).unwrap();
+    let app = build_router(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let actors: Vec<_> = bundle.actors.values().cloned().collect();
+    let a1 = actors[0].clone();
+
+    // 1. Report an error state for the only connected agent -> check_auto_pause pauses world
+    let base_c = base.clone();
+    let tok1 = a1.token.clone();
+    tokio::task::spawn_blocking(move || {
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let r = client
+            .post(&format!("{base_c}/v1/actor/activity"))
+            .header("Authorization", &format!("Bearer {tok1}"))
+            .send_json(serde_json::json!({ "state": "error", "detail": "ollama down" }))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    })
+    .await
+    .unwrap();
+
+    {
+        let mut rt = state.inner.write().await;
+        assert!(rt.check_auto_pause_locked(), "expected auto-pause when all tracked agents errored");
+        assert!(rt.paused);
+        assert_eq!(rt.pause_reason.as_deref(), Some("all_agents_offline"));
+    }
+
+    // 2. Fresh healthy heartbeat automatically resumes the world!
+    let base_c2 = base.clone();
+    let tok1b = a1.token.clone();
+    tokio::task::spawn_blocking(move || {
+        let client: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .build()
+            .into();
+        let r = client
+            .post(&format!("{base_c2}/v1/actor/activity"))
+            .header("Authorization", &format!("Bearer {tok1b}"))
+            .send_json(serde_json::json!({ "state": "sleeping", "detail": "back online" }))
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 200);
+    })
+    .await
+    .unwrap();
+
+    {
+        let rt = state.inner.read().await;
+        assert!(!rt.paused, "expected auto-resume when agent heartbeat restored");
+        assert!(rt.pause_reason.is_none());
+    }
+
+    // 3. All actors fallen -> era_ended auto-pause
+    {
+        let mut rt = state.inner.write().await;
+        for a in rt.engine.world.graph.actors.values_mut() {
+            a.active = false;
+        }
+        assert!(rt.check_auto_pause_locked(), "expected era_ended auto-pause");
+        assert!(rt.paused);
+        assert_eq!(rt.pause_reason.as_deref(), Some("era_ended"));
+    }
+
+    server_task.abort();
+}

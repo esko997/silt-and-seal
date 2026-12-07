@@ -812,7 +812,24 @@ pub async fn post_activity(
         updated_at_epoch: now_epoch,
         error_count,
     };
+    let is_healthy = matches!(act.state.as_str(), "thinking" | "tool" | "sleeping" | "exiled");
     rt.actor_activities.insert(aid, act.clone());
+    if is_healthy {
+        rt.ignore_agent_health_pause = false;
+        if rt.paused && rt.pause_reason.as_deref() == Some("all_agents_offline") {
+            rt.paused = false;
+            rt.pause_reason = None;
+            let _ = rt.spectator_tx.send(
+                serde_json::json!({
+                    "type": "auto_resumed",
+                    "reason": "agent_heartbeat_restored",
+                    "actor_id": aid,
+                    "tick": tick,
+                })
+                .to_string(),
+            );
+        }
+    }
     let _ = rt.spectator_tx.send(
         serde_json::json!({ "type": "activity", "activity": act }).to_string(),
     );

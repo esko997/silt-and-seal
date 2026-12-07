@@ -2463,6 +2463,7 @@ pub async fn get_world_snapshot(
         "is_historical": is_historical,
         "season": w.season(),
         "paused": rt.paused,
+        "pause_reason": rt.pause_reason,
         "tick_ms": rt.tick_ms,
         "state_hash": state_hash,
         "physics": w.physics,
@@ -2495,9 +2496,13 @@ pub async fn post_gm_clock(
     match req.action.as_str() {
         "pause" => {
             rt.paused = true;
+            rt.pause_reason = Some("manual".into());
+            rt.ignore_agent_health_pause = false;
         }
         "resume" => {
             rt.paused = false;
+            rt.pause_reason = None;
+            rt.ignore_agent_health_pause = true;
         }
         "set_tick_ms" => {
             if let Some(ms) = req.tick_ms {
@@ -2528,6 +2533,7 @@ pub async fn post_gm_clock(
     Ok(Json(serde_json::json!({
         "tick": rt.engine.world.tick,
         "paused": rt.paused,
+        "pause_reason": rt.pause_reason,
         "tick_ms": rt.tick_ms,
     })))
 }

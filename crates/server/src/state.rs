@@ -93,6 +93,8 @@ pub struct ServerRuntime {
     pub engine: SimEngine,
     pub store: SqliteStore,
     pub paused: bool,
+    pub pause_reason: Option<String>,
+    pub ignore_agent_health_pause: bool,
     pub tick_ms: u64,
     pub wakeup_cfg: WakeupConfig,
     pub gm_token: String,
@@ -179,6 +181,8 @@ impl AppState {
             engine,
             store,
             paused,
+            pause_reason: if paused { Some("manual".into()) } else { None },
+            ignore_agent_health_pause: false,
             tick_ms: tick_ms.max(50),
             wakeup_cfg: WakeupConfig::default(),
             gm_token,
@@ -221,8 +225,15 @@ impl AppState {
                 if sleep_ms > 250 {
                     tokio::time::sleep(Duration::from_millis(sleep_ms - 250)).await;
                 }
-                let still_running = !state.inner.read().await.paused;
-                if still_running {
+                let should_step = {
+                    let mut rt = state.inner.write().await;
+                    if rt.paused {
+                        false
+                    } else {
+                        !rt.check_auto_pause_locked()
+                    }
+                };
+                if should_step {
                     state.step_once().await;
                 }
             }
@@ -231,6 +242,77 @@ impl AppState {
 }
 
 impl ServerRuntime {
+    /// Checks whether the simulation should automatically pause due to:
+    /// 1) `era_ended`: all actors in the world have fallen/abdicated (`active == false`), OR
+    /// 2) `all_agents_offline`: at least one agent connected, and every active tracked agent
+    ///    is currently offline (>120s stale heartbeat) or in `error`/`backoff` state.
+    /// Returns `true` if auto-paused.
+    pub fn check_auto_pause_locked(&mut self) -> bool {
+        if self.paused {
+            return true;
+        }
+        let any_active = self.engine.world.graph.actors.values().any(|a| a.active);
+        if !any_active && !self.engine.world.graph.actors.is_empty() {
+            self.paused = true;
+            self.pause_reason = Some("era_ended".into());
+            let _ = self.spectator_tx.send(
+                serde_json::json!({
+                    "type": "auto_paused",
+                    "reason": "era_ended",
+                    "tick": self.engine.world.tick,
+                })
+                .to_string(),
+            );
+            return true;
+        }
+
+        if self.ignore_agent_health_pause || self.actor_activities.is_empty() {
+            return false;
+        }
+
+        let now_epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+
+        let mut tracked_active = 0usize;
+        let mut unhealthy = 0usize;
+        for (aid, act) in &self.actor_activities {
+            let is_active = self
+                .engine
+                .world
+                .graph
+                .actors
+                .get(aid)
+                .map(|a| a.active)
+                .unwrap_or(false);
+            if !is_active {
+                continue;
+            }
+            tracked_active += 1;
+            let stale = act.updated_at_epoch > 0 && now_epoch.saturating_sub(act.updated_at_epoch) > 120;
+            let bad_state = matches!(act.state.as_str(), "error" | "backoff" | "offline");
+            if stale || bad_state {
+                unhealthy += 1;
+            }
+        }
+
+        if tracked_active > 0 && unhealthy == tracked_active {
+            self.paused = true;
+            self.pause_reason = Some("all_agents_offline".into());
+            let _ = self.spectator_tx.send(
+                serde_json::json!({
+                    "type": "auto_paused",
+                    "reason": "all_agents_offline",
+                    "tick": self.engine.world.tick,
+                })
+                .to_string(),
+            );
+            return true;
+        }
+        false
+    }
+
     pub fn step_one_tick_locked(&mut self) {
         self.engine.tick();
         let tick = self.engine.world.tick;
