@@ -1445,8 +1445,40 @@ fn build_order_from_action(
             params.insert("amount".into(), FieldValue::Float(amt));
             Ok(("subsidize".into(), params))
         }
+        "incite_revolt" | "revolt" => {
+            let rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid))
+                .ok_or_else(|| {
+                    "incite_revolt requires a region, e.g. `! incite_revolt(e5)` or `@r[id=e5] ! incite_revolt`"
+                        .to_string()
+                })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("incite_revolt".into(), params))
+        }
+        "petition_sanctuary" | "sanctuary" => {
+            let to_actor = arg_entity(&act.args, 0, &["to_actor", "to", "actor"])
+                .or_else(|| {
+                    arg_str(&act.args, 0, &["to_actor", "to", "actor"])
+                        .and_then(|s| resolve_actor_ref(w, s))
+                })
+                .ok_or_else(|| {
+                    "petition_sanctuary requires a target sovereign actor id, e.g. `! petition_sanctuary(e145)`"
+                        .to_string()
+                })?;
+            params.insert("to_actor".into(), FieldValue::Entity(to_actor));
+            Ok(("petition_sanctuary".into(), params))
+        }
+        "abdicate" => {
+            if let Some(epitaph) = arg_str(&act.args, 0, &["epitaph", "note", "reason"]) {
+                let trimmed = epitaph.trim();
+                if !trimmed.is_empty() {
+                    params.insert("epitaph".into(), FieldValue::Text(trimmed.to_string()));
+                }
+            }
+            Ok(("abdicate".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]))"
         )),
     }
 }

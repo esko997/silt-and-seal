@@ -913,7 +913,17 @@ impl SiltParser {
         if let Tok::Ident(ref id) = self.peek().kind {
             if matches!(
                 id.to_ascii_lowercase().as_str(),
-                "debase" | "borrow" | "repay" | "default" | "subsidize" | "sub"
+                "debase"
+                    | "borrow"
+                    | "repay"
+                    | "default"
+                    | "subsidize"
+                    | "sub"
+                    | "incite_revolt"
+                    | "revolt"
+                    | "petition_sanctuary"
+                    | "sanctuary"
+                    | "abdicate"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1835,6 +1845,47 @@ mod tests {
                 assert_eq!(&reparsed, ast);
             }
             other => panic!("expected PolicySet, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_exile_and_abdicate_actions() {
+        let prog = "! incite_revolt(e5); petition_sanctuary(e145); abdicate(\"end\"); @r[id=e5] ! incite_revolt";
+        let stmts = parse_siltlang(prog).expect("exile & abdicate siltlang should parse");
+        assert_eq!(stmts.len(), 4);
+
+        match &stmts[0] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "incite_revolt");
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e5".into()));
+            }
+            other => panic!("expected incite_revolt Action, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "petition_sanctuary");
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e145".into()));
+            }
+            other => panic!("expected petition_sanctuary Action, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "abdicate");
+                assert_eq!(actions[0].args[0].value, ValueLit::Str("end".into()));
+            }
+            other => panic!("expected abdicate Action, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(5))));
+                assert_eq!(actions[0].name, "incite_revolt");
+                assert!(actions[0].args.is_empty());
+            }
+            other => panic!("expected region-targeted incite_revolt Action, got {other:?}"),
         }
     }
 }

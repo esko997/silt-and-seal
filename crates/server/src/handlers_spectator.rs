@@ -6,7 +6,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use protocol::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sim_core::{Courier, EntityLocation};
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -167,15 +167,28 @@ pub async fn get_thoughts(
     Ok(Json(list))
 }
 
+#[derive(Serialize)]
+pub struct NarratedEvent {
+    #[serde(flatten)]
+    pub event: WorldEvent,
+    pub narration: String,
+}
+
+#[derive(Deserialize)]
+pub struct ChronicleQuery {
+    pub limit: Option<usize>,
+}
+
 pub async fn get_chronicle(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(q): Query<LimitQuery>,
-) -> Result<Json<Vec<WorldEvent>>, (StatusCode, Json<ApiErrorBody>)> {
+) -> Result<Json<Vec<NarratedEvent>>, (StatusCode, Json<ApiErrorBody>)> {
     auth_gm(&state, &headers).await?;
     let rt = state.inner.read().await;
+    let w = &rt.engine.world;
     let limit = q.limit.unwrap_or(100);
-    let mut list: Vec<WorldEvent> = rt
+    let mut list: Vec<NarratedEvent> = rt
         .engine
         .bus
         .history
@@ -183,10 +196,51 @@ pub async fn get_chronicle(
         .rev()
         .filter(|e| e.chronicle_tier >= ChronicleTier::Minor)
         .take(limit)
-        .cloned()
+        .map(|e| NarratedEvent {
+            narration: narrate_event(w, e),
+            event: e.clone(),
+        })
         .collect();
     list.reverse();
     Ok(Json(list))
+}
+
+pub async fn get_chronicle_dispatches(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<ChronicleQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let limit = q.limit.unwrap_or(20).clamp(1, 200);
+    let dispatches = rt.store.list_chronicle_dispatches(limit).unwrap_or_default();
+    Ok(Json(serde_json::json!({ "dispatches": dispatches })))
+}
+
+pub async fn post_gm_chronicle_dispatch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ChronicleDispatchRequest>,
+) -> Result<Json<ChronicleDispatch>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let dispatch = rt.store.record_chronicle_dispatch(&req).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorBody {
+                code: "db_error".into(),
+                message: format!("failed to persist chronicle dispatch: {e}"),
+            }),
+        )
+    })?;
+    let _ = rt.spectator_tx.send(
+        serde_json::json!({
+            "type": "chronicle_dispatch",
+            "dispatch": dispatch,
+        })
+        .to_string(),
+    );
+    Ok(Json(dispatch))
 }
 
 #[derive(Deserialize)]
@@ -320,6 +374,693 @@ fn season_display(s: Season) -> &'static str {
     }
 }
 
+fn payload_entity(p: &serde_json::Value, key: &str) -> Option<EntityId> {
+    let v = p.get(key)?;
+    if let Some(n) = v.as_u64() {
+        Some(EntityId(n))
+    } else if let Some(s) = v.as_str() {
+        parse_entity_id(s)
+    } else {
+        None
+    }
+}
+
+fn resolve_entity_name(w: &sim_core::WorldState, id: EntityId) -> String {
+    if let Some(r) = w.graph.regions.get(&id) {
+        return r.name.clone();
+    }
+    if let Some(a) = w.graph.actors.get(&id) {
+        return a.name.clone();
+    }
+    if let Some(c) = w.graph.characters.get(&id) {
+        return c.name.clone();
+    }
+    if let Some(a) = w.graph.armies.get(&id) {
+        return a.name.clone();
+    }
+    if let Some(s) = w.graph.sites.get(&id) {
+        return s.name.clone();
+    }
+    if let Some(r) = w.graph.routes.get(&id) {
+        return r.name.clone();
+    }
+    if let Some(arc) = w.graph.archives.get(&id) {
+        if let Some(s) = w.graph.sites.get(&arc.site_id) {
+            return format!("{} Archive", s.name);
+        }
+        if let Some(r) = w.graph.regions.get(&arc.region_id) {
+            return format!("{} Archive", r.name);
+        }
+    }
+    id.to_string()
+}
+
+fn resolve_region_name(w: &sim_core::WorldState, id: EntityId) -> String {
+    if let Some(r) = w.graph.regions.get(&id) {
+        return r.name.clone();
+    }
+    if let Some(s) = w.graph.sites.get(&id) {
+        if let Some(r) = w.graph.regions.get(&s.region_id) {
+            return r.name.clone();
+        }
+    }
+    if let Some(arc) = w.graph.archives.get(&id) {
+        if let Some(r) = w.graph.regions.get(&arc.region_id) {
+            return r.name.clone();
+        }
+    }
+    resolve_entity_name(w, id)
+}
+
+fn resolve_actor_name(w: &sim_core::WorldState, id: EntityId) -> String {
+    w.graph
+        .actors
+        .get(&id)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| resolve_entity_name(w, id))
+}
+
+fn resolve_char_name(w: &sim_core::WorldState, id: EntityId) -> String {
+    w.graph
+        .characters
+        .get(&id)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| resolve_entity_name(w, id))
+}
+
+fn resolve_army_name(w: &sim_core::WorldState, id: EntityId) -> String {
+    w.graph
+        .armies
+        .get(&id)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| resolve_entity_name(w, id))
+}
+
+fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
+    let p = &ev.payload;
+    let prim = ev.primary_entity;
+    let sec0 = ev.secondary_entities.first().copied();
+    let sec1 = ev.secondary_entities.get(1).copied();
+    let sec2 = ev.secondary_entities.get(2).copied();
+
+    match ev.kind {
+        EventKind::LegendsMilestone => p
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Historic milestone at {}.", resolve_entity_name(w, prim))),
+        EventKind::GmInjection => {
+            let kind = p.get("kind").and_then(|v| v.as_str()).unwrap_or("event");
+            let rname = resolve_region_name(w, prim);
+            match p.get("text").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                Some(txt) => format!("GM intervention ({kind}) in {rname}: {txt}"),
+                None => format!("GM intervention ({kind}) struck {rname}."),
+            }
+        }
+        EventKind::HarvestProduced => {
+            let rname = resolve_region_name(w, prim);
+            let food = p.get("food").and_then(|v| v.as_i64()).unwrap_or(0);
+            let water = p.get("water").and_then(|v| v.as_i64()).unwrap_or(0);
+            format!("{rname} brought in a harvest ({food} food, {water} water).")
+        }
+        EventKind::HarvestFailed => {
+            let rname = resolve_region_name(w, prim);
+            format!("Harvest failed in {rname} (salinity/water stress).")
+        }
+        EventKind::AquiferShifted => {
+            let rname = resolve_region_name(w, prim);
+            if let Some(wt) = p.get("water_table").and_then(|v| v.as_f64()) {
+                format!("Aquifer shifted beneath {rname} (water table now {wt:.2}).")
+            } else {
+                format!("Subsurface aquifer shifted beneath {rname}.")
+            }
+        }
+        EventKind::SporeCloudDrifted => {
+            let to_name = resolve_region_name(w, prim);
+            let from_id = payload_entity(p, "from").or(sec0);
+            match from_id {
+                Some(fid) => format!(
+                    "Amber spore cloud drifted from {} into {to_name}.",
+                    resolve_region_name(w, fid)
+                ),
+                None => format!("Amber spore cloud drifted over {to_name}."),
+            }
+        }
+        EventKind::StormFormed => {
+            let rname = resolve_region_name(w, prim);
+            if let Some(dur) = p.get("duration").and_then(|v| v.as_u64()) {
+                format!("Glass storm formed over {rname} (expected {dur} ticks).")
+            } else {
+                format!("Glass storm formed over {rname}.")
+            }
+        }
+        EventKind::InfrastructureWorn => {
+            let sname = resolve_entity_name(w, prim);
+            let rname = payload_entity(p, "region")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            format!("{sname} suffered severe structural wear in {rname}.")
+        }
+        EventKind::InfrastructureFailed => {
+            let sname = p
+                .get("site")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| resolve_entity_name(w, prim));
+            let rname = payload_entity(p, "region")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            format!("CRITICAL: {sname} failed in {rname}!")
+        }
+        EventKind::ExperimentResolved => {
+            let rname = resolve_region_name(w, prim);
+            let aname = payload_entity(p, "actor")
+                .or(sec0)
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "Scholars".into());
+            let res = p.get("result").and_then(|v| v.as_str()).unwrap_or("concluded");
+            format!("{aname} concluded field experiment in {rname}: {res}.")
+        }
+        EventKind::CaravanDispatched => {
+            let aname = payload_entity(p, "actor")
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "A sovereign".into());
+            let from_name = payload_entity(p, "from")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "origin".into());
+            let to_name = payload_entity(p, "to")
+                .or(sec1)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "destination".into());
+            format!("{aname} dispatched a supply caravan from {from_name} to {to_name}.")
+        }
+        EventKind::CaravanArrived => {
+            let owner = payload_entity(p, "owner")
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "Supply".into());
+            let dest = payload_entity(p, "dest_region")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "destination".into());
+            format!("{owner} caravan arrived safely at {dest}.")
+        }
+        EventKind::CaravanRaided => {
+            let owner = payload_entity(p, "owner")
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "supply".into());
+            let route = payload_entity(p, "route")
+                .or(sec0)
+                .map(|r| resolve_entity_name(w, r))
+                .unwrap_or_else(|| "an overland route".into());
+            format!("Raiders struck a {owner} caravan along {route}!")
+        }
+        EventKind::ArmyMoved => {
+            let army = resolve_army_name(w, prim);
+            let dest = payload_entity(p, "to")
+                .or(payload_entity(p, "region"))
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "new ground".into());
+            format!("{army} marched into {dest}.")
+        }
+        EventKind::ArmyForaged => {
+            let rname = resolve_region_name(w, prim);
+            let army = payload_entity(p, "army")
+                .or(sec0)
+                .map(|a| resolve_army_name(w, a))
+                .unwrap_or_else(|| "An army".into());
+            let owner = payload_entity(p, "owner").map(|a| resolve_actor_name(w, a));
+            match owner {
+                Some(o) => format!("{army} ({o}) foraged off {rname}'s local stores."),
+                None => format!("{army} foraged off {rname}'s local stores."),
+            }
+        }
+        EventKind::BattleResolved => {
+            let rname = resolve_region_name(w, prim);
+            let army = payload_entity(p, "army")
+                .or(sec0)
+                .map(|a| resolve_army_name(w, a))
+                .unwrap_or_else(|| "Assailing troops".into());
+            let owner = payload_entity(p, "owner")
+                .map(|a| format!(" ({})", resolve_actor_name(w, a)))
+                .unwrap_or_default();
+            let losses = p.get("attacker_losses").and_then(|v| v.as_i64()).unwrap_or(0);
+            let repulsed = p.get("repulsed").and_then(|v| v.as_bool()).unwrap_or(false);
+            if repulsed {
+                format!("Battle in {rname}: {army}{owner} was repulsed with {losses} casualties.")
+            } else {
+                format!("Battle resolved in {rname} involving {army}{owner} ({losses} casualties).")
+            }
+        }
+        EventKind::RegionCaptured => {
+            let rname = resolve_region_name(w, prim);
+            let new_owner = payload_entity(p, "new_owner")
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "An invader".into());
+            match payload_entity(p, "prev_owner") {
+                Some(prev) => format!(
+                    "CONQUEST: {new_owner} captured {rname} from {}!",
+                    resolve_actor_name(w, prev)
+                ),
+                None => format!("CONQUEST: {new_owner} seized {rname}!"),
+            }
+        }
+        EventKind::SkimCommitted => {
+            let rname = resolve_region_name(w, prim);
+            let gov = payload_entity(p, "governor")
+                .or(sec0)
+                .map(|c| resolve_char_name(w, c))
+                .unwrap_or_else(|| "An official".into());
+            let amt = p.get("amount").and_then(|v| v.as_i64()).unwrap_or(0);
+            format!("Governor {gov} secretly skimmed {amt} food from {rname} granaries.")
+        }
+        EventKind::FailureHidden => {
+            let rname = resolve_region_name(w, prim);
+            let gov = payload_entity(p, "governor")
+                .or(sec0)
+                .map(|c| resolve_char_name(w, c))
+                .unwrap_or_else(|| "An official".into());
+            let rep = p.get("reported_unrest").and_then(|v| v.as_f64());
+            let tru = p.get("true_unrest").and_then(|v| v.as_f64());
+            match (rep, tru) {
+                (Some(r), Some(t)) => format!(
+                    "Governor {gov} concealed unrest in {rname} (reported {r:.2}, true {t:.2})."
+                ),
+                _ => format!("Governor {gov} falsified civic failure reports in {rname}."),
+            }
+        }
+        EventKind::TariffEvaded => {
+            let route = sec0
+                .map(|r| resolve_entity_name(w, r))
+                .unwrap_or_else(|| "a border route".into());
+            let act = p.get("actual").and_then(|v| v.as_i64()).unwrap_or(0);
+            let dec = p.get("declared").and_then(|v| v.as_i64()).unwrap_or(0);
+            format!("Smugglers on {route} evaded salvage tariffs (declared {dec}, carried {act}).")
+        }
+        EventKind::UnrestSpike => {
+            let rname = resolve_region_name(w, prim);
+            if let Some(u) = p.get("unrest").and_then(|v| v.as_f64()) {
+                format!("Civic unrest spiked in {rname} (now {u:.2})!")
+            } else {
+                format!("Civic unrest spiked across {rname}!")
+            }
+        }
+        EventKind::HeresyEmerged => {
+            let rname = resolve_region_name(w, prim);
+            if let Some(h) = p.get("heresy_pressure").and_then(|v| v.as_f64()) {
+                format!("Heterodox fervor emerged in {rname} (heresy pressure {h:.2}).")
+            } else {
+                format!("Heterodox fervor emerged in {rname}.")
+            }
+        }
+        EventKind::CoupLaunched => {
+            let rname = resolve_region_name(w, prim);
+            let gov = p
+                .get("conspirator")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| sec0.map(|c| resolve_char_name(w, c)))
+                .unwrap_or_else(|| "A rebellious governor".into());
+            let new_realm = payload_entity(p, "new_actor")
+                .or(sec2)
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "a breakaway realm".into());
+            format!("COUP in {rname}! Governor {gov} seceded to form {new_realm}.")
+        }
+        EventKind::SovereignExiled => {
+            let aname = resolve_actor_name(w, prim);
+            format!("FALL OF A REALM: {aname} lost its final hold and fled into exile!")
+        }
+        EventKind::OfficialPurged => {
+            let victim = resolve_char_name(w, prim);
+            let actor = sec0
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "The crown".into());
+            let rname = sec1
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "the province".into());
+            match payload_entity(p, "replacement") {
+                Some(rep) => format!(
+                    "{actor} purged {victim} in {rname} and appointed {}.",
+                    resolve_char_name(w, rep)
+                ),
+                None => format!("{actor} purged {victim} from office in {rname}."),
+            }
+        }
+        EventKind::DispatchSent => {
+            let from = payload_entity(p, "from")
+                .or(sec0)
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "A faction".into());
+            let to = payload_entity(p, "to")
+                .or(sec1)
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "another court".into());
+            format!("{from} dispatched a sealed courier to {to}.")
+        }
+        EventKind::CourierIntercepted => {
+            let spy = payload_entity(p, "interceptor")
+                .or(sec1)
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "Rival".into());
+            let rname = payload_entity(p, "region")
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "the frontier".into());
+            format!("{spy}'s operatives intercepted a courier passing through {rname}!")
+        }
+        EventKind::CourierAltered => {
+            let spy = payload_entity(p, "interceptor")
+                .or_else(|| payload_entity(p, "actor"))
+                .or(sec1)
+                .map(|a| resolve_actor_name(w, a));
+            let rname = payload_entity(p, "region").map(|r| resolve_region_name(w, r));
+            match (spy, rname) {
+                (Some(s), Some(r)) => {
+                    format!("{s}'s operatives altered a sealed courier in {r}!")
+                }
+                (Some(s), None) => format!("{s}'s operatives altered a sealed courier in transit!"),
+                (None, Some(r)) => format!("Spies tampered with a sealed courier in {r}!"),
+                (None, None) => "Spies altered a sealed diplomatic courier in transit!".into(),
+            }
+        }
+        EventKind::CourierDelivered => {
+            let sender = sec0
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "an envoy".into());
+            let recip = sec1
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "the court".into());
+            let subj = p
+                .get("subject")
+                .and_then(|v| v.as_str())
+                .unwrap_or("sealed dispatch");
+            format!("Courier from {sender} delivered \"{subj}\" to {recip}.")
+        }
+        EventKind::AuditDispatched => {
+            let rname = resolve_region_name(w, prim);
+            let actor = sec0
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "The crown".into());
+            format!("{actor} dispatched an auditor to inspect {rname}.")
+        }
+        EventKind::AuditDiscrepancyFound => {
+            let rname = resolve_region_name(w, prim);
+            format!("Auditor uncovered falsified ledgers in {rname}!")
+        }
+        EventKind::AuditClean => {
+            let rname = resolve_region_name(w, prim);
+            format!("Audit of {rname} closed clean — ledgers matched physical stocks.")
+        }
+        EventKind::ContradictionDetected => {
+            let rname = resolve_region_name(w, prim);
+            let off = p.get("official").and_then(|v| v.as_i64());
+            let obs = p.get("caravan_saw").and_then(|v| v.as_i64());
+            match (off, obs) {
+                (Some(o), Some(c)) => format!(
+                    "Caravan contradicted {rname}'s official food ledger (reported {o}, saw {c})!"
+                ),
+                _ => format!("Field report contradicted {rname}'s official ledger!"),
+            }
+        }
+        EventKind::ArchiveEntryWritten => {
+            let actor = sec0
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "Scribes".into());
+            let site = sec1
+                .map(|s| resolve_entity_name(w, s))
+                .unwrap_or_else(|| resolve_entity_name(w, prim));
+            let eid = p
+                .get("entry_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("treatise");
+            format!("{actor} inscribed archive entry '{eid}' at {site}.")
+        }
+        EventKind::ArchiveEntryDecayed => {
+            let rname = sec0
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            let eid = p
+                .get("entry_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("record");
+            if let Some(cl) = p.get("clarity").and_then(|v| v.as_f64()) {
+                format!(
+                    "Archive entry '{eid}' in {rname} degraded to {:.0}% clarity.",
+                    cl * 100.0
+                )
+            } else {
+                format!("Archive entry '{eid}' in {rname} degraded from decay.")
+            }
+        }
+        EventKind::ArchiveCaptured => {
+            let rname = payload_entity(p, "region")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            let owner = payload_entity(p, "new_owner")
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "Conquerors".into());
+            format!("{owner} captured the archives of {rname}!")
+        }
+        EventKind::ArchiveBurned => {
+            let rname = sec0
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            let eid = p
+                .get("entry_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("treatise");
+            let reason = p.get("reason").and_then(|v| v.as_str()).unwrap_or("purge");
+            format!("ARCHIVE BURNED in {rname}! Entry '{eid}' was destroyed ({reason}).")
+        }
+        EventKind::ArchiveStolen => {
+            let rname = resolve_region_name(w, prim);
+            let thief = sec0
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "Rival".into());
+            let eid = p
+                .get("entry_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("treatise");
+            format!("{thief}'s spies stole archive entry '{eid}' from {rname}!")
+        }
+        EventKind::RefugeeWaveSpawned => {
+            let size = p.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+            let prof = p
+                .get("profession")
+                .and_then(|v| v.as_str())
+                .unwrap_or("migrant");
+            let creed = p.get("creed").and_then(|v| v.as_str()).unwrap_or("mixed");
+            let orig = payload_entity(p, "origin")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "homeland".into());
+            let dest = payload_entity(p, "dest")
+                .or(sec1)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "neighboring basin".into());
+            format!("{size} {prof}s ({creed}) fled {orig} toward {dest}.")
+        }
+        EventKind::RefugeeArrived => {
+            let size = p.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+            let dest = payload_entity(p, "dest")
+                .or(sec1)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "a refuge".into());
+            format!("{size} refugees arrived and settled in {dest}.")
+        }
+        EventKind::CreedSchism => {
+            let rname = payload_entity(p, "region")
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            let conv = p.get("converted").and_then(|v| v.as_i64()).unwrap_or(0);
+            let creed = p
+                .get("minority_creed")
+                .and_then(|v| v.as_str())
+                .unwrap_or("a new creed");
+            format!("Creed schism in {rname}: {conv} locals converted to {creed}.")
+        }
+        EventKind::PriceSpike => {
+            let rname = resolve_region_name(w, prim);
+            let fp = p.get("food_price").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            format!("Food price spiked to ${fp:.2} in {rname}!")
+        }
+        EventKind::MerchantArbitrageDispatched => {
+            let orig = payload_entity(p, "origin")
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "surplus market".into());
+            let dest = payload_entity(p, "dest")
+                .or(sec1)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "shortage market".into());
+            format!("Free merchants sent an arbitrage caravan from {orig} to {dest}.")
+        }
+        EventKind::CurrencyDebased => {
+            let aname = resolve_actor_name(w, prim);
+            let code = p.get("code").and_then(|v| v.as_str()).unwrap_or("coin");
+            let purity = p.get("purity").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            format!(
+                "{aname} debased {code} currency (purity now {:.0}%).",
+                purity * 100.0
+            )
+        }
+        EventKind::DebtBorrowed => {
+            let aname = resolve_actor_name(w, prim);
+            let amt = p.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let cred = sec0
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "basin".into());
+            format!("{aname} borrowed {amt:.0} coin from {cred} Merchant Houses.")
+        }
+        EventKind::DebtRepaid => {
+            let aname = resolve_actor_name(w, prim);
+            let paid = p.get("paid").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            let rem = p
+                .get("remaining_debt")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            format!("{aname} repaid {paid:.0} coin of sovereign debt ({rem:.0} remaining).")
+        }
+        EventKind::DebtDefaulted => {
+            let aname = resolve_actor_name(w, prim);
+            let prin = p
+                .get("defaulted_principal")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let until = p
+                .get("credit_frozen_until")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            format!(
+                "DEFAULT! {aname} defaulted on {prin:.0} coin of debt (credit frozen until t{until})."
+            )
+        }
+        EventKind::ArmyMutinied => {
+            let army_id = payload_entity(p, "army").unwrap_or(prim);
+            let army = p
+                .get("army_name")
+                .or_else(|| p.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| resolve_army_name(w, army_id));
+            let reg = payload_entity(p, "region")
+                .or_else(|| {
+                    ev.secondary_entities
+                        .iter()
+                        .copied()
+                        .find(|id| w.graph.regions.contains_key(id))
+                })
+                .or_else(|| w.graph.armies.get(&army_id).map(|a| a.location.current_region()))
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "the field".into());
+            let reason_raw = p
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("unpaid wages");
+            let reason = match reason_raw {
+                "unpaid_bankruptcy" => "unpaid wages".to_string(),
+                other => other.replace('_', " "),
+            };
+            format!("MUTINY! {army} dissolved over {reason} in {reg}.")
+        }
+        EventKind::ExileRevoltIncited => {
+            let actor_id = payload_entity(p, "actor")
+                .or_else(|| payload_entity(p, "exile"))
+                .unwrap_or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        prim
+                    } else {
+                        sec0.unwrap_or(prim)
+                    }
+                });
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let aname = resolve_actor_name(w, actor_id);
+            let rname = resolve_region_name(w, reg_id);
+            let reclaimed = p
+                .get("reclaimed")
+                .or_else(|| p.get("success"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if reclaimed {
+                format!("Exiled {aname} incited a loyalist uprising and reclaimed {rname}!")
+            } else {
+                format!("Exiled {aname} incited a loyalist uprising in {rname}!")
+            }
+        }
+        EventKind::ExileSanctuaryPetitioned => {
+            let aname = resolve_actor_name(w, prim);
+            let host = payload_entity(p, "host")
+                .or_else(|| payload_entity(p, "target_actor"))
+                .or_else(|| payload_entity(p, "patron"))
+                .or_else(|| payload_entity(p, "to_actor"))
+                .or(sec0)
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| "a rival court".into());
+            format!("Exiled {aname} petitioned {host} for sanctuary and backing.")
+        }
+        EventKind::ActorAbdicated => {
+            let aname = resolve_actor_name(w, prim);
+            match p
+                .get("epitaph")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+            {
+                Some(ep) => format!("{aname} abdicated and passed into history: \"{ep}\""),
+                None => format!("{aname} abdicated and passed into history."),
+            }
+        }
+        EventKind::PolicyFired => {
+            let aname = resolve_actor_name(w, prim);
+            let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
+            let act = p.get("action").and_then(|v| v.as_str()).unwrap_or("action");
+            let target = sec0
+                .map(|t| resolve_entity_name(w, t))
+                .unwrap_or_else(|| "domain".into());
+            format!("{aname}'s standing policy '{pol}' fired {act} on {target}.")
+        }
+        EventKind::OrderExecuted => {
+            let aname = resolve_actor_name(w, prim);
+            let verb = p.get("verb").and_then(|v| v.as_str()).unwrap_or("order");
+            match p.get("note").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                Some(note) => format!("{aname} executed '{verb}': {note}."),
+                None => format!("{aname} executed '{verb}'."),
+            }
+        }
+        EventKind::OrderRejected => {
+            let aname = resolve_actor_name(w, prim);
+            let verb = p.get("verb").and_then(|v| v.as_str()).unwrap_or("order");
+            let reason = p
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("rejected");
+            format!("{aname}'s '{verb}' order was rejected ({reason}).")
+        }
+    }
+}
+
+struct ActivityHealthAlert {
+    actor_id: ActorId,
+    actor_name: String,
+    state: String,
+    detail: String,
+    stale_seconds: Option<u64>,
+}
+
 struct CrisisEntry {
     sev_rank: u8,
     region_id: RegionId,
@@ -341,6 +1082,8 @@ struct DeceptionFinding {
 
 fn compute_crises_and_digest(
     w: &sim_core::WorldState,
+    history: &[WorldEvent],
+    activity_alerts: &[ActivityHealthAlert],
 ) -> (Vec<serde_json::Value>, Vec<String>) {
     let mut entries: Vec<CrisisEntry> = Vec::new();
     let mut food_alerts: Vec<(i64, f64, String, String)> = Vec::new();
@@ -351,6 +1094,11 @@ fn compute_crises_and_digest(
     let mut fog_alerts: Vec<(f64, f64, String)> = Vec::new();
     let mut default_alerts: Vec<(String, String, u64)> = Vec::new();
     let mut fx_alerts: Vec<(f64, String, String)> = Vec::new();
+    let mut exiled_actors: Vec<String> = Vec::new();
+    let mut retired_actors: Vec<String> = Vec::new();
+    let mut mutiny_alerts: Vec<String> = Vec::new();
+    let mut offline_alerts: Vec<String> = Vec::new();
+    let fallback_rid = w.graph.regions.keys().next().copied().unwrap_or(EntityId(0));
 
     for r in w.graph.regions.values() {
         let tdata = w.truth.entities.get(&r.id);
@@ -728,6 +1476,98 @@ fn compute_crises_and_digest(
         }
     }
 
+    // 6. Wave 2D: Exiled sovereigns, fallen/retired actors, recent army mutinies, and offline/errored agents
+    for actor in w.graph.actors.values() {
+        let cap_rid = w
+            .graph
+            .actor_capital_region(actor.id)
+            .or_else(|| w.graph.actor_regions(actor.id).into_iter().next())
+            .unwrap_or(fallback_rid);
+        if !actor.active {
+            retired_actors.push(actor.name.clone());
+            entries.push(CrisisEntry {
+                sev_rank: 2,
+                region_id: cap_rid,
+                json: serde_json::json!({
+                    "kind": "actor_retired",
+                    "severity": "medium",
+                    "label": format!("{} fallen", actor.name),
+                    "region_id": cap_rid,
+                    "detail": format!("{} abdicated or fell from history.", actor.name),
+                }),
+            });
+        } else if actor.actor_kind == ActorKind::Exile {
+            exiled_actors.push(actor.name.clone());
+            entries.push(CrisisEntry {
+                sev_rank: 1,
+                region_id: cap_rid,
+                json: serde_json::json!({
+                    "kind": "actor_exiled",
+                    "severity": "high",
+                    "label": format!("{} exiled", actor.name),
+                    "region_id": cap_rid,
+                    "detail": format!("{} lost its final hold and now operates from exile.", actor.name),
+                }),
+            });
+        }
+    }
+
+    for ev in history
+        .iter()
+        .rev()
+        .filter(|e| e.kind == EventKind::ArmyMutinied && e.tick <= w.tick && w.tick.saturating_sub(e.tick) <= 30)
+        .take(4)
+    {
+        let narr = narrate_event(w, ev);
+        let reg_id = payload_entity(&ev.payload, "region")
+            .or_else(|| {
+                ev.secondary_entities
+                    .iter()
+                    .copied()
+                    .find(|id| w.graph.regions.contains_key(id))
+            })
+            .or_else(|| w.graph.armies.get(&ev.primary_entity).map(|a| a.location.current_region()))
+            .unwrap_or(fallback_rid);
+        let rname = resolve_region_name(w, reg_id);
+        mutiny_alerts.push(narr.clone());
+        entries.push(CrisisEntry {
+            sev_rank: 0,
+            region_id: reg_id,
+            json: serde_json::json!({
+                "kind": "army_mutiny",
+                "severity": "critical",
+                "label": format!("Mutiny ({rname})"),
+                "region_id": reg_id,
+                "detail": narr,
+            }),
+        });
+    }
+
+    for al in activity_alerts {
+        let cap_rid = w
+            .graph
+            .actor_capital_region(al.actor_id)
+            .or_else(|| w.graph.actor_regions(al.actor_id).into_iter().next())
+            .unwrap_or(fallback_rid);
+        let msg = if let Some(age) = al.stale_seconds.filter(|&s| s > 120) {
+            format!("{} runner offline ({age}s without heartbeat): {}", al.actor_name, al.detail)
+        } else {
+            format!("{} runner {}: {}", al.actor_name, al.state, al.detail)
+        };
+        offline_alerts.push(msg.clone());
+        entries.push(CrisisEntry {
+            sev_rank: 1,
+            region_id: cap_rid,
+            json: serde_json::json!({
+                "kind": "agent_offline",
+                "severity": "high",
+                "label": format!("{} {}", al.actor_name, al.state),
+                "region_id": cap_rid,
+                "detail": msg,
+            }),
+        });
+    }
+
     entries.sort_by_key(|e| (e.sev_rank, e.region_id.0));
     let crises: Vec<serde_json::Value> = entries.into_iter().map(|e| e.json).collect();
 
@@ -786,7 +1626,10 @@ fn compute_crises_and_digest(
         digest.push(line);
     }
 
-    // Bullet C: Active coup plot
+    // Bullet C: Active coup plot / recent army mutiny / exiled or fallen realms / offline agents
+    if let Some(m) = mutiny_alerts.first() {
+        digest.push(m.clone());
+    }
     if let Some((gov_name, reg_name, loy)) = coup_alerts.first() {
         let extra = if coup_alerts.len() > 1 {
             format!(" ({} total coup plots active)", coup_alerts.len())
@@ -795,6 +1638,20 @@ fn compute_crises_and_digest(
         };
         digest.push(format!(
             "Gov. {gov_name} is plotting a coup in {reg_name} (loyalty {loy:.2}){extra}."
+        ));
+    }
+    if !exiled_actors.is_empty() {
+        digest.push(format!(
+            "Exiled sovereign(s) plotting a comeback: {}.",
+            exiled_actors.join(", ")
+        ));
+    }
+    if !offline_alerts.is_empty() {
+        digest.push(offline_alerts[0].clone());
+    } else if !retired_actors.is_empty() {
+        digest.push(format!(
+            "Fallen / abdicated realm(s): {}.",
+            retired_actors.join(", ")
         ));
     }
 
@@ -1258,11 +2115,20 @@ pub async fn get_world_snapshot(
         })
         .collect();
 
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let mut activities: Vec<serde_json::Value> = Vec::new();
+    let mut activity_alerts: Vec<ActivityHealthAlert> = Vec::new();
+
     let actors: Vec<serde_json::Value> = w
         .graph
         .actors
         .values()
         .map(|a| {
+            let owned_regions = w.graph.actor_regions(a.id);
             let policies: Vec<serde_json::Value> = w
                 .policies
                 .get(&a.id)
@@ -1300,16 +2166,133 @@ pub async fn get_world_snapshot(
                     "debt_total": debt_total,
                 })
             });
+
+            let avg_unrest = if owned_regions.is_empty() {
+                0.0
+            } else {
+                let sum: f64 = owned_regions
+                    .iter()
+                    .map(|rid| {
+                        w.truth
+                            .get_measured(*rid, "unrest")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)
+                    })
+                    .sum();
+                sum / owned_regions.len() as f64
+            };
+            let realm_status = if !a.active {
+                "fallen"
+            } else if a.actor_kind == ActorKind::Exile {
+                "exiled"
+            } else if w
+                .currencies
+                .get(&a.id)
+                .map(|c| c.credit_frozen_until > w.tick)
+                .unwrap_or(false)
+            {
+                "bankrupt"
+            } else if avg_unrest > 0.65 {
+                "distressed"
+            } else {
+                "stable"
+            };
+
+            let raw_act = rt.actor_activities.get(&a.id);
+            let activity_json = if !a.active {
+                serde_json::json!({
+                    "actor_id": a.id,
+                    "actor_name": a.name,
+                    "state": "retired",
+                    "detail": "abdicated / fallen",
+                    "step": serde_json::Value::Null,
+                    "max_steps": serde_json::Value::Null,
+                    "model": raw_act.and_then(|x| x.model.clone()),
+                    "tick": raw_act.map(|x| x.tick).unwrap_or(w.tick),
+                    "updated_at_epoch": raw_act.map(|x| x.updated_at_epoch).unwrap_or(0),
+                    "error_count": 0,
+                    "stale_seconds": serde_json::Value::Null,
+                })
+            } else if let Some(act) = raw_act {
+                let age_secs = now_epoch.saturating_sub(act.updated_at_epoch);
+                let is_stale = !is_historical && act.updated_at_epoch > 0 && age_secs > 120;
+                let (eff_state, eff_detail) = if is_stale {
+                    (
+                        "offline".to_string(),
+                        format!("no heartbeat for {age_secs}s (last: {})", act.state),
+                    )
+                } else {
+                    (act.state.clone(), act.detail.clone())
+                };
+                if !is_historical && (is_stale || eff_state == "error") {
+                    activity_alerts.push(ActivityHealthAlert {
+                        actor_id: a.id,
+                        actor_name: a.name.clone(),
+                        state: eff_state.clone(),
+                        detail: eff_detail.clone(),
+                        stale_seconds: if act.updated_at_epoch > 0 {
+                            Some(age_secs)
+                        } else {
+                            None
+                        },
+                    });
+                }
+                serde_json::json!({
+                    "actor_id": a.id,
+                    "actor_name": a.name,
+                    "state": eff_state,
+                    "detail": eff_detail,
+                    "step": act.step,
+                    "max_steps": act.max_steps,
+                    "model": act.model,
+                    "tick": act.tick,
+                    "updated_at_epoch": act.updated_at_epoch,
+                    "error_count": act.error_count,
+                    "stale_seconds": if act.updated_at_epoch > 0 { serde_json::json!(age_secs) } else { serde_json::Value::Null },
+                })
+            } else if a.actor_kind == ActorKind::Exile {
+                serde_json::json!({
+                    "actor_id": a.id,
+                    "actor_name": a.name,
+                    "state": "exiled",
+                    "detail": "landless sovereign in exile",
+                    "step": serde_json::Value::Null,
+                    "max_steps": serde_json::Value::Null,
+                    "model": serde_json::Value::Null,
+                    "tick": w.tick,
+                    "updated_at_epoch": 0,
+                    "error_count": 0,
+                    "stale_seconds": serde_json::Value::Null,
+                })
+            } else {
+                serde_json::json!({
+                    "actor_id": a.id,
+                    "actor_name": a.name,
+                    "state": "idle",
+                    "detail": "",
+                    "step": serde_json::Value::Null,
+                    "max_steps": serde_json::Value::Null,
+                    "model": serde_json::Value::Null,
+                    "tick": w.tick,
+                    "updated_at_epoch": 0,
+                    "error_count": 0,
+                    "stale_seconds": serde_json::Value::Null,
+                })
+            };
+
+            activities.push(activity_json.clone());
+
             serde_json::json!({
                 "id": a.id,
                 "name": a.name,
                 "actor_kind": a.actor_kind,
                 "active": a.active,
-                "region_count": w.graph.actor_regions(a.id).len(),
+                "realm_status": realm_status,
+                "region_count": owned_regions.len(),
                 "doctrine_tags": a.doctrine_tags,
                 "policies": policies,
                 "bureaucratic_capacity": w.bureaucratic_capacity(a.id),
-                "activity": rt.actor_activities.get(&a.id),
+                "activity": activity_json,
                 "currency": actor_currency,
             })
         })
@@ -1452,13 +2435,31 @@ pub async fn get_world_snapshot(
         rt.engine.state_hash()
     };
 
-    let (crises, situation_digest) = compute_crises_and_digest(w);
+    let recent_events: Vec<NarratedEvent> = rt
+        .engine
+        .bus
+        .history
+        .iter()
+        .rev()
+        .filter(|e| e.chronicle_tier != ChronicleTier::Silent && (!is_historical || e.tick <= w.tick))
+        .take(40)
+        .map(|e| NarratedEvent {
+            narration: narrate_event(w, e),
+            event: e.clone(),
+        })
+        .collect();
+
+    let chronicle_dispatches = rt.store.list_chronicle_dispatches(12).unwrap_or_default();
+
+    let (crises, situation_digest) =
+        compute_crises_and_digest(w, &rt.engine.bus.history, &activity_alerts);
 
     Ok(Json(serde_json::json!({
         "world_id": w.world_id,
         "seed": w.seed,
         "tick": w.tick,
         "live_tick": rt.engine.world.tick,
+        "server_epoch": now_epoch,
         "is_historical": is_historical,
         "season": w.season(),
         "paused": rt.paused,
@@ -1466,6 +2467,7 @@ pub async fn get_world_snapshot(
         "state_hash": state_hash,
         "physics": w.physics,
         "actors": actors,
+        "activities": activities,
         "regions": regions,
         "routes": routes,
         "caravans": caravans,
@@ -1476,6 +2478,8 @@ pub async fn get_world_snapshot(
         "currencies": currencies,
         "debts": debts,
         "refugees": refugees,
+        "recent_events": recent_events,
+        "chronicle_dispatches": chronicle_dispatches,
         "crises": crises,
         "situation_digest": situation_digest,
     })))

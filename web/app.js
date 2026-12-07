@@ -7,14 +7,14 @@ import {
 } from "./tooltips.js";
 
 const FACTION_PALETTE = [
-  "#e59f4b",
-  "#63bdb3",
-  "#96bd70",
-  "#d47a94",
-  "#86a8e8",
-  "#d6b85a",
-  "#c97f55",
-  "#9f8cd6",
+  "#e09a3e",
+  "#52b2a5",
+  "#8ec06c",
+  "#d97892",
+  "#7ca4eb",
+  "#e0c056",
+  "#d47d4e",
+  "#a28ede",
 ];
 
 const state = {
@@ -26,6 +26,7 @@ const state = {
   thoughts: [],
   couriersAll: [],
   chronicle: [],
+  dispatches: [],
   snapshotTicks: [],
   replayTick: null, // null = LIVE
   lens: "god", // "god" or "e137"
@@ -34,11 +35,15 @@ const state = {
   selectedRegionId: null,
   zoomedRegionId: null, // null = Macro World Map, number = 72x28 Local Site Zoom
   selectedCourierId: null,
+  selectedActorId: null, // Left-rail faction highlight/filter on map
   highlightedGlyphs: null, // Set<string> | null for interactive legend highlighting
   highlightRaf: null,
-  crisisCycleIdx: {},
   ws: null,
-  chronicleFilter: "all",
+  connected: false,
+  legendPinned: false,
+  activeTab: "story", // default active tab
+  storyFilter: "all", // "all" | "chronicler" | "minds" | "letters" | "events"
+  storyShowMinor: false,
   dfLayout: { cellW: 8, cellH: 14, offX: 0, offY: 0 },
 };
 
@@ -70,24 +75,225 @@ function fmtVal(fv) {
   return typeof fv === "number" && !Number.isInteger(fv) ? fv.toFixed(2) : String(fv);
 }
 
+function fmtInt(n) {
+  if (n == null || !Number.isFinite(Number(n))) return "0";
+  return Math.round(Number(n)).toLocaleString("en-US");
+}
+
 function actorColor(actorId) {
   if (!state.world || actorId == null) return "#544a3f";
-  const idx = state.world.actors.findIndex((a) => a.id === actorId);
+  const idx = (state.world.actors || []).findIndex((a) => a.id === actorId);
   return idx >= 0 ? FACTION_PALETTE[idx % FACTION_PALETTE.length] : "#8d8170";
+}
+
+function actorShortName(actorId) {
+  if (!state.world || actorId == null) return "Unclaimed";
+  const a = (state.world.actors || []).find((x) => x.id === actorId);
+  return a ? a.name : `e${actorId}`;
 }
 
 function actorName(actorId) {
   if (!state.world || actorId == null) return "Unclaimed";
-  const a = state.world.actors.find((x) => x.id === actorId);
+  const a = (state.world.actors || []).find((x) => x.id === actorId);
   return a ? `${a.name} (e${a.id})` : `e${actorId}`;
 }
 
 function regionById(id) {
   if (!state.world || id == null) return null;
-  return state.world.regions.find((r) => r.id === id) || null;
+  return (state.world.regions || []).find((r) => r.id === id) || null;
 }
 
-// === Visual Micro-Bars & Semantic Labels ===
+function regionName(id) {
+  const r = regionById(id);
+  return r ? r.name : id != null ? `e${id}` : "Basin";
+}
+
+function actorCurrency(actorId) {
+  if (!state.world || actorId == null) return null;
+  const fromTop = (state.world.currencies || []).find((c) => c.actor_id === actorId);
+  if (fromTop) return fromTop;
+  const a = (state.world.actors || []).find((x) => x.id === actorId);
+  return a?.currency || null;
+}
+
+function getActorActivity(actor) {
+  if (!actor) return null;
+  const fromTop = (state.world?.activities || []).find((x) => x.actor_id === actor.id);
+  return fromTop || actor.activity || null;
+}
+
+function getRealmStatus(actor, world) {
+  if (!actor) return "stable";
+  if (actor.realm_status) return String(actor.realm_status).toLowerCase();
+  if (actor.actor_kind === "exile") return "exiled";
+  if (actor.active === false && (actor.region_count ?? 0) === 0) return "fallen";
+  const cur = actorCurrency(actor.id);
+  if (cur && cur.credit_frozen_until > (world?.tick ?? 0)) return "bankrupt";
+  if ((actor.region_count ?? 0) === 0) return "exiled";
+  return "stable";
+}
+
+function realmStatusLabel(status) {
+  switch (status) {
+    case "distressed": return "DISTRESSED";
+    case "bankrupt": return "BANKRUPT";
+    case "exiled": return "EXILED";
+    case "fallen": return "FALLEN";
+    default: return "SOVEREIGN";
+  }
+}
+
+function shortModelName(model) {
+  if (!model) return "";
+  const s = String(model).trim();
+  const base = s.includes("/") ? s.split("/").pop() : s;
+  return base.split(":")[0].slice(0, 14);
+}
+
+function translateActivityDetail(detail, actState) {
+  const raw = String(detail || "").trim();
+  if (!raw) {
+    if (actState === "thinking") return "Deliberating next decree";
+    if (actState === "tool") return "Issuing state command";
+    if (actState === "error") return "Turn failed — retrying";
+    if (actState === "backoff") return "Cooling down before retry";
+    if (actState === "offline") return "No recent heartbeat";
+    if (actState === "exiled") return "Plotting from exile";
+    if (actState === "retired") return "Yielded the seal";
+    return "Awaiting next turn";
+  }
+
+  const low = raw.toLowerCase();
+  // Translate raw CLI/tool calls into plain English
+  if (low.startsWith("silt ") || low.includes("silt ")) {
+    if (/\bsilt\s+(x|survey|status|map|inspect|world|brief|look)\b/.test(low)) return "Surveying realm & markets";
+    if (/\bpolicy\b/.test(low)) return "Setting border & tax policy";
+    if (/\bdebase\b/.test(low)) return "Debasing sovereign currency";
+    if (/\b(borrow|repay|default|debt|loan)\b/.test(low)) return "Managing sovereign debt";
+    if (/\bsubsid/.test(low)) return "Subsidizing distressed market";
+    if (/\b(caravan|dispatch|ship|convoy|supply)\b/.test(low)) return "Dispatching supply caravan";
+    if (/\baudit/.test(low)) return "Ordering regional audit";
+    if (/\b(spy|operative|forge|infiltrat|embed)\b/.test(low)) return "Running covert operation";
+    if (/\b(courier|letter|send|diplom|treaty|missive)\b/.test(low)) return "Sending diplomatic letter";
+    if (/\b(army|march|levy|garrison|attack|mobilize|muster)\b/.test(low)) return "Directing military forces";
+    if (/\b(appoint|purge|dismiss|governor|office)\b/.test(low)) return "Reshuffling regional officials";
+    if (/\b(archive|recopy|excavat|experiment|treatise|research)\b/.test(low)) return "Researching basin ecology";
+    if (/\babdicate\b/.test(low)) return "Contemplating abdication";
+    const m = raw.match(/silt\s+([a-z0-9_-]+)/i);
+    if (m) return `Executing ${m[1]}`;
+  }
+
+  if (low.startsWith("tool:") || low.startsWith("cmd:")) {
+    return translateActivityDetail(`silt ${raw.slice(raw.indexOf(":") + 1).trim()}`, actState);
+  }
+  return raw.length > 48 ? `${raw.slice(0, 47)}…` : raw;
+}
+
+function formatMindStatus(actor, act) {
+  const st = String(act?.state || (actor?.active === false ? "retired" : "sleeping")).toLowerCase();
+  const stepStr = act?.step && act?.max_steps ? ` ${act.step}/${act.max_steps}` : "";
+  const errStr = act?.error_count && act.error_count > 1 ? `×${act.error_count}` : "";
+
+  let badgeText = "● IDLE";
+  let badgeClass = "ms-sleeping";
+  switch (st) {
+    case "thinking":
+      badgeText = `◉ THINK${stepStr}`;
+      badgeClass = "ms-thinking";
+      break;
+    case "tool":
+      badgeText = "⚙ ACTING";
+      badgeClass = "ms-tool";
+      break;
+    case "error":
+      badgeText = `▲ ERR${errStr}`;
+      badgeClass = "ms-error";
+      break;
+    case "backoff":
+      badgeText = "◌ BACKOFF";
+      badgeClass = "ms-backoff";
+      break;
+    case "offline":
+      badgeText = "✖ OFFLINE";
+      badgeClass = "ms-offline";
+      break;
+    case "exiled":
+      badgeText = "◇ EXILED";
+      badgeClass = "ms-exiled";
+      break;
+    case "retired":
+      badgeText = "† RETIRED";
+      badgeClass = "ms-retired";
+      break;
+    default:
+      badgeText = "● IDLE";
+      badgeClass = "ms-sleeping";
+      break;
+  }
+
+  const plainText = translateActivityDetail(act?.detail, st);
+  const model = shortModelName(act?.model);
+  const rawParts = [];
+  if (model) rawParts.push(`model=${model}`);
+  if (act?.step && act?.max_steps) rawParts.push(`step=${act.step}/${act.max_steps}`);
+  if (act?.error_count) rawParts.push(`errors=${act.error_count}`);
+  if (act?.stale_seconds != null && act.stale_seconds > 0) rawParts.push(`stale=${Math.round(act.stale_seconds)}s`);
+  if (act?.detail) rawParts.push(`raw="${act.detail}"`);
+
+  return {
+    state: st,
+    badgeText,
+    badgeClass,
+    plainText,
+    model,
+    tipDetail: rawParts.join(" · "),
+  };
+}
+
+// === Human-First Status Classifiers ===
+function foodStatus(days) {
+  if (days == null) return { label: "UNKNOWN", cls: "mid", short: "—" };
+  if (days < 10) return { label: "CRITICAL", cls: "crit", short: `${days}d (CRITICAL)` };
+  if (days < 18) return { label: "SCARCE", cls: "warn", short: `${days}d (SCARCE)` };
+  if (days < 35) return { label: "TIGHT", cls: "mid", short: `${days}d (TIGHT)` };
+  return { label: "OK", cls: "ok", short: `${days}d (OK)` };
+}
+
+function salinityStatus(v) {
+  if (v == null) return { label: "UNKNOWN", cls: "mid" };
+  if (v >= 0.62) return { label: "CRITICAL", cls: "crit" };
+  if (v >= 0.45) return { label: "HIGH", cls: "warn" };
+  if (v >= 0.30) return { label: "MOD", cls: "mid" };
+  return { label: "LOW", cls: "ok" };
+}
+
+function waterStatus(v) {
+  if (v == null) return { label: "UNKNOWN", cls: "mid" };
+  if (v <= 0.25) return { label: "CRITICAL", cls: "crit" };
+  if (v <= 0.42) return { label: "LOW", cls: "warn" };
+  if (v <= 0.62) return { label: "STABLE", cls: "ok" };
+  return { label: "RICH", cls: "ok" };
+}
+
+function unrestStatus(v) {
+  if (v == null) return { label: "UNKNOWN", cls: "mid" };
+  if (v >= 0.75) return { label: "REVOLT", cls: "crit" };
+  if (v >= 0.65) return { label: "VOLATILE", cls: "crit" };
+  if (v >= 0.45) return { label: "RESTLESS", cls: "warn" };
+  if (v >= 0.25) return { label: "UNEASY", cls: "mid" };
+  return { label: "CALM", cls: "ok" };
+}
+
+function priceFogStatus(mkt) {
+  if (!mkt) return { lying: false, label: "NO DATA", cls: "mid", gap: 0 };
+  const st = mkt.food_price ?? 1;
+  const off = mkt.official_food_price ?? st;
+  const gap = Math.abs(st - off);
+  if (gap > 0.35) return { lying: true, label: "GOVERNOR LYING", cls: "crit", gap };
+  return { lying: false, label: "SYNCED", cls: "ok", gap };
+}
+
+// === Visual Micro-Bars & Semantic Labels (Matrix + Detailed Cards) ===
 function microBar(frac, valueText, semLabel, semClass, barLen = 6) {
   const clamped = Math.max(0, Math.min(1, Number.isFinite(frac) ? frac : 0));
   const filled = Math.round(clamped * barLen);
@@ -97,42 +303,26 @@ function microBar(frac, valueText, semLabel, semClass, barLen = 6) {
 
 function foodBar(days) {
   if (days == null) return "—";
-  const [lbl, cls] =
-    days < 10 ? ["STARVING", "crit"] :
-    days < 18 ? ["SCARCE", "warn"] :
-    days < 35 ? ["TIGHT", "mid"] :
-    ["AMPLE", "ok"];
-  return microBar(days / 60, `${days}d`, lbl, cls, 6);
+  const st = foodStatus(days);
+  return microBar(days / 60, `${days}d`, st.label, st.cls, 6);
 }
 
 function unrestBar(v) {
   if (v == null) return "—";
-  const [lbl, cls] =
-    v >= 0.75 ? ["REVOLT", "crit"] :
-    v >= 0.50 ? ["RESTLESS", "warn"] :
-    v >= 0.25 ? ["UNEASY", "mid"] :
-    ["CALM", "ok"];
-  return microBar(v, v.toFixed(2), lbl, cls, 6);
+  const st = unrestStatus(v);
+  return microBar(v, v.toFixed(2), st.label, st.cls, 6);
 }
 
 function salinityBar(v) {
   if (v == null) return "—";
-  const [lbl, cls] =
-    v >= 0.62 ? ["SCALDED", "crit"] :
-    v >= 0.45 ? ["CRUSTING", "warn"] :
-    v >= 0.30 ? ["BRINY", "mid"] :
-    ["SWEET", "ok"];
-  return microBar(v, v.toFixed(2), lbl, cls, 6);
+  const st = salinityStatus(v);
+  return microBar(v, v.toFixed(2), st.label, st.cls, 6);
 }
 
 function waterBar(v) {
   if (v == null) return "—";
-  const [lbl, cls] =
-    v <= 0.25 ? ["PARCHED", "crit"] :
-    v <= 0.42 ? ["LOW", "warn"] :
-    v <= 0.62 ? ["STEADY", "mid"] :
-    ["RICH", "ok"];
-  return microBar(v, v.toFixed(2), lbl, cls, 6);
+  const st = waterStatus(v);
+  return microBar(v, v.toFixed(2), st.label, st.cls, 6);
 }
 
 function sporeBar(v) {
@@ -217,14 +407,7 @@ function priceBadge(fp, offFp) {
   return `<span class="sem-tag sem-${cls}">$${fp.toFixed(2)}</span>${fog}`;
 }
 
-function actorCurrency(actorId) {
-  if (!state.world || actorId == null) return null;
-  const fromTop = (state.world.currencies || []).find((c) => c.actor_id === actorId);
-  if (fromTop) return fromTop;
-  const a = (state.world.actors || []).find((x) => x.id === actorId);
-  return a?.currency || null;
-}
-
+// === API Helpers ===
 async function apiGet(path) {
   const res = await fetch(path, {
     headers: { Authorization: `Bearer ${state.token}` },
@@ -246,6 +429,7 @@ async function apiPost(path, body) {
   return res.json();
 }
 
+// === Navigation & Zoom Helpers ===
 function buildSiteQuery(regionId) {
   const params = new URLSearchParams({
     region: `e${regionId}`,
@@ -270,10 +454,9 @@ async function fetchSiteGrid(regionId) {
 async function enterSiteZoom(regionId) {
   if (regionId == null) return;
   state.selectedRegionId = regionId;
+  state.selectedCourierId = null;
   state.zoomedRegionId = regionId;
-  if (state.view !== "df") {
-    state.view = "df";
-  }
+  if (state.view !== "df") state.view = "df";
   updateChips();
   updateZoomBreadcrumb();
   state.asciiSite = await fetchSiteGrid(regionId);
@@ -291,22 +474,134 @@ function exitSiteZoom() {
   renderInspectTab();
 }
 
+function jumpToRegion(regionId, { zoom = false, openInspect = true } = {}) {
+  if (regionId == null || !regionById(regionId)) return;
+  state.selectedRegionId = regionId;
+  state.selectedCourierId = null;
+  if (openInspect) switchTab("inspect");
+  if (zoom || state.zoomedRegionId != null) {
+    enterSiteZoom(regionId);
+  } else {
+    renderStage();
+    renderInspectTab();
+  }
+}
+
 function updateZoomBreadcrumb() {
   const bar = $("zoom-breadcrumb");
   const zBtn = $("btn-zoom-region");
   if (state.zoomedRegionId != null) {
     const r = regionById(state.zoomedRegionId);
-    $("crumb-region").textContent = r ? `e${r.id} ${r.name}` : `e${state.zoomedRegionId}`;
+    $("crumb-region").textContent = r ? `${r.name} (e${r.id})` : `e${state.zoomedRegionId}`;
     bar.classList.remove("hidden");
     zBtn.classList.add("active");
-    zBtn.textContent = "← Back to World";
+    zBtn.textContent = "[← WORLD]";
   } else {
     bar.classList.add("hidden");
     zBtn.classList.remove("active");
-    zBtn.textContent = "⌖ Zoom Into Region";
+    zBtn.textContent = "[⌖ ZOOM]";
   }
 }
 
+function switchTab(name) {
+  state.activeTab = name;
+  for (const t of document.querySelectorAll(".tab")) {
+    t.classList.toggle("active", t.dataset.tab === name);
+  }
+  for (const b of document.querySelectorAll(".tab-body")) {
+    b.classList.toggle("active", b.id === `tab-${name}`);
+  }
+}
+
+function updateChips() {
+  for (const c of document.querySelectorAll(".chip[data-view]")) {
+    c.classList.toggle("active", c.dataset.view === state.view);
+  }
+  for (const c of document.querySelectorAll(".chip[data-overlay]")) {
+    c.classList.toggle("active", c.dataset.overlay === state.overlay);
+  }
+}
+
+// === Dispatches & Narrated Events Merging ===
+function mergeDispatches(incoming) {
+  if (!Array.isArray(incoming) || !incoming.length) return;
+  const byKey = new Map();
+  for (const d of state.dispatches) {
+    const k = d.id != null ? `id:${d.id}` : `t:${d.from_tick}-${d.to_tick}:${d.headline || ""}`;
+    byKey.set(k, d);
+  }
+  for (const d of incoming) {
+    if (!d) continue;
+    const k = d.id != null ? `id:${d.id}` : `t:${d.from_tick}-${d.to_tick}:${d.headline || ""}`;
+    byKey.set(k, d);
+  }
+  state.dispatches = [...byKey.values()].sort((a, b) => {
+    const dt = (b.to_tick ?? 0) - (a.to_tick ?? 0);
+    if (dt !== 0) return dt;
+    const dc = (b.created_at_epoch ?? 0) - (a.created_at_epoch ?? 0);
+    if (dc !== 0) return dc;
+    return (b.id ?? 0) - (a.id ?? 0);
+  });
+}
+
+function getMergedEvents() {
+  const byKey = new Map();
+  const addEv = (ev) => {
+    if (!ev) return;
+    const k = ev.id != null ? `id:${ev.id}` : `${ev.tick}|${ev.kind}|${ev.primary_entity ?? ""}`;
+    const prev = byKey.get(k);
+    if (!prev || (!prev.narration && ev.narration)) {
+      byKey.set(k, ev);
+    }
+  };
+  for (const ev of state.chronicle || []) addEv(ev);
+  for (const ev of state.world?.recent_events || []) addEv(ev);
+  return [...byKey.values()];
+}
+
+function extractRegionIdFromEvent(ev) {
+  if (!ev) return null;
+  if (ev.primary_entity != null && regionById(ev.primary_entity)) return ev.primary_entity;
+  const p = ev.payload;
+  if (p && typeof p === "object") {
+    for (const k of ["region_id", "region", "dest_region", "origin_region", "target_region_id"]) {
+      const v = p[k];
+      if (typeof v === "number" && regionById(v)) return v;
+    }
+  }
+  return null;
+}
+
+function narrateEvent(ev) {
+  if (ev?.narration && String(ev.narration).trim()) {
+    return String(ev.narration).trim();
+  }
+  const kind = String(ev?.kind || "event");
+  const p = (ev?.payload && typeof ev.payload === "object") ? ev.payload : {};
+  const rid = extractRegionIdFromEvent(ev);
+  const rLabel = rid != null ? regionName(rid) : null;
+  const prettyKind = kind
+    .replaceAll("_", " ")
+    .replace(/([a-z])([A-Z])/g, "$1 $2")
+    .trim();
+
+  // Compact human fallback when server doesn't include `narration`
+  const bits = [];
+  if (p.summary) return String(p.summary);
+  if (p.reason) bits.push(String(p.reason));
+  if (p.actor_name || p.actor_id != null) {
+    bits.push(p.actor_name ? String(p.actor_name) : actorShortName(p.actor_id));
+  }
+  if (rLabel) bits.push(`in ${rLabel}`);
+  if (p.amount != null) bits.push(`(${p.amount})`);
+  if (p.motive) bits.push(`[${p.motive}]`);
+  if (p.subject) bits.push(`"${p.subject}"`);
+
+  if (bits.length) return `${prettyKind}: ${bits.join(" ")}`;
+  return rLabel ? `${prettyKind} in ${rLabel}.` : `${prettyKind} (e${ev?.primary_entity ?? "?"}).`;
+}
+
+// === Data Refresh & WebSocket ===
 async function refreshAll() {
   if (!state.token) return;
   try {
@@ -340,9 +635,17 @@ async function refreshAll() {
       state.asciiSite = results[6] || state.asciiSite;
     }
     state.snapshotTicks = snaps.ticks || [];
-    state.thoughts = thoughts;
-    state.couriersAll = couriersAll;
-    state.chronicle = chronicle;
+    state.thoughts = Array.isArray(thoughts) ? thoughts : [];
+    state.couriersAll = Array.isArray(couriersAll) ? couriersAll : [];
+    state.chronicle = Array.isArray(chronicle) ? chronicle : [];
+
+    if (Array.isArray(world.chronicle_dispatches)) {
+      if (state.replayTick != null) {
+        state.dispatches = world.chronicle_dispatches.slice();
+      } else {
+        mergeDispatches(world.chronicle_dispatches);
+      }
+    }
 
     if (state.lens !== "god") {
       const dqs = state.replayTick != null
@@ -353,22 +656,36 @@ async function refreshAll() {
       state.diff = null;
     }
 
-    if (state.selectedRegionId == null && world.regions.length > 0) {
+    if (state.selectedRegionId == null && (world.regions || []).length > 0) {
       state.selectedRegionId = world.regions[0].id;
     }
 
+    // Auto-collapse auth box once first successful fetch completes
+    if (!state.connected) {
+      state.connected = true;
+      $("auth-wrap").classList.remove("open");
+    }
+
     renderHeader();
-    renderActivityStrip();
-    renderCrisisStrip();
+    renderLensDropdown();
+    renderFactionRail();
+    renderCrisisRail();
     updateZoomBreadcrumb();
     renderTimeline();
-    renderLensDropdown();
-    renderFactionStrip();
     renderStage();
+    renderDramaSpotlight();
     renderActiveTabs();
   } catch (err) {
-    $("world-meta").textContent = `auth/connect error: ${err.message}`;
+    state.connected = false;
+    $("auth-wrap").classList.add("open");
+    $("world-meta").textContent = `auth error: ${err.message}`;
   }
+}
+
+function setWsStatus(live) {
+  $("ws-dot").classList.toggle("live", live);
+  $("ws-status").classList.toggle("live", live);
+  $("ws-text").textContent = live ? "LIVE" : "OFF";
 }
 
 function connectWs() {
@@ -379,9 +696,9 @@ function connectWs() {
   if (!state.token) return;
   const proto = location.protocol === "https:" ? "wss" : "ws";
   const ws = new WebSocket(`${proto}://${location.host}/v1/spectator/stream?token=${encodeURIComponent(state.token)}`);
-  ws.onopen = () => $("ws-dot").classList.add("live");
+  ws.onopen = () => setWsStatus(true);
   ws.onclose = () => {
-    $("ws-dot").classList.remove("live");
+    setWsStatus(false);
     setTimeout(() => {
       if (state.token) connectWs();
     }, 3000);
@@ -389,13 +706,22 @@ function connectWs() {
   ws.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
-      if (msg.type === "activity" && state.world) {
-        const a = state.world.actors.find((x) => x.id === msg.activity.actor_id);
-        if (a) {
-          a.activity = msg.activity;
-          renderActivityStrip();
-          return;
-        }
+      if (msg.type === "activity" && msg.activity && state.world) {
+        const act = msg.activity;
+        if (!Array.isArray(state.world.activities)) state.world.activities = [];
+        const idx = state.world.activities.findIndex((x) => x.actor_id === act.actor_id);
+        if (idx >= 0) state.world.activities[idx] = act;
+        else state.world.activities.push(act);
+        const actor = (state.world.actors || []).find((x) => x.id === act.actor_id);
+        if (actor) actor.activity = act;
+        renderFactionRail();
+        return;
+      }
+      if (msg.type === "chronicle_dispatch" && msg.dispatch) {
+        mergeDispatches([msg.dispatch]);
+        renderDramaSpotlight();
+        renderStoryTab();
+        return;
       }
     } catch {}
     if (state.replayTick == null) refreshAll();
@@ -403,129 +729,26 @@ function connectWs() {
   state.ws = ws;
 }
 
+// === Header & Controls Rendering ===
 function renderHeader() {
   const w = state.world;
   if (!w) return;
-  $("world-meta").textContent = `${w.world_id} | seed ${w.seed} | ${w.is_historical ? "HISTORICAL SNAPSHOT" : `hash ${String(w.state_hash).slice(0, 10)}`}`;
-  $("tick-badge").textContent = `TICK ${w.tick}`;
-  $("season-badge").textContent = String(w.season).toUpperCase().replace("_", " ");
-  $("btn-pause").textContent = w.paused ? "Resume" : "Pause";
+  const season = String(w.season || "dry").toUpperCase().replaceAll("_", " ");
+  const hist = w.is_historical ? ` · <span class="rd-hist">REPLAY</span>` : "";
+  $("world-meta").innerHTML = `<span class="rd-tick">T${w.tick}</span> · <span class="rd-season">${esc(season)}</span> · seed ${esc(w.seed)}${hist}`;
+  $("btn-pause").textContent = w.paused ? "[▶ RESUME]" : "[|| PAUSE]";
   $("sel-speed").value = String(w.tick_ms);
 }
 
-function renderActivityStrip() {
-  const strip = $("activity-strip");
-  if (!state.world) return;
-  const pills = state.world.actors
-    .filter((a) => a.active)
-    .map((a) => {
-      const act = a.activity;
-      const st = act?.state || "idle";
-      const stepStr = act?.step && act?.max_steps ? ` [${act.step}/${act.max_steps}]` : "";
-      const detail = act?.detail ? ` — ${act.detail}` : "";
-      const model = act?.model ? ` (${act.model})` : "";
-      return `
-        <span class="act-pill ${esc(st)}">
-          <span class="act-dot"></span>
-          <strong style="color:${actorColor(a.id)}">${esc(a.name)}</strong>
-          <span>${esc(st.toUpperCase())}${esc(stepStr)}${esc(model)}${esc(detail)}</span>
-        </span>`;
-    })
-    .join("");
-  strip.innerHTML = `<span class="act-label">LIVE MINDS</span>${pills || '<span class="subline">no active actors</span>'}`;
-}
-
-const CRISIS_META = {
-  scarce_food: { icon: "⚠", title: "SCARCE FOOD", tip: "Food Days", rank: 0 },
-  coup_plot: { icon: "✦", title: "COUP PLOT", tip: "✦", rank: 1 },
-  sovereign_default: { icon: "⊘", title: "DEFAULT", tip: "sovereign_debt", rank: 2 },
-  price_spike: { icon: "$", title: "PRICE SPIKE", tip: "market_price", rank: 3 },
-  refugee_flight: { icon: "☻", title: "REFUGEE", tip: "refugees", rank: 4 },
-  price_fog: { icon: "?", title: "PRICE FOG", tip: "price_fog", rank: 5 },
-  active_deception: { icon: "⊘", title: "ACTIVE LIES", tip: "Belief Diff", rank: 6 },
-  failing_sluice: { icon: "≡", title: "SLUICE RISK", tip: "≡", rank: 7 },
-  glass_storm: { icon: "⚡", title: "STORM", tip: "⚡", rank: 8 },
-};
-
-function renderCrisisStrip() {
-  const strip = $("crisis-strip");
-  if (!state.world) return;
-  const crises = state.world.crises || [];
-  if (!crises.length) {
-    strip.innerHTML = `
-      <span class="crisis-label" style="color:var(--olive)">CRISES</span>
-      <span class="crisis-pill sev-ok">✓ BASIN STABLE — NO ACTIVE CRISES</span>
-    `;
-    return;
+function renderLensDropdown() {
+  const sel = $("sel-lens");
+  const prev = state.lens;
+  const opts = [`<option value="god">God-Eye (Ground Truth)</option>`];
+  for (const a of state.world?.actors || []) {
+    opts.push(`<option value="e${a.id}">Belief: ${esc(a.name)}</option>`);
   }
-
-  const byKind = new Map();
-  for (const c of crises) {
-    if (!byKind.has(c.kind)) byKind.set(c.kind, []);
-    byKind.get(c.kind).push(c);
-  }
-
-  const sevRank = (s) => (s === "critical" || s === "crit" ? 0 : s === "high" || s === "warn" ? 1 : 2);
-  const groups = [...byKind.entries()].sort((a, b) => {
-    const ra = Math.min(...a[1].map((x) => sevRank(x.severity)));
-    const rb = Math.min(...b[1].map((x) => sevRank(x.severity)));
-    if (ra !== rb) return ra - rb;
-    return (CRISIS_META[a[0]]?.rank ?? 9) - (CRISIS_META[b[0]]?.rank ?? 9);
-  });
-
-  const html = groups
-    .map(([kind, list]) => {
-      const meta = CRISIS_META[kind] || { icon: "!", title: kind.toUpperCase(), tip: "Belief Diff" };
-      const worstSev = list.some((x) => x.severity === "critical" || x.severity === "crit")
-        ? "critical"
-        : list.some((x) => x.severity === "high" || x.severity === "warn")
-        ? "high"
-        : "medium";
-      const noPlural = meta.title.endsWith("S") || meta.title === "SCARCE FOOD" || meta.title === "SLUICE RISK" || meta.title === "PRICE FOG";
-      const label = `${meta.icon} ${list.length} ${meta.title}${list.length > 1 && !noPlural ? "S" : ""}`;
-      const detailSummary = list.map((x) => x.detail).join(" | ");
-      return `
-        <button class="crisis-pill sev-${worstSev}" data-crisis-kind="${esc(kind)}" data-tip="${esc(meta.tip)}" data-tip-detail="${esc(detailSummary)}">
-          <span>${esc(label)}</span>
-          <span class="crisis-zoom-icon" data-crisis-zoom="${esc(kind)}" title="Zoom straight into region">⌖</span>
-        </button>`;
-    })
-    .join("");
-
-  strip.innerHTML = `<span class="crisis-label">CRISES (${crises.length})</span>${html}`;
-
-  for (const btn of strip.querySelectorAll(".crisis-pill[data-crisis-kind]")) {
-    const kind = btn.dataset.crisisKind;
-    const list = byKind.get(kind) || [];
-    const pickNext = () => {
-      const idx = (state.crisisCycleIdx[kind] || 0) % list.length;
-      state.crisisCycleIdx[kind] = idx + 1;
-      return list[idx];
-    };
-
-    btn.onclick = (ev) => {
-      if (!list.length) return;
-      const isZoomIcon = ev.target.closest?.("[data-crisis-zoom]");
-      const item = pickNext();
-      state.selectedRegionId = item.region_id;
-      switchTab("inspect");
-      $("df-hover").textContent = `CRISIS: ${item.detail}`;
-      if (isZoomIcon || ev.shiftKey) {
-        enterSiteZoom(item.region_id);
-      } else if (state.zoomedRegionId != null) {
-        enterSiteZoom(item.region_id);
-      } else {
-        renderStage();
-        renderInspectTab();
-      }
-    };
-
-    btn.ondblclick = () => {
-      if (!list.length) return;
-      const item = list[((state.crisisCycleIdx[kind] || 1) - 1 + list.length) % list.length];
-      enterSiteZoom(item.region_id);
-    };
-  }
+  sel.innerHTML = opts.join("");
+  sel.value = prev;
 }
 
 function renderTimeline() {
@@ -541,70 +764,194 @@ function renderTimeline() {
     return;
   }
   slider.min = "0";
-  slider.max = String(ticks.length); // index == ticks.length means LIVE
+  slider.max = String(ticks.length);
   if (state.replayTick == null) {
     slider.value = String(ticks.length);
-    label.textContent = `LIVE (t${state.world?.live_tick ?? state.world?.tick ?? 0})`;
+    label.textContent = `LIVE · T${state.world?.live_tick ?? state.world?.tick ?? 0}`;
     label.classList.remove("replay");
   } else {
     const idx = ticks.indexOf(state.replayTick);
     slider.value = String(idx >= 0 ? idx : ticks.length - 1);
-    label.textContent = `REPLAY @ t${state.replayTick}`;
+    label.textContent = `REPLAY @ T${state.replayTick}`;
     label.classList.add("replay");
   }
 }
 
-function renderLensDropdown() {
-  const sel = $("sel-lens");
-  const prev = state.lens;
-  const opts = [`<option value="god">God-Eye (Ground Truth)</option>`];
-  for (const a of state.world.actors) {
-    opts.push(`<option value="e${a.id}">Belief: ${esc(a.name)} [${esc(a.actor_kind)}]</option>`);
-  }
-  sel.innerHTML = opts.join("");
-  sel.value = prev;
-}
-
-function renderFactionStrip() {
+// === LEFT RAIL: FACTIONS & MINDS ===
+function renderFactionRail() {
+  const rail = $("faction-rail");
   const w = state.world;
-  const html = w.actors
-    .map((a) => {
-      const sel = state.lens === `e${a.id}` ? "selected" : "";
-      const exile = a.actor_kind === "exile" ? "exile" : "";
-      const cur = actorCurrency(a.id);
-      let curBadge = "";
-      if (cur) {
-        const frozen = cur.credit_frozen_until > (w.tick ?? 0);
-        const cls = frozen || cur.fx_vs_salvage < 0.65
-          ? "deceived"
-          : cur.purity < 0.85 || (cur.debt_total || 0) > 0
-          ? "stale"
-          : "";
-        const txt = `${cur.code} fx ${cur.fx_vs_salvage.toFixed(2)} | pur ${Math.round(cur.purity * 100)}% | debt ${Math.round(cur.debt_total || 0)}${frozen ? " FRZ" : ""}`;
-        curBadge = `<span class="badge ${cls}" data-actor-id="${a.id}" data-tip="fx_rate">${esc(txt)}</span>`;
-      }
-      return `
-        <div class="faction-card ${sel} ${exile}" data-actor="e${a.id}" data-actor-id="${a.id}">
-          <span class="swatch" style="background:${actorColor(a.id)}"></span>
-          <strong>${esc(a.name)}</strong>
-          <span style="color:var(--muted)">${esc(a.actor_kind)} · ${a.region_count}r · ${a.policies.length}p</span>
-          ${curBadge}
+  if (!w) return;
+
+  const actors = (w.actors || []).slice().sort((a, b) => {
+    const rank = (x) => {
+      const s = getRealmStatus(x, w);
+      if (s === "stable") return 0;
+      if (s === "distressed") return 1;
+      if (s === "bankrupt") return 2;
+      if (s === "exiled") return 3;
+      return 4;
+    };
+    const dr = rank(a) - rank(b);
+    if (dr !== 0) return dr;
+    return (b.region_count ?? 0) - (a.region_count ?? 0);
+  });
+
+  const popByActor = new Map();
+  for (const r of w.regions || []) {
+    if (r.controller != null) {
+      popByActor.set(r.controller, (popByActor.get(r.controller) || 0) + (r.pop_total || 0));
+    }
+  }
+
+  $("factions-count").textContent = `${actors.filter((a) => a.active !== false).length}/${actors.length}`;
+
+  if (!actors.length) {
+    rail.innerHTML = `<div class="empty-hint">No factions in basin.</div>`;
+    return;
+  }
+
+  rail.innerHTML = actors.map((a) => {
+    const color = actorColor(a.id);
+    const rStatus = getRealmStatus(a, w);
+    const rLabel = realmStatusLabel(rStatus);
+    const act = getActorActivity(a);
+    const mind = formatMindStatus(a, act);
+    const cur = actorCurrency(a.id);
+    const totalPops = popByActor.get(a.id) || 0;
+    const isSel = state.selectedActorId === a.id;
+
+    let curHtml = "";
+    if (cur) {
+      const frozen = (cur.credit_frozen_until || 0) > (w.tick ?? 0);
+      const cls = frozen || cur.fx_vs_salvage < 0.65
+        ? "deceived"
+        : cur.purity < 0.85 || (cur.debt_total || 0) > 0
+        ? "stale"
+        : "";
+      const txt = `${cur.code} fx ${cur.fx_vs_salvage.toFixed(2)} · pur ${Math.round(cur.purity * 100)}% · debt ${Math.round(cur.debt_total || 0)}${frozen ? " FRZ" : ""}`;
+      curHtml = `
+        <div class="fc-cur">
+          <span class="badge ${cls}" data-actor-id="${a.id}" data-tip="fx_rate">${esc(txt)}</span>
         </div>`;
-    })
-    .join("");
-  $("faction-strip").innerHTML = html;
-  for (const el of $("faction-strip").querySelectorAll(".faction-card")) {
+    }
+
+    return `
+      <div class="faction-card ${isSel ? "selected" : ""} realm-${esc(rStatus)}" data-actor-id="${a.id}" style="border-left-color:${color}">
+        <div class="fc-top">
+          <span class="fc-name-wrap">
+            <span class="swatch" style="background:${color}"></span>
+            <span class="fc-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
+          </span>
+          <span class="realm-badge st-${esc(rStatus)}" data-actor-id="${a.id}" data-tip="realm_status">${esc(rLabel)}</span>
+        </div>
+        <div class="fc-mind">
+          <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${esc(mind.badgeText)}</span>
+          <span class="mind-detail" title="${esc(mind.plainText)}${mind.model ? ` (${mind.model})` : ""}">${esc(mind.plainText)}</span>
+        </div>
+        <div class="fc-stats">
+          <span>${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtInt(totalPops)} pop</span>
+          <span>${(a.policies || []).length} pol${mind.model ? ` · ${esc(mind.model.slice(0, 8))}` : ""}</span>
+        </div>
+        ${curHtml}
+      </div>`;
+  }).join("");
+
+  for (const el of rail.querySelectorAll(".faction-card[data-actor-id]")) {
     el.onclick = () => {
-      const target = el.dataset.actor;
-      state.lens = state.lens === target ? "god" : target;
-      if (state.lens !== "god") state.overlay = "belief";
-      else if (state.overlay === "belief") state.overlay = "terrain";
-      updateChips();
-      refreshAll();
+      const aid = Number(el.dataset.actorId);
+      state.selectedActorId = state.selectedActorId === aid ? null : aid;
+      renderFactionRail();
+      renderStage();
     };
   }
 }
 
+// === LEFT RAIL: ACTIVE CRISES ===
+const CRISIS_META = {
+  coup_plot: { tag: "[CRIT]", sevCls: "critical", tip: "✦", rank: 0 },
+  army_mutiny: { tag: "[MUTINY]", sevCls: "critical", tip: "mutiny", rank: 1 },
+  scarce_food: { tag: "[CRIT]", sevCls: "critical", tip: "Food Days", rank: 2 },
+  sovereign_default: { tag: "[CRIT]", sevCls: "critical", tip: "sovereign_debt", rank: 3 },
+  actor_exiled: { tag: "[EXILE]", sevCls: "critical", tip: "exile", rank: 4 },
+  agent_offline: { tag: "[OFFLINE]", sevCls: "high", tip: "agent_offline", rank: 5 },
+  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 6 },
+  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 7 },
+  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 8 },
+  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 9 },
+  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 10 },
+  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 11 },
+  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 12 },
+};
+
+function renderCrisisRail() {
+  const rail = $("crisis-rail");
+  const w = state.world;
+  if (!w) return;
+  const crises = (w.crises || []).slice();
+  $("crises-count").textContent = crises.length ? `${crises.length}` : "0";
+
+  if (!crises.length) {
+    rail.innerHTML = `<div class="crisis-row sev-ok"><span>✓ BASIN STABLE — NO ACTIVE CRISES</span></div>`;
+    return;
+  }
+
+  const sevRank = (c) => {
+    const s = String(c.severity || "").toLowerCase();
+    if (s === "critical" || s === "crit") return 0;
+    if (s === "high" || s === "warn") return 1;
+    return 2;
+  };
+  crises.sort((a, b) => {
+    const ds = sevRank(a) - sevRank(b);
+    if (ds !== 0) return ds;
+    return (CRISIS_META[a.kind]?.rank ?? 20) - (CRISIS_META[b.kind]?.rank ?? 20);
+  });
+
+  rail.innerHTML = crises.map((c, idx) => {
+    const meta = CRISIS_META[c.kind] || { tag: "[WARN]", sevCls: "medium", tip: "Belief Diff" };
+    let sevCls = meta.sevCls;
+    let tag = meta.tag;
+    const rawSev = String(c.severity || "").toLowerCase();
+    if (c.kind === "scarce_food" && rawSev !== "critical" && rawSev !== "crit") {
+      sevCls = "high";
+      tag = "[WARN]";
+    } else if (rawSev === "critical" || rawSev === "crit") {
+      sevCls = "critical";
+    }
+    const hasRegion = c.region_id != null && regionById(c.region_id) != null;
+    const title = c.label || c.kind.replaceAll("_", " ").toUpperCase();
+    const detail = c.detail || "";
+
+    return `
+      <div class="crisis-row sev-${sevCls}" data-crisis-idx="${idx}" ${hasRegion ? `data-region="${c.region_id}"` : ""} data-tip="${esc(meta.tip)}" data-tip-detail="${esc(detail)}">
+        <span class="cr-tag">${esc(tag)}</span>
+        <span class="cr-body">
+          <span class="cr-title">${esc(title)}</span>
+          ${detail ? `<span class="cr-sub">${esc(detail)}</span>` : ""}
+        </span>
+        ${hasRegion ? `<span class="cr-zoom" data-crisis-zoom="${c.region_id}" title="Zoom into 72×28 schematic">⌖</span>` : ""}
+      </div>`;
+  }).join("");
+
+  for (const row of rail.querySelectorAll(".crisis-row[data-crisis-idx]")) {
+    const c = crises[Number(row.dataset.crisisIdx)];
+    row.onclick = (ev) => {
+      const zoomEl = ev.target.closest?.("[data-crisis-zoom]");
+      const rid = c.region_id != null && regionById(c.region_id) ? c.region_id : null;
+      if (rid != null) {
+        $("df-hover").textContent = `CRISIS: ${c.detail || c.label || c.kind}`;
+        jumpToRegion(rid, { zoom: Boolean(zoomEl || ev.shiftKey), openInspect: true });
+      } else if (c.actor_id != null) {
+        state.selectedActorId = c.actor_id;
+        renderFactionRail();
+        renderStage();
+      }
+    };
+  }
+}
+
+// === CENTER STAGE: ASCII CANVAS, MATRIX & SVG ===
 function activeDfGrid() {
   return state.zoomedRegionId != null ? state.asciiSite : state.asciiMap;
 }
@@ -633,25 +980,35 @@ function renderDfCanvas(now = 0) {
 
   const cellW = Math.floor(rect.width / grid.width);
   const cellH = Math.floor(rect.height / grid.height);
-  const cw = Math.max(6, cellW);
-  const ch = Math.max(10, cellH);
+  const cw = Math.max(7, cellW);
+  const ch = Math.max(11, cellH);
   const totalW = cw * grid.width;
   const totalH = ch * grid.height;
   const offX = Math.floor((rect.width - totalW) / 2);
   const offY = Math.floor((rect.height - totalH) / 2);
   state.dfLayout = { cellW: cw, cellH: ch, offX, offY };
 
-  ctx.fillStyle = "#0e0c0a";
+  ctx.fillStyle = "#0b0a08";
   ctx.fillRect(0, 0, rect.width, rect.height);
 
-  const fontSize = Math.max(9, Math.min(cw * 1.45, ch - 2));
-  ctx.font = `600 ${fontSize}px "JetBrains Mono", ui-monospace, monospace`;
+  const fontSize = Math.max(10, Math.min(cw * 1.5, ch - 1));
+  ctx.font = `600 ${fontSize}px "JetBrains Mono", "Fira Code", ui-monospace, monospace`;
   ctx.textAlign = "center";
   ctx.textBaseline = "middle";
 
   const hlSet = state.highlightedGlyphs;
   const pulse = hlSet ? 0.45 + 0.55 * (0.5 + 0.5 * Math.sin(now / 190)) : 0;
   const isZoomed = state.zoomedRegionId != null;
+
+  // Build faction-filter region set if user clicked a faction in left rail
+  let actorRegions = null;
+  if (!isZoomed && state.selectedActorId != null && state.world) {
+    actorRegions = new Set(
+      (state.world.regions || [])
+        .filter((r) => r.controller === state.selectedActorId)
+        .map((r) => r.id)
+    );
+  }
 
   for (let y = 0; y < grid.height; y++) {
     const row = grid.rows[y];
@@ -663,13 +1020,13 @@ function renderDfCanvas(now = 0) {
       ctx.fillRect(px, py, cw, ch);
 
       if (!isZoomed && state.selectedRegionId != null && cell.region_id === state.selectedRegionId) {
-        ctx.fillStyle = "rgba(255, 242, 214, 0.08)";
+        ctx.fillStyle = "rgba(240, 196, 81, 0.11)";
         ctx.fillRect(px, py, cw, ch);
       }
 
       const isHl = hlSet && hlSet.has(cell.ch);
       if (isHl) {
-        ctx.fillStyle = `rgba(242, 198, 77, ${(0.22 + 0.28 * pulse).toFixed(3)})`;
+        ctx.fillStyle = `rgba(240, 196, 81, ${(0.22 + 0.28 * pulse).toFixed(3)})`;
         ctx.fillRect(px, py, cw, ch);
       }
 
@@ -679,12 +1036,15 @@ function renderDfCanvas(now = 0) {
       }
 
       if (hlSet && !isHl) {
-        ctx.fillStyle = "rgba(10, 8, 6, 0.48)";
+        ctx.fillStyle = "rgba(9, 8, 6, 0.52)";
         ctx.fillRect(px, py, cw, ch);
       } else if (isHl) {
-        ctx.strokeStyle = `rgba(242, 198, 77, ${(0.55 + 0.45 * pulse).toFixed(3)})`;
+        ctx.strokeStyle = `rgba(240, 196, 81, ${(0.55 + 0.45 * pulse).toFixed(3)})`;
         ctx.lineWidth = 1.25;
         ctx.strokeRect(px + 0.5, py + 0.5, cw - 1, ch - 1);
+      } else if (actorRegions && (cell.region_id == null || !actorRegions.has(cell.region_id))) {
+        ctx.fillStyle = "rgba(8, 7, 5, 0.56)";
+        ctx.fillRect(px, py, cw, ch);
       }
     }
   }
@@ -730,65 +1090,66 @@ function renderMatrixView() {
 
   const diffByReg = new Map();
   if (state.diff) {
-    for (const d of state.diff.discrepancies) {
+    for (const d of state.diff.discrepancies || []) {
       if (d.entity_kind !== "region") continue;
       if (!diffByReg.has(d.entity_id)) diffByReg.set(d.entity_id, []);
       diffByReg.get(d.entity_id).push(d);
     }
   }
 
-  const rows = w.regions
-    .map((r) => {
-      const diffs = diffByReg.get(r.id) || [];
-      const dec = diffs.filter((d) => d.category === "deceived");
-      const stale = diffs.filter((d) => d.category === "stale");
-      const diffBadge = dec.length
-        ? `<span class="badge deceived" data-tip="${esc(dec[0].deception?.motive || "Belief Diff")}">DEC:${dec.length} (${esc(dec[0].field)} ${fmtVal(dec[0].truth)}→${fmtVal(dec[0].believed)})</span>`
-        : stale.length
-        ? `<span class="badge stale" data-tip="Belief Diff">STALE:${stale.length}</span>`
-        : state.lens !== "god"
-        ? `<span class="badge" data-tip="Belief Diff">sync</span>`
-        : "—";
+  const regions = (w.regions || []).filter((r) =>
+    state.selectedActorId == null ? true : r.controller === state.selectedActorId
+  );
 
-      const fd = numVal(r.measured?.["reported_food_days"]);
-      const h2o = numVal(r.hidden?.["eco.water_table"]);
-      const sal = numVal(r.hidden?.["eco.salinity"]);
-      const unr = numVal(r.measured?.["unrest"]);
-      const her = numVal(r.measured?.["heresy_pressure"]);
-      const popTotal = r.pop_total ?? numVal(r.measured?.["pop.total"]);
-      const cs = creedShort(r.dominant_creed);
-      const minStar = (r.minority_share || 0) > 0.2 ? "*" : "";
-      const popCell = popTotal != null && popTotal > 0
-        ? `<span>${popTotal}</span> <span class="badge" style="color:${cs.color}" data-tip="creed_schism">${cs.code}${minStar}</span>`
-        : "—";
-      const mktFp = r.market?.food_price ?? numVal(r.measured?.["market.food_price"]);
-      const mktOff = r.market?.official_food_price ?? null;
-      const sel = r.id === state.selectedRegionId ? "selected" : "";
-      const decCls = dec.length ? "has-deceived" : "";
+  const rows = regions.map((r) => {
+    const diffs = diffByReg.get(r.id) || [];
+    const dec = diffs.filter((d) => d.category === "deceived");
+    const stale = diffs.filter((d) => d.category === "stale");
+    const diffBadge = dec.length
+      ? `<span class="badge deceived" data-tip="${esc(dec[0].deception?.motive || "Belief Diff")}">DEC:${dec.length} (${esc(dec[0].field)} ${fmtVal(dec[0].truth)}→${fmtVal(dec[0].believed)})</span>`
+      : stale.length
+      ? `<span class="badge stale" data-tip="Belief Diff">STALE:${stale.length}</span>`
+      : state.lens !== "god"
+      ? `<span class="badge ok" data-tip="Belief Diff">sync</span>`
+      : "—";
 
-      return `
-        <tr class="${sel} ${decCls}" data-region="${r.id}">
-          <td><strong>e${r.id}</strong></td>
-          <td>${esc(r.name)} ${r.governor?.plotting_coup ? '<span class="badge coup" data-tip="✦">✦</span>' : ""}</td>
-          <td style="color:${actorColor(r.controller)}">${esc(actorName(r.controller).split(" (")[0])}</td>
-          <td data-tip="pops">${popCell}</td>
-          <td data-tip="market_price">${priceBadge(mktFp, mktOff)}</td>
-          <td data-tip="Food Days">${foodBar(fd)} <span class="spark">${esc(r.spark_food || "")}</span></td>
-          <td data-tip="Water Table">${waterBar(h2o)}</td>
-          <td data-tip="Salinity">${salinityBar(sal)} <span class="spark warn">${esc(r.spark_salinity || "")}</span></td>
-          <td data-tip="Unrest">${unrestBar(unr)} <span class="spark warn">${esc(r.spark_unrest || "")}</span></td>
-          <td data-tip="Heresy">${her != null ? her.toFixed(2) : "—"}</td>
-          <td>${r.symptoms.map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s.replace("sym:", ""))}</span>`).join("")}</td>
-          <td>${diffBadge}</td>
-        </tr>`;
-    })
-    .join("");
+    const fd = numVal(r.measured?.["reported_food_days"]);
+    const h2o = numVal(r.hidden?.["eco.water_table"]);
+    const sal = numVal(r.hidden?.["eco.salinity"]);
+    const unr = numVal(r.measured?.["unrest"]);
+    const her = numVal(r.measured?.["heresy_pressure"]);
+    const popTotal = r.pop_total ?? numVal(r.measured?.["pop.total"]);
+    const cs = creedShort(r.dominant_creed);
+    const minStar = (r.minority_share || 0) > 0.2 ? "*" : "";
+    const popCell = popTotal != null && popTotal > 0
+      ? `<span>${fmtInt(popTotal)}</span> <span class="badge" style="color:${cs.color}" data-tip="creed_schism">${cs.code}${minStar}</span>`
+      : "—";
+    const mktFp = r.market?.food_price ?? numVal(r.measured?.["market.food_price"]);
+    const mktOff = r.market?.official_food_price ?? null;
+    const sel = r.id === state.selectedRegionId ? "selected" : "";
+    const decCls = dec.length ? "has-deceived" : "";
+
+    return `
+      <tr class="${sel} ${decCls}" data-region="${r.id}">
+        <td><strong>${esc(r.name)}</strong> ${r.governor?.plotting_coup ? '<span class="badge coup" data-tip="✦">✦</span>' : ""}</td>
+        <td style="color:${actorColor(r.controller)}">${esc(actorShortName(r.controller))}</td>
+        <td data-tip="pops">${popCell}</td>
+        <td data-tip="market_price">${priceBadge(mktFp, mktOff)}</td>
+        <td data-tip="Food Days">${foodBar(fd)} <span class="spark">${esc(r.spark_food || "")}</span></td>
+        <td data-tip="Water Table">${waterBar(h2o)}</td>
+        <td data-tip="Salinity">${salinityBar(sal)} <span class="spark warn">${esc(r.spark_salinity || "")}</span></td>
+        <td data-tip="Unrest">${unrestBar(unr)} <span class="spark warn">${esc(r.spark_unrest || "")}</span></td>
+        <td data-tip="Heresy">${her != null ? her.toFixed(2) : "—"}</td>
+        <td>${(r.symptoms || []).map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s.replace("sym:", ""))}</span>`).join("")}</td>
+        <td>${diffBadge}</td>
+      </tr>`;
+  }).join("");
 
   $("view-matrix").innerHTML = `
     <table class="matrix-table">
       <thead>
         <tr>
-          <th>ID</th><th>Region</th><th>Controller</th>
+          <th>Region</th><th>Realm</th>
           <th data-tip="pops">POP</th>
           <th data-tip="market_price">$FD</th>
           <th data-tip="Food Days">Food(d) Trend</th>
@@ -805,9 +1166,7 @@ function renderMatrixView() {
   `;
   for (const tr of $("view-matrix").querySelectorAll("tr[data-region]")) {
     tr.onclick = () => {
-      state.selectedRegionId = Number(tr.dataset.region);
-      renderMatrixView();
-      renderInspectTab();
+      jumpToRegion(Number(tr.dataset.region), { openInspect: true });
     };
     tr.ondblclick = () => {
       enterSiteZoom(Number(tr.dataset.region));
@@ -819,36 +1178,35 @@ function renderSvgMap() {
   const w = state.world;
   if (!w) return;
   const svg = $("world-svg");
-  const coords = new Map(w.regions.map((r) => [r.id, r.coords]));
+  const coords = new Map((w.regions || []).map((r) => [r.id, r.coords]));
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-  for (const r of w.regions) {
+  for (const r of w.regions || []) {
     minX = Math.min(minX, r.coords[0]); maxX = Math.max(maxX, r.coords[0]);
     minY = Math.min(minY, r.coords[1]); maxY = Math.max(maxY, r.coords[1]);
   }
   const pad = 65;
   svg.setAttribute("viewBox", `${minX - pad} ${minY - pad} ${maxX - minX + pad * 2} ${maxY - minY + pad * 2}`);
   const parts = [];
-  for (const rt of w.routes) {
+  for (const rt of w.routes || []) {
     const a = coords.get(rt.from_region), b = coords.get(rt.to_region);
     if (!a || !b) continue;
-    parts.push(`<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="#5e4f3d" stroke-width="2" stroke-opacity="0.7" />`);
+    parts.push(`<line x1="${a[0]}" y1="${a[1]}" x2="${b[0]}" y2="${b[1]}" stroke="#453a2d" stroke-width="1.8" stroke-opacity="0.75" />`);
   }
-  for (const r of w.regions) {
+  for (const r of w.regions || []) {
     const [x, y] = r.coords;
+    const dimmed = state.selectedActorId != null && r.controller !== state.selectedActorId;
     const border = r.id === state.selectedRegionId ? "#fff2d6" : actorColor(r.controller);
     parts.push(`
-      <g class="region-node" data-region="${r.id}" style="cursor:pointer">
-        <circle cx="${x}" cy="${y}" r="20" fill="${actorColor(r.controller)}" fill-opacity="0.32" stroke="${border}" stroke-width="2.5" />
-        <text x="${x}" y="${y + 3}" text-anchor="middle" fill="#f3ead8" font-size="8.5" font-family="monospace">e${r.id}</text>
-        <text x="${x}" y="${y + 32}" text-anchor="middle" fill="#cfc3ad" font-size="8.5">${esc(r.name)}</text>
+      <g class="region-node" data-region="${r.id}" style="cursor:pointer;opacity:${dimmed ? 0.28 : 1}">
+        <rect x="${x - 16}" y="${y - 16}" width="32" height="32" fill="${actorColor(r.controller)}" fill-opacity="0.24" stroke="${border}" stroke-width="2" />
+        <text x="${x}" y="${y + 3}" text-anchor="middle" fill="#e8dec8" font-size="8.5" font-family="monospace">⌂</text>
+        <text x="${x}" y="${y + 28}" text-anchor="middle" fill="#e8dec8" font-size="8.5" font-family="monospace">${esc(r.name)}</text>
       </g>`);
   }
   svg.innerHTML = parts.join("");
   for (const g of svg.querySelectorAll(".region-node")) {
     g.onclick = () => {
-      state.selectedRegionId = Number(g.dataset.region);
-      renderSvgMap();
-      renderInspectTab();
+      jumpToRegion(Number(g.dataset.region), { openInspect: true });
     };
     g.ondblclick = () => {
       enterSiteZoom(Number(g.dataset.region));
@@ -856,65 +1214,319 @@ function renderSvgMap() {
   }
 }
 
+// === RIGHT RAIL: DOCKED DRAMA SPOTLIGHT ===
+function renderDramaSpotlight() {
+  const el = $("drama-spotlight");
+  const w = state.world;
+  if (!w) return;
+
+  // 1. Prefer newest LLM Chronicler Dispatch when present
+  const latest = state.dispatches[0] || null;
+  if (latest) {
+    const span = latest.from_tick != null && latest.to_tick != null
+      ? `T${latest.from_tick}–T${latest.to_tick}`
+      : latest.to_tick != null
+      ? `T${latest.to_tick}`
+      : `T${w.tick}`;
+    const model = shortModelName(latest.model);
+    const spotRid = latest.spotlight_region != null && regionById(latest.spotlight_region) ? latest.spotlight_region : null;
+    const tags = (latest.tags || []).slice(0, 3).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
+
+    el.innerHTML = `
+      <div class="spotlight-head">
+        <span class="tip-term" data-tip="chronicler">╔═ DRAMA SPOTLIGHT ═╗</span>
+        <span class="spotlight-meta">${esc(span)}${model ? ` · ${esc(model)}` : ""}</span>
+      </div>
+      <div class="spotlight-headline">${esc(latest.headline || "Basin Dispatch")}</div>
+      ${latest.body ? `<div class="spotlight-body">${esc(latest.body)}</div>` : ""}
+      <div class="spotlight-foot">
+        <div class="spotlight-tags">${tags}</div>
+        ${spotRid != null ? `<button class="jump-link" data-jump-region="${spotRid}">[JUMP → ${esc(regionName(spotRid))}]</button>` : ""}
+      </div>
+    `;
+    const jBtn = el.querySelector("[data-jump-region]");
+    if (jBtn) jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+    return;
+  }
+
+  // 2. Fallback: Top dramatic turning point or live Situation Digest
+  const events = getMergedEvents();
+  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism/i;
+  const topEv = events
+    .slice()
+    .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0))
+    .find((e) => e.chronicle_tier === "historic" || dramaticKinds.test(String(e.kind || "")));
+
+  const digest = w.situation_digest || [];
+  const topCrisis = (w.crises || [])[0] || null;
+  const spotRid = topEv ? extractRegionIdFromEvent(topEv) : (topCrisis?.region_id && regionById(topCrisis.region_id) ? topCrisis.region_id : null);
+
+  let headline = `Basin Watch — Tick ${w.tick}`;
+  if (topEv) {
+    headline = narrateEvent(topEv);
+  } else if (topCrisis) {
+    headline = topCrisis.detail || topCrisis.label;
+  }
+
+  const bulletsHtml = digest.length
+    ? `<ul class="spotlight-bullets">${digest.slice(0, 2).map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`
+    : "";
+
+  el.innerHTML = `
+    <div class="spotlight-head">
+      <span class="tip-term" data-tip="chronicler">╔═ DRAMA SPOTLIGHT ═╗</span>
+      <span class="spotlight-meta">LIVE WIRE · T${w.tick}</span>
+    </div>
+    <div class="spotlight-headline">${esc(headline)}</div>
+    ${bulletsHtml}
+    ${spotRid != null ? `<div class="spotlight-foot"><span></span><button class="jump-link" data-jump-region="${spotRid}">[JUMP → ${esc(regionName(spotRid))}]</button></div>` : ""}
+  `;
+  const jBtn = el.querySelector("[data-jump-region]");
+  if (jBtn) jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+}
+
+// === RIGHT RAIL: ACTIVE TABS ===
 function renderActiveTabs() {
+  renderStoryTab();
   renderInspectTab();
-  renderMindsTab();
   renderConspiracyTab();
   renderArchivesTab();
-  renderChronicleTab();
   renderGmTab();
 }
 
+// === [STORY] TAB: UNIFIED PLAIN-ENGLISH NARRATIVE STREAM ===
+function renderStoryTab() {
+  const el = $("tab-story");
+  const w = state.world;
+  if (!w) return;
+
+  const prevScroll = el.scrollTop;
+  const items = [];
+
+  // 1. Chronicler Dispatches
+  if (state.storyFilter === "all" || state.storyFilter === "chronicler") {
+    for (const d of state.dispatches || []) {
+      items.push({
+        type: "dispatch",
+        sortTick: d.to_tick ?? d.from_tick ?? w.tick ?? 0,
+        prio: 4,
+        data: d,
+      });
+    }
+  }
+
+  // 2. Private Agent Thoughts
+  if (state.storyFilter === "all" || state.storyFilter === "minds") {
+    for (const t of state.thoughts || []) {
+      items.push({
+        type: "mind",
+        sortTick: t.tick ?? 0,
+        prio: 3,
+        data: t,
+      });
+    }
+  }
+
+  // 3. Diplomatic Letters
+  if (state.storyFilter === "all" || state.storyFilter === "letters") {
+    for (const c of (state.couriersAll || []).filter((x) => !x.is_bureaucratic)) {
+      const tick = c.dispatched_tick ?? c.created_tick ?? c.tick ?? w.tick ?? 0;
+      items.push({
+        type: "letter",
+        sortTick: tick,
+        prio: 2,
+        data: c,
+      });
+    }
+  }
+
+  // 4. Narrated World Events
+  if (state.storyFilter === "all" || state.storyFilter === "events") {
+    for (const ev of getMergedEvents()) {
+      const tier = String(ev.chronicle_tier || "minor").toLowerCase();
+      if (!state.storyShowMinor && tier === "minor") continue;
+      items.push({
+        type: "event",
+        sortTick: ev.tick ?? 0,
+        prio: tier === "historic" ? 2.5 : 1,
+        data: ev,
+      });
+    }
+  }
+
+  items.sort((a, b) => {
+    const dt = (b.sortTick ?? 0) - (a.sortTick ?? 0);
+    if (dt !== 0) return dt;
+    return b.prio - a.prio;
+  });
+
+  const visible = items.slice(0, 120);
+
+  const cardsHtml = visible.map((it) => {
+    if (it.type === "dispatch") {
+      const d = it.data;
+      const span = d.from_tick != null && d.to_tick != null ? `T${d.from_tick}–T${d.to_tick}` : `T${it.sortTick}`;
+      const model = shortModelName(d.model);
+      const rid = d.spotlight_region != null && regionById(d.spotlight_region) ? d.spotlight_region : null;
+      const bullets = Array.isArray(d.bullets) && d.bullets.length
+        ? `<ul class="story-bullets">${d.bullets.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`
+        : "";
+      const tags = (d.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
+      return `
+        <article class="story-card story-dispatch">
+          <div class="story-meta">
+            <span class="story-kind" data-tip="chronicler">◈ CHRONICLER · ${esc(span)}</span>
+            <span>${esc(model || "wire")}</span>
+          </div>
+          <div class="story-headline">${esc(d.headline || "Basin Dispatch")}</div>
+          ${d.body ? `<div class="story-prose">${esc(d.body)}</div>` : ""}
+          ${bullets}
+          ${tags || rid != null ? `
+            <div class="story-foot">
+              <div>${tags}</div>
+              ${rid != null ? `<button class="jump-link" data-jump-region="${rid}">[→ ${esc(regionName(rid))}]</button>` : ""}
+            </div>` : ""}
+        </article>`;
+    }
+
+    if (it.type === "mind") {
+      const t = it.data;
+      const col = actorColor(t.actor_id);
+      return `
+        <article class="story-card story-mind" style="border-left-color:${col}">
+          <div class="story-meta">
+            <span class="story-kind" style="color:${col}">◉ ${esc(actorShortName(t.actor_id))}</span>
+            <span>T${t.tick ?? "?"} · private thought</span>
+          </div>
+          <div class="story-prose">${esc(t.body)}</div>
+        </article>`;
+    }
+
+    if (it.type === "letter") {
+      const c = it.data;
+      const p = c.payload || {};
+      const forged = Boolean(p.tampered);
+      const intercepted = Boolean(c.intercepted);
+      const sealBadge = forged
+        ? `<span class="badge deceived" data-tip="sym:seal_remelted">FORGED</span>`
+        : intercepted
+        ? `<span class="badge stale" data-tip="sym:seal_remelted">INTERCEPTED</span>`
+        : `<span class="badge ok">INTACT</span>`;
+      const transit = c.active ? "IN FLIGHT" : "DELIVERED";
+      const bodyStr = String(p.body || "");
+      const excerpt = bodyStr.length > 260 ? `${bodyStr.slice(0, 259)}…` : bodyStr;
+      return `
+        <article class="story-card story-letter ${forged ? "forged" : ""}">
+          <div class="story-meta">
+            <span class="story-kind">✉ ${esc(actorShortName(p.claimed_sender))} → ${esc(actorShortName(p.intended_recipient))}</span>
+            <span>${sealBadge} ${esc(transit)}</span>
+          </div>
+          <div class="story-headline">${esc(p.subject || "(no subject)")}</div>
+          <div class="story-prose">${esc(excerpt)}</div>
+        </article>`;
+    }
+
+    // World Event
+    const ev = it.data;
+    const tier = String(ev.chronicle_tier || "minor").toLowerCase();
+    const rid = extractRegionIdFromEvent(ev);
+    const prose = narrateEvent(ev);
+    const tierTag = tier === "historic" ? "★ HISTORIC" : tier === "notable" ? "◆ NOTABLE" : "· MINOR";
+    return `
+      <article class="story-card story-event tier-${esc(tier)}">
+        <div class="story-meta">
+          <span class="story-kind">${tierTag} · T${ev.tick ?? "?"}</span>
+          <span>${esc(String(ev.kind || "").replaceAll("_", " "))}</span>
+        </div>
+        <div class="story-prose">${esc(prose)}</div>
+        ${rid != null ? `<div class="story-foot"><span></span><button class="jump-link" data-jump-region="${rid}">[→ ${esc(regionName(rid))}]</button></div>` : ""}
+      </article>`;
+  }).join("");
+
+  const fBtn = (id, label) => `<button class="chip ${state.storyFilter === id ? "active" : ""}" data-sf="${id}">${label}</button>`;
+  el.innerHTML = `
+    <div class="story-filters">
+      ${fBtn("all", "[ALL]")}
+      ${fBtn("chronicler", "[CHRONICLER]")}
+      ${fBtn("minds", "[MINDS]")}
+      ${fBtn("letters", "[LETTERS]")}
+      ${fBtn("events", "[EVENTS]")}
+      <button class="chip minor-toggle ${state.storyShowMinor ? "active" : ""}" id="btn-story-minor" title="Toggle minor routine events">[${state.storyShowMinor ? "✓" : "+"}minor]</button>
+    </div>
+    <div class="story-stream">
+      ${cardsHtml || `<div class="empty-hint">No entries matching this filter yet.</div>`}
+    </div>
+  `;
+
+  for (const b of el.querySelectorAll("[data-sf]")) {
+    b.onclick = () => {
+      state.storyFilter = b.dataset.sf;
+      renderStoryTab();
+    };
+  }
+  const mBtn = $("btn-story-minor");
+  if (mBtn) {
+    mBtn.onclick = () => {
+      state.storyShowMinor = !state.storyShowMinor;
+      renderStoryTab();
+    };
+  }
+  for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
+    jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+  }
+
+  // Smooth non-jarring scroll preservation if user scrolled down reading
+  if (prevScroll > 16) el.scrollTop = prevScroll;
+}
+
+// === [INSPECT] TAB: HUMAN-FIRST STATUS + FULL TELEMETRY ===
 function renderInspectTab() {
   const el = $("tab-inspect");
   const w = state.world;
   if (!w) return;
 
-  const digest = w.situation_digest || [];
-  const digestCard = `
-    <div class="card digest-card">
-      <h3>What's Happening Right Now</h3>
-      ${digest.length
-        ? `<ul class="digest-list">${digest.map((b) => `<li>${esc(b)}</li>`).join("")}</ul>`
-        : `<div class="empty-hint">Awaiting live situation digest…</div>`}
-    </div>`;
+  // Optional Courier Dossier Card if user clicked a courier glyph `✉`
+  let courierCard = "";
+  if (state.selectedCourierId != null) {
+    const co = (state.couriersAll || []).find((c) => c.id === state.selectedCourierId)
+      || (w.couriers || []).find((c) => c.id === state.selectedCourierId);
+    if (co) {
+      const p = co.payload || {};
+      const seal = p.tampered
+        ? `<span class="badge deceived" data-tip="sym:seal_remelted">FORGED</span>`
+        : co.intercepted
+        ? `<span class="badge stale" data-tip="sym:seal_remelted">INTERCEPTED</span>`
+        : `<span class="badge ok">INTACT</span>`;
+      courierCard = `
+        <div class="card">
+          <div class="card-head-row">
+            <h3>✉ Courier e${co.id} (${co.active ? "IN FLIGHT" : "DELIVERED"})</h3>
+            <button class="tbtn" id="btn-view-letters">[All Letters →]</button>
+          </div>
+          <div class="kv-grid">
+            <div class="kv-row"><span class="kv-k">From</span><span>${esc(actorName(p.claimed_sender))}</span></div>
+            <div class="kv-row"><span class="kv-k">To</span><span>${esc(actorName(p.intended_recipient))}</span></div>
+            <div class="kv-row"><span class="kv-k">Type</span><span>${co.is_bureaucratic ? "Bureaucratic" : "Diplomatic"}</span></div>
+            <div class="kv-row"><span class="kv-k">Seal</span><span>${seal}</span></div>
+          </div>
+          <div style="margin-top:6px;color:var(--ochre);font-weight:700">${esc(p.subject || "(no subject)")}</div>
+          <div class="entry-item"><pre>${esc(p.body || "")}</pre></div>
+        </div>`;
+    }
+  }
 
   const r = state.selectedRegionId != null ? regionById(state.selectedRegionId) : null;
+  const navBar = `
+    <div class="inspect-nav">
+      <button class="tbtn" id="btn-back-story">[← Back to Story]</button>
+      ${r ? `<button class="tbtn accent" id="btn-inspect-zoom">${state.zoomedRegionId === r.id ? "[← World Map]" : "[⌖ Zoom 72×28 Schematic]"}</button>` : ""}
+    </div>`;
+
   if (!r) {
-    el.innerHTML = digestCard + `<div class="empty-hint">Click any Region on the map to inspect.</div>`;
+    el.innerHTML = navBar + courierCard + `<div class="empty-hint">Click any Region or Courier on the map to inspect.</div>`;
+    bindInspectNav(null);
     return;
   }
-
-  const diffs = state.diff ? state.diff.discrepancies.filter((d) => d.entity_id === r.id) : [];
-  let diffCard = "";
-  if (state.lens !== "god") {
-    const rows = diffs
-      .map((d) => `
-        <tr class="cat-${esc(d.category)}">
-          <td>${esc(d.field)}</td>
-          <td><span class="badge ${esc(d.category)}" data-tip="Belief Diff">${esc(d.category)}</span></td>
-          <td>${esc(fmtVal(d.truth))}</td>
-          <td>${esc(fmtVal(d.believed))}</td>
-          <td>${d.deception ? `<strong class="tip-term" data-tip="${esc(d.deception.motive)}">${esc(d.deception.motive)}</strong>: ${esc(d.deception.summary)}` : d.age_ticks != null ? `${d.age_ticks}t stale` : "blind"}</td>
-        </tr>`)
-      .join("");
-    diffCard = `
-      <div class="card">
-        <h3><span class="tip-term" data-tip="Belief Diff">Truth vs. Belief</span> (${esc(state.lens)})</h3>
-        ${diffs.length ? `<table class="diff-table"><thead><tr><th>Field</th><th>State</th><th>Truth</th><th>Believed</th><th>Cause</th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty-hint">No discrepancies for ${esc(r.name)}.</div>`}
-      </div>`;
-  }
-
-  const govHtml = r.governor
-    ? `<div class="kv-grid">
-        <div class="kv-row"><span class="kv-k">Name</span><span>${esc(r.governor.name)} (e${r.governor.id})</span></div>
-        <div class="kv-row"><span class="kv-k">Status</span><span>${r.governor.plotting_coup ? '<span class="badge coup" data-tip="✦">✦ PLOTTING COUP</span>' : "Serving"}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Loyalty">Loyalty</span><span>${loyaltyBar(r.governor.loyalty)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Greed">Greed</span><span>${riskTraitBar(r.governor.greed, "GREEDY")}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Ambition">Ambition</span><span>${riskTraitBar(r.governor.ambition, "AMBITIOUS")}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Audit Fear">Audit Fear</span><span>${riskTraitBar(r.governor.audit_fear, "TERRIFIED")}</span></div>
-      </div>`
-    : `<div class="empty-hint">No governor appointed.</div>`;
 
   const fd = numVal(r.measured?.["reported_food_days"]);
   const unr = numVal(r.measured?.["unrest"]);
@@ -923,15 +1535,74 @@ function renderInspectTab() {
   const sal = numVal(r.hidden?.["eco.salinity"]);
   const sp = numVal(r.hidden?.["eco.spore_density"]);
   const stress = numVal(r.hidden?.["eco.sluice_stress"]);
-  const isZoomedHere = state.zoomedRegionId === r.id;
+  const mkt = r.market;
 
-  // Wave 2A: POPs & Creeds cohort breakdown card
+  const fSt = foodStatus(fd);
+  const sSt = salinityStatus(sal);
+  const wSt = waterStatus(wt);
+  const uSt = unrestStatus(unr);
+  const fogSt = priceFogStatus(mkt);
+
+  const statusStrip = `
+    <div class="status-grid" data-region="${r.id}">
+      <span class="hstatus hs-${fSt.cls}" data-tip="Food Days"><span class="hs-k">Food:</span> ${esc(fSt.label)}${fd != null ? ` (${fd}d)` : ""}</span>
+      <span class="hstatus hs-${sSt.cls}" data-tip="Salinity"><span class="hs-k">Salinity:</span> ${esc(sSt.label)}</span>
+      <span class="hstatus hs-${wSt.cls}" data-tip="Water Table"><span class="hs-k">Aquifer:</span> ${esc(wSt.label)}</span>
+      <span class="hstatus hs-${uSt.cls}" data-tip="Unrest"><span class="hs-k">Unrest:</span> ${esc(uSt.label)}</span>
+      <span class="hstatus hs-${fogSt.cls}" data-tip="price_fog"><span class="hs-k">Price Fog:</span> ${esc(fogSt.label)}</span>
+      ${r.governor?.plotting_coup ? `<span class="hstatus hs-crit" data-tip="✦">✦ COUP PLOT</span>` : ""}
+    </div>`;
+
+  // Truth vs. Reported (Belief Diff)
+  const diffs = state.diff ? (state.diff.discrepancies || []).filter((d) => d.entity_id === r.id) : [];
+  let diffCard = "";
+  if (state.lens !== "god") {
+    const rows = diffs.map((d) => `
+      <tr class="cat-${esc(d.category)}">
+        <td>${esc(d.field)}</td>
+        <td><span class="badge ${esc(d.category)}" data-tip="Belief Diff">${esc(d.category)}</span></td>
+        <td>${esc(fmtVal(d.truth))}</td>
+        <td>${esc(fmtVal(d.believed))}</td>
+        <td>${d.deception ? `<strong class="tip-term" data-tip="${esc(d.deception.motive)}">${esc(d.deception.motive)}</strong>: ${esc(d.deception.summary)}` : d.age_ticks != null ? `${d.age_ticks}t stale` : "blind"}</td>
+      </tr>`).join("");
+    diffCard = `
+      <div class="card" data-region="${r.id}">
+        <h3><span class="tip-term" data-tip="Belief Diff">Truth vs. Reported</span> (${esc(state.lens)})</h3>
+        ${diffs.length ? `<table class="diff-table"><thead><tr><th>Field</th><th>State</th><th>Truth</th><th>Believed</th><th>Cause</th></tr></thead><tbody>${rows}</tbody></table>` : `<div class="empty-hint">No discrepancies for ${esc(r.name)}.</div>`}
+      </div>`;
+  }
+
+  // Local Market & Currency
+  const ctrlCur = actorCurrency(r.controller);
+  const mktHtml = mkt
+    ? `<div class="kv-grid">
+        <div class="kv-row"><span class="kv-k" data-tip="market_price">Street $Food</span><span>${priceBadge(mkt.food_price, mkt.official_food_price)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="price_fog">Official $Food</span><span>$${(mkt.official_food_price ?? mkt.food_price).toFixed(2)} ${fogSt.lying ? '<span class="badge deceived" data-tip="price_fog">LYING</span>' : '<span class="badge ok">sync</span>'}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="market_price">$Water / $Salv</span><span>$${mkt.water_price.toFixed(2)} / $${mkt.salvage_price.toFixed(2)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="inflation">$Spore / Inf</span><span>$${mkt.spores_price.toFixed(2)} · ${(mkt.inflation_ema * 100).toFixed(1)}%</span></div>
+      </div>`
+    : `<div class="empty-hint">No local market telemetry.</div>`;
+  const curFrozen = ctrlCur && (ctrlCur.credit_frozen_until || 0) > (w.tick ?? 0);
+  const curHtml = ctrlCur
+    ? `<div class="kv-grid" style="margin-top:6px" data-actor-id="${r.controller}">
+        <div class="kv-row"><span class="kv-k" data-tip="fx_rate">Currency</span><span><strong>${esc(ctrlCur.code)}</strong> · FX <span class="${ctrlCur.fx_vs_salvage < 0.65 ? "sem-crit" : "sem-ok"}">${ctrlCur.fx_vs_salvage.toFixed(2)}</span></span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="debasement">Purity / Debase</span><span>${Math.round(ctrlCur.purity * 100)}% (${ctrlCur.debase_count ?? 0}×)</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="fx_rate">Treasury / Res</span><span>${fmtInt(ctrlCur.treasury_coin)} / ${fmtInt(ctrlCur.salvage_reserves)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="sovereign_debt">Sovereign Debt</span><span>${fmtInt(ctrlCur.debt_total || 0)} ${curFrozen ? `<span class="badge deceived" data-tip="sovereign_debt">FROZEN T${ctrlCur.credit_frozen_until}</span>` : ""}</span></div>
+      </div>`
+    : "";
+  const marketCard = `
+    <div class="card" data-region="${r.id}">
+      <h3><span class="tip-term" data-tip="market_price">Local Market &amp; Currency</span></h3>
+      ${mktHtml}
+      ${curHtml}
+    </div>`;
+
+  // POPs & Creeds
   const cohorts = r.pop_cohorts || [];
   const cs = creedShort(r.dominant_creed);
   const minPct = Math.round((r.minority_share || 0) * 100);
-  const localRefs = (w.refugees || []).filter(
-    (rw) => rw.origin_region === r.id || rw.dest_region === r.id
-  );
+  const localRefs = (w.refugees || []).filter((rw) => rw.origin_region === r.id || rw.dest_region === r.id);
   const cohortTable = cohorts.length
     ? `<table class="diff-table" style="margin-top:6px">
         <thead><tr><th>Prof</th><th>Creed</th><th>Size</th><th>Surv</th><th>Mil</th><th>Lit</th><th>Wlth</th></tr></thead>
@@ -943,7 +1614,7 @@ function renderInspectTab() {
             return `<tr>
               <td>${esc(c.profession)}</td>
               <td style="color:${cInfo.color}" data-tip="creed_schism">${esc(cInfo.code)}</td>
-              <td>${c.size}</td>
+              <td>${fmtInt(c.size)}</td>
               <td class="${sCls}">${Math.round(c.need_survival * 100)}%</td>
               <td class="${mCls}">${c.militancy.toFixed(2)}</td>
               <td>${Math.round(c.literacy * 100)}%</td>
@@ -952,20 +1623,20 @@ function renderInspectTab() {
           }).join("")}
         </tbody>
       </table>`
-    : `<div class="empty-hint">No POP cohorts recorded for this region.</div>`;
+    : `<div class="empty-hint">No POP cohorts recorded.</div>`;
   const refHtml = localRefs.length
     ? `<div style="margin-top:6px">${localRefs.map((rw) => {
         const dir = rw.origin_region === r.id
-          ? `departing → ${esc(rw.dest_name || `e${rw.dest_region}`)}`
-          : `arriving ← ${esc(rw.origin_name || `e${rw.origin_region}`)}`;
-        return `<div class="entry-item deceived" data-tip="refugees"><strong style="color:#ff9e3d">☻ ${rw.size} ${esc(rw.profession)}</strong> (${esc(rw.creed)}) ${dir}</div>`;
+          ? `departing → ${esc(rw.dest_name || regionName(rw.dest_region))}`
+          : `arriving ← ${esc(rw.origin_name || regionName(rw.origin_region))}`;
+        return `<div class="entry-item deceived" data-tip="refugees"><strong style="color:#ff9436">☻ ${fmtInt(rw.size)} ${esc(rw.profession)}</strong> (${esc(rw.creed)}) ${dir}</div>`;
       }).join("")}</div>`
     : "";
   const popsCard = `
     <div class="card" data-region="${r.id}">
       <h3><span class="tip-term" data-tip="pops">POPs &amp; Creeds</span></h3>
       <div class="kv-grid">
-        <div class="kv-row"><span class="kv-k" data-tip="pops">Total POP</span><span>${r.pop_total ?? 0}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="pops">Total POP</span><span>${fmtInt(r.pop_total ?? 0)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="creed_schism">Creed</span><span style="color:${cs.color}">${esc(cs.label)} (${minPct}% min${minPct > 20 ? "*" : ""})</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="pops">Survival</span><span>${survivalBar(r.pop_survival)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="pops">Militancy</span><span>${militancyBar(r.pop_militancy)}</span></div>
@@ -974,216 +1645,188 @@ function renderInspectTab() {
       ${refHtml}
     </div>`;
 
-  // Wave 2A: Local Market & Currency card
-  const mkt = r.market;
-  const ctrlCur = actorCurrency(r.controller);
-  const priceFog = mkt && Math.abs((mkt.food_price ?? 1) - (mkt.official_food_price ?? mkt.food_price ?? 1)) > 0.35;
-  const mktHtml = mkt
+  // Governor / Officials
+  const govHtml = r.governor
     ? `<div class="kv-grid">
-        <div class="kv-row"><span class="kv-k" data-tip="market_price">Street $Food</span><span>${priceBadge(mkt.food_price, mkt.official_food_price)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="price_fog">Official $Food</span><span>$${(mkt.official_food_price ?? mkt.food_price).toFixed(2)} ${priceFog ? '<span class="badge deceived" data-tip="price_fog">PRICE FOG!</span>' : '<span class="badge">sync</span>'}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="market_price">$Water / $Salv</span><span>$${mkt.water_price.toFixed(2)} / $${mkt.salvage_price.toFixed(2)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="inflation">$Spore / Inf</span><span>$${mkt.spores_price.toFixed(2)} · ${(mkt.inflation_ema * 100).toFixed(1)}%</span></div>
+        <div class="kv-row"><span class="kv-k">Name</span><span>${esc(r.governor.name)} (e${r.governor.id})</span></div>
+        <div class="kv-row"><span class="kv-k">Status</span><span>${r.governor.plotting_coup ? '<span class="badge coup" data-tip="✦">✦ PLOTTING COUP</span>' : "Serving"}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Loyalty">Loyalty</span><span>${loyaltyBar(r.governor.loyalty)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Greed">Greed</span><span>${riskTraitBar(r.governor.greed, "GREEDY")}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Ambition">Ambition</span><span>${riskTraitBar(r.governor.ambition, "AMBITIOUS")}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Audit Fear">Audit Fear</span><span>${riskTraitBar(r.governor.audit_fear, "TERRIFIED")}</span></div>
       </div>`
-    : `<div class="empty-hint">No local market telemetry.</div>`;
-  const curFrozen = ctrlCur && ctrlCur.credit_frozen_until > (w.tick ?? 0);
-  const curHtml = ctrlCur
-    ? `<div class="kv-grid" style="margin-top:6px" data-actor-id="${r.controller}">
-        <div class="kv-row"><span class="kv-k" data-tip="fx_rate">Currency</span><span><strong>${esc(ctrlCur.code)}</strong> · FX <span class="${ctrlCur.fx_vs_salvage < 0.65 ? "sem-crit" : "sem-ok"}">${ctrlCur.fx_vs_salvage.toFixed(2)}</span></span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="debasement">Purity / Debase</span><span>${Math.round(ctrlCur.purity * 100)}% (${ctrlCur.debase_count}×)</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="fx_rate">Treasury / Res</span><span>${Math.round(ctrlCur.treasury_coin)} / ${Math.round(ctrlCur.salvage_reserves)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="sovereign_debt">Sovereign Debt</span><span>${Math.round(ctrlCur.debt_total || 0)} ${curFrozen ? `<span class="badge deceived" data-tip="sovereign_debt">FROZEN t${ctrlCur.credit_frozen_until}</span>` : ""}</span></div>
-      </div>`
-    : "";
-  const marketCard = `
-    <div class="card" data-region="${r.id}">
-      <h3><span class="tip-term" data-tip="market_price">Local Market &amp; Currency</span></h3>
-      ${mktHtml}
-      ${curHtml}
-    </div>`;
+    : `<div class="empty-hint">No governor appointed.</div>`;
 
   el.innerHTML = `
-    ${digestCard}
-    <div class="card">
+    ${navBar}
+    ${courierCard}
+    <div class="card" data-region="${r.id}">
       <div class="card-head-row">
-        <h3>${esc(r.name)} (e${r.id})</h3>
-        <button class="btn accent" id="btn-inspect-zoom">${isZoomedHere ? "← Back to World" : "⌖ Zoom Into Region"}</button>
+        <h3>⌂ ${esc(r.name)} (e${r.id})</h3>
+        <span style="color:${actorColor(r.controller)};font-weight:700">${esc(actorShortName(r.controller))}</span>
       </div>
+      ${statusStrip}
       <div class="kv-grid">
-        <div class="kv-row"><span class="kv-k">Controller</span><span style="color:${actorColor(r.controller)}">${esc(actorName(r.controller))}</span></div>
         <div class="kv-row"><span class="kv-k">Basin / Biome</span><span>B${r.basin_id} · ${esc(r.biome_tag)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Food Days">Food Days</span><span>${foodBar(fd)}</span></div>
         <div class="kv-row"><span class="kv-k">Stocks (F/W/S)</span><span>${esc(fmtVal(r.measured?.["stocks.food"]))} / ${esc(fmtVal(r.measured?.["stocks.water"]))} / ${esc(fmtVal(r.measured?.["stocks.salvage"]))}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Unrest">Unrest</span><span>${unrestBar(unr)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Heresy">Heresy</span><span>${heresyBar(her)}</span></div>
-        <div class="kv-row"><span class="kv-k">Trends (F/U)</span><span class="spark">${esc(r.spark_food || "-")} / ${esc(r.spark_unrest || "-")}</span></div>
-        <div class="kv-row"><span class="kv-k">Salinity Trend</span><span class="spark warn">${esc(r.spark_salinity || "-")}</span></div>
+        <div class="kv-row"><span class="kv-k">Trends (F/U/S)</span><span><span class="spark">${esc(r.spark_food || "-")}</span> / <span class="spark warn">${esc(r.spark_unrest || "-")}</span> / <span class="spark warn">${esc(r.spark_salinity || "-")}</span></span></div>
       </div>
       <div style="margin-top:6px">
-        ${r.symptoms.length ? r.symptoms.map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s)}</span>`).join("") : '<span class="badge">no symptoms</span>'}
+        ${(r.symptoms || []).length ? r.symptoms.map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s)}</span>`).join("") : '<span class="badge">no symptoms</span>'}
       </div>
     </div>
     ${diffCard}
     ${marketCard}
     ${popsCard}
-    <div class="card">
+    <div class="card" data-region="${r.id}">
       <h3>Hidden Ecology (God-Eye)</h3>
       <div class="kv-grid">
-        <div class="kv-row"><span class="kv-k" data-tip="Water Table">Water Table</span><span>${waterBar(wt)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Water Table">Aquifer</span><span>${waterBar(wt)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Salinity">Salinity</span><span>${salinityBar(sal)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Spore Density">Spore Density</span><span>${sporeBar(sp)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Spore Density">Spores</span><span>${sporeBar(sp)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Sluice Stress">Sluice Stress</span><span>${sluiceStressBar(stress)}</span></div>
       </div>
     </div>
-    <div class="card"><h3>Governor</h3>${govHtml}</div>
-    <div class="card">
+    <div class="card" data-region="${r.id}"><h3>Officials</h3>${govHtml}</div>
+    <div class="card" data-region="${r.id}">
       <h3>Sites &amp; Estates</h3>
-      ${r.sites.map((s) => {
+      ${(r.sites || []).map((s) => {
         const gTip = s.kind === "sluice" ? "≡" : s.kind === "archive" ? "▤" : s.kind === "shrine" ? "†" : s.kind === "ruin" || s.kind === "vault" ? "Ω" : "⌂";
         return `<div class="kv-row"><span class="kv-k" data-tip="${gTip}">${esc(s.name)} (e${s.id})</span><span>${esc(s.kind)} · ${microBar(s.integrity, s.integrity.toFixed(2), s.integrity < 0.45 ? "FAILING" : "", s.integrity < 0.45 ? "crit" : s.integrity < 0.7 ? "warn" : "ok", 5)}</span></div>`;
       }).join("")}
       <div style="height:6px"></div>
-      ${r.estates.map((e) => `<div class="kv-row"><span class="kv-k">${esc(e.kind)}</span><span>L:${loyaltyBar(e.loyalty, true)} U:${microBar(e.unrest, e.unrest.toFixed(2), "", e.unrest >= 0.65 ? "crit" : e.unrest >= 0.35 ? "warn" : "ok", 4)} w:${e.wealth}</span></div>`).join("")}
+      ${(r.estates || []).map((e) => `<div class="kv-row"><span class="kv-k">${esc(e.kind)}</span><span>L:${loyaltyBar(e.loyalty, true)} U:${microBar(e.unrest, e.unrest.toFixed(2), "", e.unrest >= 0.65 ? "crit" : e.unrest >= 0.35 ? "warn" : "ok", 4)} w:${e.wealth}</span></div>`).join("")}
     </div>
   `;
 
+  bindInspectNav(r);
+}
+
+function bindInspectNav(r) {
+  const bStory = $("btn-back-story");
+  if (bStory) bStory.onclick = () => switchTab("story");
   const zBtn = $("btn-inspect-zoom");
-  if (zBtn) {
+  if (zBtn && r) {
     zBtn.onclick = () => {
       if (state.zoomedRegionId === r.id) exitSiteZoom();
       else enterSiteZoom(r.id);
     };
   }
+  const vLet = $("btn-view-letters");
+  if (vLet) {
+    vLet.onclick = () => {
+      state.storyFilter = "letters";
+      switchTab("story");
+      renderStoryTab();
+    };
+  }
 }
 
-function renderMindsTab() {
-  const el = $("tab-minds");
-  if (!state.world) return;
-  const thoughtsHtml = state.thoughts.length
-    ? state.thoughts.slice().reverse().map((t) => `
-        <div class="entry-item">
-          <div><strong>t${t.tick}</strong> · ${esc(actorName(t.actor_id))}</div>
-          <pre>${esc(t.body)}</pre>
-        </div>`).join("")
-    : `<div class="empty-hint">No private thoughts yet.</div>`;
-
-  const diplomatic = state.couriersAll.filter((c) => !c.is_bureaucratic).slice(-25).reverse();
-  const couriersHtml = diplomatic.length
-    ? diplomatic.map((c) => `
-        <div class="entry-item ${c.payload.tampered ? "deceived" : "historic"}">
-          <div>
-            <strong>Courier e${c.id}</strong> (${c.active ? "IN FLIGHT" : "DELIVERED"})
-            · ${esc(actorName(c.payload.claimed_sender))} → ${esc(actorName(c.payload.intended_recipient))}
-            ${c.payload.tampered ? '<span class="badge deceived" data-tip="sym:seal_remelted">FORGED</span>' : ""}
-          </div>
-          <div style="color:var(--ochre)">${esc(c.payload.subject)}</div>
-          <pre>${esc(c.payload.body)}</pre>
-        </div>`).join("")
-    : `<div class="empty-hint">No diplomatic couriers yet.</div>`;
-
-  el.innerHTML = `<div class="card"><h3>Private Agent Thoughts</h3>${thoughtsHtml}</div><div class="card"><h3>Diplomatic Couriers</h3>${couriersHtml}</div>`;
-}
-
+// === [PLOTS] TAB ===
 function renderConspiracyTab() {
   const el = $("tab-conspiracy");
   const w = state.world;
   if (!w) return;
 
-  const plotters = w.regions
+  const plotters = (w.regions || [])
     .filter((r) => r.governor?.plotting_coup)
     .map((r) => `
       <div class="entry-item deceived" data-region="${r.id}">
-        <strong class="tip-term" data-tip="✦">✦ ${esc(r.governor.name)}</strong> in ${esc(r.name)} (e${r.id}) · loy=${r.governor.loyalty.toFixed(2)} amb=${r.governor.ambition.toFixed(2)}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span><strong class="tip-term" data-tip="✦">✦ ${esc(r.governor.name)}</strong> in ${esc(r.name)}</span>
+          <button class="jump-link" data-jump-region="${r.id}">[→ Inspect]</button>
+        </div>
+        <div style="color:var(--muted);margin-top:2px">loyalty=${r.governor.loyalty.toFixed(2)} · ambition=${r.governor.ambition.toFixed(2)} · fear=${r.governor.audit_fear.toFixed(2)}</div>
       </div>`).join("");
 
   const ops = (w.operatives || [])
     .map((o) => `
       <div class="entry-item">
-        <strong class="tip-term" data-tip="?">${esc(o.kind)} e${o.id}</strong> (${esc(actorName(o.owner_actor_id))}) → target e${o.target_region_id} ${o.spy_mode ? `[${esc(o.spy_mode)}]` : ""}
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span><strong class="tip-term" data-tip="?">${esc(o.kind)} e${o.id}</strong> (${esc(actorShortName(o.owner_actor_id))}) → ${esc(regionName(o.target_region_id))} ${o.spy_mode ? `[${esc(o.spy_mode)}]` : ""}</span>
+          ${regionById(o.target_region_id) ? `<button class="jump-link" data-jump-region="${o.target_region_id}">[→]</button>` : ""}
+        </div>
       </div>`).join("");
 
   const pairCounts = new Map();
-  for (const c of state.couriersAll.filter((x) => !x.is_bureaucratic)) {
-    const k = `${actorName(c.payload.claimed_sender)} → ${actorName(c.payload.intended_recipient)}`;
+  for (const c of (state.couriersAll || []).filter((x) => !x.is_bureaucratic)) {
+    const k = `${actorShortName(c.payload?.claimed_sender)} → ${actorShortName(c.payload?.intended_recipient)}`;
     pairCounts.set(k, (pairCounts.get(k) || 0) + 1);
   }
   const channels = [...pairCounts.entries()]
-    .map(([k, n]) => `<div class="kv-row"><span class="kv-k">${esc(k)}</span><span>${n} letters</span></div>`)
+    .map(([k, n]) => `<div class="kv-row"><span class="kv-k">${esc(k)}</span><span>${n} letter${n === 1 ? "" : "s"}</span></div>`)
     .join("");
 
   el.innerHTML = `
     <div class="card"><h3>Active Coup Plots (✦)</h3>${plotters || '<div class="empty-hint">No governors actively plotting coups.</div>'}</div>
-    <div class="card"><h3>Active Spies &amp; Auditors</h3>${ops || '<div class="empty-hint">No active field operatives.</div>'}</div>
-    <div class="card"><h3>Diplomatic Channels</h3>${channels || '<div class="empty-hint">No inter-faction letters yet.</div>'}</div>
+    <div class="card"><h3>Active Spies &amp; Auditors (?)</h3>${ops || '<div class="empty-hint">No active field operatives.</div>'}</div>
+    <div class="card"><h3>Diplomatic Channels (✉)</h3>${channels || '<div class="empty-hint">No inter-faction letters yet.</div>'}</div>
   `;
+  for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
+    jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+  }
 }
 
+// === [ARCHIVES] TAB ===
 function renderArchivesTab() {
   const el = $("tab-archives");
   const w = state.world;
   if (!w) return;
-  const phys = w.physics;
+  const phys = w.physics || {};
   const physicsHtml = `
     <div class="card">
       <h3>Hidden World Physics (God-Eye)</h3>
       <div class="kv-grid">
-        <div class="kv-row"><span class="kv-k" data-tip="Salinity">Alkali Remedy</span><span style="color:var(--olive)">${esc(phys.alkali_remedy)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Salinity">Alkali Trap</span><span style="color:var(--crimson)">${esc(phys.alkali_aggravant)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Spore Density">Spore Stabilizer</span><span style="color:var(--olive)">${esc(phys.spore_stabilizer)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Spore Density">Blight Trigger</span><span style="color:var(--crimson)">${esc(phys.spore_blight_trigger)}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Salinity">Alkali Remedy</span><span style="color:var(--moss)">${esc(phys.alkali_remedy || "—")}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Salinity">Alkali Trap</span><span style="color:var(--cinnabar)">${esc(phys.alkali_aggravant || "—")}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Spore Density">Spore Stabilizer</span><span style="color:var(--moss)">${esc(phys.spore_stabilizer || "—")}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="Spore Density">Blight Trigger</span><span style="color:var(--cinnabar)">${esc(phys.spore_blight_trigger || "—")}</span></div>
       </div>
     </div>`;
 
-  const archivesHtml = w.archives
+  const archivesHtml = (w.archives || [])
     .map((a) => `
       <div class="card" data-region="${a.region_id}">
-        <h3><span class="tip-term" data-tip="▤">Archive e${a.id}</span> · ${esc(actorName(a.owner))} (${a.entries.length}/${a.capacity_slots})</h3>
-        ${a.entries.map((e) => `<div class="entry-item"><div><strong>${esc(e.entry_id)}</strong> · ${esc(e.title)} <span class="badge" data-tip="Clarity">cl=${e.clarity.toFixed(2)}</span></div><pre>${esc(e.rendered_body)}</pre></div>`).join("") || '<div class="empty-hint">Empty.</div>'}
+        <div class="card-head-row">
+          <h3><span class="tip-term" data-tip="▤">Archive e${a.id}</span> · ${esc(actorShortName(a.owner))} (${(a.entries || []).length}/${a.capacity_slots})</h3>
+          ${regionById(a.region_id) ? `<button class="jump-link" data-jump-region="${a.region_id}">[→ ${esc(regionName(a.region_id))}]</button>` : ""}
+        </div>
+        ${(a.entries || []).map((e) => `<div class="entry-item"><div><strong>${esc(e.entry_id)}</strong> · ${esc(e.title)} <span class="badge" data-tip="Clarity">cl=${e.clarity.toFixed(2)}</span></div><pre>${esc(e.rendered_body)}</pre></div>`).join("") || '<div class="empty-hint">Empty vault.</div>'}
       </div>`).join("");
 
-  const policiesHtml = w.actors
+  const policiesHtml = (w.actors || [])
     .map((a) => `
       <div class="card">
-        <h3>Policies · ${esc(a.name)} (${a.policies.length}/${a.bureaucratic_capacity})</h3>
-        ${a.policies.map((p) => `<div class="entry-item"><div><strong>${esc(p.name)}</strong> (p=${p.priority}, cd=${p.cooldown})</div><pre>${esc(p.source)}</pre></div>`).join("") || '<div class="empty-hint">No policies.</div>'}
+        <h3>Policies · ${esc(a.name)} (${(a.policies || []).length}/${a.bureaucratic_capacity})</h3>
+        ${(a.policies || []).map((p) => `<div class="entry-item"><div><strong>${esc(p.name)}</strong> (p=${p.priority}, cd=${p.cooldown})</div><pre>${esc(p.source)}</pre></div>`).join("") || '<div class="empty-hint">No standing policies.</div>'}
       </div>`).join("");
 
   el.innerHTML = physicsHtml + archivesHtml + policiesHtml;
-}
-
-function renderChronicleTab() {
-  const el = $("tab-chronicle");
-  if (!state.world) return;
-  const list = state.chronicle.slice().reverse().filter((ev) => {
-    if (state.chronicleFilter === "historic") return ev.chronicle_tier === "historic";
-    if (state.chronicleFilter === "notable") return ev.chronicle_tier === "historic" || ev.chronicle_tier === "notable";
-    return true;
-  });
-  el.innerHTML = `
-    <div style="display:flex;gap:6px;margin-bottom:8px">
-      <button class="chip ${state.chronicleFilter === "all" ? "active" : ""}" data-cf="all">All</button>
-      <button class="chip ${state.chronicleFilter === "notable" ? "active" : ""}" data-cf="notable">Notable+</button>
-      <button class="chip ${state.chronicleFilter === "historic" ? "active" : ""}" data-cf="historic">Historic</button>
-    </div>
-    ${list.map((ev) => `<div class="entry-item ${ev.chronicle_tier === "historic" ? "historic" : ""}"><div><strong>t${ev.tick}</strong> · <span style="color:var(--ochre)">${esc(ev.kind)}</span> · e${ev.primary_entity}</div><pre>${esc(JSON.stringify(ev.payload))}</pre></div>`).join("") || '<div class="empty-hint">No events.</div>'}
-  `;
-  for (const b of el.querySelectorAll("[data-cf]")) {
-    b.onclick = () => { state.chronicleFilter = b.dataset.cf; renderChronicleTab(); };
+  for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
+    jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
   }
 }
 
+// === [GM] TAB ===
 function renderGmTab() {
   const el = $("tab-gm");
   const w = state.world;
   if (!w) return;
-  const regOpts = w.regions.map((r) => `<option value="${r.id}">${esc(r.name)} (e${r.id})</option>`).join("");
-  const actOpts = w.actors.map((a) => `<option value="${a.id}">${esc(a.name)} (e${a.id})</option>`).join("");
+  const prevReg = $("gm-crisis-reg")?.value;
+  const prevFrom = $("gm-forge-from")?.value;
+  const prevTo = $("gm-forge-to")?.value;
+  const prevBody = $("gm-forge-body")?.value;
+
+  const regOpts = (w.regions || []).map((r) => `<option value="${r.id}">${esc(r.name)} (e${r.id})</option>`).join("");
+  const actOpts = (w.actors || []).map((a) => `<option value="${a.id}">${esc(a.name)} (e${a.id})</option>`).join("");
+
   el.innerHTML = `
     <div class="card">
       <h3>Spark Succession Crisis</h3>
       <div class="form-stack">
-        <label>Region <select id="gm-crisis-reg">${regOpts}</select></label>
-        <button id="btn-gm-crisis" class="btn danger">Trigger Crisis</button>
+        <label>Target Region <select id="gm-crisis-reg">${regOpts}</select></label>
+        <button id="btn-gm-crisis" class="tbtn danger">[! TRIGGER CRISIS]</button>
       </div>
     </div>
     <div class="card">
@@ -1191,35 +1834,43 @@ function renderGmTab() {
       <div class="form-stack">
         <label>Claimed Sender <select id="gm-forge-from">${actOpts}</select></label>
         <label>Recipient <select id="gm-forge-to">${actOpts}</select></label>
-        <label>Body <textarea id="gm-forge-body" rows="3">Your border sluices will run dry before the next season unless you yield.</textarea></label>
-        <button id="btn-gm-forge" class="btn accent">Dispatch Forged Courier</button>
+        <label>Body <textarea id="gm-forge-body" rows="3">${esc(prevBody ?? "Your border sluices will run dry before the next season unless you yield.")}</textarea></label>
+        <button id="btn-gm-forge" class="tbtn accent">[✉ DISPATCH FORGED COURIER]</button>
       </div>
     </div>
-    <div id="gm-feedback" class="subline"></div>
+    <div id="gm-feedback" class="empty-hint"></div>
   `;
+
+  if (prevReg) $("gm-crisis-reg").value = prevReg;
+  if (prevFrom) $("gm-forge-from").value = prevFrom;
+  if (prevTo) $("gm-forge-to").value = prevTo;
+
   $("btn-gm-crisis").onclick = async () => {
-    const r = await apiPost("/v1/gm/inject", { kind: "succession_crisis", region_id: Number($("gm-crisis-reg").value) });
-    $("gm-feedback").textContent = r.note;
-    refreshAll();
+    try {
+      const r = await apiPost("/v1/gm/inject", { kind: "succession_crisis", region_id: Number($("gm-crisis-reg").value) });
+      $("gm-feedback").textContent = r.note || "Crisis injected.";
+      refreshAll();
+    } catch (err) {
+      $("gm-feedback").textContent = `error: ${err.message}`;
+    }
   };
   $("btn-gm-forge").onclick = async () => {
-    const r = await apiPost("/v1/gm/inject", { kind: "forged_courier", from_actor: Number($("gm-forge-from").value), to_actor: Number($("gm-forge-to").value), text: $("gm-forge-body").value });
-    $("gm-feedback").textContent = r.note;
-    refreshAll();
+    try {
+      const r = await apiPost("/v1/gm/inject", {
+        kind: "forged_courier",
+        from_actor: Number($("gm-forge-from").value),
+        to_actor: Number($("gm-forge-to").value),
+        text: $("gm-forge-body").value,
+      });
+      $("gm-feedback").textContent = r.note || "Forged courier dispatched.";
+      refreshAll();
+    } catch (err) {
+      $("gm-feedback").textContent = `error: ${err.message}`;
+    }
   };
 }
 
-function switchTab(name) {
-  for (const t of document.querySelectorAll(".tab")) t.classList.toggle("active", t.dataset.tab === name);
-  for (const b of document.querySelectorAll(".tab-body")) b.classList.toggle("active", b.id === `tab-${name}`);
-}
-
-function updateChips() {
-  for (const c of document.querySelectorAll(".chip[data-view]")) c.classList.toggle("active", c.dataset.view === state.view);
-  for (const c of document.querySelectorAll(".chip[data-overlay]")) c.classList.toggle("active", c.dataset.overlay === state.overlay);
-}
-
-// === DF Canvas interaction (hover + CK3/Qud tooltips + click + double-click zoom) ===
+// === DF Canvas Interaction (Human-First Hover + CK3/Qud Tooltips + Click + Double-Click Zoom) ===
 $("df-canvas").onmousemove = (ev) => {
   const hit = dfCellAtEvent(ev);
   if (!hit) {
@@ -1227,14 +1878,27 @@ $("df-canvas").onmousemove = (ev) => {
     return;
   }
   const r = hit.cell.region_id != null ? regionById(hit.cell.region_id) : null;
-  const ent = hit.cell.entity_id != null ? ` | entity e${hit.cell.entity_id}` : "";
-  const hint = state.zoomedRegionId != null ? " · [Esc] back to World" : " · dbl-click to zoom";
-  const econStr = r
-    ? `${r.pop_total != null ? ` pop=${r.pop_total}` : ""}${r.market?.food_price != null ? ` $fd=${r.market.food_price.toFixed(2)}` : ""}`
-    : "";
-  $("df-hover").textContent = r
-    ? `[${hit.gx},${hit.gy}] '${hit.cell.ch}' — ${r.name} (e${r.id}) · ${actorName(r.controller)} · food=${fmtVal(r.measured?.["reported_food_days"])}d sal=${fmtVal(r.hidden?.["eco.salinity"])} unr=${fmtVal(r.measured?.["unrest"])}${econStr}${ent}${hint}`
-    : `[${hit.gx},${hit.gy}] wasteland`;
+  if (r) {
+    const fd = numVal(r.measured?.["reported_food_days"]);
+    const sal = numVal(r.hidden?.["eco.salinity"]);
+    const unr = numVal(r.measured?.["unrest"]);
+    const fSt = foodStatus(fd);
+    const sSt = salinityStatus(sal);
+    const uSt = unrestStatus(unr);
+    const fp = r.market?.food_price != null ? ` · $${r.market.food_price.toFixed(2)}` : "";
+    const pop = r.pop_total != null ? ` · ${fmtInt(r.pop_total)} pop` : "";
+    const hint = state.zoomedRegionId != null ? " · [Esc] world" : " · dbl-click zoom";
+
+    $("df-hover").innerHTML =
+      `<span class="hb-name">${esc(r.name)}</span>` +
+      ` · <span style="color:${actorColor(r.controller)}">${esc(actorShortName(r.controller))}</span>` +
+      ` · Food: <span class="hb-${fSt.cls}">${esc(fSt.short)}</span>` +
+      ` · Salinity: <span class="hb-${sSt.cls}">${esc(sSt.label)}</span>` +
+      ` · Unrest: <span class="hb-${uSt.cls}">${esc(uSt.label)}</span>` +
+      `${esc(fp)}${esc(pop)}<span style="color:var(--dim)">${hint}</span>`;
+  } else {
+    $("df-hover").textContent = `[${hit.gx},${hit.gy}] outer salt wasteland`;
+  }
 
   if (GLOSSARY[hit.cell.ch]) {
     const card = explainContext(hit.cell.ch, {
@@ -1258,12 +1922,14 @@ $("df-canvas").onclick = (ev) => {
   if (!hit) return;
   if (hit.cell.ch === "✉" && hit.cell.entity_id != null) {
     state.selectedCourierId = hit.cell.entity_id;
-    switchTab("minds");
-    renderMindsTab();
+    switchTab("inspect");
+    renderInspectTab();
     return;
   }
   if (hit.cell.region_id != null) {
     state.selectedRegionId = hit.cell.region_id;
+    state.selectedCourierId = null;
+    switchTab("inspect");
     renderDfCanvas();
     renderInspectTab();
   }
@@ -1276,14 +1942,50 @@ $("df-canvas").ondblclick = (ev) => {
   enterSiteZoom(hit.cell.region_id);
 };
 
-window.addEventListener("resize", () => { if (state.view === "df") renderDfCanvas(); });
+window.addEventListener("resize", () => {
+  if (state.view === "df") renderDfCanvas();
+});
+
 window.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && state.zoomedRegionId != null) {
-    exitSiteZoom();
+  if (ev.key === "Escape") {
+    if (state.zoomedRegionId != null) exitSiteZoom();
+    if (state.legendPinned) {
+      state.legendPinned = false;
+      $("legend-popover").classList.add("hidden");
+      $("btn-legend-toggle").classList.remove("active");
+    }
   }
 });
 
-// === Interactive Legend Highlighting ===
+// === Legend Popover + Interactive Glyph Highlighting ===
+const legendWrap = $("legend-wrap");
+const legendPop = $("legend-popover");
+const legendBtn = $("btn-legend-toggle");
+
+legendBtn.onclick = (ev) => {
+  ev.stopPropagation();
+  state.legendPinned = !state.legendPinned;
+  legendPop.classList.toggle("hidden", !state.legendPinned);
+  legendBtn.classList.toggle("active", state.legendPinned);
+};
+legendWrap.addEventListener("mouseenter", () => {
+  legendPop.classList.remove("hidden");
+});
+legendWrap.addEventListener("mouseleave", () => {
+  if (!state.legendPinned) legendPop.classList.add("hidden");
+});
+document.addEventListener("click", (ev) => {
+  if (state.legendPinned && !legendWrap.contains(ev.target)) {
+    state.legendPinned = false;
+    legendPop.classList.add("hidden");
+    legendBtn.classList.remove("active");
+  }
+  const authWrap = $("auth-wrap");
+  if (state.connected && authWrap.classList.contains("open") && !authWrap.contains(ev.target)) {
+    authWrap.classList.remove("open");
+  }
+});
+
 for (const item of document.querySelectorAll("#map-legend .legend-item[data-glyphs]")) {
   item.addEventListener("mouseenter", () => {
     item.classList.add("legend-active");
@@ -1296,7 +1998,7 @@ for (const item of document.querySelectorAll("#map-legend .legend-item[data-glyp
   });
 }
 
-// === Delegated CK3/Qud Floating Tooltips for Inspector, Matrix, Crisis Strip, Legend ===
+// === Delegated CK3/Qud Floating Tooltips ===
 bindTooltips(document.body, (el) => {
   const rowEl = el.closest?.("[data-region]");
   const rid = rowEl ? Number(rowEl.dataset.region) : state.selectedRegionId;
@@ -1310,7 +2012,7 @@ bindTooltips(document.body, (el) => {
   };
 });
 
-// === Zoom Controls ===
+// === Zoom & Topbar Controls ===
 $("btn-zoom-region").onclick = () => {
   if (state.zoomedRegionId != null) {
     exitSiteZoom();
@@ -1323,19 +2025,46 @@ $("btn-zoom-region").onclick = () => {
 $("btn-back-world").onclick = () => exitSiteZoom();
 $("crumb-world").onclick = () => exitSiteZoom();
 
-// === Controls ===
+$("btn-auth-toggle").onclick = (ev) => {
+  ev.stopPropagation();
+  $("auth-wrap").classList.toggle("open");
+  if ($("auth-wrap").classList.contains("open")) {
+    $("input-token").focus();
+  }
+};
+
 $("input-token").value = state.token;
+$("input-token").onkeydown = (ev) => {
+  if (ev.key === "Enter") $("btn-connect").click();
+};
 $("btn-connect").onclick = () => {
   state.token = $("input-token").value.trim();
   localStorage.setItem("silt_gm_token", state.token);
   refreshAll();
   connectWs();
 };
-$("btn-pause").onclick = async () => { if (!state.world) return; await apiPost("/v1/gm/clock", { action: state.world.paused ? "resume" : "pause" }); refreshAll(); };
-$("btn-step-1").onclick = async () => { await apiPost("/v1/gm/clock", { action: "step", steps: 1 }); refreshAll(); };
-$("btn-step-10").onclick = async () => { await apiPost("/v1/gm/clock", { action: "step", steps: 10 }); refreshAll(); };
-$("btn-step-30").onclick = async () => { await apiPost("/v1/gm/clock", { action: "step", steps: 30 }); refreshAll(); };
-$("sel-speed").onchange = async (e) => { await apiPost("/v1/gm/clock", { action: "set_tick_ms", tick_ms: Number(e.target.value) }); refreshAll(); };
+
+$("btn-pause").onclick = async () => {
+  if (!state.world) return;
+  await apiPost("/v1/gm/clock", { action: state.world.paused ? "resume" : "pause" });
+  refreshAll();
+};
+$("btn-step-1").onclick = async () => {
+  await apiPost("/v1/gm/clock", { action: "step", steps: 1 });
+  refreshAll();
+};
+$("btn-step-10").onclick = async () => {
+  await apiPost("/v1/gm/clock", { action: "step", steps: 10 });
+  refreshAll();
+};
+$("btn-step-30").onclick = async () => {
+  await apiPost("/v1/gm/clock", { action: "step", steps: 30 });
+  refreshAll();
+};
+$("sel-speed").onchange = async (e) => {
+  await apiPost("/v1/gm/clock", { action: "set_tick_ms", tick_ms: Number(e.target.value) });
+  refreshAll();
+};
 $("sel-lens").onchange = (e) => {
   state.lens = e.target.value;
   if (state.lens !== "god") state.overlay = "belief";
@@ -1343,7 +2072,10 @@ $("sel-lens").onchange = (e) => {
   updateChips();
   refreshAll();
 };
-$("btn-live").onclick = () => { state.replayTick = null; refreshAll(); };
+$("btn-live").onclick = () => {
+  state.replayTick = null;
+  refreshAll();
+};
 $("scrub-range").oninput = (e) => {
   const idx = Number(e.target.value);
   state.replayTick = idx >= state.snapshotTicks.length ? null : state.snapshotTicks[idx];
@@ -1351,15 +2083,24 @@ $("scrub-range").oninput = (e) => {
 };
 
 for (const c of document.querySelectorAll(".chip[data-view]")) {
-  c.onclick = () => { state.view = c.dataset.view; updateChips(); renderStage(); };
+  c.onclick = () => {
+    state.view = c.dataset.view;
+    updateChips();
+    renderStage();
+  };
 }
 for (const c of document.querySelectorAll(".chip[data-overlay]")) {
-  c.onclick = () => { state.overlay = c.dataset.overlay; updateChips(); refreshAll(); };
+  c.onclick = () => {
+    state.overlay = c.dataset.overlay;
+    updateChips();
+    refreshAll();
+  };
 }
 for (const t of document.querySelectorAll(".tab")) {
   t.onclick = () => switchTab(t.dataset.tab);
 }
 
+// === Boot ===
 const qsToken = new URLSearchParams(location.search).get("token");
 if (qsToken) {
   state.token = qsToken;

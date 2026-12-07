@@ -270,4 +270,150 @@ mod tests {
             "expected RefugeeArrived event"
         );
     }
+
+    #[test]
+    fn bankruptcy_triggers_army_mutiny() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("mutiny_test", 2026, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let (army_id, owner, army_rid) = engine
+            .world
+            .graph
+            .armies
+            .values()
+            .find(|a| a.active && a.strength > 0)
+            .map(|a| (a.id, a.owner_actor_id, a.location.current_region()))
+            .expect("expected an active starting army");
+
+        // Zero regional tax collection so treasury stays empty across the 15-tick pay cycle
+        for rid in engine.world.graph.actor_regions(owner) {
+            engine.world.region_taxes.insert(rid, 0.0);
+        }
+        if let Some(curr) = engine.world.currencies.get_mut(&owner) {
+            curr.treasury_coin = 0.0;
+            curr.fx_vs_salvage = 0.30;
+            curr.purity = 0.25;
+            curr.money_supply = 12_000.0;
+        }
+        if let Some(army) = engine.world.graph.armies.get_mut(&army_id) {
+            army.morale = 0.35;
+        }
+
+        engine.step_n(15);
+
+        let army = &engine.world.graph.armies[&army_id];
+        assert!(!army.active, "expected bankrupt unpaid army to mutiny and disband");
+        assert_eq!(army.strength, 0);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ArmyMutinied
+                    && e.primary_entity == army_id
+                    && e.secondary_entities == vec![owner, army_rid]
+                    && e.payload["reason"] == "unpaid_bankruptcy"
+            }),
+            "expected ArmyMutinied event to fire on bankruptcy"
+        );
+    }
+
+    #[test]
+    fn playable_exile_revolt_and_abdicate() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("exile_test", 4242, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_ids: Vec<ActorId> = engine.world.graph.actors.keys().copied().collect();
+        let exile_id = actor_ids[0];
+        let patron_id = actor_ids[1];
+        let target_rid = engine.world.graph.actor_regions(exile_id)[0];
+
+        // Transition exile_id into a landless active Exile
+        for rid in engine.world.graph.actor_regions(exile_id) {
+            engine.world.graph.region_controller.insert(rid, None);
+        }
+        for sid in engine.world.graph.actor_sites(exile_id) {
+            engine.world.graph.site_controller.insert(sid, None);
+        }
+        if let Some(act) = engine.world.graph.actors.get_mut(&exile_id) {
+            act.actor_kind = ActorKind::Exile;
+            act.capital_site_id = None;
+        }
+
+        // 1. Petition a distinct active Sovereign for sanctuary/backing
+        let mut pet_params = BTreeMap::new();
+        pet_params.insert("to_actor".into(), FieldValue::Entity(patron_id));
+        engine.submit_order(exile_id, "petition_sanctuary", pet_params);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ExileSanctuaryPetitioned
+                    && e.primary_entity == exile_id
+                    && e.payload["backing"].as_f64().unwrap_or(0.0) >= 0.34
+            }),
+            "expected ExileSanctuaryPetitioned event with backing increase"
+        );
+
+        // Wait out the 15-tick exile action cooldown, then prime high unrest on target_rid
+        engine.step_n(15);
+        for est in engine.world.graph.estates.values_mut() {
+            if est.region_id == target_rid {
+                est.unrest = 0.60;
+            }
+        }
+
+        // 2. Incite loyalist revolt and reclaim sovereignty
+        let mut rev_params = BTreeMap::new();
+        rev_params.insert("region".into(), FieldValue::Entity(target_rid));
+        engine.submit_order(exile_id, "incite_revolt", rev_params);
+        engine.step_n(1);
+
+        assert_eq!(
+            engine.world.graph.actors[&exile_id].actor_kind,
+            ActorKind::Sovereign,
+            "expected successful revolt to restore Sovereign status"
+        );
+        assert_eq!(
+            engine.world.graph.region_controller.get(&target_rid).copied().flatten(),
+            Some(exile_id),
+            "expected exile actor to reclaim target region"
+        );
+        assert_eq!(
+            engine.world.graph.actors[&exile_id].capital_site_id,
+            engine.world.graph.region_primary_site(target_rid)
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ExileRevoltIncited
+                    && e.primary_entity == exile_id
+                    && e.payload["reclaimed"] == true
+                    && e.chronicle_tier == ChronicleTier::Historic
+            }),
+            "expected Historic ExileRevoltIncited event with reclaimed=true"
+        );
+
+        // 3. Abdicate permanently with custom epitaph
+        let mut abd_params = BTreeMap::new();
+        abd_params.insert("epitaph".into(), FieldValue::Text("Into the alkali dusk".into()));
+        engine.submit_order(exile_id, "abdicate", abd_params);
+        engine.step_n(1);
+
+        let retired = &engine.world.graph.actors[&exile_id];
+        assert!(!retired.active, "expected abdicated actor to become inactive");
+        assert_eq!(retired.actor_kind, ActorKind::Exile);
+        assert!(retired.capital_site_id.is_none());
+        assert!(
+            engine.world.graph.actor_regions(exile_id).is_empty(),
+            "expected abdicated actor's regions to become unclaimed"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ActorAbdicated
+                    && e.primary_entity == exile_id
+                    && e.payload["reason"] == "abdicated"
+                    && e.payload["epitaph"] == "Into the alkali dusk"
+            }),
+            "expected ActorAbdicated event"
+        );
+    }
 }

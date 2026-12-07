@@ -3,108 +3,136 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Silt &amp; Seal — DF/Qud Spectator &amp; Game Master Desk</title>
+  <title>SILT &amp; SEAL — Command Desk</title>
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
+    <div class="top-left">
       <span class="seal-mark">◈</span>
-      <div>
-        <h1>SILT &amp; SEAL</h1>
-        <div class="subline" id="world-meta">disconnected</div>
+      <h1 class="brand-title">SILT &amp; SEAL</h1>
+      <span class="top-sep">│</span>
+      <span class="world-readout" id="world-meta">disconnected</span>
+    </div>
+
+    <div class="top-center">
+      <div class="clock-controls">
+        <button id="btn-pause" class="tbtn">[|| PAUSE]</button>
+        <button id="btn-step-1" class="tbtn">[+1]</button>
+        <button id="btn-step-10" class="tbtn">[+10]</button>
+        <button id="btn-step-30" class="tbtn accent">[+30]</button>
+        <label class="inline-ctrl" title="Simulation tick interval (ms)">
+          <span>ms</span>
+          <select id="sel-speed">
+            <option value="250">250</option>
+            <option value="1000">1000</option>
+            <option value="4000" selected>4000</option>
+            <option value="10000">10000</option>
+            <option value="30000">30000</option>
+          </select>
+        </label>
       </div>
-    </div>
-
-    <div class="clock-bar">
-      <span class="pill" id="tick-badge">TICK 0</span>
-      <span class="pill season" id="season-badge">DRY</span>
-      <span class="ws-dot" id="ws-dot" title="WebSocket stream"></span>
-      <button id="btn-pause" class="btn">Pause</button>
-      <button id="btn-step-1" class="btn">+1</button>
-      <button id="btn-step-10" class="btn">+10</button>
-      <button id="btn-step-30" class="btn accent">+30</button>
-      <label class="speed-wrap">
-        <span>ms/t</span>
-        <select id="sel-speed">
-          <option value="250">250</option>
-          <option value="1000">1000</option>
-          <option value="4000" selected>4000</option>
-          <option value="10000">10000</option>
-          <option value="30000">30000</option>
-        </select>
-      </label>
-    </div>
-
-    <div class="auth-bar">
-      <label class="lens-wrap">
-        <span>Lens</span>
+      <span class="top-sep">│</span>
+      <label class="inline-ctrl">
+        <span>LENS</span>
         <select id="sel-lens">
           <option value="god">God-Eye (Ground Truth)</option>
         </select>
       </label>
-      <input id="input-token" type="password" placeholder="GM Bearer Token" />
-      <button id="btn-connect" class="btn accent">Connect</button>
+    </div>
+
+    <div class="top-right">
+      <span class="ws-status" id="ws-status" title="WebSocket stream">
+        <span class="ws-dot" id="ws-dot"></span>
+        <span id="ws-text">OFF</span>
+      </span>
+      <div class="auth-wrap open" id="auth-wrap">
+        <button id="btn-auth-toggle" class="tbtn">[AUTH]</button>
+        <div class="auth-popover" id="auth-popover">
+          <input id="input-token" type="password" placeholder="GM Bearer Token" autocomplete="off" />
+          <button id="btn-connect" class="tbtn accent">[CONNECT]</button>
+        </div>
+      </div>
     </div>
   </header>
 
-  <div class="activity-strip" id="activity-strip">
-    <span class="act-label">LIVE MINDS</span>
-    <span class="subline">awaiting agent heartbeats…</span>
-  </div>
-
   <main class="workspace">
-    <section class="map-pane">
-      <div class="crisis-strip" id="crisis-strip">
-        <span class="crisis-label">CRISES</span>
-        <span class="subline">awaiting basin telemetry…</span>
-      </div>
-
-      <div class="map-toolbar">
-        <div class="overlay-group">
-          <span>View:</span>
-          <button class="chip active" data-view="df">DF Grid</button>
-          <button class="chip" data-view="matrix">Matrix</button>
-          <button class="chip" data-view="svg">SVG</button>
-          <span class="sep">|</span>
-          <span>Overlay:</span>
-          <button class="chip active" data-overlay="terrain">Terrain</button>
-          <button class="chip" data-overlay="salinity">Salinity</button>
-          <button class="chip" data-overlay="water">Aquifer</button>
-          <button class="chip" data-overlay="unrest">Unrest</button>
-          <button class="chip" data-overlay="market" data-tip="market_price">Market $</button>
-          <button class="chip" data-overlay="creed" data-tip="creed_schism">Creed</button>
-          <button class="chip" data-overlay="belief" data-tip="Belief Diff">Belief Diff</button>
-          <span class="sep">|</span>
-          <button class="chip zoom-btn" id="btn-zoom-region" title="Double-click a region on the DF map or click here to open 72×28 Local Site Zoom">⌖ Zoom Into Region</button>
+    <!-- LEFT RAIL: REALMS & ALERTS -->
+    <aside class="left-rail">
+      <section class="rail-section factions-section">
+        <div class="rail-header">
+          <span>┌─ FACTIONS &amp; MINDS ─┐</span>
+          <span class="rail-count" id="factions-count"></span>
         </div>
-        <div class="legend" id="map-legend">
-          <span class="legend-item" data-glyphs="⌂" data-tip="⌂">⌂Hold</span>
-          <span class="legend-item" data-glyphs="≡" data-tip="≡">≡Sluice</span>
-          <span class="legend-item" data-glyphs="▤" data-tip="▤">▤Arch</span>
-          <span class="legend-item" data-glyphs="Ω" data-tip="Ω">ΩRuin</span>
-          <span class="legend-item" data-glyphs="†" data-tip="†" style="color:#9fd175">†Shrine</span>
-          <span class="legend-item" data-glyphs="░▒▓" data-tip="░" style="color:#d6c89e">░▒▓Salt</span>
-          <span class="legend-item" data-glyphs="♦" data-tip="♦" style="color:#f2c64d">♦Car</span>
-          <span class="legend-item" data-glyphs="⚔" data-tip="⚔" style="color:#8cb8ff">⚔Army</span>
-          <span class="legend-item" data-glyphs="✉" data-tip="✉" style="color:#ff5959">✉Cour</span>
-          <span class="legend-item" data-glyphs="☻" data-tip="☻" style="color:#ff9e3d">☻Refugee</span>
-          <span class="legend-item" data-glyphs="✦" data-tip="✦" style="color:#ff4d4d">✦Coup</span>
-          <span class="legend-item" data-glyphs="⚡" data-tip="⚡" style="color:#ffd56b">⚡Storm</span>
+        <div class="rail-scroll" id="faction-rail">
+          <div class="empty-hint">Awaiting realm telemetry…</div>
+        </div>
+      </section>
+
+      <section class="rail-section crises-section">
+        <div class="rail-header">
+          <span>┌─ ACTIVE CRISES ─┐</span>
+          <span class="rail-count" id="crises-count"></span>
+        </div>
+        <div class="rail-scroll" id="crisis-rail">
+          <div class="empty-hint">Awaiting basin alerts…</div>
+        </div>
+      </section>
+    </aside>
+
+    <!-- CENTER STAGE: MAX-HEIGHT MAP -->
+    <section class="center-stage">
+      <div class="map-toolbar">
+        <div class="toolbar-group">
+          <button class="chip active" data-view="df">[ASCII]</button>
+          <button class="chip" data-view="matrix">[MATRIX]</button>
+          <button class="chip" data-view="svg">[SVG]</button>
+          <span class="tsep">│</span>
+          <button class="chip active" data-overlay="terrain">[Terrain]</button>
+          <button class="chip" data-overlay="salinity">[Salinity]</button>
+          <button class="chip" data-overlay="water">[Aquifer]</button>
+          <button class="chip" data-overlay="unrest">[Unrest]</button>
+          <button class="chip" data-overlay="market" data-tip="market_price">[Market $]</button>
+          <button class="chip" data-overlay="creed" data-tip="creed_schism">[Creed]</button>
+          <button class="chip" data-overlay="belief" data-tip="Belief Diff">[Belief]</button>
+        </div>
+
+        <div class="toolbar-right">
+          <button class="chip zoom-btn" id="btn-zoom-region" title="Double-click a region on the ASCII map or click here to open 72×28 Local Site Zoom">[⌖ ZOOM]</button>
+          <div class="legend-wrap" id="legend-wrap">
+            <button class="chip" id="btn-legend-toggle" title="Toggle glyph legend (hover glyphs to pulse on map)">[? LEGEND]</button>
+            <div class="legend-popover hidden" id="legend-popover">
+              <div class="legend-pop-head">┌─ MAP GLYPHS (hover to highlight) ─┐</div>
+              <div class="legend-grid" id="map-legend">
+                <span class="legend-item" data-glyphs="⌂" data-tip="⌂">⌂ Hold</span>
+                <span class="legend-item" data-glyphs="≡" data-tip="≡" style="color:#52b2a5">≡ Sluice</span>
+                <span class="legend-item" data-glyphs="▤" data-tip="▤" style="color:#f0c451">▤ Archive</span>
+                <span class="legend-item" data-glyphs="Ω" data-tip="Ω" style="color:#b794e6">Ω Ruin</span>
+                <span class="legend-item" data-glyphs="†" data-tip="†" style="color:#8ec06c">† Shrine</span>
+                <span class="legend-item" data-glyphs="░▒▓" data-tip="░" style="color:#c7b07d">░▒▓ Salt</span>
+                <span class="legend-item" data-glyphs="♦" data-tip="♦" style="color:#ffd44d">♦ Caravan</span>
+                <span class="legend-item" data-glyphs="⚔" data-tip="⚔" style="color:#7ab8ff">⚔ Army</span>
+                <span class="legend-item" data-glyphs="✉" data-tip="✉" style="color:#ff5252">✉ Courier</span>
+                <span class="legend-item" data-glyphs="☻" data-tip="☻" style="color:#ff9436">☻ Refugee</span>
+                <span class="legend-item" data-glyphs="✦" data-tip="✦" style="color:#ff4540">✦ Coup</span>
+                <span class="legend-item" data-glyphs="⚡" data-tip="⚡" style="color:#ffe066">⚡ Storm</span>
+              </div>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="stage-wrap">
         <div class="df-stage active" id="view-df">
           <div class="zoom-breadcrumb hidden" id="zoom-breadcrumb">
-            <span class="crumb-root" id="crumb-world">World Map</span>
+            <span class="crumb-root" id="crumb-world">WORLD</span>
             <span class="crumb-sep">›</span>
             <span class="crumb-region" id="crumb-region">e1 Region</span>
-            <span class="crumb-hint">72×28 Local District Schematic (Esc to return)</span>
-            <button class="btn accent crumb-back" id="btn-back-world">← Back to World</button>
+            <span class="crumb-hint">72×28 LOCAL SCHEMATIC · [Esc]</span>
+            <button class="tbtn accent crumb-back" id="btn-back-world">[← WORLD]</button>
           </div>
           <canvas id="df-canvas"></canvas>
-          <div class="hover-bar" id="df-hover">Click any region to inspect · Double-click to zoom into 72×28 local schematic.</div>
+          <div class="hover-bar" id="df-hover">Click a region to inspect · Double-click for 72×28 local schematic.</div>
         </div>
         <div class="matrix-stage" id="view-matrix"></div>
         <div class="svg-stage" id="view-svg">
@@ -113,31 +141,38 @@
       </div>
 
       <div class="timeline-bar">
-        <button id="btn-live" class="btn accent">● LIVE</button>
+        <button id="btn-live" class="tbtn accent">[● LIVE]</button>
         <input id="scrub-range" type="range" min="0" max="0" value="0" />
-        <span class="pill" id="scrub-label">LIVE</span>
+        <span class="tbadge" id="scrub-label">LIVE</span>
       </div>
-
-      <div class="faction-strip" id="faction-strip"></div>
     </section>
 
-    <aside class="inspector-pane">
+    <!-- RIGHT RAIL: LIVE STORY & INSPECTOR -->
+    <aside class="right-rail">
+      <section class="drama-spotlight" id="drama-spotlight">
+        <div class="spotlight-head">
+          <span>╔═ DRAMA SPOTLIGHT ═╗</span>
+          <span class="spotlight-meta">LIVE WIRE</span>
+        </div>
+        <div class="spotlight-empty">Connect with your GM token to read live dispatches and basin drama.</div>
+      </section>
+
       <nav class="tabs">
-        <button class="tab active" data-tab="inspect">Inspect</button>
-        <button class="tab" data-tab="minds">Minds</button>
-        <button class="tab" data-tab="conspiracy">Plots</button>
-        <button class="tab" data-tab="archives">Archives</button>
-        <button class="tab" data-tab="chronicle">Chronicle</button>
-        <button class="tab" data-tab="gm">GM</button>
+        <button class="tab active" data-tab="story">[STORY]</button>
+        <button class="tab" data-tab="inspect">[INSPECT]</button>
+        <button class="tab" data-tab="conspiracy">[PLOTS]</button>
+        <button class="tab" data-tab="archives">[ARCHIVES]</button>
+        <button class="tab" data-tab="gm">[GM]</button>
       </nav>
 
-      <div class="tab-body active" id="tab-inspect">
-        <div class="empty-hint">Connect with your GM token and click any Region or Courier.</div>
+      <div class="tab-body active" id="tab-story">
+        <div class="empty-hint">Connect with your GM token to follow the live narrative feed.</div>
       </div>
-      <div class="tab-body" id="tab-minds"></div>
+      <div class="tab-body" id="tab-inspect">
+        <div class="empty-hint">Click any Region or Courier on the map to inspect.</div>
+      </div>
       <div class="tab-body" id="tab-conspiracy"></div>
       <div class="tab-body" id="tab-archives"></div>
-      <div class="tab-body" id="tab-chronicle"></div>
       <div class="tab-body" id="tab-gm"></div>
     </aside>
   </main>

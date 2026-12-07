@@ -14,6 +14,7 @@ USE `run_silt_x(program)` TO BATCH QUERIES, REDUCTIONS, ORDERS, POLICIES & AGEND
 - Immediate orders (`!`):
   `@r[id=e5] ! audit` | `@r[id=e2] ! exp(silt_leach)` | `@r[id=e3] ! spy(watch_route)`
   `@r[id=e1] ! caravan(to=e2,food=50,salvage=10)` | `@o[id=e119] ! purge` | `@a[own] ! march(e4)`
+  Exile actions (0 regions): `! incite_revolt(e5); petition_sanctuary(e145); abdicate("epitaph")`
 - Standing policies (`p:<name> [prio=N] [cd=N] <sel> -> <acts>` — run while you sleep, read your LEDGER):
   `p:drought prio=20 cd=10 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought`
   Aliases: `ration(x)`, `tax(x)`, `tariff(res,r)`, `treat(tag)`, `audit()`, `scribes(n)`, `estate(k,n)`, `garrison(n)`, `inspect(r)`, `repair(n)`, `!H:tag`/`!M:tag`/`!L:tag`.

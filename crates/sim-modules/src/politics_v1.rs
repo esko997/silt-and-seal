@@ -10,6 +10,12 @@ pub struct PoliticsV1 {
     pub region_heresy: BTreeMap<RegionId, f64>,
     pub coup_progress: BTreeMap<CharacterId, f64>,
     pub region_coup_cooldown: BTreeMap<RegionId, u64>,
+    #[serde(default)]
+    pub exile_since_tick: BTreeMap<ActorId, u64>,
+    #[serde(default)]
+    pub exile_action_cooldown: BTreeMap<ActorId, u64>,
+    #[serde(default)]
+    pub exile_backing: BTreeMap<ActorId, f64>,
 }
 
 impl SimModule for PoliticsV1 {
@@ -45,10 +51,24 @@ impl SimModule for PoliticsV1 {
                     gloss: "Officers meeting privately outside court".into(),
                 },
             ],
-            order_verbs: vec![OrderVerbSpec {
-                verb: "purge".into(),
-                summary: "Dismiss/execute an official (character) — deters skimming but breeds HideFailure".into(),
-            }],
+            order_verbs: vec![
+                OrderVerbSpec {
+                    verb: "purge".into(),
+                    summary: "Dismiss/execute an official (character) — deters skimming but breeds HideFailure".into(),
+                },
+                OrderVerbSpec {
+                    verb: "incite_revolt".into(),
+                    summary: "Exile guerrilla action: incite loyalist cell in region (region)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "petition_sanctuary".into(),
+                    summary: "Exile diplomacy: petition sovereign for backing/sanctuary (to_actor)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "abdicate".into(),
+                    summary: "Retire permanently from the world with an epitaph (epitaph?)".into(),
+                },
+            ],
             policy_predicates: vec![],
             policy_actions: vec![
                 ActionSpec { name: "set_tax".into(), arity: 1, summary: "Set regional tax rate".into() },
@@ -64,66 +84,267 @@ impl SimModule for PoliticsV1 {
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
-        if order.verb != "purge" {
-            return None;
-        }
-        let Some(cid) = order.params.get("character").and_then(|v| v.as_entity()) else {
-            return Some(OrderOutcome::Rejected { reason: "missing character id".into() });
-        };
-        let Some(ch) = ctx.world.graph.characters.get_mut(&cid) else {
-            return Some(OrderOutcome::Rejected { reason: "unknown character".into() });
-        };
-        if ch.home_actor_id != order.actor_id || !ch.alive {
-            return Some(OrderOutcome::Rejected { reason: "character not alive in actor court".into() });
-        }
-        let rid = ch.location_region_id;
-        let office = ch.office;
-        let estate_id = ch.estate_id;
-        ch.alive = false;
-        ch.plotting_coup = false;
+        match order.verb.as_str() {
+            "purge" => {
+                let Some(cid) = order.params.get("character").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected { reason: "missing character id".into() });
+                };
+                let Some(ch) = ctx.world.graph.characters.get_mut(&cid) else {
+                    return Some(OrderOutcome::Rejected { reason: "unknown character".into() });
+                };
+                if ch.home_actor_id != order.actor_id || !ch.alive {
+                    return Some(OrderOutcome::Rejected { reason: "character not alive in actor court".into() });
+                }
+                let rid = ch.location_region_id;
+                let office = ch.office;
+                let estate_id = ch.estate_id;
+                ch.alive = false;
+                ch.plotting_coup = false;
 
-        // Tyrant's Dilemma: purging officials scares surviving officials into hiding failures!
-        *ctx.world.actor_purge_count.entry(order.actor_id).or_insert(0) += 1;
-        for other in ctx.world.graph.characters.values_mut() {
-            if other.home_actor_id == order.actor_id && other.alive {
-                other.audit_fear = (other.audit_fear + 0.15).min(0.95);
-                other.self_preservation = (other.self_preservation + 0.10).min(0.98);
+                // Tyrant's Dilemma: purging officials scares surviving officials into hiding failures!
+                *ctx.world.actor_purge_count.entry(order.actor_id).or_insert(0) += 1;
+                for other in ctx.world.graph.characters.values_mut() {
+                    if other.home_actor_id == order.actor_id && other.alive {
+                        other.audit_fear = (other.audit_fear + 0.15).min(0.95);
+                        other.self_preservation = (other.self_preservation + 0.10).min(0.98);
+                    }
+                }
+
+                // Appoint replacement official
+                let new_id = ctx.world.graph.alloc_id();
+                ctx.world.graph.characters.insert(
+                    new_id,
+                    Character {
+                        id: new_id,
+                        name: format!("Warden #{}", new_id.0),
+                        home_actor_id: order.actor_id,
+                        estate_id,
+                        office,
+                        location_region_id: rid,
+                        alive: true,
+                        loyalty: ctx.rng.gen_range(0.55..0.85),
+                        greed: ctx.rng.gen_range(0.15..0.55),
+                        ambition: ctx.rng.gen_range(0.20..0.60),
+                        self_preservation: ctx.rng.gen_range(0.55..0.90),
+                        honor: ctx.rng.gen_range(0.30..0.75),
+                        audit_fear: 0.35,
+                        plotting_coup: false,
+                    },
+                );
+                ctx.world.graph.office_assignment.insert((rid, office), new_id);
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::OfficialPurged,
+                    cid,
+                    vec![order.actor_id, rid],
+                    serde_json::json!({ "replacement": new_id }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: format!("purged {cid}, appointed {new_id}") })
             }
+            "incite_revolt" => {
+                let Some(actor) = ctx.world.graph.actors.get(&order.actor_id) else {
+                    return Some(OrderOutcome::Rejected { reason: "unknown actor".into() });
+                };
+                if !actor.active || actor.actor_kind != ActorKind::Exile {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "incite_revolt requires an active Exile actor".into(),
+                    });
+                }
+                if let Some(&cd_until) = self.exile_action_cooldown.get(&order.actor_id) {
+                    if cd_until > ctx.tick {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!("exile action on cooldown until tick {cd_until}"),
+                        });
+                    }
+                }
+                let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected { reason: "missing region id".into() });
+                };
+                if !ctx.world.graph.regions.contains_key(&rid) {
+                    return Some(OrderOutcome::Rejected { reason: format!("unknown region {rid}") });
+                }
+
+                self.exile_action_cooldown.insert(order.actor_id, ctx.tick + 15);
+                let backing = self.exile_backing.get(&order.actor_id).copied().unwrap_or(0.0);
+                let unrest_boost = 0.25 + backing * 0.15;
+                for est in ctx.world.graph.estates.values_mut() {
+                    if est.region_id == rid {
+                        est.unrest = (est.unrest + unrest_boost).min(1.0);
+                        est.loyalty = (est.loyalty - 0.15).max(0.05);
+                    }
+                }
+                self.exile_backing.insert(order.actor_id, backing * 0.5);
+
+                let new_unrest = region_avg_unrest(&ctx.world.graph, rid);
+                let mut reclaimed = false;
+                if new_unrest >= 0.78 {
+                    reclaimed = true;
+                    ctx.world.graph.region_controller.insert(rid, Some(order.actor_id));
+                    let site_ids = ctx.world.graph.regions[&rid].site_ids.clone();
+                    for sid in site_ids {
+                        ctx.world.graph.site_controller.insert(sid, Some(order.actor_id));
+                    }
+                    let cap_site = ctx.world.graph.region_primary_site(rid);
+                    if let Some(act) = ctx.world.graph.actors.get_mut(&order.actor_id) {
+                        act.actor_kind = ActorKind::Sovereign;
+                        act.capital_site_id = cap_site;
+                    }
+                    self.exile_since_tick.remove(&order.actor_id);
+                    for est in ctx.world.graph.estates.values_mut() {
+                        if est.region_id == rid {
+                            est.unrest = 0.25;
+                        }
+                    }
+                    self.region_coup_cooldown.insert(rid, ctx.tick + 60);
+                }
+
+                let tier = if reclaimed {
+                    ChronicleTier::Historic
+                } else {
+                    ChronicleTier::Notable
+                };
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::ExileRevoltIncited,
+                    order.actor_id,
+                    vec![rid],
+                    serde_json::json!({
+                        "region": rid,
+                        "reclaimed": reclaimed,
+                        "unrest": new_unrest,
+                    }),
+                    tier,
+                );
+                let note = if reclaimed {
+                    format!("loyalist uprising in {rid} succeeded; reclaimed sovereignty (unrest={new_unrest:.2})")
+                } else {
+                    format!("incited loyalist revolt in {rid} (unrest={new_unrest:.2})")
+                };
+                Some(OrderOutcome::Accepted { note })
+            }
+            "petition_sanctuary" => {
+                let Some(actor) = ctx.world.graph.actors.get(&order.actor_id) else {
+                    return Some(OrderOutcome::Rejected { reason: "unknown actor".into() });
+                };
+                if !actor.active || actor.actor_kind != ActorKind::Exile {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "petition_sanctuary requires an active Exile actor".into(),
+                    });
+                }
+                if let Some(&cd_until) = self.exile_action_cooldown.get(&order.actor_id) {
+                    if cd_until > ctx.tick {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!("exile action on cooldown until tick {cd_until}"),
+                        });
+                    }
+                }
+                let Some(to_actor) = order.params.get("to_actor").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected { reason: "missing to_actor id".into() });
+                };
+                if to_actor == order.actor_id {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "cannot petition sanctuary from self".into(),
+                    });
+                }
+                let valid_target = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&to_actor)
+                    .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+                    .unwrap_or(false);
+                if !valid_target {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "target must be an active Sovereign".into(),
+                    });
+                }
+
+                self.exile_action_cooldown.insert(order.actor_id, ctx.tick + 15);
+                let new_backing = {
+                    let b = self.exile_backing.entry(order.actor_id).or_insert(0.0);
+                    *b = (*b + 0.35).min(1.0);
+                    *b
+                };
+                let since = self.exile_since_tick.entry(order.actor_id).or_insert(ctx.tick);
+                *since = (*since + 20).min(ctx.tick);
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::ExileSanctuaryPetitioned,
+                    order.actor_id,
+                    vec![to_actor],
+                    serde_json::json!({
+                        "to_actor": to_actor,
+                        "backing": new_backing,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted {
+                    note: format!("petitioned {to_actor} for sanctuary (backing={new_backing:.2})"),
+                })
+            }
+            "abdicate" => {
+                let is_active = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&order.actor_id)
+                    .map(|a| a.active)
+                    .unwrap_or(false);
+                if !is_active {
+                    return Some(OrderOutcome::Rejected { reason: "actor is not active".into() });
+                }
+                let epitaph = order
+                    .params
+                    .get("epitaph")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Stepped down from the fractured basins")
+                    .to_string();
+
+                if let Some(act) = ctx.world.graph.actors.get_mut(&order.actor_id) {
+                    act.active = false;
+                    act.actor_kind = ActorKind::Exile;
+                    act.capital_site_id = None;
+                }
+                let owned_regions = ctx.world.graph.actor_regions(order.actor_id);
+                for &rid in &owned_regions {
+                    ctx.world.graph.region_controller.insert(rid, None);
+                }
+                for sid in ctx.world.graph.actor_sites(order.actor_id) {
+                    ctx.world.graph.site_controller.insert(sid, None);
+                }
+                for army in ctx.world.graph.armies.values_mut() {
+                    if army.owner_actor_id == order.actor_id {
+                        army.active = false;
+                    }
+                }
+                self.exile_since_tick.remove(&order.actor_id);
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::ActorAbdicated,
+                    order.actor_id,
+                    owned_regions,
+                    serde_json::json!({
+                        "reason": "abdicated",
+                        "epitaph": epitaph,
+                    }),
+                    ChronicleTier::Historic,
+                );
+                Some(OrderOutcome::Accepted {
+                    note: format!("abdicated: {epitaph}"),
+                })
+            }
+            _ => None,
         }
-
-        // Appoint replacement official
-        let new_id = ctx.world.graph.alloc_id();
-        ctx.world.graph.characters.insert(
-            new_id,
-            Character {
-                id: new_id,
-                name: format!("Warden #{}", new_id.0),
-                home_actor_id: order.actor_id,
-                estate_id,
-                office,
-                location_region_id: rid,
-                alive: true,
-                loyalty: ctx.rng.gen_range(0.55..0.85),
-                greed: ctx.rng.gen_range(0.15..0.55),
-                ambition: ctx.rng.gen_range(0.20..0.60),
-                self_preservation: ctx.rng.gen_range(0.55..0.90),
-                honor: ctx.rng.gen_range(0.30..0.75),
-                audit_fear: 0.35,
-                plotting_coup: false,
-            },
-        );
-        ctx.world.graph.office_assignment.insert((rid, office), new_id);
-
-        ctx.bus.emit(
-            ctx.tick,
-            "politics.v1",
-            EventKind::OfficialPurged,
-            cid,
-            vec![order.actor_id, rid],
-            serde_json::json!({ "replacement": new_id }),
-            ChronicleTier::Notable,
-        );
-        Some(OrderOutcome::Accepted { note: format!("purged {cid}, appointed {new_id}") })
     }
 
     fn apply_policy_action(&mut self, action: &PolicyAction, ctx: &mut PolicyCtx) -> bool {
@@ -469,6 +690,7 @@ impl SimModule for PoliticsV1 {
                     act.actor_kind = ActorKind::Exile;
                     act.capital_site_id = None;
                 }
+                self.exile_since_tick.insert(old_owner, ctx.tick);
                 ctx.bus.emit(
                     ctx.tick,
                     "politics.v1",
@@ -476,6 +698,38 @@ impl SimModule for PoliticsV1 {
                     old_owner,
                     vec![rid],
                     serde_json::json!({ "reason": "lost_final_region_to_coup" }),
+                    ChronicleTier::Historic,
+                );
+            }
+        }
+
+        // 4. Playable Exile timeout: dissolve exile courts after 180 ticks without a hold
+        let active_exiles: Vec<ActorId> = ctx
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Exile)
+            .map(|a| a.id)
+            .collect();
+        for aid in active_exiles {
+            let since = *self.exile_since_tick.entry(aid).or_insert(ctx.tick);
+            if ctx.tick.saturating_sub(since) >= 180 {
+                if let Some(act) = ctx.world.graph.actors.get_mut(&aid) {
+                    act.active = false;
+                    act.capital_site_id = None;
+                }
+                self.exile_since_tick.remove(&aid);
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::ActorAbdicated,
+                    aid,
+                    vec![],
+                    serde_json::json!({
+                        "reason": "exile_support_exhausted",
+                        "epitaph": "Exile court dissolved after six seasons without a hold",
+                    }),
                     ChronicleTier::Historic,
                 );
             }

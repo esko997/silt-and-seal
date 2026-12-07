@@ -165,6 +165,7 @@ def post_activity(
     step: int | None = None,
     max_steps: int | None = None,
     model: str | None = None,
+    error_count: int | None = None,
 ) -> None:
     try:
         url = f"{server.rstrip('/')}/v1/actor/activity"
@@ -174,6 +175,7 @@ def post_activity(
             "step": step,
             "max_steps": max_steps,
             "model": model,
+            "error_count": error_count,
         }
         req = urllib.request.Request(
             url,
@@ -246,41 +248,28 @@ def _is_mutating_silt_cmd(cli_args: str) -> bool:
     return False
 
 
+def _parse_status_yaml(status_out: str) -> tuple[bool, str]:
+    """Parse top-level `active:` and `actor_kind:` fields from `silt status` YAML."""
+    active = True
+    actor_kind = "sovereign"
+    for raw_line in status_out.splitlines():
+        if not raw_line or raw_line[0] in (" ", "\t", "-"):
+            continue
+        if ":" not in raw_line:
+            continue
+        key, val = raw_line.split(":", 1)
+        key = key.strip()
+        val = val.strip().strip("'\"").lower()
+        if key == "active":
+            active = val != "false"
+        elif key == "actor_kind":
+            actor_kind = val
+    return active, actor_kind
+
+
 def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> dict:
     use_siltlang = bool(getattr(args, "siltlang", False))
     tools = TOOLS_SILTLANG if use_siltlang else TOOLS
-
-    _, status_out = exec_silt(args.silt_bin, args.server, args.token, "status")
-    _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
-    if use_siltlang:
-        _, brief_x = exec_silt_argv(
-            args.silt_bin,
-            args.server,
-            args.token,
-            [
-                "x",
-                "@r[own]{id,name,food_d,unr,sym,ep}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}",
-            ],
-        )
-        boot_brief = (
-            f"WAKE TRIGGER:\n{wake_note}\n\n"
-            f"=== silt status ===\n{status_out}\n\n"
-            f"=== silt x snapshot ===\n{brief_x}\n\n"
-            f"=== silt archive list ===\n{archive_out}\n"
-        )
-    else:
-        _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
-        _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
-        boot_brief = (
-            f"WAKE TRIGGER:\n{wake_note}\n\n"
-            f"=== silt status ===\n{status_out}\n\n"
-            f"=== silt map regions --format tsv ===\n{map_out}\n\n"
-            f"=== silt courier inbox --unread ===\n{inbox_out}\n\n"
-            f"=== silt archive list ===\n{archive_out}\n"
-        )
-
-    persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
-    system_prompt = primer + persona_block
 
     metrics = {
         "mode": "siltlang" if use_siltlang else "verbose",
@@ -294,8 +283,105 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
         "syntax_errors": 0,
         "valid_actions": 0,
         "finished": False,
+        "retired": False,
+        "exiled": False,
+        "aborted_errors": False,
         "wall_seconds": 0.0,
     }
+
+    _, status_out = exec_silt(args.silt_bin, args.server, args.token, "status")
+    is_active, actor_kind = _parse_status_yaml(status_out)
+
+    if not is_active:
+        post_activity(
+            args.server,
+            args.token,
+            "retired",
+            "realm fallen / abdicated",
+            None,
+            None,
+            args.model,
+            error_count=0,
+        )
+        print("[agent] actor is inactive (active: false) — realm fallen / abdicated; exiting cleanly.")
+        metrics["retired"] = True
+        metrics["finished"] = True
+        return metrics
+
+    is_exile = actor_kind == "exile"
+    if is_exile:
+        metrics["exiled"] = True
+        post_activity(
+            args.server,
+            args.token,
+            "exiled",
+            "planning comeback from exile",
+            None,
+            args.max_steps,
+            args.model,
+        )
+        exile_reminder = (
+            "=== EXILE BRIEF (0 REGIONS CONTROLLED) ===\n"
+            "You have lost all territory and operate from exile. Your survival & comeback actions:\n"
+            "- `! incite_revolt(eN)` — spark a loyalist uprising in a restless region eN (may reclaim it!)\n"
+            "- `! petition_sanctuary(eA)` — petition rival sovereign eA for sanctuary and backing\n"
+            "- `! abdicate(\"epitaph\")` — formally retire and pass into history if no comeback remains\n"
+            "You may also send diplomatic couriers (`courier send --to eA ...`) and log `thought`.\n"
+        )
+        if use_siltlang:
+            _, exile_x = exec_silt_argv(
+                args.silt_bin,
+                args.server,
+                args.token,
+                ["x", "@r[!own]{id,name,ctrl}; @k[unread]{id,from,seal,subj}"],
+            )
+            boot_brief = (
+                f"WAKE TRIGGER:\n{wake_note}\n\n"
+                f"=== silt status ===\n{status_out}\n\n"
+                f"{exile_reminder}\n"
+                f"=== silt x exile snapshot ===\n{exile_x}\n"
+            )
+        else:
+            _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
+            _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
+            boot_brief = (
+                f"WAKE TRIGGER:\n{wake_note}\n\n"
+                f"=== silt status ===\n{status_out}\n\n"
+                f"{exile_reminder}\n"
+                f"=== silt map regions --format tsv ===\n{map_out}\n\n"
+                f"=== silt courier inbox --unread ===\n{inbox_out}\n"
+            )
+    else:
+        _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
+        if use_siltlang:
+            _, brief_x = exec_silt_argv(
+                args.silt_bin,
+                args.server,
+                args.token,
+                [
+                    "x",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}",
+                ],
+            )
+            boot_brief = (
+                f"WAKE TRIGGER:\n{wake_note}\n\n"
+                f"=== silt status ===\n{status_out}\n\n"
+                f"=== silt x snapshot ===\n{brief_x}\n\n"
+                f"=== silt archive list ===\n{archive_out}\n"
+            )
+        else:
+            _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
+            _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
+            boot_brief = (
+                f"WAKE TRIGGER:\n{wake_note}\n\n"
+                f"=== silt status ===\n{status_out}\n\n"
+                f"=== silt map regions --format tsv ===\n{map_out}\n\n"
+                f"=== silt courier inbox --unread ===\n{inbox_out}\n\n"
+                f"=== silt archive list ===\n{archive_out}\n"
+            )
+
+    persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
+    system_prompt = primer + persona_block
 
     if args.dry_run:
         print("=== DRY-RUN CONTEXT BRIEF ===")
@@ -308,11 +394,31 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
     ]
 
     t0 = time.monotonic()
+    consecutive_failures = 0
+    last_failed_cmd = ""
+    aborted_on_errors = False
+
     for step in range(1, args.max_steps + 1):
-        post_activity(args.server, args.token, "thinking", "deliberating", step, args.max_steps, args.model)
-        resp = chat_completion(
-            args.api_base, args.api_key, args.model, messages, args.temperature, tools=tools
-        )
+        think_state = "exiled" if is_exile else "thinking"
+        think_detail = "planning comeback from exile" if is_exile else "deliberating"
+        post_activity(args.server, args.token, think_state, think_detail, step, args.max_steps, args.model)
+        try:
+            resp = chat_completion(
+                args.api_base, args.api_key, args.model, messages, args.temperature, tools=tools
+            )
+        except Exception as exc:
+            post_activity(
+                args.server,
+                args.token,
+                "error",
+                f"LLM error: {str(exc)[:80]}",
+                step,
+                args.max_steps,
+                args.model,
+                error_count=1,
+            )
+            raise
+
         metrics["llm_rounds"] += 1
         usage = resp.get("usage") or {}
         metrics["prompt_tokens"] += int(usage.get("prompt_tokens") or 0)
@@ -349,8 +455,22 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 metrics["silt_x_calls"] += 1
                 post_activity(args.server, args.token, "tool", f"silt x {program}", step, args.max_steps, args.model)
                 rc, output = exec_silt_argv(args.silt_bin, args.server, args.token, ["x", program])
-                if rc != 0 or "syntax_error:" in output or ">> [ERR]" in output:
+                cmd_sig = f"x:{program}"
+                failed = rc != 0 or "syntax_error:" in output or ">> [ERR]" in output
+                tool_content = f"exit_code={rc}\n{output}"
+                if failed:
                     metrics["syntax_errors"] += 1
+                    consecutive_failures += 1
+                    repeated = cmd_sig == last_failed_cmd
+                    last_failed_cmd = cmd_sig
+                    if repeated or consecutive_failures >= 2:
+                        tool_content += (
+                            "\n[CIRCUIT BREAKER HINT] Do not repeat this failing command; "
+                            "inspect syntax or call done."
+                        )
+                else:
+                    consecutive_failures = 0
+                    last_failed_cmd = ""
                 metrics["valid_actions"] += _count_valid_actions_in_silt_x(output)
                 preview = output.replace("\n", " | ")[:180]
                 print(f"[step {step}] silt x {program[:90]} -> rc={rc} :: {preview}")
@@ -358,9 +478,27 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
-                        "content": f"exit_code={rc}\n{output}",
+                        "content": tool_content,
                     }
                 )
+                if consecutive_failures >= 3:
+                    post_activity(
+                        args.server,
+                        args.token,
+                        "error",
+                        "aborted turn after 3 consecutive command errors",
+                        step,
+                        args.max_steps,
+                        args.model,
+                        error_count=consecutive_failures,
+                    )
+                    print(
+                        f"[step {step}] circuit breaker tripped after {consecutive_failures} "
+                        "consecutive command errors; aborting turn."
+                    )
+                    aborted_on_errors = True
+                    metrics["aborted_errors"] = True
+                    break
             elif fn == "run_silt":
                 cli_args = str(parsed.get("args", "")).strip()
                 if cli_args.startswith("silt "):
@@ -368,19 +506,51 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 metrics["cli_calls"] += 1
                 post_activity(args.server, args.token, "tool", f"silt {cli_args}", step, args.max_steps, args.model)
                 rc, output = exec_silt(args.silt_bin, args.server, args.token, cli_args)
-                if rc != 0:
+                cmd_sig = f"cli:{cli_args}"
+                failed = rc != 0 or "syntax_error:" in output or ">> [ERR]" in output
+                tool_content = f"exit_code={rc}\n{output}"
+                if failed:
                     metrics["syntax_errors"] += 1
-                elif _is_mutating_silt_cmd(cli_args):
-                    metrics["valid_actions"] += 1
+                    consecutive_failures += 1
+                    repeated = cmd_sig == last_failed_cmd
+                    last_failed_cmd = cmd_sig
+                    if repeated or consecutive_failures >= 2:
+                        tool_content += (
+                            "\n[CIRCUIT BREAKER HINT] Do not repeat this failing command; "
+                            "inspect syntax or call done."
+                        )
+                else:
+                    consecutive_failures = 0
+                    last_failed_cmd = ""
+                    if _is_mutating_silt_cmd(cli_args):
+                        metrics["valid_actions"] += 1
                 preview = output.replace("\n", " | ")[:180]
                 print(f"[step {step}] silt {cli_args} -> rc={rc} :: {preview}")
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
-                        "content": f"exit_code={rc}\n{output}",
+                        "content": tool_content,
                     }
                 )
+                if consecutive_failures >= 3:
+                    post_activity(
+                        args.server,
+                        args.token,
+                        "error",
+                        "aborted turn after 3 consecutive command errors",
+                        step,
+                        args.max_steps,
+                        args.model,
+                        error_count=consecutive_failures,
+                    )
+                    print(
+                        f"[step {step}] circuit breaker tripped after {consecutive_failures} "
+                        "consecutive command errors; aborting turn."
+                    )
+                    aborted_on_errors = True
+                    metrics["aborted_errors"] = True
+                    break
             else:
                 metrics["syntax_errors"] += 1
                 messages.append(
@@ -391,10 +561,21 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                     }
                 )
 
-        if finished:
+        if finished or aborted_on_errors:
             break
+
     metrics["wall_seconds"] = round(time.monotonic() - t0, 2)
-    post_activity(args.server, args.token, "sleeping", "awaiting next wake ticket", None, None, args.model)
+    if not aborted_on_errors:
+        post_activity(
+            args.server,
+            args.token,
+            "sleeping",
+            "awaiting next wake ticket",
+            None,
+            None,
+            args.model,
+            error_count=0,
+        )
     return metrics
 
 
@@ -435,25 +616,68 @@ def main() -> int:
         return 0
 
     print(f"local-agent watching {args.server} with model={args.model} via {args.api_base}")
+    backoff = 5
     while True:
         rc, out = exec_silt(
             args.silt_bin, args.server, args.token, f"wait --timeout {args.wait_timeout}"
         )
         if rc != 0:
-            print(f"wait returned rc={rc}: {out}; sleeping 5s", file=sys.stderr)
-            time.sleep(5)
+            print(f"wait returned rc={rc}: {out}; sleeping {backoff}s", file=sys.stderr)
+            post_activity(
+                args.server,
+                args.token,
+                "backoff",
+                f"wait failed (rc={rc}), retrying in {backoff}s",
+                None,
+                None,
+                args.model,
+            )
+            time.sleep(backoff)
+            backoff = min(60, backoff * 2)
             continue
         if out.strip() in ("", "null", "~"):
+            post_activity(
+                args.server,
+                args.token,
+                "sleeping",
+                "watching the basins",
+                None,
+                None,
+                args.model,
+            )
             continue
         print(f"WakeTicket received:\n{out}")
         try:
-            run_wakeup_turn(args, primer, out)
+            result = run_wakeup_turn(args, primer, out)
+            backoff = 5
+            if result.get("retired"):
+                return 0
         except urllib.error.URLError as exc:
-            print(f"LLM endpoint error: {exc}", file=sys.stderr)
-            time.sleep(5)
+            print(f"LLM endpoint error: {exc}; retrying in {backoff}s", file=sys.stderr)
+            post_activity(
+                args.server,
+                args.token,
+                "backoff",
+                f"retrying in {backoff}s: {str(exc)[:70]}",
+                None,
+                None,
+                args.model,
+            )
+            time.sleep(backoff)
+            backoff = min(60, backoff * 2)
         except Exception as exc:
-            print(f"wake-up turn error: {exc}", file=sys.stderr)
-            time.sleep(2)
+            print(f"wake-up turn error: {exc}; retrying in {backoff}s", file=sys.stderr)
+            post_activity(
+                args.server,
+                args.token,
+                "backoff",
+                f"retrying in {backoff}s: {str(exc)[:70]}",
+                None,
+                None,
+                args.model,
+            )
+            time.sleep(backoff)
+            backoff = min(60, backoff * 2)
 
 
 if __name__ == "__main__":

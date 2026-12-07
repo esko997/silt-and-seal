@@ -50,9 +50,11 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/spectator/couriers", get(handlers_spectator::get_all_couriers))
         .route("/v1/spectator/thoughts", get(handlers_spectator::get_thoughts))
         .route("/v1/spectator/chronicle", get(handlers_spectator::get_chronicle))
+        .route("/v1/spectator/chronicles", get(handlers_spectator::get_chronicle_dispatches))
         .route("/v1/spectator/stream", get(handlers_spectator::ws_spectator_stream))
         .route("/v1/gm/clock", post(handlers_spectator::post_gm_clock))
         .route("/v1/gm/inject", post(handlers_spectator::post_gm_inject))
+        .route("/v1/gm/chronicles", post(handlers_spectator::post_gm_chronicle_dispatch))
         .layer(CorsLayer::permissive())
         .with_state(state);
 

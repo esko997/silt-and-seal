@@ -54,12 +54,16 @@ pub struct ActorWakeTracker {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorActivity {
     pub actor_id: ActorId,
-    pub state: String, // "thinking" | "tool" | "sleeping"
+    pub state: String, // "thinking" | "tool" | "sleeping" | "error" | "backoff" | "exiled" | "retired" | "offline"
     pub detail: String,
     pub step: Option<u32>,
     pub max_steps: Option<u32>,
     pub model: Option<String>,
     pub tick: u64,
+    #[serde(default)]
+    pub updated_at_epoch: u64,
+    #[serde(default)]
+    pub error_count: u32,
 }
 
 #[derive(Debug, Clone, Default)]

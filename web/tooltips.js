@@ -238,14 +238,14 @@ export const GLOSSARY = {
   // === CORE METRICS ===
   "Salinity": {
     title: "Soil Salinity (eco.salinity)",
-    subtitle: "Hidden Ecological Variable (0.00–1.00)",
-    what: "Concentration of alkaline salts in topsoil. Hidden from sovereigns unless inferred from sym:soil_crust_white and declining crop yields.",
+    subtitle: "LOW <0.30 · MOD 0.30–0.44 · HIGH 0.45–0.61 · CRITICAL 0.62+",
+    what: "Concentration of alkaline salts in topsoil (0.00–1.00). Hidden from sovereigns unless inferred from sym:soil_crust_white and declining crop yields.",
     counterplay: "Discover and apply this world's true alkali_remedy; avoid the alkali_aggravant trap.",
   },
   "Water Table": {
     title: "Water Table (eco.water_table)",
-    subtitle: "Hidden Hydrological Variable (0.00–1.00)",
-    what: "Depth and recharge of the underlying basin aquifer. Low levels trigger sym:water_bitter and starve irrigation canals.",
+    subtitle: "CRITICAL ≤0.25 · LOW 0.26–0.42 · STABLE 0.43–0.62 · RICH >0.62",
+    what: "Depth and recharge of the underlying basin aquifer (0.00–1.00). Low levels trigger sym:water_bitter and starve irrigation canals.",
     counterplay: "Maintain upstream sluices and moderate water draw during Dry and Alkali Wind seasons.",
   },
   "Spore Density": {
@@ -274,8 +274,8 @@ export const GLOSSARY = {
   },
   "Unrest": {
     title: "Regional Unrest",
-    subtitle: "Civic Instability (0.00–1.00)",
-    what: "Aggregate agitation across regional estates. Above 0.50 triggers sym:banner_restless; above 0.75 risks open revolt and coup alignment.",
+    subtitle: "CALM <0.25 · UNEASY 0.25–0.49 · RESTLESS 0.50–0.64 · VOLATILE 0.65+ · REVOLT 0.75+",
+    what: "Aggregate agitation across regional estates (0.00–1.00). Above 0.50 triggers sym:banner_restless; above 0.65 flags UNR! on the map and risks open revolt or coup backing.",
     counterplay: "Keep food_days above 18, moderate taxes, and appease the most agitated estate.",
   },
   "Heresy": {
@@ -292,9 +292,9 @@ export const GLOSSARY = {
   },
   "Food Days": {
     title: "Granary Food Days",
-    subtitle: "Sustenance Runway (days)",
-    what: "Estimated days of rations left in regional granaries at current consumption. Below 18d is Scarce; below 10d risks famine and revolt.",
-    counterplay: "Dispatch food caravans, tighten ration policy cautiously, or boost yields by fixing salinity.",
+    subtitle: "CRITICAL <10d · SCARCE 10–17d · TIGHT 18–34d · OK 35d+",
+    what: "Estimated days of rations left in regional granaries at current consumption. Below 18d triggers scarcity alerts; below 10d risks famine, refugee flight, and revolt.",
+    counterplay: "Dispatch food caravans, subsidize local food markets, or boost harvests by applying the true alkali remedy.",
   },
   "Loyalty": {
     title: "Loyalty",
@@ -366,9 +366,47 @@ export const GLOSSARY = {
   },
   "price_fog": {
     title: "Official vs. Street Price Fog",
-    subtitle: "Epistemic Market Distortion",
+    subtitle: "SYNCED ≤$0.35 gap · GOVERNOR LYING >$0.35 gap",
     what: "Governors report stale or artificially smoothed official market prices while actual street prices surge on black markets. Sovereign ledgers only see the true street gap after a Direct Audit or fresh courier.",
     counterplay: "Dispatch an Auditor whenever granaries thin or unrest climbs despite calm official `$food` reports.",
+  },
+
+  // === COMMAND DESK: CHRONICLER, REALM STATUS, EXILE, MUTINY, ABDICATION & AGENTS ===
+  "chronicler": {
+    title: "Chronicler Dispatch",
+    subtitle: "LLM Basin Wire Synthesis",
+    what: "Periodic plain-English narrative dispatches summarizing turning points, coups, famines, monetary crises, and diplomatic intrigue across a span of ticks.",
+    counterplay: "Click [JUMP → Region] on a dispatch to jump straight to its spotlight region and inspect the underlying telemetry.",
+  },
+  "exile": {
+    title: "Ruler Exiled (actor_exiled)",
+    subtitle: "Ousted Sovereign in Diaspora",
+    what: "A ruler has lost their last regional hold or been deposed by a palace coup. Exiled actors remain on the board with a dimmed dashed card and may still scheme or correspond from abroad.",
+    counterplay: "Inspect the newly seized regions for coup governors, unstable garrisons, and refugee waves.",
+  },
+  "mutiny": {
+    title: "Army Mutiny (army_mutiny)",
+    subtitle: "Military Breakdown & Desertion",
+    what: "A field army or regional garrison whose pay, rations, or morale collapsed has refused orders, fractured, or turned against its sovereign.",
+    counterplay: "Keep military supply stocks funded, avoid defaulting while armies are mobilized, and reinforce loyal garrisons.",
+  },
+  "abdicate": {
+    title: "Abdication / Retirement (actor_retired)",
+    subtitle: "Sovereign Yielded the Seal",
+    what: "An autonomous ruler voluntarily abdicated or was retired from active rule, handing off or vacating their realm's institutions.",
+    counterplay: "Watch successor factions and neighboring rivals moving to absorb unclaimed or weakly held border regions.",
+  },
+  "agent_offline": {
+    title: "Autonomous Mind Offline / Error",
+    subtitle: "Agent Heartbeat Stale or Failing",
+    what: "This faction's LLM agent harness has stopped sending heartbeats (`offline`), hit repeated inference/tool failures (`error`), or entered retry cooldown (`backoff`). The realm runs on standing policies until the mind returns.",
+    counterplay: "Check the agent worker process or LLM backend; standing policies will continue executing deterministic orders while offline.",
+  },
+  "realm_status": {
+    title: "Realm Status Classification",
+    subtitle: "SOVEREIGN · DISTRESSED · BANKRUPT · EXILED · FALLEN",
+    what: "Roll-up political and fiscal standing of a faction: SOVEREIGN (stable holds & credit), DISTRESSED (famine, high unrest, or acute fiscal strain), BANKRUPT (credit frozen / sovereign default), EXILED (no holds, active in diaspora), or FALLEN (inactive / extinct).",
+    counterplay: "Click any faction card in the left rail to highlight its holdings on the map, or switch the top Lens dropdown to inspect its ruler's beliefs.",
   },
 };
 
@@ -441,6 +479,24 @@ const ALIASES = {
   minority_share: "creed_schism",
   official_price: "price_fog",
   street_price: "price_fog",
+  // Command Desk aliases
+  chronicler_dispatch: "chronicler",
+  dispatch: "chronicler",
+  actor_exiled: "exile",
+  exiled: "exile",
+  army_mutiny: "mutiny",
+  actor_retired: "abdicate",
+  retired: "abdicate",
+  offline: "agent_offline",
+  backoff: "agent_offline",
+  error: "agent_offline",
+  thinking: "agent_offline",
+  tool: "agent_offline",
+  stable: "realm_status",
+  sovereign: "realm_status",
+  distressed: "realm_status",
+  bankrupt: "realm_status",
+  fallen: "realm_status",
 };
 
 function resolveKey(rawKey) {
@@ -645,6 +701,25 @@ export function explainContext(key, regionOrWorld) {
     }
   }
 
+  // Live realm status / agent activity breakdown
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "realm_status" || canonical === "agent_offline" || canonical === "exile" || canonical === "abdicate")
+  ) {
+    const targetActor = actorId ?? region?.controller ?? null;
+    const act = targetActor != null ? (world.actors || []).find((a) => a.id === targetActor) : null;
+    if (act) {
+      const liveAct =
+        (world.activities || []).find((x) => x.actor_id === act.id) || act.activity || null;
+      const rStatus = (act.realm_status || (act.actor_kind === "exile" ? "exiled" : act.active === false ? "fallen" : "stable")).toUpperCase();
+      const mindStr = liveAct
+        ? ` Mind: ${String(liveAct.state || "idle").toUpperCase()}${liveAct.model ? ` (${liveAct.model})` : ""}${liveAct.error_count ? `, errors=${liveAct.error_count}` : ""}${liveAct.stale_seconds ? `, stale ${Math.round(liveAct.stale_seconds)}s` : ""}${liveAct.detail ? ` — ${liveAct.detail}` : ""}.`
+        : " No live mind heartbeat recorded.";
+      whyHere = `${act.name} (e${act.id}): status ${rStatus}, ${act.region_count ?? 0} hold(s), ${(act.policies || []).length} active policies.${mindStr}`;
+    }
+  }
+
   // Live currency / sovereign debt breakdown (actorId or selected region's controller)
   if (
     !whyHere &&
@@ -737,12 +812,12 @@ export function showTooltipAt(x, y, card) {
   const el = ensureTooltipEl();
   el.innerHTML = `
     <div class="tt-head">
-      <div class="tt-title">${escHtml(card.title)}</div>
+      <div class="tt-title">┌─ ${escHtml(card.title)} ─┐</div>
       ${card.subtitle ? `<div class="tt-sub">${escHtml(card.subtitle)}</div>` : ""}
     </div>
     ${card.what ? `<div class="tt-body">${escHtml(card.what)}</div>` : ""}
     ${card.whyHere ? `<div class="tt-live"><span class="tt-k">LIVE:</span> ${escHtml(card.whyHere)}</div>` : ""}
-    ${card.counterplay ? `<div class="tt-tip"><span class="tt-k">COUNTERPLAY:</span> ${escHtml(card.counterplay)}</div>` : ""}
+    ${card.counterplay ? `<div class="tt-tip"><span class="tt-k">PLAY:</span> ${escHtml(card.counterplay)}</div>` : ""}
   `;
   el.style.display = "block";
   el.style.visibility = "hidden";

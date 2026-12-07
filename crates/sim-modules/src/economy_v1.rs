@@ -861,6 +861,79 @@ impl SimModule for EconomyV1 {
             }
         }
 
+        // B2. Army Upkeep & Bankruptcy Mutiny (every 15 ticks)
+        if ctx.tick % 15 == 0 {
+            let army_ids: Vec<ArmyId> = ctx
+                .world
+                .graph
+                .armies
+                .values()
+                .filter(|a| a.active && a.strength > 0)
+                .map(|a| a.id)
+                .collect();
+            for army_id in army_ids {
+                let (owner, strength, morale, rid, army_name) = {
+                    let Some(a) = ctx.world.graph.armies.get(&army_id) else {
+                        continue;
+                    };
+                    if !a.active || a.strength <= 0 {
+                        continue;
+                    }
+                    (
+                        a.owner_actor_id,
+                        a.strength,
+                        a.morale,
+                        a.location.current_region(),
+                        a.name.clone(),
+                    )
+                };
+                let upkeep = (strength as f64) * 0.12;
+                let (paid, fx_vs_salvage) = {
+                    let curr = ensure_currency(ctx.world, owner);
+                    if curr.treasury_coin >= upkeep {
+                        curr.treasury_coin -= upkeep;
+                        (true, curr.fx_vs_salvage)
+                    } else {
+                        curr.treasury_coin = 0.0;
+                        (false, curr.fx_vs_salvage)
+                    }
+                };
+                if !paid && (fx_vs_salvage < 0.55 || morale < 0.55) {
+                    let mut mutinied = false;
+                    if let Some(a) = ctx.world.graph.armies.get_mut(&army_id) {
+                        a.morale = (a.morale - 0.18).max(0.05);
+                        a.strength = ((a.strength as f64) * 0.72).round() as i64;
+                        if a.morale < 0.25 || a.strength < 25 {
+                            a.active = false;
+                            a.strength = 0;
+                            mutinied = true;
+                        }
+                    }
+                    if mutinied {
+                        for est in ctx.world.graph.estates.values_mut() {
+                            if est.region_id == rid {
+                                est.unrest = (est.unrest + 0.22).min(1.0);
+                            }
+                        }
+                        ctx.bus.emit(
+                            ctx.tick,
+                            "economy.v1",
+                            EventKind::ArmyMutinied,
+                            army_id,
+                            vec![owner, rid],
+                            serde_json::json!({
+                                "army_name": army_name,
+                                "owner": owner,
+                                "region": rid,
+                                "reason": "unpaid_bankruptcy",
+                            }),
+                            ChronicleTier::Historic,
+                        );
+                    }
+                }
+            }
+        }
+
         // C. Autonomous NPC Merchant Arbitrage (every 12 ticks)
         if ctx.tick % 12 == 0 {
             let mut active_caravans = ctx

@@ -77,6 +77,39 @@ pub struct ArchiveSearchResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChronicleDispatch {
+    pub id: u64,
+    pub from_tick: u64,
+    pub to_tick: u64,
+    pub model: String,
+    pub headline: String,
+    pub body: String,
+    #[serde(default)]
+    pub bullets: Vec<String>,
+    #[serde(default)]
+    pub spotlight_region: Option<RegionId>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub created_at_epoch: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChronicleDispatchRequest {
+    pub from_tick: u64,
+    pub to_tick: u64,
+    pub model: String,
+    pub headline: String,
+    pub body: String,
+    #[serde(default)]
+    pub bullets: Vec<String>,
+    #[serde(default)]
+    pub spotlight_region: Option<RegionId>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorStatusResponse {
     pub world_id: String,
     pub tick: u64,
@@ -85,6 +118,8 @@ pub struct ActorStatusResponse {
     pub actor_id: ActorId,
     pub actor_name: String,
     pub actor_kind: ActorKind,
+    #[serde(default = "default_true")]
+    pub active: bool,
     pub controlled_regions: Vec<RegionId>,
     pub decree_used_this_season: u32,
     pub decree_limit_per_season: u32,
@@ -98,6 +133,10 @@ pub struct ActorStatusResponse {
     pub recent_experiments: Vec<String>,
     #[serde(default)]
     pub agenda: Option<RoyalAgenda>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -112,6 +112,11 @@ pub enum EventKind {
     DebtBorrowed,
     DebtRepaid,
     DebtDefaulted,
+    // Wave 2D: Agent Failure Modes, Mutiny & Playable Exile
+    ArmyMutinied,
+    ExileRevoltIncited,
+    ExileSanctuaryPetitioned,
+    ActorAbdicated,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

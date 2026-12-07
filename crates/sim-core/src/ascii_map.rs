@@ -26,25 +26,25 @@ pub struct AsciiMapGrid {
 }
 
 const FACTION_FG: &[&str] = &[
-    "#e59f4b", // ochre
-    "#63bdb3", // alkali teal
-    "#96bd70", // spore olive
-    "#d47a94", // rose-clay
-    "#86a8e8", // slate blue
-    "#d6b85a", // brass
-    "#c97f55", // terracotta
-    "#9f8cd6", // dusk violet
+    "#e09a3e", // ochre
+    "#52b2a5", // oxidized copper
+    "#8ec06c", // spore moss
+    "#d97892", // rose-clay
+    "#7ca4eb", // slate blue
+    "#e0c056", // brass
+    "#d47d4e", // terracotta
+    "#a28ede", // dusk violet
 ];
 
 const FACTION_BG: &[&str] = &[
-    "#23190f",
-    "#112120",
-    "#182113",
-    "#24151a",
-    "#141a26",
-    "#221d10",
-    "#241711",
-    "#1a1624",
+    "#17120b",
+    "#0c1616",
+    "#10170d",
+    "#190f13",
+    "#0e131c",
+    "#16130b",
+    "#18110c",
+    "#120f1a",
 ];
 
 /// Shared Dwarf Fortress / Caves of Qud monospace world renderer.
@@ -63,8 +63,8 @@ pub fn render_ascii_world(
         vec![
             AsciiCell {
                 ch: ' ',
-                fg: "#4a4238".into(),
-                bg: "#100e0c".into(),
+                fg: "#2a251f".into(),
+                bg: "#0b0a08".into(),
                 region_id: None,
                 entity_id: None,
             };
@@ -140,7 +140,7 @@ pub fn render_ascii_world(
     }
     let span_x = (max_x - min_x).max(1) as f64;
     let span_y = (max_y - min_y).max(1) as f64;
-    let pad_x = 8.0;
+    let pad_x = 9.0;
     let pad_y = 4.0;
     let usable_w = (w as f64 - pad_x * 2.0).max(1.0);
     let usable_h = (h as f64 - pad_y * 2.0).max(1.0);
@@ -149,11 +149,12 @@ pub fn render_ascii_world(
     for (&rid, r) in &world.graph.regions {
         let gx = (pad_x + ((r.coords.0 - min_x) as f64 / span_x) * usable_w).round() as usize;
         let gy = (pad_y + ((r.coords.1 - min_y) as f64 / span_y) * usable_h).round() as usize;
-        reg_grid_pos.insert(rid, (gx.min(w - 2).max(1), gy.min(h - 2).max(1)));
+        reg_grid_pos.insert(rid, (gx.min(w - 2).max(1), gy.min(h - 3).max(1)));
     }
 
     // 1. Voronoi territory ownership with subtle deterministic edge jitter
     let mut owner_grid: Vec<Vec<Option<RegionId>>> = vec![vec![None; w]; h];
+    let mut ctrl_grid: Vec<Vec<Option<ActorId>>> = vec![vec![None; w]; h];
     let reg_list: Vec<(RegionId, f64, f64)> = reg_grid_pos
         .iter()
         .map(|(&rid, &(gx, gy))| (rid, gx as f64, gy as f64))
@@ -167,7 +168,7 @@ pub fn render_ascii_world(
                 // Aspect ratio correction (monospace cells are ~2x taller than wide)
                 let dx = (x as f64 - rx) * 0.52;
                 let dy = y as f64 - ry;
-                let jitter = (cell_hash(x, y, rid.0 ^ world.seed) % 100) as f64 * 0.012;
+                let jitter = (cell_hash(x, y, rid.0 ^ world.seed) % 100) as f64 * 0.010;
                 let d = (dx * dx + dy * dy).sqrt() + jitter;
                 if d < best_d {
                     best_d = d;
@@ -176,36 +177,56 @@ pub fn render_ascii_world(
             }
             if best_d < 13.5 {
                 owner_grid[y][x] = best_r;
+                if let Some(rid) = best_r {
+                    ctrl_grid[y][x] = world.graph.region_controller.get(&rid).copied().flatten();
+                }
             }
         }
     }
 
-    // 2. Fill each cell with terrain/ecology/lens glyphs and faction borders
+    // Precompute faction frontier edge mask so box-drawing borders (`─│┌┐└┘`) connect cleanly
+    let mut faction_edge: Vec<Vec<bool>> = vec![vec![false; w]; h];
+    let mut region_edge: Vec<Vec<bool>> = vec![vec![false; w]; h];
+    for y in 0..h {
+        for x in 0..w {
+            let Some(rid) = owner_grid[y][x] else { continue };
+            let ctrl = ctrl_grid[y][x];
+            for &(dx, dy) in &[(1isize, 0), (-1, 0), (0, 1), (0, -1)] {
+                let nx = x as isize + dx;
+                let ny = y as isize + dy;
+                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
+                    faction_edge[y][x] = true;
+                    region_edge[y][x] = true;
+                } else {
+                    let n_rid = owner_grid[ny as usize][nx as usize];
+                    if n_rid != Some(rid) {
+                        region_edge[y][x] = true;
+                    }
+                    if n_rid.is_none() || ctrl_grid[ny as usize][nx as usize] != ctrl {
+                        faction_edge[y][x] = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fill each cell with calm dark terrain stippling, lens tints & crisp territory borders
     for y in 0..h {
         for x in 0..w {
             let Some(rid) = owner_grid[y][x] else {
-                // Outer desert wasteland margin
-                let ch = if cell_hash(x, y, 7) % 17 == 0 { '.' } else { ' ' };
+                // Outer desert wasteland margin (very quiet)
+                let ch = if cell_hash(x, y, 7) % 23 == 0 { '.' } else { ' ' };
                 rows[y][x] = AsciiCell {
                     ch,
-                    fg: "#2a251f".into(),
-                    bg: "#0e0c0a".into(),
+                    fg: "#201d18".into(),
+                    bg: "#0b0a08".into(),
                     region_id: None,
                     entity_id: None,
                 };
                 continue;
             };
 
-            let ctrl = world.graph.region_controller.get(&rid).copied().flatten();
-            let is_border = [(1isize, 0), (-1, 0), (0, 1), (0, -1)].iter().any(|&(dx, dy)| {
-                let nx = x as isize + dx;
-                let ny = y as isize + dy;
-                if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
-                    return true;
-                }
-                owner_grid[ny as usize][nx as usize] != Some(rid)
-            });
-
+            let ctrl = ctrl_grid[y][x];
             let tdata = world.truth.entities.get(&rid);
             let sal = tdata.and_then(|t| t.hidden.get("eco.salinity")).and_then(|v| v.as_f64()).unwrap_or(0.25);
             let wt = tdata.and_then(|t| t.hidden.get("eco.water_table")).and_then(|v| v.as_f64()).unwrap_or(0.50);
@@ -213,39 +234,49 @@ pub fn render_ascii_world(
             let unr = tdata.and_then(|t| t.measured.get("unrest")).and_then(|v| v.as_f64()).unwrap_or(0.10);
             let storm = tdata.map(|t| t.symptoms.contains("sym:glass_storm")).unwrap_or(false);
 
-            let (mut fg, mut bg) = match ctrl.and_then(|a| actor_idx.get(&a).copied()) {
+            let (faction_fg, faction_bg) = match ctrl.and_then(|a| actor_idx.get(&a).copied()) {
                 Some(idx) => (
-                    FACTION_FG[idx % FACTION_FG.len()].to_string(),
-                    FACTION_BG[idx % FACTION_BG.len()].to_string(),
+                    FACTION_FG[idx % FACTION_FG.len()],
+                    FACTION_BG[idx % FACTION_BG.len()],
                 ),
-                None => ("#786e60".to_string(), "#161411".to_string()),
+                None => ("#696053", "#12100d"),
             };
 
-            // Lens-specific tinting
+            let mut bg = faction_bg.to_string();
+            let mut fg = "#2e2922".to_string();
+            let mut border_fg = faction_fg.to_string();
+
+            // Lens-specific tinting (kept deep so labels, borders & pieces read crisply)
             match lens {
                 "salinity" => {
-                    bg = if sal > 0.55 { "#3b3524".into() } else if sal > 0.38 { "#2b2518".into() } else { "#142019".into() };
-                    fg = if sal > 0.55 { "#efe0b4".into() } else if sal > 0.38 { "#c7ad6d".into() } else { "#6aa37b".into() };
+                    bg = if sal > 0.55 { "#2b2517".into() } else if sal > 0.38 { "#201b12".into() } else { "#0f1913".into() };
+                    fg = if sal > 0.55 { "#8a7c58".into() } else if sal > 0.38 { "#66593d".into() } else { "#355440".into() };
+                    border_fg = if sal > 0.55 { "#e8d29b".into() } else if sal > 0.38 { "#bda362".into() } else { "#5f9970".into() };
                 }
                 "water" => {
-                    bg = if wt > 0.55 { "#102829".into() } else if wt > 0.35 { "#1d2219".into() } else { "#2c1811".into() };
-                    fg = if wt > 0.55 { "#62cfc7".into() } else if wt > 0.35 { "#9eb37c".into() } else { "#d47348".into() };
+                    bg = if wt > 0.55 { "#0d2122".into() } else if wt > 0.35 { "#161b14".into() } else { "#24130d".into() };
+                    fg = if wt > 0.55 { "#397a75".into() } else if wt > 0.35 { "#4f5e41".into() } else { "#7a412a".into() };
+                    border_fg = if wt > 0.55 { "#52b2a5".into() } else if wt > 0.35 { "#8ea66e".into() } else { "#d47348".into() };
                 }
                 "unrest" => {
-                    bg = if unr > 0.60 { "#341414".into() } else if unr > 0.35 { "#2c2112".into() } else { "#142118".into() };
-                    fg = if unr > 0.60 { "#f0625d".into() } else if unr > 0.35 { "#e6b44c".into() } else { "#77ad7e".into() };
+                    bg = if unr > 0.60 { "#2b1010".into() } else if unr > 0.35 { "#241b0f".into() } else { "#0f1a13".into() };
+                    fg = if unr > 0.60 { "#8c3b38".into() } else if unr > 0.35 { "#785d29".into() } else { "#38573d".into() };
+                    border_fg = if unr > 0.60 { "#e2584f".into() } else if unr > 0.35 { "#f0c451".into() } else { "#6fa676".into() };
                 }
                 "market" => {
                     let fp = region_food_prices.get(&rid).copied().unwrap_or(1.0);
                     if fp > 2.2 {
-                        bg = "#3b1312".into();
-                        fg = "#ff6b66".into();
+                        bg = "#2c0f0e".into();
+                        fg = "#873836".into();
+                        border_fg = "#e2584f".into();
                     } else if fp >= 1.3 {
-                        bg = "#2d2412".into();
-                        fg = "#ebc059".into();
+                        bg = "#241c0e".into();
+                        fg = "#7d642e".into();
+                        border_fg = "#f0c451".into();
                     } else {
-                        bg = "#142419".into();
-                        fg = "#74c98b".into();
+                        bg = "#0f1c14".into();
+                        fg = "#3a6948".into();
+                        border_fg = "#8ec06c".into();
                     }
                 }
                 "creed" => {
@@ -254,26 +285,31 @@ pub fn render_ascii_world(
                         .map(|(d, m)| (d.as_str(), *m))
                         .unwrap_or(("cistern_orthodox", 0.0));
                     let (_, cfg, cbg) = creed_palette(dom);
-                    fg = cfg.into();
+                    border_fg = cfg.into();
                     bg = cbg.into();
+                    fg = "#3a3530".into();
                 }
                 "belief" => {
                     match region_belief_cat.get(&rid) {
                         Some(EpistemicDiffCategory::Deceived) => {
-                            bg = "#3b1312".into();
-                            fg = "#ff6b66".into();
+                            bg = "#2c0f0e".into();
+                            fg = "#873836".into();
+                            border_fg = "#ff6b66".into();
                         }
                         Some(EpistemicDiffCategory::Stale) => {
-                            bg = "#2d2412".into();
-                            fg = "#ebc059".into();
+                            bg = "#241c0e".into();
+                            fg = "#7d642e".into();
+                            border_fg = "#f0c451".into();
                         }
                         Some(EpistemicDiffCategory::Blind) => {
-                            bg = "#121110".into();
-                            fg = "#4d463e".into();
+                            bg = "#0e0d0c".into();
+                            fg = "#2b2722".into();
+                            border_fg = "#4d463e".into();
                         }
                         None => {
-                            bg = "#15241b".into();
-                            fg = "#7ec495".into();
+                            bg = "#101c15".into();
+                            fg = "#385e46".into();
+                            border_fg = "#8ec06c".into();
                         }
                     }
                 }
@@ -283,46 +319,77 @@ pub fn render_ascii_world(
             let hval = cell_hash(x, y, rid.0 ^ 0xA5A5);
             let roll = (hval % 100) as f64 / 100.0;
 
-            let ch = if is_border {
-                // Soft territory border
-                let same_ctrl_nb = [(1isize, 0), (-1, 0), (0, 1), (0, -1)].iter().all(|&(dx, dy)| {
-                    let nx = x as isize + dx;
-                    let ny = y as isize + dy;
+            let ch = if faction_edge[y][x] {
+                // Crisp connected box-drawing frontier border in faction-tinted ink
+                let same_fe = |nx: isize, ny: isize| -> bool {
                     if nx < 0 || ny < 0 || nx >= w as isize || ny >= h as isize {
                         return false;
                     }
-                    owner_grid[ny as usize][nx as usize]
-                        .and_then(|o| world.graph.region_controller.get(&o).copied().flatten())
-                        == ctrl
-                });
-                if same_ctrl_nb { '·' } else { ':' }
+                    let (ux, uy) = (nx as usize, ny as usize);
+                    faction_edge[uy][ux] && ctrl_grid[uy][ux] == ctrl
+                };
+                let u = same_fe(x as isize, y as isize - 1);
+                let d = same_fe(x as isize, y as isize + 1);
+                let l = same_fe(x as isize - 1, y as isize);
+                let r = same_fe(x as isize + 1, y as isize);
+                fg = border_fg;
+                match (u, d, l, r) {
+                    (true, true, true, true) => '┼',
+                    (false, true, false, true) => '┌',
+                    (false, true, true, false) => '┐',
+                    (true, false, false, true) => '└',
+                    (true, false, true, false) => '┘',
+                    (true, true, false, true) => '├',
+                    (true, true, true, false) => '┤',
+                    (false, true, true, true) => '┬',
+                    (true, false, true, true) => '┴',
+                    (true, _, false, false) | (_, true, false, false) => '│',
+                    (false, false, true, _) | (false, false, _, true) => '─',
+                    _ => '·',
+                }
+            } else if region_edge[y][x] {
+                // Subtle internal province border between regions of the same faction
+                fg = "#3d352a".into();
+                '·'
             } else if storm && (hval % 11 == 0) {
-                fg = "#ffd56b".into();
+                fg = "#ffe066".into();
+                bg = "#1e170b".into();
                 '⚡'
-            } else if sal > 0.42 && roll < (sal - 0.32).clamp(0.05, 0.55) {
+            } else if sal > 0.44 && roll < (sal - 0.36).clamp(0.04, 0.42) {
                 if lens == "terrain" {
-                    fg = "#d6c89e".into();
+                    fg = if sal > 0.62 {
+                        "#b8a576".into()
+                    } else if sal > 0.52 {
+                        "#8c7d5c".into()
+                    } else {
+                        "#5e5440".into()
+                    };
                 }
                 if sal > 0.62 { '▓' } else if sal > 0.50 { '▒' } else { '░' }
-            } else if wt > 0.52 && roll > 0.84 {
+            } else if wt > 0.54 && roll > 0.87 {
                 if lens == "terrain" {
-                    fg = "#58b8b0".into();
+                    fg = "#356e6a".into();
                 }
                 '~'
-            } else if sp > 0.45 && (hval % 13 == 0) {
+            } else if sp > 0.48 && (hval % 15 == 0) {
                 if lens == "terrain" {
-                    fg = "#a3c965".into();
+                    fg = "#59753d".into();
                 }
                 '*'
             } else {
-                match world.graph.regions[&rid].biome_tag.as_str() {
-                    "glass_badlands" if hval % 9 == 0 => '^',
-                    "spore_fen" if hval % 8 == 0 => '"',
-                    "dried_sea" if hval % 10 == 0 => '_',
-                    "sluice_valley" if hval % 11 == 0 => ',',
-                    _ if hval % 14 == 0 => '.',
-                    _ => ' ',
+                // Calm, low-contrast biome stippling so borders, labels & pieces pop
+                let (bch, bfg) = match world.graph.regions[&rid].biome_tag.as_str() {
+                    "glass_badlands" if hval % 11 == 0 => ('^', "#2e2620"),
+                    "spore_fen" if hval % 10 == 0 => ('"', "#283028"),
+                    "dried_sea" if hval % 12 == 0 => ('_', "#2e2922"),
+                    "sluice_valley" if hval % 13 == 0 => (',', "#252e2c"),
+                    _ if hval % 18 == 0 => ('.', "#2b2620"),
+                    _ => (' ', "#2b2620"),
+                };
+                if lens == "terrain" {
+                    fg = bfg.into();
                 }
+                bch
             };
 
             rows[y][x] = AsciiCell {
@@ -335,7 +402,7 @@ pub fn render_ascii_world(
         }
     }
 
-    // 3. Rasterize typed Routes between region centers
+    // 3. Rasterize typed Routes between region centers (quiet when safe, vivid when hazardous)
     for route in world.graph.routes.values() {
         let (Some(&(x0, y0)), Some(&(x1, y1))) = (
             reg_grid_pos.get(&route.from_region),
@@ -349,24 +416,25 @@ pub fn render_ascii_world(
             .and_then(|v| v.as_f64())
             .unwrap_or(0.10);
         let (rch, rfg) = match route.route_kind {
-            RouteKind::Canal => ('≈', if hazard > 0.45 { "#e0704a" } else { "#4aa39c" }),
-            RouteKind::Pass => ('^', if hazard > 0.45 { "#e0604a" } else { "#9c8d7a" }),
-            RouteKind::SaltFlat => ('·', if hazard > 0.45 { "#e0704a" } else { "#b5a688" }),
-            RouteKind::SporeTrail => (',', if hazard > 0.45 { "#e0704a" } else { "#7aa158" }),
-            RouteKind::Road => ('─', if hazard > 0.45 { "#e0604a" } else { "#9e7b4b" }),
+            RouteKind::Canal => ('≈', if hazard > 0.45 { "#e2584f" } else { "#346e69" }),
+            RouteKind::Pass => ('^', if hazard > 0.45 { "#e2584f" } else { "#5e5448" }),
+            RouteKind::SaltFlat => ('·', if hazard > 0.45 { "#e2584f" } else { "#6b614e" }),
+            RouteKind::SporeTrail => (',', if hazard > 0.45 { "#e2584f" } else { "#4a6636" }),
+            RouteKind::Road => ('─', if hazard > 0.45 { "#e2584f" } else { "#5c4a33" }),
         };
         for (px, py) in bresenham(x0, y0, x1, y1) {
             if (px == x0 && py == y0) || (px == x1 && py == y1) {
                 continue;
             }
             if px < w && py < h {
+                // Keep crisp faction frontier corners intact; stamp route on interior/crossing
                 rows[py][px].ch = rch;
                 rows[py][px].fg = rfg.into();
             }
         }
     }
 
-    // 4. Stamp Site landmarks, Region IDs & coup markers around region centers
+    // 4. Stamp Site landmarks, Clean Human Region Labels & Coup Markers around region centers
     for (&rid, &(cx, cy)) in &reg_grid_pos {
         let reg = &world.graph.regions[&rid];
         let ctrl = world.graph.region_controller.get(&rid).copied().flatten();
@@ -378,6 +446,7 @@ pub fn render_ascii_world(
         // Primary settlement hub
         rows[cy][cx].ch = '⌂';
         rows[cy][cx].fg = accent.into();
+        rows[cy][cx].bg = "#120f0c".into();
         rows[cy][cx].entity_id = Some(rid.0);
 
         // Secondary site glyphs immediately around settlement
@@ -386,10 +455,10 @@ pub fn render_ascii_world(
         for &sid in &reg.site_ids {
             let Some(site) = world.graph.sites.get(&sid) else { continue };
             let (gch, gfg) = match site.site_kind {
-                SiteKind::Sluice => ('≡', "#63d1c8"),
-                SiteKind::Archive => ('▤', "#f2d68a"),
-                SiteKind::Ruin => ('Ω', "#b08ad9"),
-                SiteKind::Shrine => ('†', "#9fd175"),
+                SiteKind::Sluice => ('≡', "#52b2a5"),
+                SiteKind::Archive => ('▤', "#f0c451"),
+                SiteKind::Ruin => ('Ω', "#b794e6"),
+                SiteKind::Shrine => ('†', "#8ec06c"),
                 _ => continue,
             };
             if let Some(&(ox, oy)) = offsets.get(slot) {
@@ -398,11 +467,12 @@ pub fn render_ascii_world(
                 let ny = (cy as isize + oy).clamp(0, (h - 1) as isize) as usize;
                 rows[ny][nx].ch = gch;
                 rows[ny][nx].fg = gfg.into();
+                rows[ny][nx].bg = "#120f0c".into();
                 rows[ny][nx].entity_id = Some(sid.0);
             }
         }
 
-        // Plotting coup indicator
+        // Plotting coup indicator (vivid crimson pop)
         let plotting = world
             .graph
             .office_assignment
@@ -412,29 +482,40 @@ pub fn render_ascii_world(
             .unwrap_or(false);
         if plotting && cx >= 1 && cy >= 1 {
             rows[cy - 1][cx - 1].ch = '✦';
-            rows[cy - 1][cx - 1].fg = "#ff4d4d".into();
+            rows[cy - 1][cx - 1].fg = "#ff4540".into();
+            rows[cy - 1][cx - 1].bg = "#2b0d0c".into();
         }
 
-        // Crisp short label directly below settlement (lens-aware for `market` and `creed`)
-        let (label, label_fg): (String, &str) = match lens {
+        // Clean human region name + 1 crisp overlay indicator directly below settlement
+        let tdata = world.truth.entities.get(&rid);
+        let unr = tdata
+            .and_then(|t| t.measured.get("unrest"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let sal = tdata
+            .and_then(|t| t.hidden.get("eco.salinity"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.25);
+        let wt = tdata
+            .and_then(|t| t.hidden.get("eco.water_table"))
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.50);
+        let food_days = tdata
+            .and_then(|t| t.measured.get("reported_food_days"))
+            .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f.round() as i64)));
+
+        let clean_name: String = reg.name.trim().chars().take(12).collect();
+        let (indicator, ind_fg): (String, &str) = match lens {
             "market" => {
                 let fp = region_food_prices.get(&rid).copied().unwrap_or(1.0);
-                let short_name: String = reg
-                    .name
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(4)
-                    .collect();
-                let lfg = if fp > 2.2 {
-                    "#ff8c87"
+                let fg = if fp > 2.2 {
+                    "#ff6b66"
                 } else if fp >= 1.3 {
-                    "#ffd56b"
+                    "#f0c451"
                 } else {
-                    "#a8ebb8"
+                    "#8ec06c"
                 };
-                (format!("e{}:{short_name}${fp:.1}", rid.0), lfg)
+                (format!("${fp:.1}"), fg)
             }
             "creed" => {
                 let (dom, min_sh) = region_creeds
@@ -442,49 +523,109 @@ pub fn render_ascii_world(
                     .map(|(d, m)| (d.as_str(), *m))
                     .unwrap_or(("cistern_orthodox", 0.0));
                 let (ctag, cfg, _) = creed_palette(dom);
-                let short_name: String = reg
-                    .name
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(4)
-                    .collect();
                 let star = if min_sh > 0.20 { "*" } else { "" };
-                (format!("e{}:{short_name}[{ctag}{star}]", rid.0), cfg)
+                (format!("[{ctag}]{star}"), cfg)
             }
+            "salinity" => {
+                let pct = (sal * 100.0).round() as i64;
+                let fg = if sal > 0.55 {
+                    "#ff827d"
+                } else if sal > 0.38 {
+                    "#f0c451"
+                } else {
+                    "#8ec06c"
+                };
+                (format!("{pct}%"), fg)
+            }
+            "water" => {
+                let pct = (wt * 100.0).round() as i64;
+                let fg = if wt <= 0.25 {
+                    "#ff6b66"
+                } else if wt <= 0.42 {
+                    "#f0c451"
+                } else {
+                    "#52b2a5"
+                };
+                (format!("{pct}%"), fg)
+            }
+            "unrest" => {
+                if unr > 0.65 {
+                    ("UNR!".to_string(), "#ff5a54")
+                } else {
+                    let pct = (unr * 100.0).round() as i64;
+                    let fg = if unr > 0.35 { "#f0c451" } else { "#8ec06c" };
+                    (format!("{pct}%"), fg)
+                }
+            }
+            "belief" => match region_belief_cat.get(&rid) {
+                Some(EpistemicDiffCategory::Deceived) => ("DEC!".to_string(), "#ff5a54"),
+                Some(EpistemicDiffCategory::Stale) => ("STL".to_string(), "#f0c451"),
+                Some(EpistemicDiffCategory::Blind) => ("BLD".to_string(), "#786e60"),
+                None => ("OK".to_string(), "#8ec06c"),
+            },
             _ => {
-                let short_name: String = reg
-                    .name
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(6)
-                    .collect();
-                (format!("e{}:{short_name}", rid.0), "#f0e6d2")
+                if unr > 0.65 {
+                    ("UNR!".to_string(), "#ff5a54")
+                } else if let Some(fd) = food_days {
+                    let fg = if fd < 10 {
+                        "#ff5a54"
+                    } else if fd < 18 {
+                        "#f0c451"
+                    } else {
+                        "#9a8e79"
+                    };
+                    (format!("{fd}d"), fg)
+                } else {
+                    (String::new(), "#9a8e79")
+                }
             }
         };
+
         if cy + 1 < h {
-            let label_len = label.chars().count();
-            let start_x = cx.saturating_sub(label_len / 2);
-            for (i, ch) in label.chars().enumerate() {
-                let lx = start_x + i;
-                if lx < w {
-                    rows[cy + 1][lx].ch = ch;
-                    rows[cy + 1][lx].fg = label_fg.into();
-                    rows[cy + 1][lx].region_id = Some(rid.0);
+            let name_chars: Vec<char> = clean_name.chars().collect();
+            let ind_chars: Vec<char> = indicator.chars().collect();
+            let sep_len = if ind_chars.is_empty() { 0 } else { 1 };
+            let total_len = name_chars.len() + sep_len + ind_chars.len();
+            let max_start = w.saturating_sub(total_len + 1);
+            let start_x = cx.saturating_sub(total_len / 2).clamp(1, max_start.max(1));
+
+            let mut cursor = start_x;
+            for ch in name_chars {
+                if cursor < w && rows[cy + 1][cursor].ch != '⌂' {
+                    rows[cy + 1][cursor].ch = ch;
+                    rows[cy + 1][cursor].fg = "#efe6d2".into();
+                    rows[cy + 1][cursor].bg = "#110f0c".into();
+                    rows[cy + 1][cursor].region_id = Some(rid.0);
                 }
+                cursor += 1;
+            }
+            if sep_len == 1 {
+                if cursor < w && rows[cy + 1][cursor].ch != '⌂' {
+                    rows[cy + 1][cursor].ch = ' ';
+                    rows[cy + 1][cursor].bg = "#110f0c".into();
+                    rows[cy + 1][cursor].region_id = Some(rid.0);
+                }
+                cursor += 1;
+            }
+            for ch in ind_chars {
+                if cursor < w && rows[cy + 1][cursor].ch != '⌂' {
+                    rows[cy + 1][cursor].ch = ch;
+                    rows[cy + 1][cursor].fg = ind_fg.into();
+                    rows[cy + 1][cursor].bg = "#110f0c".into();
+                    rows[cy + 1][cursor].region_id = Some(rid.0);
+                }
+                cursor += 1;
             }
         }
     }
 
-    // 5. Stamp Moving Entities (Caravans ♦, Armies ⚔, Couriers ✉, Refugees ☻)
+    // 5. Stamp Moving Entities (Caravans ♦, Armies ⚔, Couriers ✉, Refugees ☻) in crisp high-contrast ink
     for car in world.graph.caravans.values().filter(|c| c.active) {
         if let Some((ex, ey)) = entity_grid_pos(&car.location, &reg_grid_pos) {
             let y = ey.saturating_sub(1);
             rows[y][ex].ch = '♦';
-            rows[y][ex].fg = "#f2c64d".into();
+            rows[y][ex].fg = "#ffd44d".into();
+            rows[y][ex].bg = "#171209".into();
             rows[y][ex].entity_id = Some(car.id.0);
         }
     }
@@ -492,7 +633,8 @@ pub fn render_ascii_world(
         if let Some((ex, ey)) = entity_grid_pos(&army.location, &reg_grid_pos) {
             let x = ex.saturating_sub(1);
             rows[ey][x].ch = '⚔';
-            rows[ey][x].fg = "#8cb8ff".into();
+            rows[ey][x].fg = "#7ab8ff".into();
+            rows[ey][x].bg = "#0d1521".into();
             rows[ey][x].entity_id = Some(army.id.0);
         }
     }
@@ -500,7 +642,8 @@ pub fn render_ascii_world(
         if let Some((ex, ey)) = entity_grid_pos(&co.location, &reg_grid_pos) {
             let x = (ex + 1).min(w - 1);
             rows[ey][x].ch = '✉';
-            rows[ey][x].fg = if co.is_bureaucratic { "#e59f4b".into() } else { "#ff5959".into() };
+            rows[ey][x].fg = if co.is_bureaucratic { "#f0a642".into() } else { "#ff5252".into() };
+            rows[ey][x].bg = if co.is_bureaucratic { "#1c130a".into() } else { "#240d0d".into() };
             rows[ey][x].entity_id = Some(co.id.0);
         }
     }
@@ -511,7 +654,8 @@ pub fn render_ascii_world(
                 _ => ((ex + 1).min(w - 1), ey.saturating_sub(1)),
             };
             rows[ry][rx].ch = '☻';
-            rows[ry][rx].fg = "#ff9e3d".into();
+            rows[ry][rx].fg = "#ff9436".into();
+            rows[ry][rx].bg = "#1f1209".into();
             rows[ry][rx].entity_id = Some(rw.id.0);
         }
     }

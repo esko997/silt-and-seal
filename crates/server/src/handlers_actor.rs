@@ -89,6 +89,7 @@ pub async fn get_status(
         actor_id: aid,
         actor_name: actor.name.clone(),
         actor_kind: actor.actor_kind,
+        active: actor.active,
         controlled_regions,
         decree_used_this_season: decree_used,
         decree_limit_per_season: rt.wakeup_cfg.decree_bandwidth_per_season,
@@ -774,6 +775,8 @@ pub struct ActivityPostBody {
     pub step: Option<u32>,
     pub max_steps: Option<u32>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub error_count: Option<u32>,
 }
 
 pub async fn post_activity(
@@ -784,6 +787,20 @@ pub async fn post_activity(
     let aid = auth_actor(&state, &headers).await?;
     let mut rt = state.inner.write().await;
     let tick = rt.engine.world.tick;
+    let now_epoch = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev_err = rt.actor_activities.get(&aid).map(|a| a.error_count).unwrap_or(0);
+    let error_count = req.error_count.unwrap_or_else(|| {
+        if matches!(req.state.as_str(), "error" | "backoff") {
+            prev_err.saturating_add(1)
+        } else if matches!(req.state.as_str(), "sleeping" | "retired") {
+            0
+        } else {
+            prev_err
+        }
+    });
     let act = crate::state::ActorActivity {
         actor_id: aid,
         state: req.state,
@@ -792,6 +809,8 @@ pub async fn post_activity(
         max_steps: req.max_steps,
         model: req.model,
         tick,
+        updated_at_epoch: now_epoch,
+        error_count,
     };
     rt.actor_activities.insert(aid, act.clone());
     let _ = rt.spectator_tx.send(
