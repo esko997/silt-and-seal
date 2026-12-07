@@ -77,3 +77,35 @@
   - Illustrated Pixel Field Guide (`[? GUIDE]`) displays real rendered pixel sprites alongside 1-sentence plain-English captions.
   - `/v1/spectator/town?region=eN` streams live individual humans & the `32×32` biosphere only for the currently zoomed town to keep WebSocket/HTTP bandwidth light.
 
+---
+
+## Overnight Pass #3 — Deep Craft Consolidation & Polish Pass (Pillars 1–5, 2026-12-07)
+
+### 10. Real Headless Chrome Visual Audit & SC2K `16×16` Auto-Tiling (Pillar 1, `869411c`)
+- **Methodology:** Captured 11 real `1600×960` headless Chrome screenshots (`snaps_before/`), visually inspected every PNG, fixed all 8 concrete UX/visual bugs discovered, and re-verified with 13 AFTER screenshots (`snaps_after/`):
+  1. **Citizen Life Card `u8` Scaling Fix:** Corrected `health`/`energy`/`hunger`/`thirst` (`0..255`), `mood` (`-100..+100`), and `skill`/`honesty`/`diligence`/`tie.strength` (`0..100`) scaling + added emerald `✓ Healthy` badge.
+  2. **Faction Heraldry Palette Collision Fix:** Replaced `id % 8` hash (`e57 % 8 == e65 % 8 == 1`) with deterministic sequential Sovereign palette/crest assignment (`registerWorldActors`) so `Ochre League` (warm amber/gold) and `Silt Compact` (verdigris teal) are visually unmistakable across map plots, borders, portraits, and mints.
+  3. **SC2K 16-Mask Isometric Auto-Tiling & Bridges (`web/iso/sprites.js`, `web/iso/renderer.js`):** Added full 4-neighbor bitmask auto-tiled sandstone roads (`getRoadTile(mask)`), animated verdigris canals (`getCanalTile(mask, frame)`), automatic arched stone bridges where roads cross canals (`getBridgeTile(axis, frame)`), workshop/bazaar chimney smoke, seasonal atmospheric lighting/weather, and toned-down `AlkaliLichen` alpha (`<= 0.32`) so crops, reeds, buildings, and walking citizens stay razor-sharp.
+  4. **Layout & Polish Fixes:** Anchored Spotlight Tour bottom-center clear of `DRAMA SPOTLIGHT`, compacted left-rail stats onto single non-wrapping lines, added pinned `★ LATEST DISPATCHES` strip in `[STORY]`, and rendered negative inflation cleanly as teal `deflation X.X%`.
+
+### 11. True Atomic Unification & Grounded Steward Civic Orders (Pillar 2, `869411c`)
+- **Real Generational Citizens (`people_v1.rs`):** Every 45 ticks, citizens age, peaceful elders pass away with diary/event attribution, and healthy households welcome new young residents inheriting surnames, creeds, and `TieKind::Family` ties (plus unique first-name selection within households).
+- **Unified Governors (`graph.rs`, `legends.rs`, `politics_v1.rs`):** Starting and replacement Governors link directly to real living `Person`s (`Character.person_id`) and can be jumped straight to via `[👤 Resident]` in `[INSPECT]`.
+- **Uncontracted Mercenary Balance Fix (`logistics_v1.rs`):** Idle uncontracted Mercenary camps now self-sustain instead of strip-foraging their host town (fixing Brine Crag's false `0d` starvation spiral; Brine Crag now holds `34d`+ healthy reserves).
+- **4 Grounded Steward Civic Orders + `@bio` Collection (`siltlang.rs`, `handlers_siltlang.rs`, `people_v1.rs`):** Added `@bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}` plus `! plant_reeds(eN)`, `! healers(eN)`, `! quarantine(eN)`, and `! festival(eN)`.
+
+### 12. Human-Scale Chronicler & Steward `@bio` Live Observation (Pillar 3, `0bfda76`)
+- **Live Agent Result (`qwen3.8:27b-orcarouter`, 0 errors):** On the very first turns after deploying `0bfda76`, both AI Stewards organically read `@bio[own]`, installed classical `fsm:steward` automata, planted Salt-Reeds (`! plant_reeds`) along alkali canals, ran `silt_leach` empirical field trials, sponsored town festivals (`! festival`), and zoned new sluices!
+- **Human-Scale Chronicler (`runners/chronicler/chronicler.py`):** Now inspects `/v1/spectator/town?region=eN` (citizen diaries, vocations, households, outbreaks) alongside world events and prior headlines, eliminating repetitive grain-failure prose and weaving named residents (e.g., *Nira Kilnstone*, *Sora Sluicewright*, *Bex Tally*) directly into vivid valley chronicles.
+
+### 13. Valley Chronicle Storybook (`[📖 TALE]`) & Standalone HTML Export (Pillar 4, `0bfda76`)
+- Added `GET /v1/spectator/chronicle-export` and `web/tale.js` powering the **`[📖 TALE]` Illustrated Valley Chronicle Storybook** (Chronicler Dispatches, Living Biographies with `[📍 Visit]` citizen jump, Pathogen & Cellular Ecology Lineage Tree, World Scars & Sects, and Wax-Sealed Letters) plus **1-click `[⬇ EXPORT STANDALONE HTML]`** generating a self-contained, zero-network offline chronicle file to share with friends.
+
+### 14. Gzip SQLite Snapshots & 10,000-Citizen Stress Benchmark (Pillar 5, `0bfda76`)
+- **SQLite Gzip Snapshots (`crates/sim-core/src/persistence.rs`, `flate2` pure-Rust `miniz_oxide`):** Transparent gzip BLOB compression with 100% backwards-compatible fallback for legacy uncompressed `TEXT` snapshots.
+- **Measured `--bench-10k` Release Benchmark (`chungus2` Podman, 4 CPUs):**
+  - **20 regions × 10,000 individual human FSMs + 20,480 cellular biosphere tiles:** **100 ticks in `161.25 ms` = `1.61 ms/tick` (`620.17 ticks/sec`)**!
+  - **Snapshot Compression:** **`11,023.17 KB` raw → `1,673.18 KB` gzipped (`15.18%` of raw, `-84.8%` reduction)**.
+- **Full Verification:** **0 compiler warnings**, **44/44 workspace tests passing**, 5-seed × 1,000-tick soak passing (~900 ms/1,000 ticks, deterministic SHA-256 `2700019c06561b9d`), full HTTP/Observatory/Chronicle-Export smoke passing, and live 6-town Living Valley running smoothly on `chungus2` (`http://192.168.1.104:7840/`).
+
+
