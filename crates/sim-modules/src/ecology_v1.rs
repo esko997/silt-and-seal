@@ -3,7 +3,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegionEcoState {
@@ -176,6 +176,16 @@ impl SimModule for EcologyV1 {
                 let tag = action.arg_str(0, "tag").unwrap_or("").to_string();
                 if let Some(st) = self.regions.get_mut(&action.target_entity) {
                     apply_treatment_effect(st, &tag, &ctx.world.physics);
+                    let has_salt_sinkhole = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&action.target_entity)
+                        .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::SaltSinkhole))
+                        .unwrap_or(false);
+                    if has_salt_sinkhole {
+                        st.fertility = st.fertility.min(0.62);
+                    }
                     ctx.world
                         .region_treatments
                         .entry(action.target_entity)
@@ -189,10 +199,31 @@ impl SimModule for EcologyV1 {
                 if let Some(st) = self.regions.get_mut(&action.target_entity) {
                     st.sluice_stress = (st.sluice_stress - 0.25).max(0.05);
                     if let Some(reg) = ctx.world.graph.regions.get(&action.target_entity) {
-                        for &sid in &reg.site_ids {
+                        let sids = reg.site_ids.clone();
+                        for sid in sids {
                             if let Some(site) = ctx.world.graph.sites.get_mut(&sid) {
                                 if site.site_kind == SiteKind::Sluice {
                                     site.integrity = (site.integrity + 0.18).min(1.0);
+                                    let recently_repaired = site
+                                        .biography
+                                        .last()
+                                        .map(|ev| {
+                                            ev.action == "repaired"
+                                                && ctx.tick.saturating_sub(ev.tick) < 30
+                                        })
+                                        .unwrap_or(false);
+                                    if !recently_repaired {
+                                        push_site_biography(
+                                            site,
+                                            ctx.tick,
+                                            Some(action.actor_id),
+                                            "repaired",
+                                            format!(
+                                                "Sluice reinforced by salvage crews (integrity {:.2})",
+                                                site.integrity
+                                            ),
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -214,10 +245,16 @@ impl SimModule for EcologyV1 {
         let mut remaining = Vec::new();
         for exp in std::mem::take(&mut self.experiments) {
             if ctx.tick >= exp.resolves_at_tick {
+                let mut scar_formed_salt = false;
+                let mut final_salinity = 0.0;
                 let outcome_str = if let Some(st) = self.regions.get_mut(&exp.region_id) {
                     let prev_sal = st.salinity;
                     let prev_sp = st.spore_density;
                     apply_treatment_effect(st, &exp.action, &physics);
+                    final_salinity = st.salinity;
+                    if exp.action.eq_ignore_ascii_case(&physics.alkali_aggravant) && st.salinity > 0.72 {
+                        scar_formed_salt = true;
+                    }
                     let d_sal = st.salinity - prev_sal;
                     let d_sp = st.spore_density - prev_sp;
                     format!(
@@ -232,6 +269,59 @@ impl SimModule for EcologyV1 {
                 } else {
                     format!("exp:{} failed: unknown region", exp.exp_id)
                 };
+                if scar_formed_salt {
+                    let already_scarred = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&exp.region_id)
+                        .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::SaltSinkhole))
+                        .unwrap_or(true);
+                    if !already_scarred {
+                        let rname = ctx
+                            .world
+                            .graph
+                            .regions
+                            .get(&exp.region_id)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| exp.region_id.to_string());
+                        let summary = format!(
+                            "Aggravant trial ({}) collapsed saline crust in {} into a permanent salt sinkhole (salinity {:.2})",
+                            exp.action, rname, final_salinity
+                        );
+                        if let Some(region) = ctx.world.graph.regions.get_mut(&exp.region_id) {
+                            region.scars.push(WorldScar {
+                                kind: WorldScarKind::SaltSinkhole,
+                                formed_tick: ctx.tick,
+                                summary: summary.clone(),
+                            });
+                        }
+                        ctx.bus.emit(
+                            ctx.tick,
+                            "ecology.v1",
+                            EventKind::WorldScarFormed,
+                            exp.region_id,
+                            vec![exp.actor_id],
+                            serde_json::json!({
+                                "scar": WorldScarKind::SaltSinkhole.as_str(),
+                                "summary": summary,
+                            }),
+                            ChronicleTier::Historic,
+                        );
+                    }
+                }
+                let has_salt_sinkhole = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&exp.region_id)
+                    .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::SaltSinkhole))
+                    .unwrap_or(false);
+                if has_salt_sinkhole {
+                    if let Some(st) = self.regions.get_mut(&exp.region_id) {
+                        st.fertility = st.fertility.min(0.62);
+                    }
+                }
                 if let Some(ledger) = ctx.world.ledgers.get_mut(&exp.actor_id) {
                     ledger.experiment_log.push(outcome_str.clone());
                     ledger.pending_alerts.push(WakeAlert {
@@ -268,6 +358,12 @@ impl SimModule for EcologyV1 {
         }
 
         // 3. Per-region ecology, storms, spores & pre-collapse sluices
+        let conflict_regions: BTreeSet<RegionId> = ctx
+            .bus
+            .events_of_kind(EventKind::BattleResolved)
+            .chain(ctx.bus.events_of_kind(EventKind::CoupLaunched))
+            .map(|e| e.primary_entity)
+            .collect();
         let mut spore_spreads: Vec<(RegionId, f64)> = Vec::new();
         for &rid in &rids {
             let basin = ctx.world.graph.regions[&rid].basin_id;
@@ -335,8 +431,95 @@ impl SimModule for EcologyV1 {
                 }
             }
 
+            let in_glass_storm = st.storm_ticks > 0;
             if st.storm_ticks > 0 {
                 st.storm_ticks -= 1;
+            }
+
+            // Extreme dry-season salinity collapses fields into a permanent SaltSinkhole
+            if season == Season::Dry && st.salinity >= 0.92 {
+                let already_scarred = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::SaltSinkhole))
+                    .unwrap_or(true);
+                if !already_scarred {
+                    let rname = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| rid.to_string());
+                    let summary = format!(
+                        "Extreme dry-season salinization ({:.2}) opened a permanent salt sinkhole in {}",
+                        st.salinity, rname
+                    );
+                    if let Some(region) = ctx.world.graph.regions.get_mut(&rid) {
+                        region.scars.push(WorldScar {
+                            kind: WorldScarKind::SaltSinkhole,
+                            formed_tick: ctx.tick,
+                            summary: summary.clone(),
+                        });
+                    }
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "ecology.v1",
+                        EventKind::WorldScarFormed,
+                        rid,
+                        vec![],
+                        serde_json::json!({
+                            "scar": WorldScarKind::SaltSinkhole.as_str(),
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Historic,
+                    );
+                }
+            }
+
+            // Conflict under a silica glass storm vitrifies adjacent approaches permanently
+            if in_glass_storm && conflict_regions.contains(&rid) {
+                let already_scarred = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::VitrifiedPass))
+                    .unwrap_or(true);
+                if !already_scarred {
+                    let rname = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| rid.to_string());
+                    let summary = format!(
+                        "Conflict under silica glass storm fused approaches of {} into a vitrified pass",
+                        rname
+                    );
+                    if let Some(region) = ctx.world.graph.regions.get_mut(&rid) {
+                        region.scars.push(WorldScar {
+                            kind: WorldScarKind::VitrifiedPass,
+                            formed_tick: ctx.tick,
+                            summary: summary.clone(),
+                        });
+                    }
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "ecology.v1",
+                        EventKind::WorldScarFormed,
+                        rid,
+                        vec![],
+                        serde_json::json!({
+                            "scar": WorldScarKind::VitrifiedPass.as_str(),
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Historic,
+                    );
+                }
             }
 
             // Sluice operation vs. hidden tolerance wear
@@ -346,24 +529,81 @@ impl SimModule for EcologyV1 {
                 if st.sluice_stress > physics.sluice_stress_threshold {
                     // Sluice wears and can fail!
                     let sids = ctx.world.graph.regions[&rid].site_ids.clone();
+                    let mut ruptured_sluices: Vec<(SiteId, String)> = Vec::new();
                     for sid in sids {
                         if let Some(site) = ctx.world.graph.sites.get_mut(&sid) {
                             if site.site_kind == SiteKind::Sluice {
                                 site.integrity = (site.integrity - 0.04).max(0.0);
                                 if site.integrity <= 0.30 {
+                                    let sname = site.name.clone();
+                                    push_site_biography(
+                                        site,
+                                        ctx.tick,
+                                        None,
+                                        "ruptured",
+                                        format!(
+                                            "Sluice ruptured under pressure stress ({:.2})",
+                                            st.sluice_stress
+                                        ),
+                                    );
+                                    ruptured_sluices.push((sid, sname.clone()));
                                     ctx.bus.emit(
                                         ctx.tick,
                                         "ecology.v1",
                                         EventKind::InfrastructureFailed,
                                         sid,
                                         vec![rid],
-                                        serde_json::json!({ "region": rid, "site": site.name }),
+                                        serde_json::json!({ "region": rid, "site": sname }),
                                         ChronicleTier::Historic,
                                     );
                                 }
                             }
                         }
                     }
+                    for (sid, sname) in ruptured_sluices {
+                        let already_scarred = ctx
+                            .world
+                            .graph
+                            .regions
+                            .get(&rid)
+                            .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::CollapsedAquifer))
+                            .unwrap_or(true);
+                        if !already_scarred {
+                            let summary = format!(
+                                "Rupture of {} collapsed the underlying aquifer permanently",
+                                sname
+                            );
+                            if let Some(region) = ctx.world.graph.regions.get_mut(&rid) {
+                                region.scars.push(WorldScar {
+                                    kind: WorldScarKind::CollapsedAquifer,
+                                    formed_tick: ctx.tick,
+                                    summary: summary.clone(),
+                                });
+                            }
+                            ctx.bus.emit(
+                                ctx.tick,
+                                "ecology.v1",
+                                EventKind::WorldScarFormed,
+                                rid,
+                                vec![sid],
+                                serde_json::json!({
+                                    "scar": WorldScarKind::CollapsedAquifer.as_str(),
+                                    "summary": summary,
+                                }),
+                                ChronicleTier::Historic,
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Enforce permanent WorldScar ecological ceilings
+            if let Some(region) = ctx.world.graph.regions.get(&rid) {
+                if region.scars.iter().any(|s| s.kind == WorldScarKind::CollapsedAquifer) {
+                    st.water_table = st.water_table.min(0.55);
+                }
+                if region.scars.iter().any(|s| s.kind == WorldScarKind::SaltSinkhole) {
+                    st.fertility = st.fertility.min(0.62);
                 }
             }
 
@@ -466,7 +706,7 @@ impl SimModule for EcologyV1 {
             }
         }
 
-        // Route hazards reflect endpoint storms and salt/spore terrain
+        // Route hazards reflect endpoint storms, vitrified pass scars, and salt/spore terrain
         let routes: Vec<(RouteId, RegionId, RegionId, RouteKind)> = world
             .graph
             .routes
@@ -476,13 +716,32 @@ impl SimModule for EcologyV1 {
         for (route_id, a, b, kind) in routes {
             let storm = self.regions.get(&a).map(|s| s.storm_ticks > 0).unwrap_or(false)
                 || self.regions.get(&b).map(|s| s.storm_ticks > 0).unwrap_or(false);
+            let vitrified = world
+                .graph
+                .regions
+                .get(&a)
+                .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::VitrifiedPass))
+                .unwrap_or(false)
+                || world
+                    .graph
+                    .regions
+                    .get(&b)
+                    .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::VitrifiedPass))
+                    .unwrap_or(false);
             let base: f64 = match kind {
                 RouteKind::Pass => 0.25,
                 RouteKind::SaltFlat | RouteKind::SporeTrail => 0.20,
                 RouteKind::Road => 0.10,
                 RouteKind::Canal => 0.08,
             };
-            let hazard = if storm { (base + 0.45_f64).min(0.95) } else { base };
+            let mut hazard = base;
+            if storm {
+                hazard += 0.45;
+            }
+            if vitrified {
+                hazard += 0.10;
+            }
+            let hazard = hazard.min(0.95);
             world.truth.set_measured(route_id, "route_hazard", FieldValue::Float(hazard));
         }
     }
@@ -511,5 +770,24 @@ fn apply_treatment_effect(st: &mut RegionEcoState, action: &str, physics: &World
     } else {
         // Unrelated trial produces minor neutral variance
         st.fertility = (st.fertility - 0.01).max(0.20);
+    }
+}
+
+fn push_site_biography(
+    site: &mut Site,
+    tick: u64,
+    actor: Option<ActorId>,
+    action: &str,
+    detail: String,
+) {
+    site.biography.push(ProvenanceEvent {
+        tick,
+        actor,
+        action: action.to_string(),
+        detail,
+    });
+    if site.biography.len() > 12 {
+        let excess = site.biography.len() - 12;
+        site.biography.drain(0..excess);
     }
 }

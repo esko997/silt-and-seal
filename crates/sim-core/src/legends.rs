@@ -98,6 +98,7 @@ impl LegendsGenerator {
                     biome_tag,
                     coords: (x, y),
                     site_ids: Vec::new(),
+                    scars: Vec::new(),
                 },
             );
             world.graph.region_controller.insert(rid, None);
@@ -173,6 +174,12 @@ impl LegendsGenerator {
                     site_kind: SiteKind::Settlement,
                     tier: 1,
                     integrity: rng.gen_range(0.75..0.95),
+                    biography: vec![ProvenanceEvent {
+                        tick: 0,
+                        actor: None,
+                        action: "founded".into(),
+                        detail: format!("Settled during precursor aftermath in {rname}"),
+                    }],
                 },
             );
             world.graph.site_controller.insert(set_id, None);
@@ -202,6 +209,12 @@ impl LegendsGenerator {
                         site_kind: kind,
                         tier: 1,
                         integrity: rng.gen_range(0.45..0.85),
+                        biography: vec![ProvenanceEvent {
+                            tick: 0,
+                            actor: None,
+                            action: "relic_built".into(),
+                            detail: format!("Pre-collapse {:?} survived the Great Alkali Drift", kind),
+                        }],
                     },
                 );
                 world.graph.site_controller.insert(sid, None);
@@ -228,6 +241,12 @@ impl LegendsGenerator {
                             last_recopied_tick: 0,
                             clarity: rng.gen_range(0.40..0.58),
                             provenance: EntryProvenance::ExcavatedRuin,
+                            biography: vec![ProvenanceEvent {
+                                tick: 0,
+                                actor: None,
+                                action: "sealed_in_ruin".into(),
+                                detail: format!("Pre-collapse clay tablet sealed in {rname} Sunken Vault"),
+                            }],
                         },
                     );
                     world.graph.archives.insert(
@@ -341,6 +360,12 @@ impl LegendsGenerator {
                     site_kind: SiteKind::Archive,
                     tier: 1,
                     integrity: 0.90,
+                    biography: vec![ProvenanceEvent {
+                        tick: 0,
+                        actor: Some(aid),
+                        action: "chartered".into(),
+                        detail: format!("Built as Central Archive of {}", ACTOR_NAMES[a_idx % ACTOR_NAMES.len()]),
+                    }],
                 },
             );
             world.graph.site_controller.insert(arc_site_id, Some(aid));
@@ -360,6 +385,12 @@ impl LegendsGenerator {
                     last_recopied_tick: 0,
                     clarity: 1.0,
                     provenance: EntryProvenance::Authored,
+                    biography: vec![ProvenanceEvent {
+                        tick: 0,
+                        actor: Some(aid),
+                        action: "authored".into(),
+                        detail: format!("Founding charter inscribed by {}", ACTOR_NAMES[a_idx % ACTOR_NAMES.len()]),
+                    }],
                 },
             );
             world.graph.archives.insert(
@@ -469,6 +500,12 @@ impl LegendsGenerator {
                     food_supply: 240,
                     water_supply: 240,
                     active: true,
+                    biography: vec![ProvenanceEvent {
+                        tick: 0,
+                        actor: Some(aid),
+                        action: "raised".into(),
+                        detail: format!("Mustered at {cap_rname} for {}", ACTOR_NAMES[a_idx % ACTOR_NAMES.len()]),
+                    }],
                 },
             );
             world

@@ -1779,6 +1779,7 @@ mod tests {
                 last_recopied_tick: 5,
                 clarity: 1.0,
                 provenance: EntryProvenance::Authored,
+                biography: Vec::new(),
             },
         );
         arc.entries.insert(
@@ -1793,6 +1794,7 @@ mod tests {
                 last_recopied_tick: 118,
                 clarity: 1.0,
                 provenance: EntryProvenance::Authored,
+                biography: Vec::new(),
             },
         );
 

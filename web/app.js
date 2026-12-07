@@ -39,6 +39,9 @@ const state = {
   isoUnderground: false, // SC2K [U] Underground Cutaway toggle in ISO district mode
   selectedCourierId: null,
   selectedActorId: null, // Left-rail faction highlight/filter on map
+  selectedScrollKey: null, // "${archiveId}:${entryId}" open in Scriptorium Parchment Reader
+  readerShowTrueText: false, // God-Eye unblurred true text toggle in Parchment Reader
+  selectedDistrictHotspot: null, // Clicked landmark in 16×16 District Diorama
   highlightedGlyphs: null, // Set<string> | null for interactive legend highlighting
   highlightRaf: null,
   ws: null,
@@ -511,6 +514,168 @@ function sovereignPortraitUrl(actor, rStatus) {
   });
 }
 
+// === Slice 3: World Scars, Provenance & Pixel Scriptorium Shelf Helpers ===
+const SCAR_META = {
+  collapsed_aquifer: {
+    icon: "☈",
+    label: "Collapsed Aquifer",
+    effect: "−Aquifer Ceiling · Dry Chasm",
+    cls: "scar-aquifer",
+  },
+  salt_sinkhole: {
+    icon: "❖",
+    label: "Salt Sinkhole",
+    effect: "+Baseline Salinity · Subsidence Crater",
+    cls: "scar-salt",
+  },
+  vitrified_pass: {
+    icon: "▲",
+    label: "Vitrified Pass",
+    effect: "+Route Hazard · Fused Glass Spires",
+    cls: "scar-glass",
+  },
+  scorched_scriptorium: {
+    icon: "🔥",
+    label: "Scorched Scriptorium",
+    effect: "−Archive Capacity · Burned Vault",
+    cls: "scar-scorch",
+  },
+};
+
+function getScarInfo(kind) {
+  const k = String(kind || "").toLowerCase();
+  return SCAR_META[k] || {
+    icon: "☈",
+    label: k.replaceAll("_", " ") || "World Scar",
+    effect: "Permanent Regional Scar",
+    cls: "scar-aquifer",
+  };
+}
+
+function formatEntryProvenance(prov) {
+  if (!prov) return "authored";
+  if (typeof prov === "string") return prov.replaceAll("_", " ");
+  const k = String(prov.kind || "authored").toLowerCase();
+  if (k === "received_from" && prov.id != null) return `received from ${actorShortName(prov.id)}`;
+  if (k === "stolen_from" && prov.id != null) return `stolen from site e${prov.id}`;
+  return k.replaceAll("_", " ");
+}
+
+function provenanceActionClass(action) {
+  const a = String(action || "").toLowerCase();
+  if (a.includes("stolen") || a.includes("burn") || a.includes("scorch") || a.includes("loot") || a.includes("captur") || a.includes("damag") || a.includes("fail")) {
+    return "prov-crit";
+  }
+  if (a.includes("recop") || a.includes("repair") || a.includes("built") || a.includes("found")) {
+    return "prov-ok";
+  }
+  if (a.includes("excavat") || a.includes("ruin") || a.includes("seal")) {
+    return "prov-ruin";
+  }
+  return "prov-info";
+}
+
+function renderProvenanceRowsHtml(events, fallbackText = "") {
+  const list = Array.isArray(events) ? events : [];
+  if (!list.length) {
+    return fallbackText ? `<div class="prov-empty">${esc(fallbackText)}</div>` : "";
+  }
+  return list.map((ev) => {
+    const actCls = provenanceActionClass(ev.action);
+    const actorTag = ev.actor != null
+      ? `<span class="prov-actor" style="color:${actorColor(ev.actor)}">${esc(actorShortName(ev.actor))}</span>`
+      : "";
+    return `
+      <div class="prov-row ${actCls}">
+        <span class="prov-tick">t${ev.tick ?? "?"}</span>
+        <span class="prov-sep">·</span>
+        <span class="prov-action">${esc(String(ev.action || "recorded"))}</span>
+        ${actorTag}
+        ${ev.detail ? `<span class="prov-detail">${esc(ev.detail)}</span>` : ""}
+      </div>`;
+  }).join("");
+}
+
+function renderBlurredProseHtml(text) {
+  const escaped = esc(text || "");
+  return escaped.replaceAll(
+    "[...blurred...]",
+    `<span class="blurred-gap" data-tip="Clarity">[…blurred…]</span>`
+  );
+}
+
+function buildPixelScrollSvg(entry, tier, isScorched) {
+  const isTablet = String(entry?.kind || "").toLowerCase() === "ruin_fragment";
+  const pal = tier === "gold"
+    ? { body: "#f2dfaa", hi: "#fff6d6", sh: "#c7a35a", rod: "#8f5b28", rodHi: "#cf9348", seal: "#e0463f", sealHi: "#ff9b8a", ink: "#6e4e24", glow: "#f0c451" }
+    : tier === "frayed"
+    ? { body: "#cfb87c", hi: "#e6d29a", sh: "#967e49", rod: "#6e4a24", rodHi: "#996b38", seal: "#a84434", sealHi: "#d4765d", ink: "#614e2e", glow: "#c9963e" }
+    : { body: "#6b635a", hi: "#877d72", sh: "#423c36", rod: "#382f28", rodHi: "#52463c", seal: "#5c2f2c", sealHi: "#804944", ink: "#2b2723", glow: "#5e564e" };
+
+  if (isTablet) {
+    // Crisp 24×28 pixel cuneiform clay tablet
+    return `
+      <svg class="scroll-pixel-svg" viewBox="0 0 24 28" width="28" height="32" shape-rendering="crispEdges">
+        ${tier === "gold" ? `<rect x="2" y="2" width="20" height="24" fill="${pal.glow}" fill-opacity="0.16"/>` : ""}
+        <rect x="4" y="3" width="16" height="22" fill="#17120e"/>
+        <rect x="5" y="4" width="14" height="20" fill="${pal.body}"/>
+        <rect x="5" y="4" width="14" height="2" fill="${pal.hi}"/>
+        <rect x="5" y="4" width="2" height="20" fill="${pal.hi}"/>
+        <rect x="17" y="5" width="2" height="19" fill="${pal.sh}"/>
+        <rect x="5" y="22" width="14" height="2" fill="${pal.sh}"/>
+        <rect x="8" y="8" width="7" height="1" fill="${pal.ink}"/>
+        <rect x="8" y="10" width="5" height="1" fill="${pal.ink}"/>
+        <rect x="14" y="10" width="2" height="1" fill="${pal.ink}"/>
+        <rect x="8" y="13" width="8" height="1" fill="${pal.ink}"/>
+        <rect x="8" y="15" width="4" height="1" fill="${pal.ink}"/>
+        <rect x="8" y="18" width="6" height="1" fill="${pal.ink}"/>
+        ${tier === "ash" ? `<rect x="13" y="4" width="2" height="4" fill="#17120e"/><rect x="15" y="8" width="2" height="3" fill="#17120e"/><rect x="6" y="19" width="3" height="2" fill="#2b2621"/>` : ""}
+        ${tier === "frayed" ? `<rect x="17" y="12" width="2" height="3" fill="#17120e"/>` : ""}
+        ${isScorched ? `<rect x="5" y="20" width="6" height="4" fill="#140f0c" fill-opacity="0.65"/>` : ""}
+      </svg>`;
+  }
+
+  // Crisp 24×28 pixel rolled parchment scroll with dowels & wax seal
+  return `
+    <svg class="scroll-pixel-svg" viewBox="0 0 24 28" width="28" height="32" shape-rendering="crispEdges">
+      ${tier === "gold" ? `<rect x="2" y="3" width="20" height="22" fill="${pal.glow}" fill-opacity="0.16"/>` : ""}
+      <!-- Top & bottom wooden scroll dowels -->
+      <rect x="3" y="3" width="18" height="4" fill="#17120e"/>
+      <rect x="4" y="4" width="16" height="2" fill="${pal.rod}"/>
+      <rect x="4" y="4" width="16" height="1" fill="${pal.rodHi}"/>
+      <rect x="3" y="21" width="18" height="4" fill="#17120e"/>
+      <rect x="4" y="22" width="16" height="2" fill="${pal.rod}"/>
+      <rect x="4" y="22" width="16" height="1" fill="${pal.rodHi}"/>
+      <!-- Parchment body -->
+      <rect x="5" y="6" width="14" height="16" fill="#17120e"/>
+      <rect x="6" y="7" width="12" height="14" fill="${pal.body}"/>
+      <rect x="6" y="7" width="2" height="14" fill="${pal.hi}"/>
+      <rect x="16" y="7" width="2" height="14" fill="${pal.sh}"/>
+      <!-- Inscribed lines -->
+      <rect x="9" y="9" width="6" height="1" fill="${pal.ink}"/>
+      <rect x="9" y="11" width="5" height="1" fill="${pal.ink}"/>
+      <rect x="9" y="17" width="6" height="1" fill="${pal.ink}"/>
+      <!-- Ribbon & wax seal -->
+      <rect x="6" y="13" width="12" height="2" fill="${pal.sh}"/>
+      <rect x="10" y="12" width="4" height="4" fill="#1c0d0c"/>
+      <rect x="11" y="13" width="2" height="2" fill="${pal.seal}"/>
+      <rect x="11" y="13" width="1" height="1" fill="${pal.sealHi}"/>
+      ${tier === "frayed" ? `<rect x="16" y="9" width="2" height="2" fill="#17120e"/><rect x="6" y="18" width="2" height="2" fill="#17120e"/>` : ""}
+      ${tier === "ash" ? `<rect x="6" y="7" width="4" height="3" fill="#17120e"/><rect x="14" y="16" width="4" height="5" fill="#17120e"/><rect x="10" y="10" width="2" height="2" fill="#2e2925"/>` : ""}
+      ${isScorched ? `<rect x="13" y="17" width="5" height="4" fill="#140e0b" fill-opacity="0.7"/>` : ""}
+    </svg>`;
+}
+
+function buildEmptySlotSvg(isScorched) {
+  return `
+    <svg class="scroll-pixel-svg" viewBox="0 0 24 28" width="28" height="32" shape-rendering="crispEdges">
+      <rect x="4" y="4" width="16" height="20" fill="#0d0a08"/>
+      <rect x="5" y="5" width="14" height="18" fill="${isScorched ? "#14100e" : "#120e0b"}"/>
+      <rect x="5" y="21" width="14" height="2" fill="#261d14"/>
+      ${isScorched ? `<rect x="7" y="17" width="4" height="2" fill="#2e2420"/><rect x="12" y="19" width="5" height="2" fill="#241c18"/><rect x="10" y="18" width="1" height="1" fill="#c94f30"/>` : `<rect x="9" y="13" width="6" height="1" fill="#241d15"/>`}
+    </svg>`;
+}
+
 // === API Helpers ===
 async function apiGet(path) {
   const res = await fetch(path, {
@@ -581,6 +746,7 @@ async function enterSiteZoom(regionId) {
 function exitSiteZoom() {
   state.zoomedRegionId = null;
   state.asciiSite = null;
+  state.selectedDistrictHotspot = null;
   if (isoViewport && isoViewport.mode !== "world") {
     isoViewport.setMode("world", null);
   }
@@ -594,6 +760,9 @@ function exitSiteZoom() {
 
 function jumpToRegion(regionId, { zoom = false, openInspect = true } = {}) {
   if (regionId == null || !regionById(regionId)) return;
+  if (state.selectedRegionId !== regionId) {
+    state.selectedDistrictHotspot = null;
+  }
   state.selectedRegionId = regionId;
   state.selectedCourierId = null;
   if (openInspect) switchTab("inspect");
@@ -1089,13 +1258,14 @@ const CRISIS_META = {
   contagion_outbreak: { tag: "[☣ BIO]", sevCls: "high", tip: "contagion_outbreak", rank: 7 },
   actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 8 },
   price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 9 },
-  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 10 },
-  intel_leak: { tag: "[LEAK]", sevCls: "fog", tip: "intel_leak", rank: 11 },
-  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 12 },
-  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 13 },
-  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 14 },
-  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 15 },
-  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 16 },
+  world_scar: { tag: "[SCAR]", sevCls: "high", tip: "world_scar", rank: 10 },
+  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 11 },
+  intel_leak: { tag: "[LEAK]", sevCls: "fog", tip: "intel_leak", rank: 12 },
+  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 13 },
+  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 14 },
+  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 15 },
+  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 16 },
+  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 17 },
 };
 
 function renderCrisisRail() {
@@ -1185,13 +1355,16 @@ function formatRegionHoverHtml(r, hint) {
   const hoard = state.lens === "god" && (r.secret_stash_food || 0) > 0
     ? ` · <span class="hb-crit">HOARD: ${fmtInt(r.secret_stash_food)}f</span>`
     : "";
+  const scars = (r.scars || []).length > 0
+    ? ` · <span class="hb-crit">☈ ${r.scars.length} SCAR${r.scars.length > 1 ? "S" : ""}</span>`
+    : "";
   return (
     `<span class="hb-name">${esc(r.name)}</span>` +
     ` · <span style="color:${actorColor(r.controller)}">${esc(actorShortName(r.controller))}</span>` +
     ` · Food: <span class="hb-${fSt.cls}">${esc(fSt.short)}</span>` +
     ` · Salinity: <span class="hb-${sSt.cls}">${esc(sSt.label)}</span>` +
     ` · Unrest: <span class="hb-${uSt.cls}">${esc(uSt.label)}</span>` +
-    `${esc(fp)}${esc(pop)}${bio}${hoard}<span style="color:var(--dim)">${hint}</span>`
+    `${esc(fp)}${esc(pop)}${bio}${hoard}${scars}<span style="color:var(--dim)">${hint}</span>`
   );
 }
 
@@ -1222,30 +1395,41 @@ function ensureIsoViewport() {
         return;
       }
 
-      if (hit.kind === "district_tile") {
+      if (hit.kind === "district_hotspot" || hit.kind === "district_tile") {
         if (bar) {
+          const bioBit = hit.bioBrief
+            ? ` · <span class="hb-bio">${esc(hit.bioBrief)}</span>`
+            : "";
+          const clickHint = hit.kind === "district_hotspot" ? " · click to inspect" : "";
           bar.innerHTML =
             `<span class="hb-name">${esc(hit.label)}</span>` +
-            ` · ${esc(hit.detail || "")}` +
-            `<span style="color:var(--dim)"> · [U] ${state.isoUnderground ? "surface" : "strata"} · [Esc] basin</span>`;
+            (hit.detail ? ` · ${esc(hit.detail)}` : "") +
+            bioBit +
+            `<span style="color:var(--dim)">${clickHint} · [U] ${state.isoUnderground ? "surface" : "strata"} · [Esc] basin</span>`;
         }
       } else {
         if (bar) {
           bar.innerHTML =
             `<span class="hb-name">${esc(hit.label)}</span>` +
             (hit.detail ? ` · ${esc(hit.detail)}` : "") +
-            (r ? ` · near ${esc(r.name)}` : "");
+            (r && hit.kind !== "scar" ? ` · near ${esc(r.name)}` : "");
         }
       }
 
-      if (ev && hit.glyph && GLOSSARY[hit.glyph]) {
-        const card = explainContext(hit.glyph, {
+      if (ev && (hit.glyph || hit.tooltipLive)) {
+        const card = explainContext(hit.glyph || "world_scar", {
           region: r,
           world: state.world,
           diff: state.diff,
           entityId: hit.entityId,
         });
-        showTooltipAt(ev.clientX, ev.clientY, card);
+        if (hit.tooltipTitle) card.title = hit.tooltipTitle;
+        if (hit.tooltipLive) card.whyHere = hit.tooltipLive;
+        if (hit.glyph && (GLOSSARY[hit.glyph] || hit.tooltipLive)) {
+          showTooltipAt(ev.clientX, ev.clientY, card);
+        } else {
+          hideTooltip();
+        }
       } else {
         hideTooltip();
       }
@@ -1258,9 +1442,19 @@ function ensureIsoViewport() {
         renderInspectTab();
         return;
       }
+      if (hit.kind === "district_hotspot") {
+        state.selectedDistrictHotspot = hit;
+        if (hit.regionId != null) state.selectedRegionId = hit.regionId;
+        state.selectedCourierId = null;
+        switchTab("inspect");
+        syncIsoState();
+        renderInspectTab();
+        return;
+      }
       if (hit.regionId != null) {
         state.selectedRegionId = hit.regionId;
         state.selectedCourierId = null;
+        if (hit.kind !== "district_tile") state.selectedDistrictHotspot = null;
         switchTab("inspect");
         syncIsoState();
         renderInspectTab();
@@ -1606,7 +1800,7 @@ function renderDramaSpotlight() {
 
   // 2. Fallback: Top dramatic turning point or live Situation Digest
   const events = getMergedEvents();
-  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism|stash|contagion|loot|vendetta|leak|treason/i;
+  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism|stash|contagion|loot|vendetta|leak|treason|scar/i;
   const topEv = events
     .slice()
     .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0))
@@ -1901,6 +2095,7 @@ function renderInspectTab() {
   const uSt = unrestStatus(unr);
   const fogSt = priceFogStatus(mkt);
 
+  const regScars = Array.isArray(r.scars) ? r.scars : [];
   const statusStrip = `
     <div class="status-grid" data-region="${r.id}">
       <span class="hstatus hs-${fSt.cls}" data-tip="Food Days"><span class="hs-k">Food:</span> ${esc(fSt.label)}${fd != null ? ` (${fd}d)` : ""}</span>
@@ -1908,10 +2103,61 @@ function renderInspectTab() {
       <span class="hstatus hs-${wSt.cls}" data-tip="Water Table"><span class="hs-k">Aquifer:</span> ${esc(wSt.label)}</span>
       <span class="hstatus hs-${uSt.cls}" data-tip="Unrest"><span class="hs-k">Unrest:</span> ${esc(uSt.label)}</span>
       <span class="hstatus hs-${fogSt.cls}" data-tip="price_fog"><span class="hs-k">Price Fog:</span> ${esc(fogSt.label)}</span>
+      ${regScars.length > 0 ? `<span class="hstatus hs-scar" data-tip="world_scar">☈ ${regScars.length} WORLD SCAR${regScars.length > 1 ? "S" : ""}</span>` : ""}
       ${(r.contagion_ticks || 0) > 0 ? `<span class="hstatus hs-warn" style="border-color:#9e5ad4;background:#1c2614;color:#a8f06c" data-tip="contagion_outbreak">☣ SPORE CONTAGION (${r.contagion_ticks}t)</span>` : ""}
       ${state.lens === "god" && (r.secret_stash_food || 0) > 0 ? `<span class="hstatus hs-crit" data-tip="hidden_hoard">HOARD: ${fmtInt(r.secret_stash_food)}f</span>` : ""}
       ${r.governor?.plotting_coup ? `<span class="hstatus hs-crit" data-tip="✦">✦ COUP PLOT</span>` : ""}
     </div>`;
+
+  // Optional Focused District Landmark Spotlight when user clicks a 16×16 District Building/Crowd/Scar
+  let hotspotCard = "";
+  const hs = state.selectedDistrictHotspot;
+  if (hs && hs.regionId === r.id) {
+    const hsSite = hs.siteId != null ? (r.sites || []).find((s) => s.id === hs.siteId) : null;
+    const hsBioHtml = hsSite && (hsSite.biography || []).length
+      ? `<div class="site-bio-timeline" data-tip="provenance"><div class="prov-head">LANDMARK CHRONICLE</div>${renderProvenanceRowsHtml(hsSite.biography)}</div>`
+      : "";
+    const openShelfBtn = hs.hotspotKind === "scriptorium"
+      ? `<button class="jump-link" id="btn-hotspot-open-shelf">[▤ Open Scriptorium Shelf]</button>`
+      : "";
+    hotspotCard = `
+      <div class="card hotspot-focus-card" data-region="${r.id}">
+        <div class="card-head-row">
+          <h3>⌖ ${esc(hs.label || "District Landmark")}</h3>
+          <div style="display:flex;gap:5px;align-items:center">
+            ${openShelfBtn}
+            <button class="tbtn" id="btn-hotspot-clear">[×]</button>
+          </div>
+        </div>
+        <div class="hotspot-live-text">${esc(hs.tooltipLive || hs.detail || "")}</div>
+        ${hsBioHtml}
+      </div>`;
+  }
+
+  // Dramatic Crimson/Amber Permanent World Scars Block
+  const scarsCard = regScars.length
+    ? `
+      <div class="card scar-block-card" data-region="${r.id}">
+        <div class="card-head-row">
+          <h3><span class="tip-term" data-tip="world_scar">☈ Permanent World Scars (${regScars.length})</span></h3>
+          <span class="badge scar-perm-tag">IRREVERSIBLE</span>
+        </div>
+        <div class="scar-list">
+          ${regScars.map((sc) => {
+            const info = getScarInfo(sc.kind);
+            return `
+              <div class="scar-item ${info.cls}" data-tip="${esc(sc.kind)}">
+                <div class="scar-item-head">
+                  <span class="scar-item-title">${info.icon} ${esc(info.label)}</span>
+                  <span class="scar-tick-pill">t${sc.formed_tick ?? "?"}</span>
+                </div>
+                <div class="scar-item-effect">${esc(info.effect)}</div>
+                ${sc.summary ? `<div class="scar-item-summary">${esc(sc.summary)}</div>` : ""}
+              </div>`;
+          }).join("")}
+        </div>
+      </div>`
+    : "";
 
   // Truth vs. Reported (Belief Diff)
   const diffs = state.diff ? (state.diff.discrepancies || []).filter((d) => d.entity_id === r.id) : [];
@@ -2091,6 +2337,7 @@ function renderInspectTab() {
   el.innerHTML = `
     ${navBar}
     ${courierCard}
+    ${hotspotCard}
     <div class="card" data-region="${r.id}">
       <div class="card-head-row">
         <h3>⌂ ${esc(r.name)} (e${r.id})</h3>
@@ -2107,6 +2354,7 @@ function renderInspectTab() {
         ${(r.symptoms || []).length ? r.symptoms.map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s)}</span>`).join("") : '<span class="badge">no symptoms</span>'}
       </div>
     </div>
+    ${scarsCard}
     ${diffCard}
     ${marketCard}
     ${popsCard}
@@ -2121,10 +2369,24 @@ function renderInspectTab() {
     </div>
     <div class="card" data-region="${r.id}"><h3>Officials</h3>${govHtml}</div>
     <div class="card" data-region="${r.id}">
-      <h3>Sites &amp; Estates</h3>
+      <h3><span class="tip-term" data-tip="provenance">Sites, Biographies &amp; Estates</span></h3>
       ${(r.sites || []).map((s) => {
         const gTip = s.kind === "sluice" ? "≡" : s.kind === "archive" ? "▤" : s.kind === "shrine" ? "†" : s.kind === "ruin" || s.kind === "vault" ? "Ω" : "⌂";
-        return `<div class="kv-row"><span class="kv-k" data-tip="${gTip}">${esc(s.name)} (e${s.id})</span><span>${esc(s.kind)} · ${microBar(s.integrity, s.integrity.toFixed(2), s.integrity < 0.45 ? "FAILING" : "", s.integrity < 0.45 ? "crit" : s.integrity < 0.7 ? "warn" : "ok", 5)}</span></div>`;
+        const bio = Array.isArray(s.biography) ? s.biography : [];
+        const bioHtml = bio.length
+          ? `<div class="site-bio-timeline" data-tip="provenance">
+              <div class="prov-head">SITE BIOGRAPHY (${bio.length})</div>
+              ${renderProvenanceRowsHtml(bio)}
+            </div>`
+          : "";
+        return `
+          <div class="site-entry">
+            <div class="kv-row">
+              <span class="kv-k" data-tip="${gTip}">${esc(s.name)} (e${s.id})</span>
+              <span>${esc(s.kind)} · ${microBar(s.integrity, s.integrity.toFixed(2), s.integrity < 0.45 ? "FAILING" : "", s.integrity < 0.45 ? "crit" : s.integrity < 0.7 ? "warn" : "ok", 5)}</span>
+            </div>
+            ${bioHtml}
+          </div>`;
       }).join("")}
       <div style="height:6px"></div>
       ${(r.estates || []).map((e) => `<div class="kv-row"><span class="kv-k">${esc(e.kind)}</span><span>L:${loyaltyBar(e.loyalty, true)} U:${microBar(e.unrest, e.unrest.toFixed(2), "", e.unrest >= 0.65 ? "crit" : e.unrest >= 0.35 ? "warn" : "ok", 4)} w:${e.wealth}</span></div>`).join("")}
@@ -2150,6 +2412,24 @@ function bindInspectNav(r) {
       state.storyFilter = "letters";
       switchTab("story");
       renderStoryTab();
+    };
+  }
+  const hsClear = $("btn-hotspot-clear");
+  if (hsClear) {
+    hsClear.onclick = () => {
+      state.selectedDistrictHotspot = null;
+      renderInspectTab();
+    };
+  }
+  const hsShelf = $("btn-hotspot-open-shelf");
+  if (hsShelf && r) {
+    hsShelf.onclick = () => {
+      const arch = (state.world?.archives || []).find((a) => a.region_id === r.id);
+      if (arch && (arch.entries || []).length > 0) {
+        state.selectedScrollKey = `${arch.id}:${arch.entries[0].entry_id}`;
+      }
+      switchTab("archives");
+      renderArchivesTab();
     };
   }
 }
@@ -2684,11 +2964,12 @@ function renderConspiracyTab() {
   }
 }
 
-// === [ARCHIVES] TAB ===
+// === [ARCHIVES] TAB → INTERACTIVE PIXEL SCRIPTORIUM SHELF ===
 function renderArchivesTab() {
   const el = $("tab-archives");
   const w = state.world;
   if (!w) return;
+  const prevScroll = el.scrollTop;
   const phys = w.physics || {};
   const physicsHtml = `
     <div class="card">
@@ -2702,14 +2983,135 @@ function renderArchivesTab() {
     </div>`;
 
   const archivesHtml = (w.archives || [])
-    .map((a) => `
-      <div class="card" data-region="${a.region_id}">
-        <div class="card-head-row">
-          <h3><span class="tip-term" data-tip="▤">Archive e${a.id}</span> · ${esc(actorShortName(a.owner))} (${(a.entries || []).length}/${a.capacity_slots})</h3>
-          ${regionById(a.region_id) ? `<button class="jump-link" data-jump-region="${a.region_id}">[→ ${esc(regionName(a.region_id))}]</button>` : ""}
-        </div>
-        ${(a.entries || []).map((e) => `<div class="entry-item"><div><strong>${esc(e.entry_id)}</strong> · ${esc(e.title)} <span class="badge" data-tip="Clarity">cl=${e.clarity.toFixed(2)}</span></div><pre>${esc(e.rendered_body)}</pre></div>`).join("") || '<div class="empty-hint">Empty vault.</div>'}
-      </div>`).join("");
+    .map((a) => {
+      const reg = regionById(a.region_id);
+      const isScorched = (reg?.scars || []).some(
+        (sc) => String(sc.kind || "").toLowerCase() === "scorched_scriptorium"
+      );
+      const entries = Array.isArray(a.entries) ? a.entries : [];
+      const cap = Math.max(a.capacity_slots || 0, entries.length, 4);
+      const ownerCol = actorColor(a.owner);
+
+      // Build wooden shelf plank rows (4 slots per row for crisp tactile cubbies)
+      const perRow = 4;
+      const rows = [];
+      let selectedEntry = null;
+
+      for (let start = 0; start < cap; start += perRow) {
+        const cells = [];
+        for (let idx = start; idx < Math.min(cap, start + perRow); idx++) {
+          const e = entries[idx];
+          if (e) {
+            const cl = Number(e.clarity ?? 1);
+            const tier = cl >= 0.75 ? "gold" : cl >= 0.40 ? "frayed" : "ash";
+            const scrollKey = `${a.id}:${e.entry_id}`;
+            const isSel = state.selectedScrollKey === scrollKey;
+            if (isSel) selectedEntry = e;
+            const shortTitle = String(e.title || e.entry_id || "Scroll");
+            const displayLbl = shortTitle.length > 13 ? `${shortTitle.slice(0, 12)}…` : shortTitle;
+            const bioCount = (e.biography || []).length;
+            const tipDetail = `${e.title} (${e.entry_id}) · ${String(e.kind || "").replaceAll("_", " ")} · clarity ${Math.round(cl * 100)}% · ${bioCount} provenance event(s). Click to unroll.`;
+
+            cells.push(`
+              <button type="button"
+                class="shelf-slot slot-filled cl-${tier} ${isSel ? "active-scroll" : ""}"
+                data-scroll-key="${esc(scrollKey)}"
+                data-tip="provenance"
+                data-tip-detail="${esc(tipDetail)}">
+                ${buildPixelScrollSvg(e, tier, isScorched)}
+                <span class="slot-title">${esc(displayLbl)}</span>
+                <span class="slot-cl cl-${tier}">${Math.round(cl * 100)}%</span>
+              </button>`);
+          } else {
+            cells.push(`
+              <div class="shelf-slot slot-empty" title="Empty archive recess">
+                ${buildEmptySlotSvg(isScorched)}
+                <span class="slot-title">${isScorched ? "ASH" : "EMPTY"}</span>
+              </div>`);
+          }
+        }
+        rows.push(`<div class="shelf-plank-row">${cells.join("")}</div>`);
+      }
+
+      // Tactile Parchment Reader directly below this shelf when one of its scrolls is selected
+      let readerHtml = "";
+      if (selectedEntry) {
+        const cl = Number(selectedEntry.clarity ?? 1);
+        const clPct = Math.round(cl * 100);
+        const tier = cl >= 0.75 ? "gold" : cl >= 0.40 ? "frayed" : "ash";
+        const clSem = cl >= 0.75 ? "PRISTINE" : cl >= 0.40 ? "FRAYED" : "CRUMBLED";
+        const isBlurred = cl < 0.60;
+        const showTrue = Boolean(state.readerShowTrueText);
+        const bodyHtml = showTrue
+          ? esc(selectedEntry.body || selectedEntry.rendered_body || "")
+          : renderBlurredProseHtml(selectedEntry.rendered_body || selectedEntry.body || "");
+
+        const bioList = Array.isArray(selectedEntry.biography) && selectedEntry.biography.length
+          ? selectedEntry.biography
+          : [{
+              tick: selectedEntry.authored_tick ?? 0,
+              actor: a.owner ?? null,
+              action: formatEntryProvenance(selectedEntry.provenance).replaceAll(" ", "_"),
+              detail: `Inscribed as ${selectedEntry.entry_id} in ${regionName(a.region_id)}`,
+            }];
+
+        const tagsHtml = (selectedEntry.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
+
+        readerHtml = `
+          <div class="parchment-reader cl-${tier}">
+            <div class="pr-head">
+              <div class="pr-title-wrap">
+                <span class="pr-kind-tag">${esc(String(selectedEntry.kind || "scroll").replaceAll("_", " ").toUpperCase())}</span>
+                <strong class="pr-title">${esc(selectedEntry.title || selectedEntry.entry_id)}</strong>
+                <span class="pr-id">${esc(selectedEntry.entry_id)}</span>
+              </div>
+              <button type="button" class="tbtn" id="btn-reader-close">[×]</button>
+            </div>
+            <div class="pr-meta-bar">
+              <div class="pr-clarity-wrap" data-tip="Clarity">
+                <span class="pr-cl-lbl">CLARITY</span>
+                <div class="pr-cl-track"><div class="pr-cl-fill cl-${tier}" style="width:${clPct}%"></div></div>
+                <span class="pr-cl-val cl-${tier}">${clPct}% · ${clSem}</span>
+              </div>
+              <button type="button"
+                class="tbtn pr-godeye-btn ${showTrue ? "active" : ""}"
+                id="btn-reader-godeye"
+                title="${isBlurred ? "Toggle omniscient unblurred ground-truth text" : "Scroll clarity >= 60% (no blurring yet)"}">
+                ${showTrue ? "[📜 SCRIBE VIEW]" : "[👁 GOD-EYE: TRUE TEXT]"}
+              </button>
+            </div>
+            ${showTrue && isBlurred ? `<div class="pr-godeye-banner">👁 GOD-EYE UNBLURRED TRUTH — Scribes currently read ${clPct}% clarity with missing gaps.</div>` : ""}
+            <div class="pr-prose ${showTrue ? "pr-true-text" : ""}">${bodyHtml}</div>
+            ${tagsHtml ? `<div class="pr-tags">${tagsHtml}<span class="badge">${esc(formatEntryProvenance(selectedEntry.provenance))}</span></div>` : ""}
+            <div class="pr-provenance" data-tip="provenance">
+              <div class="prov-head">◈ OBJECT PROVENANCE BIOGRAPHY (${bioList.length})</div>
+              ${renderProvenanceRowsHtml(bioList)}
+            </div>
+          </div>`;
+      } else if (entries.length > 0) {
+        readerHtml = `<div class="shelf-hint">Click any pixel scroll above to unroll it on the Parchment Reader &amp; inspect its provenance lineage.</div>`;
+      }
+
+      return `
+        <div class="card scriptorium-shelf ${isScorched ? "is-scorched" : ""}" data-region="${a.region_id}">
+          <div class="card-head-row">
+            <h3>
+              <span class="swatch" style="background:${ownerCol}"></span>
+              <span class="tip-term" data-tip="▤">Scriptorium e${a.id}</span> · ${esc(actorShortName(a.owner))}
+              <span class="shelf-cap">(${entries.length}/${a.capacity_slots})</span>
+            </h3>
+            <div style="display:flex;align-items:center;gap:4px">
+              ${isScorched ? `<span class="badge scar-scorch-badge" data-tip="scorched_scriptorium">🔥 SCORCHED</span>` : ""}
+              ${reg ? `<button class="jump-link" data-jump-region="${a.region_id}">[→ ${esc(regionName(a.region_id))}]</button>` : ""}
+            </div>
+          </div>
+          <div class="bookshelf-frame ${isScorched ? "scorched-frame" : ""}">
+            ${rows.join("")}
+          </div>
+          ${readerHtml}
+        </div>`;
+    })
+    .join("");
 
   const policiesHtml = (w.actors || [])
     .map((a) => `
@@ -2718,10 +3120,33 @@ function renderArchivesTab() {
         ${(a.policies || []).map((p) => `<div class="entry-item"><div><strong>${esc(p.name)}</strong> (p=${p.priority}, cd=${p.cooldown})</div><pre>${esc(p.source)}</pre></div>`).join("") || '<div class="empty-hint">No standing policies.</div>'}
       </div>`).join("");
 
-  el.innerHTML = physicsHtml + archivesHtml + policiesHtml;
+  el.innerHTML = physicsHtml + (archivesHtml || `<div class="empty-hint">No physical archives in basin.</div>`) + policiesHtml;
+
   for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
     jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
   }
+  for (const slotBtn of el.querySelectorAll(".shelf-slot[data-scroll-key]")) {
+    slotBtn.onclick = () => {
+      const k = slotBtn.dataset.scrollKey;
+      state.selectedScrollKey = state.selectedScrollKey === k ? null : k;
+      renderArchivesTab();
+    };
+  }
+  const closeBtn = $("btn-reader-close");
+  if (closeBtn) {
+    closeBtn.onclick = () => {
+      state.selectedScrollKey = null;
+      renderArchivesTab();
+    };
+  }
+  const godBtn = $("btn-reader-godeye");
+  if (godBtn) {
+    godBtn.onclick = () => {
+      state.readerShowTrueText = !state.readerShowTrueText;
+      renderArchivesTab();
+    };
+  }
+  if (prevScroll > 12) el.scrollTop = prevScroll;
 }
 
 // === [GM] TAB ===

@@ -125,6 +125,8 @@ pub enum EventKind {
     VendettaFormed,
     IntelLeaked,
     SuccessionAppointed,
+    // Slice 3 (D3): Object & Site Provenance + Permanent World Scars
+    WorldScarFormed,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

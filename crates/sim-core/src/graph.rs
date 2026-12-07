@@ -2,6 +2,33 @@ use protocol::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorldScarKind {
+    CollapsedAquifer,
+    SaltSinkhole,
+    VitrifiedPass,
+    ScorchedScriptorium,
+}
+
+impl WorldScarKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            WorldScarKind::CollapsedAquifer => "collapsed_aquifer",
+            WorldScarKind::SaltSinkhole => "salt_sinkhole",
+            WorldScarKind::VitrifiedPass => "vitrified_pass",
+            WorldScarKind::ScorchedScriptorium => "scorched_scriptorium",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorldScar {
+    pub kind: WorldScarKind,
+    pub formed_tick: u64,
+    pub summary: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Region {
     pub id: RegionId,
@@ -10,6 +37,8 @@ pub struct Region {
     pub biome_tag: String,
     pub coords: (i32, i32),
     pub site_ids: Vec<SiteId>,
+    #[serde(default)]
+    pub scars: Vec<WorldScar>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,6 +71,8 @@ pub struct Site {
     pub site_kind: SiteKind,
     pub tier: u8,
     pub integrity: f64,
+    #[serde(default)]
+    pub biography: Vec<ProvenanceEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +224,8 @@ pub struct Army {
     pub food_supply: i64,
     pub water_supply: i64,
     pub active: bool,
+    #[serde(default)]
+    pub biography: Vec<ProvenanceEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

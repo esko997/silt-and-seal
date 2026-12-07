@@ -423,6 +423,30 @@ fn latest_memories_json(c: &sim_core::Character) -> Vec<serde_json::Value> {
         .collect()
 }
 
+fn latest_provenance_json(events: &[ProvenanceEvent], max_len: usize) -> Vec<serde_json::Value> {
+    let start = events.len().saturating_sub(max_len);
+    events[start..]
+        .iter()
+        .map(|ev| {
+            serde_json::json!({
+                "tick": ev.tick,
+                "actor": ev.actor,
+                "action": ev.action,
+                "detail": ev.detail,
+            })
+        })
+        .collect()
+}
+
+fn scar_kind_display(kind: sim_core::WorldScarKind) -> &'static str {
+    match kind {
+        sim_core::WorldScarKind::CollapsedAquifer => "Collapsed Aquifer",
+        sim_core::WorldScarKind::SaltSinkhole => "Salt Sinkhole",
+        sim_core::WorldScarKind::VitrifiedPass => "Vitrified Pass",
+        sim_core::WorldScarKind::ScorchedScriptorium => "Scorched Scriptorium",
+    }
+}
+
 fn char_has_vendetta(w: &sim_core::WorldState, char_id: CharacterId) -> bool {
     w.graph
         .relationships
@@ -1347,6 +1371,38 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
             .unwrap_or_else(|| "the province".into());
             format!("{name} was appointed to office in {region} with estate patronage.")
         }
+        EventKind::WorldScarFormed => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = resolve_region_name(w, reg_id);
+            let summary = p
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.trim_end_matches('!').to_string())
+                .or_else(|| {
+                    p.get("scar_kind")
+                        .or_else(|| p.get("kind"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.replace('_', " "))
+                })
+                .unwrap_or_else(|| "permanent world scar".to_string());
+            format!("WORLD SCAR in {rname}: {summary}!")
+        }
         EventKind::PolicyFired => {
             let aname = resolve_actor_name(w, prim);
             let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
@@ -1425,6 +1481,7 @@ fn compute_crises_and_digest(
     let mut hoard_alerts: Vec<(i64, String)> = Vec::new();
     let mut vendetta_alerts: Vec<String> = Vec::new();
     let mut leak_alerts: Vec<String> = Vec::new();
+    let mut scar_alerts: Vec<(u64, String, String, String)> = Vec::new();
     let fallback_rid = w.graph.regions.keys().next().copied().unwrap_or(EntityId(0));
 
     for r in w.graph.regions.values() {
@@ -1657,6 +1714,33 @@ fn compute_crises_and_digest(
                     ),
                 }),
             });
+        }
+
+        // 4b4. Slice 3 (D3): Permanent World Scars
+        for sc in &r.scars {
+            let kname = scar_kind_display(sc.kind);
+            let detail = if sc.summary.trim().is_empty() {
+                format!("Permanent {} scar formed t{} in {}", kname, sc.formed_tick, r.name)
+            } else {
+                format!(
+                    "Permanent {} scar formed t{} in {}: {}",
+                    kname, sc.formed_tick, r.name, sc.summary
+                )
+            };
+            scar_alerts.push((sc.formed_tick, kname.to_string(), r.name.clone(), sc.summary.clone()));
+            if sc.formed_tick <= w.tick && w.tick.saturating_sub(sc.formed_tick) <= 60 {
+                entries.push(CrisisEntry {
+                    sev_rank: 1,
+                    region_id: r.id,
+                    json: serde_json::json!({
+                        "kind": "world_scar",
+                        "severity": "warn",
+                        "label": format!("{} ({})", r.name, kname),
+                        "region_id": r.id,
+                        "detail": detail,
+                    }),
+                });
+            }
         }
     }
 
@@ -2186,6 +2270,22 @@ fn compute_crises_and_digest(
             "God-Eye: officials in {rname} are hiding {stash} skimmed food in underground vaults."
         ));
     }
+    scar_alerts.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((formed_tick, kname, rname, summary)) = scar_alerts.first() {
+        let extra = if scar_alerts.len() > 1 {
+            format!(" ({} permanent scars across basin)", scar_alerts.len())
+        } else {
+            String::new()
+        };
+        let desc = if summary.trim().is_empty() {
+            format!("{kname} scar formed t{formed_tick}")
+        } else {
+            summary.clone()
+        };
+        digest.push(format!(
+            "Permanent world scar in {rname}: {desc}{extra}."
+        ));
+    }
 
     // Bullet D: Failing sluices or glass storms or severe salinity
     sluice_alerts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -2431,6 +2531,18 @@ pub async fn get_world_snapshot(
                         "kind": s.site_kind,
                         "tier": s.tier,
                         "integrity": s.integrity,
+                        "biography": latest_provenance_json(&s.biography, 6),
+                    })
+                })
+                .collect();
+            let scars: Vec<serde_json::Value> = r
+                .scars
+                .iter()
+                .map(|sc| {
+                    serde_json::json!({
+                        "kind": sc.kind,
+                        "formed_tick": sc.formed_tick,
+                        "summary": sc.summary,
                     })
                 })
                 .collect();
@@ -2605,6 +2717,7 @@ pub async fn get_world_snapshot(
                 "officials": officials,
                 "secret_stash_food": secret_stash_food,
                 "contagion_ticks": contagion_ticks,
+                "scars": scars,
                 "sites": sites,
                 "estates": estates,
                 "measured": tdata.map(|t| &t.measured),
@@ -2939,15 +3052,30 @@ pub async fn get_world_snapshot(
                 .entries
                 .values()
                 .map(|e| {
+                    let biography: Vec<serde_json::Value> = e
+                        .biography
+                        .iter()
+                        .map(|ev| {
+                            serde_json::json!({
+                                "tick": ev.tick,
+                                "actor": ev.actor,
+                                "action": ev.action,
+                                "detail": ev.detail,
+                            })
+                        })
+                        .collect();
                     serde_json::json!({
                         "entry_id": e.entry_id,
                         "kind": e.kind,
                         "title": e.title,
                         "tags": e.tags,
+                        "authored_tick": e.authored_tick,
+                        "last_recopied_tick": e.last_recopied_tick,
                         "clarity": e.clarity,
                         "provenance": e.provenance,
                         "body": e.body,
                         "rendered_body": e.rendered_body(),
+                        "biography": biography,
                     })
                 })
                 .collect();

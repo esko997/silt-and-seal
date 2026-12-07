@@ -110,6 +110,12 @@ impl SimModule for ArchivesV1 {
                         last_recopied_tick: ctx.tick,
                         clarity: 1.0,
                         provenance: EntryProvenance::Authored,
+                        biography: vec![ProvenanceEvent {
+                            tick: ctx.tick,
+                            actor: Some(order.actor_id),
+                            action: "authored".into(),
+                            detail: format!("Inscribed in archive {}", aid),
+                        }],
                     },
                 );
                 ctx.bus.emit(
@@ -149,8 +155,15 @@ impl SimModule for ArchivesV1 {
                 if dest_arc.entries.len() >= dest_arc.capacity_slots as usize {
                     return Some(OrderOutcome::Rejected { reason: "destination archive full".into() });
                 }
+                let dest_aid = dest_arc.id;
                 entry.provenance = EntryProvenance::Copied;
                 entry.last_recopied_tick = ctx.tick;
+                entry.record_event(
+                    ctx.tick,
+                    Some(order.actor_id),
+                    "copied",
+                    format!("Copied to archive {}", dest_aid),
+                );
                 dest_arc.entries.insert(entry.entry_id.clone(), entry);
                 Some(OrderOutcome::Accepted { note: format!("copied {entry_id} to site {to_site}") })
             }
@@ -176,6 +189,12 @@ impl SimModule for ArchivesV1 {
                     for e in arc.entries.values_mut() {
                         e.last_recopied_tick = ctx.tick;
                         e.clarity = (e.clarity + 0.12).min(1.0);
+                        e.record_event(
+                            ctx.tick,
+                            Some(action.actor_id),
+                            "recopied",
+                            "Preserved by scribes before ink blurred",
+                        );
                     }
                     return true;
                 }
@@ -198,15 +217,24 @@ impl SimModule for ArchivesV1 {
             })
             .collect();
         for (rid, new_owner) in captures {
-            let aids: Vec<ArchiveId> = ctx
+            let aids: Vec<(ArchiveId, SiteId)> = ctx
                 .world
                 .graph
                 .archives
                 .values()
                 .filter(|a| a.region_id == rid)
-                .map(|a| a.id)
+                .map(|a| (a.id, a.site_id))
                 .collect();
-            for aid in aids {
+            for (aid, site_id) in aids {
+                if let Some(site) = ctx.world.graph.sites.get_mut(&site_id) {
+                    push_site_biography(
+                        site,
+                        ctx.tick,
+                        new_owner,
+                        "captured",
+                        format!("Archive {} seized during capture of region {}", aid, rid),
+                    );
+                }
                 ctx.bus.emit(
                     ctx.tick,
                     "archives.v1",
@@ -263,6 +291,7 @@ impl SimModule for ArchivesV1 {
                 .map(|a| a.id)
                 .collect();
             for aid in aids {
+                let mut burned_info: Option<(SiteId, String)> = None;
                 if let Some(arc) = ctx.world.graph.archives.get_mut(&aid) {
                     if poor_upkeep {
                         for entry in arc.entries.values_mut() {
@@ -290,6 +319,7 @@ impl SimModule for ArchivesV1 {
                             .cloned()
                         {
                             arc.entries.remove(&victim_key);
+                            burned_info = Some((arc.site_id, victim_key.clone()));
                             ctx.bus.emit(
                                 ctx.tick,
                                 "archives.v1",
@@ -300,6 +330,56 @@ impl SimModule for ArchivesV1 {
                                 ChronicleTier::Historic,
                             );
                         }
+                    }
+                }
+                if let Some((site_id, victim_key)) = burned_info {
+                    let site_name = ctx
+                        .world
+                        .graph
+                        .sites
+                        .get(&site_id)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| site_id.to_string());
+                    if let Some(site) = ctx.world.graph.sites.get_mut(&site_id) {
+                        push_site_biography(
+                            site,
+                            ctx.tick,
+                            None,
+                            "burned",
+                            format!("Zealots burned treatise '{}' in archive {}", victim_key, aid),
+                        );
+                    }
+                    let already_scarred = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&rid)
+                        .map(|r| r.scars.iter().any(|s| s.kind == WorldScarKind::ScorchedScriptorium))
+                        .unwrap_or(true);
+                    if !already_scarred {
+                        let summary = format!(
+                            "Zealot purge scorched scriptorium {} leaving charred stacks and lost lore",
+                            site_name
+                        );
+                        if let Some(region) = ctx.world.graph.regions.get_mut(&rid) {
+                            region.scars.push(WorldScar {
+                                kind: WorldScarKind::ScorchedScriptorium,
+                                formed_tick: ctx.tick,
+                                summary: summary.clone(),
+                            });
+                        }
+                        ctx.bus.emit(
+                            ctx.tick,
+                            "archives.v1",
+                            EventKind::WorldScarFormed,
+                            rid,
+                            vec![site_id],
+                            serde_json::json!({
+                                "scar": WorldScarKind::ScorchedScriptorium.as_str(),
+                                "summary": summary,
+                            }),
+                            ChronicleTier::Historic,
+                        );
                     }
                 }
             }
@@ -335,5 +415,24 @@ impl SimModule for ArchivesV1 {
     fn load_state(&mut self, value: serde_json::Value) -> Result<(), String> {
         *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+fn push_site_biography(
+    site: &mut Site,
+    tick: u64,
+    actor: Option<ActorId>,
+    action: &str,
+    detail: String,
+) {
+    site.biography.push(ProvenanceEvent {
+        tick,
+        actor,
+        action: action.to_string(),
+        detail,
+    });
+    if site.biography.len() > 12 {
+        let excess = site.biography.len() - 12;
+        site.biography.drain(0..excess);
     }
 }

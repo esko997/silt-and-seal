@@ -919,6 +919,268 @@ function buildBazaarSprite() {
 }
 
 // ---------------------------------------------------------------------------
+// 3B. SC2K PERMANENT WORLD SCAR SPRITES (48×48, diamond centered at (24, 33))
+// ---------------------------------------------------------------------------
+function buildScarCollapsedAquifer(frame = 0) {
+  const { canvas, ctx } = makeCanvas(48, 48);
+  const cy = 33;
+  const seed = 881 + frame * 17;
+
+  // Fractured dry stone rim & stepped chasm inside the isometric diamond
+  for (let dy = -10; dy <= 10; dy++) {
+    const y = cy + dy;
+    const span = diamondRowSpan(dy + 12);
+    if (!span) continue;
+    const [x0, x1] = span;
+    for (let x = x0 + 2; x <= x1 - 2; x++) {
+      const nx = (x - 24) / 18;
+      const ny = dy / 8.5;
+      const r2 = nx * nx + ny * ny;
+      const n = hash2d(x, y, seed);
+      if (r2 > 0.96) continue;
+
+      if (r2 < 0.24) {
+        // Deep abyssal dry pit void
+        px(ctx, x, y, n > 0.85 ? "#17141a" : "#0b090d");
+      } else if (r2 < 0.46) {
+        // Sunken shadow strata wall (north rim brighter, south rim dark)
+        const col = dy < 0
+          ? (n > 0.65 ? "#4a3d31" : "#332921")
+          : (n > 0.65 ? "#241c17" : "#16110e");
+        px(ctx, x, y, col);
+      } else if (r2 < 0.72) {
+        // Crumbled dry masonry blocks lining the collapsed wellhead
+        const block = ((x >> 2) + (y >> 1)) & 1;
+        const col = block
+          ? (n > 0.5 ? "#7a6f5d" : "#63594a")
+          : (n > 0.5 ? "#574d40" : "#8c806c");
+        px(ctx, x, y, col);
+      } else if (n < 0.72) {
+        // Jagged outer rubble & fractured paving slabs
+        px(ctx, x, y, n < 0.22 ? "#a89b84" : n < 0.55 ? "#695d4c" : "#3d3328");
+      }
+    }
+  }
+
+  // Broken masonry arch corner chunks on NW and NE rim
+  drawIsoBox(ctx, 15, 29, 4, 2, 5, {
+    top: "#9c8f7a",
+    topHi: "#bdb099",
+    left: "#786d5c",
+    right: "#524a3e",
+  });
+  drawIsoBox(ctx, 33, 30, 4, 2, 4, {
+    top: "#8a7e6b",
+    topHi: "#aba08b",
+    left: "#6b6152",
+    right: "#474036",
+  });
+
+  // Severed dry pre-collapse stone conduit pipe jutting over chasm
+  rect(ctx, 18, 28, 5, 3, "#6b6358");
+  hline(ctx, 18, 22, 28, "#9c9384");
+  rect(ctx, 22, 29, 2, 2, "#1c120d"); // dry hollow bore
+  px(ctx, 23, 31 + (frame & 1), "#8a5a3a"); // falling dry dust speck
+
+  // Radiating dark tectonic fissure cracks across the tile
+  const cracks = [
+    [10, 32], [11, 32], [12, 33], [13, 33],
+    [35, 34], [36, 35], [37, 35], [38, 36],
+    [22, 40], [23, 41], [24, 42],
+    [25, 23], [26, 24],
+  ];
+  for (const [cx0, cy0] of cracks) {
+    px(ctx, cx0, cy0, "#120d0a");
+    px(ctx, cx0, cy0 + 1, "#4d3f32");
+  }
+
+  return addPixelOutline(canvas, "#14100d");
+}
+
+function buildScarSaltSinkhole(frame = 0) {
+  const { canvas, ctx } = makeCanvas(48, 48);
+  const cy = 33;
+  const seed = 919;
+
+  // Concentric crystalline white-rimmed subsidence crater
+  for (let dy = -10; dy <= 10; dy++) {
+    const y = cy + dy;
+    const span = diamondRowSpan(dy + 12);
+    if (!span) continue;
+    const [x0, x1] = span;
+    for (let x = x0 + 1; x <= x1 - 1; x++) {
+      const nx = (x - 24) / 19;
+      const ny = dy / 8.8;
+      const r2 = nx * nx + ny * ny;
+      const n = hash2d(x, y, seed);
+      if (r2 > 0.98) continue;
+
+      if (r2 < 0.19) {
+        // Sunken dark brine-crust throat
+        px(ctx, x, y, n > 0.8 ? "#2b2621" : "#181512");
+      } else if (r2 < 0.38) {
+        // Inner stepped salt-mud basin
+        px(ctx, x, y, dy < 0 ? "#857a67" : "#544c3f");
+      } else if (r2 < 0.56) {
+        // Pale crystalline inner shelf
+        px(ctx, x, y, n > 0.45 ? "#dbd0ba" : "#bfb298");
+      } else if (r2 < 0.84) {
+        // Brilliant white crystalline salt rim
+        px(ctx, x, y, n > 0.55 ? "#fffef9" : n > 0.2 ? "#f0e7d4" : "#d9ceb8");
+      } else if (n < 0.65) {
+        // Outer radiating alkali frost skirt
+        px(ctx, x, y, n < 0.3 ? "#f7f0e1" : "#cfc2a8");
+      }
+    }
+  }
+
+  // Jagged raised crystalline salt teeth around the crater rim
+  const teeth = [
+    [13, 28, 3], [18, 25, 4], [26, 24, 3], [32, 27, 4],
+    [11, 34, 3], [35, 34, 3], [20, 39, 3], [28, 39, 2],
+  ];
+  for (let i = 0; i < teeth.length; i++) {
+    const [tx, ty, th] = teeth[i];
+    vline(ctx, tx, ty - th, ty, "#fffdf7");
+    vline(ctx, tx + 1, ty - th + 1, ty, "#d8ccb4");
+    if ((i + frame) % 2 === 0) {
+      px(ctx, tx, ty - th - 1, "#ffffff");
+    } else {
+      px(ctx, tx, ty - th, "#ccf5ff");
+    }
+  }
+
+  // Shimmering crystal glints
+  px(ctx, 16 + (frame & 1) * 2, 27, "#ffffff");
+  px(ctx, 31 - (frame & 1) * 2, 31, "#d9f7ff");
+
+  return addPixelOutline(canvas, "#26201a");
+}
+
+function buildScarVitrifiedPass(frame = 0) {
+  const { canvas, ctx } = makeCanvas(48, 48);
+  const cy = 33;
+  const seed = 977;
+
+  // Fused black-violet slag bed covering the diamond
+  for (let dy = -10; dy <= 10; dy++) {
+    const y = cy + dy;
+    const span = diamondRowSpan(dy + 12);
+    if (!span) continue;
+    const [x0, x1] = span;
+    for (let x = x0 + 2; x <= x1 - 2; x++) {
+      const n = hash2d(x, y, seed);
+      if (n < 0.86) {
+        const col = n < 0.25 ? "#171221" : n < 0.65 ? "#261c36" : "#3a2954";
+        px(ctx, x, y, col);
+      }
+    }
+  }
+
+  // Helper to draw a jagged faceted obsidian-violet fused glass spike
+  const drawGlassSpike = (bx, by, halfW, height, lean = 0) => {
+    for (let dy = 0; dy <= height; dy++) {
+      const frac = 1 - dy / Math.max(1, height);
+      const w = Math.max(0, Math.round(halfW * frac));
+      const cx = Math.round(bx + (lean * dy) / Math.max(1, height));
+      const y = by - dy;
+      if (w === 0) {
+        px(ctx, cx, y, "#e8c4ff");
+      } else {
+        hline(ctx, cx - w, cx + w, y, "#1d142b");
+        hline(ctx, cx - w, cx, y, "#4f2c78"); // lit left amethyst facet
+        px(ctx, cx - w, y, "#a664f0"); // razor violet edge highlight
+        if (w >= 2) px(ctx, cx + w, y, "#120c1c"); // deep obsidian right shadow
+      }
+    }
+  };
+
+  // Back & flanking jagged glass spires
+  drawGlassSpike(16, 33, 4, 15, -3);
+  drawGlassSpike(32, 34, 4, 17, 3);
+  // Towering central vitrified spire
+  drawGlassSpike(24, 34, 5, 25, 1);
+  // Foreground razor shards
+  drawGlassSpike(19, 38, 3, 10, -2);
+  drawGlassSpike(29, 38, 3, 11, 2);
+
+  // Shimmering electric-violet & cyan glass glints toggling on frame
+  const glints = frame % 2 === 0
+    ? [[24, 10, "#ffffff"], [14, 22, "#c896ff"], [33, 21, "#8ff7ff"], [22, 26, "#e8c4ff"]]
+    : [[25, 13, "#8ff7ff"], [15, 20, "#ffffff"], [32, 24, "#e8c4ff"], [28, 31, "#c896ff"]];
+  for (const [gx, gy, col] of glints) {
+    px(ctx, gx, gy, col);
+  }
+
+  return addPixelOutline(canvas, "#0c0814");
+}
+
+function buildScarScorchedScriptorium(frame = 0) {
+  const { canvas, ctx } = makeCanvas(48, 48);
+
+  // Blackened scorched stone ruin foundation plinth
+  drawIsoBox(ctx, 24, 40, 15, 7, 5, {
+    top: "#292320",
+    topHi: "#403732",
+    left: "#211c1a",
+    leftShade: "#171412",
+    right: "#141110",
+    rightShade: "#0d0b0a",
+  });
+
+  // Charred interior floor rubble & broken charred wall corners
+  drawIsoBox(ctx, 15, 32, 4, 2, 7, {
+    top: "#3b3430",
+    topHi: "#544b45",
+    left: "#2b2522",
+    right: "#1a1614",
+  });
+  drawIsoBox(ctx, 32, 31, 4, 2, 5, {
+    top: "#362f2b",
+    topHi: "#4a423d",
+    left: "#241f1c",
+    right: "#171311",
+  });
+
+  // Fallen charred roof beams crisscrossing the ruined vault
+  for (let i = 0; i < 10; i++) {
+    px(ctx, 18 + i, 29 + Math.floor(i / 2), "#14100e");
+    px(ctx, 19 + i, 29 + Math.floor(i / 2), "#302823");
+  }
+  for (let i = 0; i < 8; i++) {
+    px(ctx, 29 - i, 29 + Math.floor(i / 2), "#1a1412");
+  }
+
+  // Torn ash-white parchment flecks scattered on the blackened steps
+  px(ctx, 17, 36, "#c2b6a0");
+  px(ctx, 18, 36, "#8a8070");
+  px(ctx, 28, 37, "#b5a994");
+  px(ctx, 22, 38, "#6e6559");
+
+  // Smoldering ember coals pulsing inside the blackened ruin
+  const eHot = frame % 2 === 0 ? "#ff6836" : "#ffa83d";
+  const eDeep = frame % 2 === 0 ? "#c92b24" : "#ff5233";
+  rect(ctx, 22, 31, 2, 2, eHot);
+  px(ctx, 23, 31, "#ffe082");
+  rect(ctx, 26, 33, 2, 1, eDeep);
+  px(ctx, 19, 32, eDeep);
+
+  // Rising wisps of charcoal/ash smoke curling upward!
+  const drift = frame % 2 === 0 ? 0 : 1;
+  const smokePts = [
+    [23, 27, "#595354"], [22 + drift, 24, "#6e6769"], [24 - drift, 21, "#5c5658"],
+    [23 + drift, 18, "#7d7578"], [25, 15, "#666063"], [24 + drift, 12, "#8c8487"],
+    [26 - drift, 9, "#706a6e"],
+    [27, 26, "#4d484a"], [28 - drift, 23, "#615b5e"], [27 + drift, 19, "#736c70"],
+  ];
+  for (const [sx, sy, scol] of smokePts) {
+    rect(ctx, sx, sy, 2, 2, scol);
+  }
+
+  return addPixelOutline(canvas, "#0f0c0a");
+}
+
+// ---------------------------------------------------------------------------
 // 4. ANIMATED MOVING ENTITY SPRITES (24×24, 2-frame bob/march)
 // ---------------------------------------------------------------------------
 function buildCaravanSprite(frame = 0) {
@@ -1111,6 +1373,12 @@ export function getSpriteAtlas() {
         large: [buildHoardVaultSprite("large", 0), buildHoardVaultSprite("large", 1)],
       },
     },
+    scars: {
+      collapsed_aquifer: [buildScarCollapsedAquifer(0), buildScarCollapsedAquifer(1)],
+      salt_sinkhole: [buildScarSaltSinkhole(0), buildScarSaltSinkhole(1)],
+      vitrified_pass: [buildScarVitrifiedPass(0), buildScarVitrifiedPass(1)],
+      scorched_scriptorium: [buildScarScorchedScriptorium(0), buildScarScorchedScriptorium(1)],
+    },
     entities: {
       caravan: [buildCaravanSprite(0), buildCaravanSprite(1)],
       courier_dip: [buildCourierSprite(true, 0), buildCourierSprite(true, 1)],
@@ -1155,6 +1423,12 @@ export function getSpriteAtlas() {
       if (stashFood >= 100) return atlas.buildings.hoard_vault.large[f];
       if (stashFood >= 30) return atlas.buildings.hoard_vault.med[f];
       return atlas.buildings.hoard_vault.small[f];
+    },
+
+    getScarSprite(kind, frame = 0) {
+      const k = String(kind || "").toLowerCase();
+      const pair = atlas.scars[k] || atlas.scars.collapsed_aquifer;
+      return pair[frame & 1];
     },
   };
 

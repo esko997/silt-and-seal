@@ -460,6 +460,44 @@ export const GLOSSARY = {
     what: "Every named official carries a rolling chronicle of lived shocks — surviving famines, enduring sovereign audits, receiving estate patronage, witnessing purges, or losing kin — that continuously shapes their loyalty, fear, and treason risk.",
     counterplay: "Read each official's Memory Timeline in [INSPECT] to understand *why* their loyalty or audit fear shifted before issuing appointments or purges.",
   },
+
+  // === SLICE 3: PERMANENT WORLD SCARS & OBJECT/SITE PROVENANCE ===
+  "world_scar": {
+    title: "☈ Permanent World Scar",
+    subtitle: "Irreversible Basin Catastrophe",
+    what: "A lasting physical wound carved into a province by ecological collapse, glass storms, or burning vaults. Unlike transient symptoms, World Scars never fade and permanently alter hydrology, salinity, route hazards, or archive capacity.",
+    counterplay: "Inspect scarred provinces in [INSPECT] or hover scar tiles on the Basin Atlas and 16×16 District Diorama to measure their permanent drag and adapt routes, sluices, and archives around them.",
+  },
+  "collapsed_aquifer": {
+    title: "☈ Collapsed Aquifer (World Scar)",
+    subtitle: "Permanent Hydrological Chasm · −Aquifer Ceiling",
+    what: "Over-extraction or catastrophic sluice collapse caved in subsurface limestone strata, opening a cracked dry masonry chasm. Permanently lowers the province's maximum water_table recharge and irrigation ceiling.",
+    counterplay: "Ease heavy irrigation draw, maintain remaining sluices above 0.55 integrity, and route supplemental water caravans during Dry and Alkali Wind seasons.",
+  },
+  "salt_sinkhole": {
+    title: "☈ Salt Sinkhole (World Scar)",
+    subtitle: "Permanent Alkali Subsidence Crater · +Baseline Salinity",
+    what: "Subterranean brine dissolution beneath crusted fields opened a jagged white crystalline sinkhole. Permanently elevates baseline eco.salinity and imposes lasting drag on regional crop yields.",
+    counterplay: "Apply this world's true alkali_remedy consistently and buffer granaries via external grain convoys before harvests falter.",
+  },
+  "vitrified_pass": {
+    title: "☈ Vitrified Pass (World Scar)",
+    subtitle: "Permanent Fused-Glass Hazard · +Route Danger",
+    what: "An extreme silica gale fused ridge sand into razor-sharp black-violet obsidian glass spires. Permanently elevates route_hazard for caravans, couriers, and field armies traversing adjacent corridors.",
+    counterplay: "Reroute high-value grain convoys along canals or safer roads when available, and pad supply margins for armies crossing vitrified passes.",
+  },
+  "scorched_scriptorium": {
+    title: "☈ Scorched Scriptorium (World Scar)",
+    subtitle: "Permanent Burned Vault Foundation · Reduced Slots",
+    what: "Arson, siege fire, or ideological purge reduced archive wings to blackened smoking rubble. Permanently scars the regional Scriptorium bookshelf, cutting usable slot capacity and endangering institutional memory.",
+    counterplay: "Mirror critical physics treatises into secondary regional archives and recopy surviving scrolls before clarity degrades below 0.60.",
+  },
+  "provenance": {
+    title: "◈ Object & Site Provenance Biography",
+    subtitle: "Dwarf Fortress-Style Persistent Lineage",
+    what: "Every physical archive scroll, regional site, and field army accumulates a permanent chronological biography recording who authored, excavated, recopied, stole, repaired, or captured it across ticks.",
+    counterplay: "Trace provenance timelines in the [ARCHIVES] Parchment Reader and [INSPECT] Site Biography to uncover stolen state secrets, historic sieges, and long-term infrastructure decay.",
+  },
 };
 
 const ALIASES = {
@@ -589,6 +627,15 @@ const ALIASES = {
   betrayed_by: "character_memory",
   received_patronage: "character_memory",
   led_coup: "character_memory",
+  // Slice 3: World Scars & Object/Site Provenance
+  world_scar_formed: "world_scar",
+  scar: "world_scar",
+  scars: "world_scar",
+  "☈": "world_scar",
+  biography: "provenance",
+  site_biography: "provenance",
+  object_provenance: "provenance",
+  scroll: "provenance",
 };
 
 function resolveKey(rawKey) {
@@ -888,6 +935,69 @@ export function explainContext(key, regionOrWorld) {
       } else {
         whyHere = `Officials in ${region.name} have no recorded traumatic or notable memories yet.`;
       }
+    } else if (
+      canonical === "world_scar" ||
+      canonical === "collapsed_aquifer" ||
+      canonical === "salt_sinkhole" ||
+      canonical === "vitrified_pass" ||
+      canonical === "scorched_scriptorium"
+    ) {
+      const scars = Array.isArray(region.scars) ? region.scars : [];
+      const matching = canonical === "world_scar"
+        ? scars
+        : scars.filter((sc) => String(sc.kind || "").toLowerCase() === canonical);
+      if (matching.length) {
+        whyHere = matching
+          .slice(0, 2)
+          .map((sc) => `${String(sc.kind || "").replaceAll("_", " ")} (t${sc.formed_tick ?? "?"}): ${sc.summary || "permanent regional wound"}`)
+          .join("; ") + ".";
+      } else if (scars.length) {
+        whyHere = `${region.name} bears ${scars.length} permanent scar(s): ${scars.map((sc) => String(sc.kind || "").replaceAll("_", " ")).join(", ")}.`;
+      } else {
+        whyHere = `${region.name} currently bears no permanent World Scars.`;
+      }
+    } else if (canonical === "provenance") {
+      const sitesWithBio = (region.sites || []).filter((s) => Array.isArray(s.biography) && s.biography.length > 0);
+      if (sitesWithBio.length) {
+        const s0 = sitesWithBio[0];
+        const ev = s0.biography[s0.biography.length - 1];
+        whyHere = `${s0.name} chronicle (${s0.biography.length} events) — latest t${ev.tick ?? "?"} · ${ev.action}: ${ev.detail || ""}`;
+      } else {
+        whyHere = `Sites in ${region.name} have no recorded provenance events yet.`;
+      }
+    }
+  }
+
+  // Basin-wide fallback for Slice 3 World Scars & Provenance when hovered outside a region
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "world_scar" ||
+      canonical === "collapsed_aquifer" ||
+      canonical === "salt_sinkhole" ||
+      canonical === "vitrified_pass" ||
+      canonical === "scorched_scriptorium" ||
+      canonical === "provenance")
+  ) {
+    if (canonical === "provenance") {
+      const totalScrolls = (world.archives || []).reduce((acc, a) => acc + (a.entries || []).length, 0);
+      const withBio = (world.archives || []).reduce(
+        (acc, a) => acc + (a.entries || []).filter((e) => (e.biography || []).length > 0).length,
+        0
+      );
+      whyHere = `${totalScrolls} archived scroll(s) tracked across ${(world.archives || []).length} Scriptorium shelf(s) (${withBio} with recorded provenance history).`;
+    } else {
+      const allScars = [];
+      for (const reg of world.regions || []) {
+        for (const sc of reg.scars || []) {
+          if (canonical === "world_scar" || String(sc.kind || "").toLowerCase() === canonical) {
+            allScars.push({ regName: reg.name, sc });
+          }
+        }
+      }
+      whyHere = allScars.length
+        ? `${allScars.length} permanent scar(s) across the basin: ${allScars.slice(0, 2).map((x) => `${x.regName} (${String(x.sc.kind || "").replaceAll("_", " ")}, t${x.sc.formed_tick ?? "?"})`).join("; ")}.`
+        : "No matching permanent World Scars formed across the basin yet.";
     }
   }
 

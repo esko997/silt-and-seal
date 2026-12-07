@@ -76,6 +76,7 @@ mod tests {
             last_recopied_tick: 0,
             clarity: 0.35,
             provenance: EntryProvenance::ExcavatedRuin,
+            biography: Vec::new(),
         };
         let rendered = degraded.rendered_body();
         assert!(rendered.contains("[...blurred...]"));
@@ -749,5 +750,106 @@ mod tests {
                 "expected {field} to arrive as SpyReport from leaker"
             );
         }
+    }
+
+    #[test]
+    fn world_scar_and_archive_provenance_persist() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("scar_prov_test", 9001, &cfg);
+        let aggravant = w.physics.alkali_aggravant.clone();
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = *engine.world.graph.actors.keys().next().unwrap();
+        let region_id = engine.world.graph.actor_regions(actor_id)[0];
+
+        // 1. Force extreme salinity via repeated alkali_aggravant experiments so salinity exceeds 0.72
+        for _ in 0..5 {
+            let mut params = BTreeMap::new();
+            params.insert("region".into(), FieldValue::Entity(region_id));
+            params.insert("action".into(), FieldValue::Text(aggravant.clone()));
+            engine.submit_order(actor_id, "experiment", params);
+        }
+        engine.step_n(6);
+
+        let region = &engine.world.graph.regions[&region_id];
+        assert_eq!(
+            region
+                .scars
+                .iter()
+                .filter(|s| s.kind == WorldScarKind::SaltSinkhole)
+                .count(),
+            1,
+            "expected exactly one permanent SaltSinkhole scar on region after extreme aggravant salinity"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::WorldScarFormed
+                    && e.primary_entity == region_id
+                    && e.payload["scar"] == "salt_sinkhole"
+                    && e.chronicle_tier == ChronicleTier::Historic
+            }),
+            "expected Historic WorldScarFormed event for salt_sinkhole"
+        );
+
+        // 2. Write a new ArchiveEntry and recopy it via standing policy; verify provenance biography chain
+        let (arc_id, arc_site_id) = engine
+            .world
+            .graph
+            .archives
+            .values()
+            .find(|a| {
+                engine
+                    .world
+                    .graph
+                    .site_controller
+                    .get(&a.site_id)
+                    .copied()
+                    .flatten()
+                    == Some(actor_id)
+            })
+            .map(|a| (a.id, a.site_id))
+            .expect("expected actor to control a capital archive");
+
+        let mut write_params = BTreeMap::new();
+        write_params.insert("site".into(), FieldValue::Entity(arc_site_id));
+        write_params.insert("entry_id".into(), FieldValue::Text("treatise_salt_1".into()));
+        write_params.insert("title".into(), FieldValue::Text("On Alkali Sinkholes".into()));
+        write_params.insert(
+            "body".into(),
+            FieldValue::Text("Avoid aggravant dosing when white crust thickens.".into()),
+        );
+        write_params.insert("tags".into(), FieldValue::Text("soil,scar".into()));
+        engine.submit_order(actor_id, "archive_write", write_params);
+        engine.step_n(1);
+
+        let after_write = engine.world.graph.archives[&arc_id]
+            .entries
+            .get("treatise_salt_1")
+            .expect("expected treatise_salt_1 to exist after archive_write");
+        assert_eq!(after_write.biography.len(), 1);
+        assert_eq!(after_write.biography[0].action, "authored");
+        assert_eq!(after_write.biography[0].actor, Some(actor_id));
+
+        let rep = engine
+            .set_policy(
+                actor_id,
+                "POLICY preserve_scrolls PRIORITY 10 COOLDOWN 5 SCOPE own.archives DO recopy_archive()",
+            )
+            .expect("recopy policy should parse");
+        assert!(rep.valid, "recopy policy should validate: {:?}", rep.errors);
+        engine.step_n(1);
+
+        let after_recopy = engine.world.graph.archives[&arc_id]
+            .entries
+            .get("treatise_salt_1")
+            .expect("expected treatise_salt_1 to persist after recopy");
+        assert!(
+            after_recopy.biography.len() >= 2,
+            "expected authored + recopied provenance events, got {:?}",
+            after_recopy.biography
+        );
+        assert_eq!(after_recopy.biography[0].action, "authored");
+        assert_eq!(after_recopy.biography[1].action, "recopied");
+        assert_eq!(after_recopy.biography[1].actor, Some(actor_id));
     }
 }

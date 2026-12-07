@@ -21,6 +21,14 @@ pub enum EntryProvenance {
     ExcavatedRuin,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProvenanceEvent {
+    pub tick: u64,
+    pub actor: Option<ActorId>,
+    pub action: String,
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArchiveEntry {
     pub entry_id: String,
@@ -32,9 +40,23 @@ pub struct ArchiveEntry {
     pub last_recopied_tick: u64,
     pub clarity: f64,
     pub provenance: EntryProvenance,
+    #[serde(default)]
+    pub biography: Vec<ProvenanceEvent>,
 }
 
 impl ArchiveEntry {
+    pub fn record_event(&mut self, tick: u64, actor: Option<ActorId>, action: impl Into<String>, detail: impl Into<String>) {
+        self.biography.push(ProvenanceEvent {
+            tick,
+            actor,
+            action: action.into(),
+            detail: detail.into(),
+        });
+        if self.biography.len() > 12 {
+            let excess = self.biography.len() - 12;
+            self.biography.drain(0..excess);
+        }
+    }
     /// Deterministic blurring when institutional clarity falls below 0.60.
     pub fn rendered_body(&self) -> String {
         if self.clarity >= 0.60 {

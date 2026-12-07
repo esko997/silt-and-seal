@@ -715,12 +715,44 @@ impl SimModule for EpistemicV1 {
                             .cloned();
                         if let Some(arc) = target_arc {
                             if let Some(stolen) = arc.entries.values().next().cloned() {
+                                let target_rname = ctx
+                                    .world
+                                    .graph
+                                    .regions
+                                    .get(&op.target_region_id)
+                                    .map(|r| r.name.clone())
+                                    .unwrap_or_else(|| op.target_region_id.to_string());
+                                let mut copied = false;
                                 if let Some(own_arc) = ctx.world.graph.archives.values_mut().find(|a| {
                                     ctx.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(op.owner_actor_id)
                                 }) {
                                     let mut copy = stolen.clone();
                                     copy.provenance = EntryProvenance::StolenFrom(arc.site_id);
+                                    copy.record_event(
+                                        ctx.tick,
+                                        Some(op.owner_actor_id),
+                                        "stolen",
+                                        format!("Copied covertly from {}", target_rname),
+                                    );
                                     own_arc.entries.insert(format!("stolen_{}", copy.entry_id), copy);
+                                    copied = true;
+                                }
+                                if copied {
+                                    if let Some(victim_site) = ctx.world.graph.sites.get_mut(&arc.site_id) {
+                                        victim_site.biography.push(ProvenanceEvent {
+                                            tick: ctx.tick,
+                                            actor: Some(op.owner_actor_id),
+                                            action: "infiltrated".into(),
+                                            detail: format!(
+                                                "Spy covertly copied '{}' from archive {}",
+                                                stolen.entry_id, arc.id
+                                            ),
+                                        });
+                                        if victim_site.biography.len() > 12 {
+                                            let excess = victim_site.biography.len() - 12;
+                                            victim_site.biography.drain(0..excess);
+                                        }
+                                    }
                                     ctx.bus.emit(
                                         ctx.tick,
                                         "epistemic.v1",

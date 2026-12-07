@@ -837,6 +837,12 @@ impl SimModule for PoliticsV1 {
                     food_supply: coup_food,
                     water_supply: 180,
                     active: true,
+                    biography: vec![ProvenanceEvent {
+                        tick: ctx.tick,
+                        actor: Some(new_actor_id),
+                        action: "coup_mustered".into(),
+                        detail: format!("Raised by {cname} in coup (funded by {stash} skimmed food)"),
+                    }],
                 },
             );
 

@@ -28,6 +28,58 @@ const CREED_COLORS = {
   other: "#a69c8a",
 };
 
+const SCAR_INFO = {
+  collapsed_aquifer: {
+    label: "Collapsed Aquifer",
+    shortEffect: "−Aquifer ceiling & dry chasm",
+    effect: "Permanent −0.25 aquifer ceiling & dry masonry chasm depressing regional water recharge.",
+  },
+  salt_sinkhole: {
+    label: "Salt Sinkhole",
+    shortEffect: "+Baseline salinity crater",
+    effect: "Permanent crystalline subsidence crater raising baseline eco.salinity and dragging down harvests.",
+  },
+  vitrified_pass: {
+    label: "Vitrified Pass",
+    shortEffect: "+Route hazard glass spires",
+    effect: "Permanent fused obsidian-violet glass spikes elevating route_hazard along adjacent passes.",
+  },
+  scorched_scriptorium: {
+    label: "Scorched Scriptorium",
+    shortEffect: "−Archive slots & burned vault",
+    effect: "Permanent blackened ruin foundation reducing regional archive slot capacity.",
+  },
+};
+
+function getScarMeta(kind) {
+  const k = String(kind || "").toLowerCase();
+  return SCAR_INFO[k] || {
+    label: k.replaceAll("_", " ") || "World Scar",
+    shortEffect: "Permanent regional scar",
+    effect: "Permanent physical wound altering regional simulation rules.",
+  };
+}
+
+function formatSiteBioBrief(site) {
+  const bio = Array.isArray(site?.biography) ? site.biography : [];
+  if (!bio.length) return "";
+  const latest = bio[bio.length - 1];
+  const act = String(latest.action || "").replaceAll("_", " ");
+  const det = latest.detail ? `: ${latest.detail}` : "";
+  const txt = `t${latest.tick ?? "?"} ${act}${det}`;
+  return txt.length > 74 ? `${txt.slice(0, 73)}…` : txt;
+}
+
+function formatSiteBioTooltip(site) {
+  const bio = Array.isArray(site?.biography) ? site.biography : [];
+  if (!bio.length) return "";
+  const recent = bio.slice(-2).reverse().map((ev) => {
+    const act = String(ev.action || "").replaceAll("_", " ");
+    return `t${ev.tick ?? "?"} ${act}${ev.detail ? ` (${ev.detail})` : ""}`;
+  });
+  return ` Site chronicle (${bio.length}): ${recent.join(" · ")}.`;
+}
+
 function numVal(fv) {
   if (fv == null) return null;
   if (typeof fv === "object" && "val" in fv) {
@@ -141,6 +193,7 @@ export class IsoViewport {
     this.plotById = new Map();
     this.entityHitboxes = []; // [{ kind, id, x, y, w, h, glyph, label, detail, regionId, raw }]
     this.districtHitTiles = []; // [{ gx, gy, wx, wy, elev, kind, glyph, label, detail }]
+    this.districtHotspots = []; // [{ kind, hotspotKind, regionId, gx, gy, x, y, w, h, glyph, label, detail, ... }]
     this.hoveredHit = null;
 
     // Interaction state
@@ -646,7 +699,29 @@ export class IsoViewport {
           siteMap.set(`${sx},${sy}`, { kind: "granary", glyph: "⌂", site: s, foodDays: fd });
         }
       }
-      plotStructures.set(pl.id, { siteMap, hasSluice });
+
+      // Permanent World Scars on dedicated visible perimeter/flank slots
+      const scarMap = new Map();
+      const scarSlots = [
+        [0, 3],
+        [3, 0],
+        [4, 2],
+        [2, 4],
+        [0, 1],
+        [4, 0],
+      ];
+      const regScars = Array.isArray(r.scars) ? r.scars : [];
+      for (let si = 0; si < regScars.length && si < scarSlots.length; si++) {
+        const sc = regScars[si];
+        const [scx, scy] = scarSlots[si];
+        scarMap.set(`${scx},${scy}`, {
+          scar: sc,
+          scarKind: String(sc.kind || "collapsed_aquifer").toLowerCase(),
+          idx: si,
+        });
+      }
+
+      plotStructures.set(pl.id, { siteMap, scarMap, hasSluice });
 
       for (let ly = 0; ly < 5; ly++) {
         for (let lx = 0; lx < 5; lx++) {
@@ -674,6 +749,7 @@ export class IsoViewport {
 
     // 2. Draw all terrain tiles & structures in painter's order!
     const hoveredRid = this.hoveredHit?.kind === "region" ? this.hoveredHit.regionId : null;
+    const scarHitboxes = [];
 
     for (const t of filteredTiles) {
       const wp = tileToWorld(t.tx, t.ty, t.elev);
@@ -766,6 +842,39 @@ export class IsoViewport {
         }
       }
 
+      // Stamp Permanent World Scar tile sprite (visible on Basin World Atlas!)
+      const scarStruct = structInfo.scarMap.get(`${t.lx},${t.ly}`);
+      if (scarStruct) {
+        this._drawDiamondFill(ctx, wp.x, wp.y, `rgba(226, 72, 58, ${(0.18 + 0.08 * pulse).toFixed(2)})`);
+        const scSpr = atlas.getScarSprite(scarStruct.scarKind, frame2);
+        ctx.drawImage(scSpr, Math.round(wp.x - 24), Math.round(wp.y - 33));
+        const scMeta = getScarMeta(scarStruct.scarKind);
+        const sc = scarStruct.scar;
+        const isHovScar =
+          this.hoveredHit?.kind === "scar" &&
+          this.hoveredHit.regionId === r.id &&
+          this.hoveredHit.scarKind === scarStruct.scarKind;
+        if (isHovScar) {
+          this._drawPulseRing(ctx, wp.x, wp.y - 2, 20, "#ffe478");
+        }
+        scarHitboxes.push({
+          kind: "scar",
+          id: `${r.id}:${scarStruct.scarKind}:${scarStruct.idx}`,
+          regionId: r.id,
+          scarKind: scarStruct.scarKind,
+          x: Math.round(wp.x - 20),
+          y: Math.round(wp.y - 24),
+          w: 40,
+          h: 34,
+          glyph: scarStruct.scarKind,
+          label: `☈ ${scMeta.label} (${r.name})`,
+          detail: `Formed t${sc.formed_tick ?? "?"} · ${scMeta.shortEffect}${sc.summary ? ` · ${sc.summary}` : ""}`,
+          tooltipTitle: `☈ ${scMeta.label} — ${r.name}`,
+          tooltipLive: `Formed at t${sc.formed_tick ?? "?"}: ${sc.summary || scMeta.shortEffect}. ${scMeta.effect}`,
+          raw: sc,
+        });
+      }
+
       ctx.globalAlpha = 1;
     }
 
@@ -773,7 +882,7 @@ export class IsoViewport {
     this._drawWorldRoutes(ctx, frame2);
 
     // 4. Stamp Animated Moving Entity Sprites (caravan, army, courier, refugee, operative)
-    this._drawWorldEntities(ctx, frame2, pulse, hl);
+    this._drawWorldEntities(ctx, frame2, pulse, hl, scarHitboxes);
 
     // 5. Weather Particles, Epistemic Wax Fog Stamps, & Pulsing Crisis Rings
     for (const pl of this.plots) {
@@ -1264,8 +1373,8 @@ export class IsoViewport {
     return { x: pl.cx + ox, y: pl.cy + oy, regionId: rid };
   }
 
-  _drawWorldEntities(ctx, frame2, pulse, hl) {
-    this.entityHitboxes = [];
+  _drawWorldEntities(ctx, frame2, pulse, hl, baseHitboxes = []) {
+    this.entityHitboxes = Array.isArray(baseHitboxes) ? baseHitboxes.slice() : [];
     const atlas = this.atlas;
     const w = this.world;
     const slots = new Map();
@@ -1618,6 +1727,7 @@ export class IsoViewport {
     const unr = numVal(r.measured?.["unrest"]) ?? 0;
     const fp = r.market?.food_price ?? null;
     const flags = this._isSkimmingOrDeceived(r, regDiffs);
+    const scarCount = (r.scars || []).length;
 
     // Choose 1 crisp, high-signal status pill
     let badgeText = fd != null ? `${fd}d` : "";
@@ -1664,12 +1774,17 @@ export class IsoViewport {
       badgeText = `${fd}d`;
       badgeBg = "#473512";
       badgeFg = "#ffd66b";
+    } else if (scarCount > 0) {
+      badgeText = scarCount > 1 ? `☈${scarCount}` : "☈SCAR";
+      badgeBg = "#4d1a14";
+      badgeFg = "#ffae78";
     }
 
     ctx.save();
     if (dimmed) ctx.globalAlpha = 0.38;
     ctx.font = '700 10px "JetBrains Mono", monospace';
-    const nameW = ctx.measureText(r.name).width;
+    const displayName = scarCount > 0 ? `☈ ${r.name}` : r.name;
+    const nameW = ctx.measureText(displayName).width;
     const badgeW = badgeText ? ctx.measureText(badgeText).width + 8 : 0;
     const totalW = Math.ceil(nameW + (badgeW ? badgeW + 6 : 0) + 12);
     const boxH = 16;
@@ -1682,7 +1797,7 @@ export class IsoViewport {
     // Pixel-framed parchment/terminal plate
     ctx.fillStyle = "rgba(13, 11, 9, 0.90)";
     ctx.fillRect(bx, by, totalW, boxH);
-    ctx.strokeStyle = isSel ? "#ffe58f" : fCol;
+    ctx.strokeStyle = isSel ? "#ffe58f" : scarCount > 0 ? "#d96b45" : fCol;
     ctx.lineWidth = isSel ? 1.5 : 1;
     ctx.strokeRect(bx + 0.5, by + 0.5, totalW - 1, boxH - 1);
 
@@ -1694,7 +1809,7 @@ export class IsoViewport {
     ctx.fillStyle = "#efe5cf";
     ctx.textAlign = "left";
     ctx.textBaseline = "middle";
-    ctx.fillText(r.name, bx + 7, by + boxH / 2 + 0.5);
+    ctx.fillText(displayName, bx + 7, by + boxH / 2 + 0.5);
 
     // Crisp status badge
     if (badgeText) {
@@ -1747,37 +1862,230 @@ export class IsoViewport {
 
     // Map regional site types
     const siteList = r.sites || [];
+    const settlementSite = siteList.find((s) => String(s.kind).toLowerCase() === "settlement");
+    const granarySite = siteList.find((s) => String(s.kind).toLowerCase() === "granary");
     const sluiceSite = siteList.find((s) => String(s.kind).toLowerCase() === "sluice");
     const archiveSite = siteList.find((s) => String(s.kind).toLowerCase() === "archive");
     const shrineSite = siteList.find((s) => String(s.kind).toLowerCase() === "shrine");
     const ruinSite = siteList.find((s) => ["ruin", "vault"].includes(String(s.kind).toLowerCase()));
+    const regionArchive = (this.world?.archives || []).find((a) => a.region_id === r.id) || null;
+    const regScars = Array.isArray(r.scars) ? r.scars : [];
+    const hasScorched = regScars.some((sc) => String(sc.kind || "").toLowerCase() === "scorched_scriptorium");
+    const foodStock = numVal(r.measured?.["stocks.food"]);
+    const waterStock = numVal(r.measured?.["stocks.water"]);
+    const salvageStock = numVal(r.measured?.["stocks.salvage"]);
+    const unr = numVal(r.measured?.["unrest"]) ?? 0;
+    const her = numVal(r.measured?.["heresy_pressure"]) ?? 0;
+    const stress = numVal(r.hidden?.["eco.sluice_stress"]);
+    const stash = r.secret_stash_food || 0;
 
-    // Pre-assign district buildings by (gx, gy)
+    // Pre-assign district buildings by (gx, gy) with rich live stats & site biography
     const buildings = new Map();
-    buildings.set("7,5", { kind: "hold", glyph: "⌂", label: `${r.name} Hold`, detail: "Regional citadel & governor's seat" });
-    buildings.set("5,5", { kind: "granary", glyph: "⌂", label: "West Granary Silos", detail: `True food reserves: ${fd ?? "—"} days`, foodDays: fd });
-    buildings.set("6,4", { kind: "granary", glyph: "⌂", label: "North Granary Silos", detail: flags.skimming ? "Discrepancy detected vs reported ledger!" : `Food reserves: ${fd ?? "—"} days`, foodDays: fd, ghost: flags.skimming });
-    if (archiveSite || (r.pop_cohorts || []).some((c) => (c.literacy ?? 0) > 0.35)) {
-      buildings.set("9,5", { kind: "archive", glyph: "▤", label: archiveSite?.name || "District Scriptorium", detail: "Regional archive & ledger records" });
+
+    // Hold (7,5)
+    const holdGovStr = r.governor
+      ? `Gov. ${r.governor.name} (L:${r.governor.loyalty.toFixed(2)}${r.governor.plotting_coup ? " ✦ COUP!" : ""})`
+      : "No governor";
+    const holdInteg = settlementSite ? `Integ ${Math.round((settlementSite.integrity ?? 1) * 100)}%` : "";
+    const holdBioBrief = formatSiteBioBrief(settlementSite);
+    buildings.set("7,5", {
+      kind: "hold",
+      hotspotKind: "hold",
+      glyph: "⌂",
+      site: settlementSite,
+      label: settlementSite?.name || `${r.name} Hold`,
+      detail: `${holdGovStr}${holdInteg ? ` · ${holdInteg}` : ""} · Unrest ${unr.toFixed(2)}`,
+      bioBrief: holdBioBrief,
+      tooltipTitle: `⌂ ${settlementSite?.name || `${r.name} Hold`}`,
+      tooltipLive: `${holdGovStr}. Stocks F:${foodStock ?? "?"} / W:${waterStock ?? "?"} / S:${salvageStock ?? "?"}, unrest ${unr.toFixed(2)}${holdInteg ? `, ${holdInteg}` : ""}.${formatSiteBioTooltip(settlementSite)}`,
+    });
+
+    // Granaries (5,5 & 6,4)
+    const granBioBrief = formatSiteBioBrief(granarySite || settlementSite);
+    const granHoardStr = this.lens === "god" && stash > 0 ? ` · HOARD ${stash}f underground!` : "";
+    const granInteg = granarySite ? ` · Integ ${Math.round((granarySite.integrity ?? 1) * 100)}%` : "";
+    buildings.set("5,5", {
+      kind: "granary",
+      hotspotKind: "granary",
+      glyph: "Food Days",
+      site: granarySite || settlementSite,
+      label: granarySite?.name || "West Granary Silos",
+      detail: `${foodStock ?? "—"} food (${fd ?? "—"}d)${granInteg}${granHoardStr}`,
+      bioBrief: granBioBrief,
+      tooltipTitle: `⌂ ${granarySite?.name || "West Granary Silos"}`,
+      tooltipLive: `True granary reserves: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granInteg}${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
+      foodDays: fd,
+    });
+    buildings.set("6,4", {
+      kind: "granary",
+      hotspotKind: "granary",
+      glyph: flags.skimming ? "secret_stash" : "Food Days",
+      site: granarySite || settlementSite,
+      label: "North Granary Silos",
+      detail: flags.skimming
+        ? `Ledger discrepancy! True ${fd ?? "—"}d${granHoardStr}`
+        : `${foodStock ?? "—"} food (${fd ?? "—"}d)`,
+      bioBrief: granBioBrief,
+      tooltipTitle: `⌂ North Granary Silos${flags.skimming ? " (SKIMMING ALERT)" : ""}`,
+      tooltipLive: `${flags.skimming ? "Falsified ledger / skimming detected vs reported silo stock! " : ""}True stores: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
+      foodDays: fd,
+      ghost: flags.skimming,
+    });
+
+    // Scriptorium / Archive (9,5)
+    if (archiveSite || regionArchive || (r.pop_cohorts || []).some((c) => (c.literacy ?? 0) > 0.35)) {
+      const archEntries = regionArchive?.entries || [];
+      const archCap = regionArchive?.capacity_slots ?? 0;
+      const avgCl = archEntries.length
+        ? archEntries.reduce((acc, e) => acc + (e.clarity ?? 1), 0) / archEntries.length
+        : null;
+      const archBioBrief = formatSiteBioBrief(archiveSite);
+      const archStat = regionArchive
+        ? `${archEntries.length}/${archCap} scrolls${avgCl != null ? ` · avg cl ${Math.round(avgCl * 100)}%` : ""}${hasScorched ? " · SCORCHED!" : ""}`
+        : "Regional records & ledger scripts";
+      buildings.set("9,5", {
+        kind: "archive",
+        hotspotKind: "scriptorium",
+        glyph: hasScorched ? "scorched_scriptorium" : "▤",
+        site: archiveSite,
+        archiveId: regionArchive?.id ?? null,
+        label: archiveSite?.name || "District Scriptorium",
+        detail: `${archStat}${archiveSite ? ` · Integ ${Math.round((archiveSite.integrity ?? 1) * 100)}%` : ""}`,
+        bioBrief: archBioBrief,
+        tooltipTitle: `▤ ${archiveSite?.name || "District Scriptorium"}`,
+        tooltipLive: `${archStat}${archiveSite ? ` (integrity ${Math.round((archiveSite.integrity ?? 1) * 100)}%)` : ""}. Click to inspect & open the Scriptorium Bookshelf.${formatSiteBioTooltip(archiveSite)}`,
+      });
     }
+
+    // Sluice (3,10)
+    const sluiceBioBrief = formatSiteBioBrief(sluiceSite);
+    const sluiceIntegPct = sluiceSite ? Math.round((sluiceSite.integrity ?? 1) * 100) : null;
     buildings.set("3,10", {
       kind: (sluiceSite && (sluiceSite.integrity ?? 1) < 0.55) ? "sluice_damaged" : "sluice_ok",
+      hotspotKind: "sluice",
       glyph: "≡",
+      site: sluiceSite,
       label: sluiceSite?.name || "District Canal Sluice",
-      detail: sluiceSite ? `Integrity ${Math.round((sluiceSite.integrity ?? 1) * 100)}%` : "Irrigation intake gate",
+      detail: `${sluiceIntegPct != null ? `Integ ${sluiceIntegPct}%` : "Intake gate"} · Stress ${stress != null ? stress.toFixed(2) : "—"} · Aquifer ${Math.round(wt * 100)}%`,
+      bioBrief: sluiceBioBrief,
+      tooltipTitle: `≡ ${sluiceSite?.name || "District Canal Sluice"}`,
+      tooltipLive: `${sluiceIntegPct != null ? `Integrity ${sluiceIntegPct}%` : "Irrigation intake"}, sluice stress ${stress != null ? stress.toFixed(2) : "?"}, aquifer ${Math.round(wt * 100)}%.${formatSiteBioTooltip(sluiceSite)}`,
     });
+
+    // Shrine (12,5)
     if (shrineSite) {
-      buildings.set("12,5", { kind: "shrine", glyph: "†", label: shrineSite.name, detail: "Spore Clergy devotional hub" });
+      const shrineBioBrief = formatSiteBioBrief(shrineSite);
+      buildings.set("12,5", {
+        kind: "shrine",
+        hotspotKind: "shrine",
+        glyph: "†",
+        site: shrineSite,
+        label: shrineSite.name,
+        detail: `Integ ${Math.round((shrineSite.integrity ?? 1) * 100)}% · Heresy ${her.toFixed(2)}`,
+        bioBrief: shrineBioBrief,
+        tooltipTitle: `† ${shrineSite.name}`,
+        tooltipLive: `Integrity ${Math.round((shrineSite.integrity ?? 1) * 100)}%, regional heresy pressure ${her.toFixed(2)}, dominant creed ${r.dominant_creed || "—"}.${formatSiteBioTooltip(shrineSite)}`,
+      });
     }
+
+    // Ruin / Vault (13,12)
     if (ruinSite) {
-      buildings.set("13,12", { kind: "ruin", glyph: "Ω", label: ruinSite.name, detail: "Pre-collapse obsidian ruin / vault" });
+      const ruinBioBrief = formatSiteBioBrief(ruinSite);
+      buildings.set("13,12", {
+        kind: "ruin",
+        hotspotKind: "ruin",
+        glyph: "Ω",
+        site: ruinSite,
+        label: ruinSite.name,
+        detail: `Pre-collapse ${ruinSite.kind} · Integ ${Math.round((ruinSite.integrity ?? 1) * 100)}%`,
+        bioBrief: ruinBioBrief,
+        tooltipTitle: `Ω ${ruinSite.name}`,
+        tooltipLive: `Pre-collapse ${ruinSite.kind} (integrity ${Math.round((ruinSite.integrity ?? 1) * 100)}%) holding excavatable salvage and ancient ecological fragments.${formatSiteBioTooltip(ruinSite)}`,
+      });
     }
-    buildings.set("10,8", { kind: "bazaar", glyph: "market_price", label: "District Bazaar", detail: r.market ? `Street food $${r.market.food_price.toFixed(2)}` : "Local trade stalls" });
-    buildings.set("11,8", { kind: "bazaar", glyph: "market_price", label: "South Market Stall", detail: flags.priceFog ? "Official price contradicts street price!" : "Regional grain & salvage exchange" });
+
+    // Bazaar (10,8 & 11,8)
+    const mkt = r.market;
+    const bazDetail = mkt
+      ? `Street $Food ${mkt.food_price.toFixed(2)} (Off $${(mkt.official_food_price ?? mkt.food_price).toFixed(2)}) · Inf ${(mkt.inflation_ema * 100).toFixed(1)}%${flags.priceFog ? " · PRICE FOG!" : ""}`
+      : "Local trade stalls";
+    const bazTooltip = mkt
+      ? `Street $Food ${mkt.food_price.toFixed(2)} vs Official $${(mkt.official_food_price ?? mkt.food_price).toFixed(2)}; $Water ${mkt.water_price.toFixed(2)}, $Salv ${mkt.salvage_price.toFixed(2)}, $Spore ${mkt.spores_price.toFixed(2)} (inf ${(mkt.inflation_ema * 100).toFixed(1)}%).${flags.priceFog ? " ⚠ Governor reporting artificially low official price!" : ""}`
+      : "Regional grain & salvage exchange.";
+    buildings.set("10,8", {
+      kind: "bazaar",
+      hotspotKind: "bazaar",
+      glyph: flags.priceFog ? "price_fog" : "market_price",
+      label: "District Bazaar",
+      detail: bazDetail,
+      bioBrief: "",
+      tooltipTitle: "◈ District Bazaar",
+      tooltipLive: bazTooltip,
+    });
+    buildings.set("11,8", {
+      kind: "bazaar",
+      hotspotKind: "bazaar",
+      glyph: flags.priceFog ? "price_fog" : "market_price",
+      label: "South Market Stall",
+      detail: flags.priceFog ? `PRICE FOG: street $${mkt?.food_price?.toFixed(2)} vs off $${mkt?.official_food_price?.toFixed(2)}` : bazDetail,
+      bioBrief: "",
+      tooltipTitle: "◈ South Market Stall",
+      tooltipLive: bazTooltip,
+    });
+
+    // Place Permanent World Scars on thematic 16×16 district tiles!
+    const districtScars = new Map();
+    const preferredScarCoord = {
+      collapsed_aquifer: [6, 10],
+      salt_sinkhole: [3, 12],
+      vitrified_pass: [13, 6],
+      scorched_scriptorium: [9, 6],
+    };
+    const fallbackScarCoords = [[4, 12], [12, 9], [2, 6], [11, 13], [8, 12], [14, 10]];
+    let fbIdx = 0;
+    for (const sc of regScars) {
+      const k = String(sc.kind || "collapsed_aquifer").toLowerCase();
+      let coord = preferredScarCoord[k] || null;
+      if (!coord || districtScars.has(`${coord[0]},${coord[1]}`) || buildings.has(`${coord[0]},${coord[1]}`)) {
+        coord = null;
+        while (fbIdx < fallbackScarCoords.length) {
+          const cand = fallbackScarCoords[fbIdx++];
+          const ck = `${cand[0]},${cand[1]}`;
+          if (!districtScars.has(ck) && !buildings.has(ck)) {
+            coord = cand;
+            break;
+          }
+        }
+      }
+      if (!coord) continue;
+      const scMeta = getScarMeta(k);
+      districtScars.set(`${coord[0]},${coord[1]}`, {
+        scar: sc,
+        scarKind: k,
+        label: `☈ ${scMeta.label}`,
+        detail: `Formed t${sc.formed_tick ?? "?"} · ${scMeta.shortEffect}${sc.summary ? ` · ${sc.summary}` : ""}`,
+        tooltipTitle: `☈ ${scMeta.label} (${r.name})`,
+        tooltipLive: `Formed t${sc.formed_tick ?? "?"}: ${sc.summary || scMeta.shortEffect}. ${scMeta.effect}`,
+      });
+    }
+
+    // Town Square Crowd summary for clickable/hoverable hotspot
+    const cohorts = r.pop_cohorts || [];
+    const topCohortsStr = cohorts.slice(0, 3).map((c) => `${c.size} ${c.profession}`).join(", ");
+    const crowdDetail = `${r.pop_total ?? 0} POP · ${r.dominant_creed || "mixed"} (${Math.round((r.minority_share || 0) * 100)}% min) · Surv ${Math.round((r.pop_survival ?? 1) * 100)}% · Mil ${(r.pop_militancy ?? 0).toFixed(2)}`;
+    const crowdTooltip = `${r.pop_total ?? 0} citizens in ${r.name}: ${topCohortsStr || "local strata"}. Survival ${Math.round((r.pop_survival ?? 1) * 100)}%, militancy ${(r.pop_militancy ?? 0).toFixed(2)}, dominant creed ${r.dominant_creed || "—"} (${Math.round((r.minority_share || 0) * 100)}% minority).${(r.contagion_ticks || 0) > 0 ? ` ☣ Active spore-cough contagion (${r.contagion_ticks}t)!` : ""}`;
 
     // Build hit-test tiles & draw 16×16 in exact painter's order (gx + gy)
     this.districtHitTiles = [];
-    const hoveredTileKey = this.hoveredHit?.kind === "district_tile" ? `${this.hoveredHit.gx},${this.hoveredHit.gy}` : null;
+    this.districtHotspots = [];
+    const hoveredTileKey =
+      (this.hoveredHit?.kind === "district_tile" || this.hoveredHit?.kind === "district_hotspot") &&
+      this.hoveredHit.gx != null &&
+      this.hoveredHit.gy != null
+        ? `${this.hoveredHit.gx},${this.hoveredHit.gy}`
+        : null;
+    const hoveredCrowd = this.hoveredHit?.hotspotKind === "crowd";
+    let hoveredOverlayTag = null;
 
     for (let sum = 0; sum <= 30; sum++) {
       for (let gx = 0; gx < 16; gx++) {
@@ -1825,6 +2133,24 @@ export class IsoViewport {
           tileMeta.detail = `Food ${fd ?? "—"}d · Salinity ${sal.toFixed(2)}`;
         }
 
+        // Town Square Plaza tiles (gx 6..8, gy 8..9)
+        const isTownSquare = gx >= 6 && gx <= 8 && gy >= 8 && gy <= 9;
+        if (isTownSquare) {
+          this._drawDiamondFill(
+            ctx,
+            wp.x,
+            wp.y,
+            hoveredCrowd ? "rgba(255, 226, 122, 0.24)" : "rgba(180, 162, 132, 0.14)"
+          );
+          tileMeta.kind = "crowd";
+          tileMeta.hotspotKind = "crowd";
+          tileMeta.glyph = "pops";
+          tileMeta.label = `${r.name} Town Square Crowd`;
+          tileMeta.detail = crowdDetail;
+          tileMeta.tooltipTitle = `☻ ${r.name} Town Square Crowd`;
+          tileMeta.tooltipLive = crowdTooltip;
+        }
+
         // Creeping salt crust proportional to real eco.salinity
         const saltSeed = (hashInt(r.id * 17 + gx * 53 + gy * 71) % 100) / 100;
         if (sal >= 0.35 && gy !== 10 && saltSeed < (sal - 0.28) * 1.15) {
@@ -1846,7 +2172,7 @@ export class IsoViewport {
 
         // Hover highlight on district tile
         if (hoveredTileKey === key) {
-          this._drawDiamondFill(ctx, wp.x, wp.y, "rgba(255, 226, 122, 0.24)");
+          this._drawDiamondFill(ctx, wp.x, wp.y, "rgba(255, 226, 122, 0.28)");
         }
 
         // Sickly violet-green spore contagion haze wash on afflicted district tiles
@@ -1870,6 +2196,11 @@ export class IsoViewport {
           else if (b.kind === "granary") spr = atlas.getGranarySprite(b.foodDays, false);
           else spr = atlas.buildings[b.kind];
 
+          if (hoveredTileKey === key) {
+            this._drawPulseRing(ctx, wp.x, wp.y - 2, 22, "#ffe478");
+            hoveredOverlayTag = { x: wp.x, y: wp.y - 39, text: b.label };
+          }
+
           if (spr) {
             ctx.drawImage(spr, Math.round(wp.x - 24), Math.round(wp.y - 33));
           }
@@ -1878,10 +2209,76 @@ export class IsoViewport {
             ctx.drawImage(atlas.getGranarySprite(60, true), Math.round(wp.x - 17), Math.round(wp.y - 38));
             ctx.drawImage(atlas.decals.wax_fog_stamp, Math.round(wp.x + 6), Math.round(wp.y - 42));
           }
+
           tileMeta.kind = b.kind;
+          tileMeta.hotspotKind = b.hotspotKind;
           tileMeta.glyph = b.glyph;
           tileMeta.label = b.label;
           tileMeta.detail = b.detail;
+          tileMeta.bioBrief = b.bioBrief;
+          tileMeta.siteId = b.site?.id ?? null;
+          tileMeta.archiveId = b.archiveId ?? null;
+          tileMeta.tooltipTitle = b.tooltipTitle;
+          tileMeta.tooltipLive = b.tooltipLive;
+
+          this.districtHotspots.push({
+            kind: "district_hotspot",
+            hotspotKind: b.hotspotKind,
+            regionId: r.id,
+            gx,
+            gy,
+            x: Math.round(wp.x - 22),
+            y: Math.round(wp.y - 34),
+            w: 44,
+            h: 44,
+            glyph: b.glyph,
+            label: b.label,
+            detail: b.detail,
+            bioBrief: b.bioBrief,
+            siteId: b.site?.id ?? null,
+            archiveId: b.archiveId ?? null,
+            tooltipTitle: b.tooltipTitle,
+            tooltipLive: b.tooltipLive,
+          });
+        }
+
+        // Stamp Permanent World Scar in 16×16 District Diorama!
+        const dScar = districtScars.get(key);
+        if (dScar) {
+          this._drawDiamondFill(ctx, wp.x, wp.y, `rgba(226, 72, 58, ${(0.20 + 0.08 * pulse).toFixed(2)})`);
+          const scSpr = atlas.getScarSprite(dScar.scarKind, frame2);
+          ctx.drawImage(scSpr, Math.round(wp.x - 24), Math.round(wp.y - 33));
+          if (hoveredTileKey === key) {
+            this._drawPulseRing(ctx, wp.x, wp.y - 2, 22, "#ff9b70");
+            hoveredOverlayTag = { x: wp.x, y: wp.y - 36, text: dScar.label };
+          }
+          tileMeta.kind = "scar";
+          tileMeta.hotspotKind = "scar";
+          tileMeta.scarKind = dScar.scarKind;
+          tileMeta.glyph = dScar.scarKind;
+          tileMeta.label = dScar.label;
+          tileMeta.detail = dScar.detail;
+          tileMeta.tooltipTitle = dScar.tooltipTitle;
+          tileMeta.tooltipLive = dScar.tooltipLive;
+
+          this.districtHotspots.push({
+            kind: "district_hotspot",
+            hotspotKind: "scar",
+            scarKind: dScar.scarKind,
+            regionId: r.id,
+            gx,
+            gy,
+            x: Math.round(wp.x - 22),
+            y: Math.round(wp.y - 28),
+            w: 44,
+            h: 38,
+            glyph: dScar.scarKind,
+            label: dScar.label,
+            detail: dScar.detail,
+            tooltipTitle: dScar.tooltipTitle,
+            tooltipLive: dScar.tooltipLive,
+            raw: dScar.scar,
+          });
         }
 
         this.districtHitTiles.push(tileMeta);
@@ -1889,7 +2286,46 @@ export class IsoViewport {
     }
 
     // Town Square Crowd of animated pixel figures colored by actual pop_cohorts!
+    const sqOrigin = tileToWorld(7.2, 8.5, 1);
     this._drawDistrictCrowd(ctx, r, ts);
+    this.districtHotspots.push({
+      kind: "district_hotspot",
+      hotspotKind: "crowd",
+      regionId: r.id,
+      gx: 7,
+      gy: 8,
+      x: Math.round(sqOrigin.x - 38),
+      y: Math.round(sqOrigin.y - 18),
+      w: 76,
+      h: 36,
+      glyph: "pops",
+      label: `${r.name} Town Square Crowd`,
+      detail: crowdDetail,
+      tooltipTitle: `☻ ${r.name} Town Square Crowd`,
+      tooltipLive: crowdTooltip,
+    });
+    if (hoveredCrowd) {
+      hoveredOverlayTag = { x: sqOrigin.x, y: sqOrigin.y - 24, text: `Town Square (${r.pop_total ?? 0} POP)` };
+    }
+
+    // Crisp floating pixel reticle label over hovered District Hotspot
+    if (hoveredOverlayTag) {
+      ctx.save();
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(hoveredOverlayTag.text).width + 10;
+      const bx = Math.round(hoveredOverlayTag.x - tw / 2);
+      const by = Math.round(hoveredOverlayTag.y - 12);
+      ctx.fillStyle = "rgba(16, 13, 9, 0.94)";
+      ctx.fillRect(bx, by, tw, 15);
+      ctx.strokeStyle = "#ffe478";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 14);
+      ctx.fillStyle = "#fff3cf";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(hoveredOverlayTag.text, bx + tw / 2, by + 8);
+      ctx.restore();
+    }
 
     // Bazaar Floating Price Placard
     const bazPos = tileToWorld(10.5, 8, 1);
@@ -2045,6 +2481,7 @@ export class IsoViewport {
     const showVault = stash > 0 || flags.skimming || flags.deceived;
 
     this.districtHitTiles = [];
+    this.districtHotspots = [];
 
     // 1. Subterranean dark slate strata blocks + glowing verdigris aquifer + crystalline alkali veins
     for (let sum = 0; sum <= 30; sum++) {
@@ -2249,7 +2686,14 @@ export class IsoViewport {
     const wp = this._screenToWorld(sx, sy, rect.width, rect.height);
 
     if (this.mode === "district") {
-      // Test tiles in front-to-back order (reverse of painter's order)
+      // 1) Test clickable District Building / Crowd / Scar hotspots front-to-back first!
+      for (let i = this.districtHotspots.length - 1; i >= 0; i--) {
+        const hs = this.districtHotspots[i];
+        if (wp.x >= hs.x && wp.x <= hs.x + hs.w && wp.y >= hs.y && wp.y <= hs.y + hs.h) {
+          return { ...hs };
+        }
+      }
+      // 2) Fallback: test flat tiles in front-to-back order (reverse of painter's order)
       for (let i = this.districtHitTiles.length - 1; i >= 0; i--) {
         const t = this.districtHitTiles[i];
         const dx = Math.abs(wp.x - t.wx) / (TILE_W / 2);
@@ -2257,19 +2701,26 @@ export class IsoViewport {
         if (dx + dy <= 1.02) {
           return {
             kind: "district_tile",
+            hotspotKind: t.hotspotKind || t.kind,
             regionId: this.districtRegionId,
             gx: t.gx,
             gy: t.gy,
             glyph: t.glyph,
             label: t.label,
             detail: t.detail,
+            bioBrief: t.bioBrief || "",
+            siteId: t.siteId ?? null,
+            archiveId: t.archiveId ?? null,
+            scarKind: t.scarKind ?? null,
+            tooltipTitle: t.tooltipTitle || null,
+            tooltipLive: t.tooltipLive || null,
           };
         }
       }
       return null;
     }
 
-    // World mode: 1) test moving entities top-down (couriers prioritized)
+    // World mode: 1) test moving entities & world scar hitboxes top-down (couriers prioritized)
     for (let i = this.entityHitboxes.length - 1; i >= 0; i--) {
       const eb = this.entityHitboxes[i];
       if (wp.x >= eb.x && wp.x <= eb.x + eb.w && wp.y >= eb.y && wp.y <= eb.y + eb.h) {
@@ -2277,9 +2728,12 @@ export class IsoViewport {
           kind: eb.kind,
           entityId: eb.id,
           regionId: eb.regionId,
+          scarKind: eb.scarKind ?? null,
           glyph: eb.glyph,
           label: eb.label,
           detail: eb.detail,
+          tooltipTitle: eb.tooltipTitle || null,
+          tooltipLive: eb.tooltipLive || null,
           raw: eb.raw,
         };
       }
@@ -2339,9 +2793,13 @@ export class IsoViewport {
       if (ev.target !== this.canvas) return;
 
       const hit = this._hitTest(ev.clientX, ev.clientY);
-      const prevKey = this.hoveredHit ? `${this.hoveredHit.kind}:${this.hoveredHit.regionId}:${this.hoveredHit.entityId}:${this.hoveredHit.gx},${this.hoveredHit.gy}` : "";
-      const nextKey = hit ? `${hit.kind}:${hit.regionId}:${hit.entityId}:${hit.gx},${hit.gy}` : "";
+      const prevKey = this.hoveredHit ? `${this.hoveredHit.kind}:${this.hoveredHit.hotspotKind || ""}:${this.hoveredHit.regionId}:${this.hoveredHit.entityId}:${this.hoveredHit.gx},${this.hoveredHit.gy}` : "";
+      const nextKey = hit ? `${hit.kind}:${hit.hotspotKind || ""}:${hit.regionId}:${hit.entityId}:${hit.gx},${hit.gy}` : "";
       this.hoveredHit = hit;
+      this.canvas.style.cursor =
+        hit && (hit.kind === "district_hotspot" || hit.kind === "scar" || hit.kind === "courier" || hit.kind === "hoard_vault")
+          ? "pointer"
+          : "";
       if (prevKey !== nextKey) this.dirty = true;
       this.cb.onHover?.(hit, ev);
     };
@@ -2360,6 +2818,7 @@ export class IsoViewport {
     this._onPointerLeave = () => {
       this.dragging = false;
       this.canvas.classList.remove("grabbing");
+      this.canvas.style.cursor = "";
       this.hoveredHit = null;
       this.dirty = true;
       this.cb.onHover?.(null, null);

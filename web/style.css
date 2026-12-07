@@ -1559,6 +1559,444 @@ input:focus, select:focus, textarea:focus {
   background: #101c16;
 }
 
+/* ======================== SLICE 3: WORLD SCARS, PROVENANCE & PIXEL SCRIPTORIUM SHELF ======================== */
+.hb-bio {
+  color: #c9b58a;
+  font-style: italic;
+}
+
+/* [INSPECT] World Scar Status Pill & Dramatic Crimson/Amber Scar Block */
+.hstatus.hs-scar {
+  border-color: #e05e3a;
+  background: linear-gradient(90deg, #3b1310 0%, #331d0c 100%);
+  color: #ffb878;
+  font-weight: 700;
+}
+
+.scar-block-card {
+  background: linear-gradient(180deg, #1f110e 0%, #160e0b 100%);
+  border: 1px solid #8a3526;
+  border-left: 3px solid #e85d3c;
+  box-shadow: inset 0 0 0 1px rgba(240, 152, 62, 0.12);
+}
+.scar-block-card h3 {
+  color: #ff9c6e;
+}
+.badge.scar-perm-tag {
+  color: #ffd5bd;
+  background: #521811;
+  border-color: #d9553b;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  font-size: 9px;
+}
+.badge.scar-scorch-badge {
+  color: #ffc299;
+  background: #471710;
+  border-color: #e05b36;
+  font-weight: 700;
+}
+.scar-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.scar-item {
+  padding: 6px 7px;
+  background: #140c0a;
+  border: 1px solid #59261b;
+  border-left: 3px solid #e05b36;
+  cursor: help;
+}
+.scar-item.scar-aquifer { border-left-color: #d96b45; }
+.scar-item.scar-salt { border-left-color: #ebe0c8; background: #171410; }
+.scar-item.scar-glass { border-left-color: #a96bf0; background: #15101c; }
+.scar-item.scar-scorch { border-left-color: #ff6238; background: #1c100d; }
+.scar-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 2px;
+}
+.scar-item-title {
+  font-weight: 700;
+  color: #ffe3c4;
+  font-size: 11px;
+}
+.scar-tick-pill {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #ffb885;
+  background: #36160e;
+  border: 1px solid #7a3420;
+  padding: 0 4px;
+}
+.scar-item-effect {
+  font-size: 9.8px;
+  font-weight: 700;
+  color: var(--amber);
+  letter-spacing: 0.02em;
+  margin-bottom: 2px;
+}
+.scar-item-summary {
+  font-size: 10.3px;
+  color: #dfd0ba;
+  line-height: 1.38;
+}
+
+/* [INSPECT] Focused 16×16 District Landmark Spotlight */
+.hotspot-focus-card {
+  background: #17130d;
+  border: 1px solid var(--ochre);
+  border-left: 3px solid var(--amber);
+}
+.hotspot-live-text {
+  font-size: 10.5px;
+  color: #efe2c6;
+  line-height: 1.42;
+}
+
+/* [INSPECT] Site Biography & DF-Style Object Provenance Timelines */
+.site-entry {
+  margin-bottom: 6px;
+}
+.site-entry:last-child {
+  margin-bottom: 0;
+}
+.site-bio-timeline,
+.pr-provenance {
+  margin-top: 4px;
+  padding: 5px 6px;
+  background: #0e0c09;
+  border: 1px solid #2b2319;
+  border-left: 2px solid #755b34;
+}
+.prov-head {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ochre);
+  margin-bottom: 3px;
+}
+.prov-row {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-size: 10px;
+  line-height: 1.36;
+  padding: 2px 0;
+  border-bottom: 1px dotted #221c14;
+}
+.prov-row:last-child {
+  border-bottom: none;
+}
+.prov-tick {
+  color: var(--muted);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.prov-sep {
+  color: var(--dim);
+  flex-shrink: 0;
+}
+.prov-action {
+  font-weight: 700;
+  color: var(--amber);
+  flex-shrink: 0;
+}
+.prov-row.prov-crit .prov-action { color: #ff7c75; }
+.prov-row.prov-ok .prov-action { color: var(--moss); }
+.prov-row.prov-ruin .prov-action { color: #c796f2; }
+.prov-row.prov-info .prov-action { color: #67dce3; }
+.prov-actor {
+  font-weight: 700;
+  font-size: 9.6px;
+  padding: 0 3px;
+  background: #17130d;
+  border: 1px solid #2f261b;
+}
+.prov-detail {
+  color: #d6cab4;
+  word-break: break-word;
+}
+.prov-empty {
+  color: var(--dim);
+  font-size: 9.8px;
+}
+
+/* [ARCHIVES] Interactive Pixel-Art Wooden Scriptorium Bookshelf */
+.scriptorium-shelf {
+  background: #15110c;
+  border: 1px solid #4a3a26;
+}
+.scriptorium-shelf.is-scorched {
+  border-color: #a83c24;
+  box-shadow: inset 0 0 0 1px rgba(235, 86, 48, 0.28), 0 0 10px rgba(180, 44, 24, 0.18);
+  background: linear-gradient(180deg, #1c120e 0%, #140e0b 100%);
+}
+.scriptorium-shelf h3 {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.shelf-cap {
+  color: var(--muted);
+  font-weight: 400;
+}
+.bookshelf-frame {
+  background: #2b1d12;
+  border: 2px solid #593b22;
+  box-shadow:
+    inset 0 0 0 2px #1a110a,
+    inset 0 2px 6px rgba(0, 0, 0, 0.75);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.bookshelf-frame.scorched-frame {
+  background: #1c1310;
+  border-color: #8f3522;
+  box-shadow:
+    inset 0 0 0 2px #120b09,
+    inset 0 0 12px rgba(226, 72, 42, 0.25);
+}
+.shelf-plank-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 5px;
+  padding: 5px 5px 8px 5px;
+  background: #120c08;
+  border-top: 2px solid #0b0705;
+  border-bottom: 5px solid #5e3e23;
+  box-shadow: inset 0 -2px 0 #3d2715;
+}
+.scorched-frame .shelf-plank-row {
+  border-bottom-color: #45261c;
+  box-shadow: inset 0 -2px 0 #26140f;
+}
+.shelf-slot {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 2px;
+  padding: 5px 3px 4px 3px;
+  min-width: 0;
+  background: #0f0b08;
+  border: 1px solid #2c2015;
+  color: var(--ink);
+  text-align: center;
+  transition: transform 90ms ease, border-color 90ms ease, background 90ms ease;
+}
+.shelf-slot.slot-filled {
+  cursor: pointer;
+}
+.shelf-slot.slot-filled:hover {
+  transform: translateY(-2px);
+  border-color: var(--ochre);
+  background: #1e160e;
+}
+.shelf-slot.slot-filled.cl-gold {
+  border-color: #7d6229;
+  background: linear-gradient(180deg, #1f190d 0%, #141009 100%);
+  box-shadow: inset 0 0 8px rgba(240, 196, 81, 0.14);
+}
+.shelf-slot.slot-filled.cl-frayed {
+  border-color: #5c4a26;
+  background: linear-gradient(180deg, #19150d 0%, #120f0a 100%);
+}
+.shelf-slot.slot-filled.cl-ash {
+  border-color: #3d3631;
+  background: #12100f;
+  opacity: 0.85;
+}
+.shelf-slot.active-scroll {
+  border-color: #ffe37a !important;
+  background: #2c2010 !important;
+  box-shadow: 0 0 0 1px #f0c451, inset 0 0 10px rgba(240, 196, 81, 0.25) !important;
+  transform: translateY(-2px);
+}
+.shelf-slot.slot-empty {
+  background: #0c0907;
+  border: 1px dashed #292018;
+  opacity: 0.65;
+}
+.scroll-pixel-svg {
+  display: block;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+}
+.slot-title {
+  display: block;
+  width: 100%;
+  font-size: 9px;
+  line-height: 1.15;
+  color: #e6d9be;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.slot-empty .slot-title {
+  color: var(--dim);
+  font-size: 8.5px;
+  letter-spacing: 0.08em;
+}
+.slot-cl {
+  font-size: 8.8px;
+  font-weight: 700;
+  padding: 0 3px;
+  border: 1px solid transparent;
+}
+.slot-cl.cl-gold { color: #ffe484; background: #30250d; border-color: #7d6226; }
+.slot-cl.cl-frayed { color: #e0b86b; background: #261e0f; border-color: #5c4824; }
+.slot-cl.cl-ash { color: #a89f96; background: #1e1c1a; border-color: #453f3a; }
+
+.shelf-hint {
+  margin-top: 5px;
+  font-size: 9.8px;
+  color: var(--muted);
+  text-align: center;
+  padding: 3px 4px;
+}
+
+/* Tactile Parchment Reader */
+.parchment-reader {
+  margin-top: 7px;
+  padding: 8px 9px;
+  background: linear-gradient(180deg, #1f1a12 0%, #16120c 100%);
+  border: 1px solid #7d6339;
+  border-top: 3px double var(--ochre);
+  box-shadow: inset 0 0 14px rgba(0, 0, 0, 0.55);
+}
+.parchment-reader.cl-ash {
+  border-color: #544c45;
+  border-top-color: #8f8479;
+  background: linear-gradient(180deg, #1a1816 0%, #12100f 100%);
+}
+.pr-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid #382e20;
+}
+.pr-title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.pr-kind-tag {
+  font-size: 8.8px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: #16110a;
+  background: var(--ochre);
+  padding: 0 4px;
+}
+.pr-title {
+  color: #fff2d4;
+  font-size: 11.5px;
+}
+.pr-id {
+  color: var(--muted);
+  font-size: 9.6px;
+}
+.pr-meta-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+.pr-clarity-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: help;
+}
+.pr-cl-lbl {
+  font-size: 9px;
+  font-weight: 700;
+  color: var(--muted);
+  letter-spacing: 0.06em;
+}
+.pr-cl-track {
+  width: 74px;
+  height: 7px;
+  background: #0d0a08;
+  border: 1px solid #403424;
+  overflow: hidden;
+}
+.pr-cl-fill {
+  height: 100%;
+}
+.pr-cl-fill.cl-gold { background: linear-gradient(90deg, #d99d36, #ffe37a); }
+.pr-cl-fill.cl-frayed { background: linear-gradient(90deg, #a67628, #deb054); }
+.pr-cl-fill.cl-ash { background: linear-gradient(90deg, #6b352e, #948a80); }
+.pr-cl-val {
+  font-size: 9.5px;
+  font-weight: 700;
+}
+.pr-cl-val.cl-gold { color: #ffe37a; }
+.pr-cl-val.cl-frayed { color: var(--amber); }
+.pr-cl-val.cl-ash { color: #b5aba0; }
+.pr-godeye-btn {
+  font-size: 9.5px;
+  padding: 2px 6px;
+}
+.pr-godeye-btn.active {
+  border-color: var(--amber);
+  background: #33250e;
+  color: #fff0b8;
+}
+.pr-godeye-banner {
+  margin-top: 5px;
+  padding: 3px 6px;
+  background: #2b210d;
+  border: 1px solid #755b22;
+  color: #ffe49c;
+  font-size: 9.6px;
+}
+.pr-prose {
+  margin-top: 6px;
+  padding: 7px 8px;
+  background: #13100b;
+  border: 1px solid #382e21;
+  color: #ebe0c8;
+  font-size: 10.6px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.pr-prose.pr-true-text {
+  border-color: #7d6229;
+  background: #19140c;
+  color: #fff3d6;
+}
+.blurred-gap {
+  display: inline-block;
+  padding: 0 3px;
+  background: #24201c;
+  color: #7a7268;
+  border: 1px dotted #4a433b;
+  font-style: italic;
+  cursor: help;
+}
+.pr-tags {
+  margin-top: 5px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
 /* ======================== RESPONSIVE BREAKPOINTS ======================== */
 @media (max-width: 1240px) {
   .workspace {
