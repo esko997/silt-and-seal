@@ -8,11 +8,12 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Cell, List, ListItem, Paragraph, Row, Table};
 use ratatui::Terminal;
+use serde::Deserialize;
 use std::io::stdout;
 use std::time::{Duration, Instant};
 
 #[derive(Parser, Debug)]
-#[command(name = "silt-tui", about = "Silt & Seal lightweight Ratatui spectator companion")]
+#[command(name = "silt-tui", about = "Silt & Seal Dwarf-Fortress / Qud Ratatui spectator cockpit")]
 struct Args {
     #[arg(long, env = "SILT_SERVER", default_value = "http://127.0.0.1:7840")]
     server: String,
@@ -24,8 +25,24 @@ struct Args {
     refresh_ms: u64,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct AsciiCellDto {
+    ch: char,
+    fg: String,
+    bg: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct AsciiMapDto {
+    width: usize,
+    height: usize,
+    lens: String,
+    rows: Vec<Vec<AsciiCellDto>>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RightTab {
+    Map,
     Chronicle,
     Thoughts,
     Diff,
@@ -34,29 +51,35 @@ enum RightTab {
 impl RightTab {
     fn next(self) -> Self {
         match self {
+            RightTab::Map => RightTab::Chronicle,
             RightTab::Chronicle => RightTab::Thoughts,
             RightTab::Thoughts => RightTab::Diff,
-            RightTab::Diff => RightTab::Chronicle,
+            RightTab::Diff => RightTab::Map,
         }
     }
-    fn title(self) -> &'static str {
+    fn title(self, lens: &str) -> String {
         match self {
-            RightTab::Chronicle => "Chronicle [Tab]",
-            RightTab::Thoughts => "Private Thoughts [Tab]",
-            RightTab::Diff => "Truth vs Belief Diff [Tab]",
+            RightTab::Map => format!("DF/Qud World Map [lens={lens}, press 'l'] [Tab]"),
+            RightTab::Chronicle => "Chronicle [Tab]".into(),
+            RightTab::Thoughts => "Private Thoughts [Tab]".into(),
+            RightTab::Diff => "Truth vs Belief Diff [Tab]".into(),
         }
     }
 }
+
+const LENSES: &[&str] = &["terrain", "salinity", "water", "unrest", "belief"];
 
 struct TuiApp {
     base: String,
     token: String,
     agent: ureq::Agent,
     world: Option<serde_json::Value>,
+    ascii_map: Option<AsciiMapDto>,
     chronicle: Vec<WorldEvent>,
     thoughts: Vec<ThoughtRecord>,
     diff: Option<EpistemicDiffReport>,
     selected_actor_idx: usize,
+    lens_idx: usize,
     right_tab: RightTab,
     last_error: Option<String>,
 }
@@ -71,13 +94,19 @@ impl TuiApp {
             token,
             agent: cfg.into(),
             world: None,
+            ascii_map: None,
             chronicle: Vec::new(),
             thoughts: Vec::new(),
             diff: None,
             selected_actor_idx: 0,
-            right_tab: RightTab::Chronicle,
+            lens_idx: 0,
+            right_tab: RightTab::Map,
             last_error: None,
         }
+    }
+
+    fn current_lens(&self) -> &'static str {
+        LENSES[self.lens_idx % LENSES.len()]
     }
 
     fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, String> {
@@ -135,6 +164,16 @@ impl TuiApp {
                 return;
             }
         }
+        let lens = self.current_lens();
+        let actor_param = self
+            .selected_actor_id()
+            .map(|id| format!("&actor=e{id}"))
+            .unwrap_or_default();
+        if let Ok(m) = self.get_json::<AsciiMapDto>(&format!(
+            "/v1/spectator/ascii-map?lens={lens}&w=84&h=34{actor_param}"
+        )) {
+            self.ascii_map = Some(m);
+        }
         if let Ok(ch) = self.get_json::<Vec<WorldEvent>>("/v1/spectator/chronicle?limit=60") {
             self.chronicle = ch;
         }
@@ -147,6 +186,20 @@ impl TuiApp {
             }
         }
     }
+}
+
+fn parse_hex_color(s: &str) -> Color {
+    let hex = s.trim_start_matches('#');
+    if hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return Color::Rgb(r, g, b);
+        }
+    }
+    Color::Gray
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -202,6 +255,10 @@ fn run_loop(
                         *last_refresh = Instant::now();
                     }
                     KeyCode::Tab => app.right_tab = app.right_tab.next(),
+                    KeyCode::Char('l') => {
+                        app.lens_idx = (app.lens_idx + 1) % LENSES.len();
+                        app.refresh();
+                    }
                     KeyCode::Char('p') => {
                         let paused = app
                             .world
@@ -239,7 +296,7 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
         let season = w["season"].as_str().unwrap_or("?");
         let paused = w["paused"].as_bool().unwrap_or(false);
         (
-            format!(" SILT & SEAL | world={wid} | tick={tick} | season={season} | [p]ause [s]+1 [S]+10 [j/k]actor [Tab]view [q]uit "),
+            format!(" SILT & SEAL | {wid} | t{tick} | {season} | [p]ause [s/S]+1/+10 [l]ens [j/k]actor [Tab]view [q]uit "),
             if paused { "PAUSED" } else { "LIVE" },
         )
     } else {
@@ -264,15 +321,15 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
 
     let body = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(root[1]);
 
     let left = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(42), Constraint::Percentage(58)])
+        .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(body[0]);
 
-    // Factions table
+    // Factions + Live Activity table
     let mut actor_rows = Vec::new();
     if let Some(actors) = app.world.as_ref().and_then(|w| w["actors"].as_array()) {
         let sel = app.selected_actor_idx.min(actors.len().saturating_sub(1));
@@ -282,12 +339,13 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
             } else {
                 Style::default()
             };
+            let act_state = a["activity"]["state"].as_str().unwrap_or("idle");
             actor_rows.push(
                 Row::new(vec![
                     Cell::from(format!("e{}", a["id"].as_u64().unwrap_or(0))),
                     Cell::from(a["name"].as_str().unwrap_or("?").to_string()),
-                    Cell::from(a["actor_kind"].as_str().unwrap_or("?").to_string()),
                     Cell::from(a["region_count"].as_u64().unwrap_or(0).to_string()),
+                    Cell::from(act_state.to_string()),
                 ])
                 .style(style),
             );
@@ -298,15 +356,15 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
         [
             Constraint::Length(6),
             Constraint::Min(14),
-            Constraint::Length(10),
-            Constraint::Length(5),
+            Constraint::Length(4),
+            Constraint::Length(9),
         ],
     )
-    .header(Row::new(["ID", "Actor", "Kind", "Regs"]).style(Style::default().fg(Color::Cyan)))
+    .header(Row::new(["ID", "Actor", "Reg", "Mind"]).style(Style::default().fg(Color::Cyan)))
     .block(Block::default().borders(Borders::ALL).title("Factions (j/k)"));
     f.render_widget(actors_tbl, left[0]);
 
-    // Regions table
+    // Dense Regions table with sparklines
     let mut reg_rows = Vec::new();
     if let Some(regions) = app.world.as_ref().and_then(|w| w["regions"].as_array()) {
         for r in regions {
@@ -318,40 +376,67 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
                 .as_f64()
                 .map(|v| format!("{v:.2}"))
                 .unwrap_or_else(|| "-".into());
-            let syms = r["symptoms"]
-                .as_array()
-                .map(|a| a.len().to_string())
-                .unwrap_or_else(|| "0".into());
+            let spark = r["spark_food"].as_str().unwrap_or("");
+            let tail_spark: String = spark.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
             reg_rows.push(Row::new(vec![
                 Cell::from(format!("e{}", r["id"].as_u64().unwrap_or(0))),
                 Cell::from(r["name"].as_str().unwrap_or("?").to_string()),
                 Cell::from(food_days),
+                Cell::from(tail_spark),
                 Cell::from(unrest),
-                Cell::from(syms),
             ]));
         }
     }
     let reg_tbl = Table::new(
         reg_rows,
         [
-            Constraint::Length(5),
-            Constraint::Min(14),
-            Constraint::Length(5),
-            Constraint::Length(6),
             Constraint::Length(4),
+            Constraint::Min(12),
+            Constraint::Length(4),
+            Constraint::Length(7),
+            Constraint::Length(5),
         ],
     )
-    .header(Row::new(["ID", "Region", "Food", "Unr", "Sym"]).style(Style::default().fg(Color::Cyan)))
-    .block(Block::default().borders(Borders::ALL).title("Regions (Truth)"));
+    .header(Row::new(["ID", "Region", "FD", "Trend", "Unr"]).style(Style::default().fg(Color::Cyan)))
+    .block(Block::default().borders(Borders::ALL).title("Regions Matrix"));
     f.render_widget(reg_tbl, left[1]);
 
-    // Right panel
+    // Right panel: Shared DF/Qud Glyph Map OR Chronicle / Thoughts / Diff
+    let title = app.right_tab.title(app.current_lens());
+    if app.right_tab == RightTab::Map {
+        let mut lines = Vec::new();
+        if let Some(m) = &app.ascii_map {
+            let _ = (m.width, m.height, &m.lens);
+            for row in &m.rows {
+                let spans: Vec<Span> = row
+                    .iter()
+                    .map(|c| {
+                        Span::styled(
+                            c.ch.to_string(),
+                            Style::default()
+                                .fg(parse_hex_color(&c.fg))
+                                .bg(parse_hex_color(&c.bg)),
+                        )
+                    })
+                    .collect();
+                lines.push(Line::from(spans));
+            }
+        } else {
+            lines.push(Line::from("Awaiting /v1/spectator/ascii-map..."));
+        }
+        let map_widget = Paragraph::new(lines)
+            .block(Block::default().borders(Borders::ALL).title(title));
+        f.render_widget(map_widget, body[1]);
+        return;
+    }
+
     let items: Vec<ListItem> = match app.right_tab {
+        RightTab::Map => Vec::new(),
         RightTab::Chronicle => app
             .chronicle
             .iter()
             .rev()
-            .take(30)
+            .take(32)
             .map(|ev| {
                 let col = match ev.chronicle_tier {
                     ChronicleTier::Historic => Color::Yellow,
@@ -406,7 +491,6 @@ fn draw_ui(f: &mut ratatui::Frame, app: &TuiApp) {
             .unwrap_or_default(),
     };
 
-    let right_list = List::new(items)
-        .block(Block::default().borders(Borders::ALL).title(app.right_tab.title()));
+    let right_list = List::new(items).block(Block::default().borders(Borders::ALL).title(title));
     f.render_widget(right_list, body[1]);
 }

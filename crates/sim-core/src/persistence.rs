@@ -155,4 +155,29 @@ impl SqliteStore {
         )?;
         Ok(())
     }
+
+    pub fn list_snapshot_ticks(&self) -> rusqlite::Result<Vec<u64>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT tick FROM snapshots ORDER BY tick ASC")?;
+        let rows = stmt.query_map([], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn load_world_snapshot(&self, tick: u64) -> rusqlite::Result<Option<crate::world::WorldState>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT world_json FROM snapshots WHERE tick = ?1")?;
+        let mut rows = stmt.query(params![tick as i64])?;
+        if let Some(row) = rows.next()? {
+            let json: String = row.get(0)?;
+            let world: crate::world::WorldState =
+                serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            Ok(Some(world))
+        } else {
+            Ok(None)
+        }
+    }
 }

@@ -88,6 +88,7 @@ pub async fn get_state(
 #[derive(Deserialize)]
 pub struct DiffQuery {
     pub actor: String,
+    pub tick: Option<u64>,
 }
 
 pub async fn get_epistemic_diff(
@@ -106,6 +107,28 @@ pub async fn get_epistemic_diff(
         )
     })?;
     let rt = state.inner.read().await;
+    if let Some(req_tick) = q.tick {
+        if req_tick != rt.engine.world.tick {
+            if let Ok(Some(hist_world)) = rt.store.load_world_snapshot(req_tick) {
+                let ledger = hist_world.ledgers.get(&aid).ok_or_else(|| {
+                    (
+                        StatusCode::NOT_FOUND,
+                        Json(ApiErrorBody {
+                            code: "not_found".into(),
+                            message: format!("no ledger for actor {aid} at tick {req_tick}"),
+                        }),
+                    )
+                })?;
+                return Ok(Json(sim_core::compute_epistemic_diff(
+                    hist_world.tick,
+                    aid,
+                    &hist_world.graph,
+                    &hist_world.truth,
+                    ledger,
+                )));
+            }
+        }
+    }
     let report = rt.engine.epistemic_diff(aid).ok_or_else(|| {
         (
             StatusCode::NOT_FOUND,
@@ -166,14 +189,83 @@ pub async fn get_chronicle(
     Ok(Json(list))
 }
 
-/// Full ground-truth world snapshot for the Web Spectator & TUI clients.
-pub async fn get_world_snapshot(
+#[derive(Deserialize)]
+pub struct WorldQuery {
+    pub tick: Option<u64>,
+}
+
+#[derive(Deserialize)]
+pub struct AsciiMapQuery {
+    pub lens: Option<String>,
+    pub actor: Option<String>,
+    pub w: Option<usize>,
+    pub h: Option<usize>,
+    pub tick: Option<u64>,
+}
+
+pub async fn get_snapshots(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
     auth_gm(&state, &headers).await?;
     let rt = state.inner.read().await;
-    let w = &rt.engine.world;
+    let ticks = rt.store.list_snapshot_ticks().unwrap_or_default();
+    Ok(Json(serde_json::json!({
+        "current_tick": rt.engine.world.tick,
+        "ticks": ticks,
+    })))
+}
+
+pub async fn get_ascii_map(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AsciiMapQuery>,
+) -> Result<Json<sim_core::AsciiMapGrid>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let lens = q.lens.as_deref().unwrap_or("terrain");
+    let actor = q.actor.as_deref().and_then(parse_entity_id);
+    let width = q.w.unwrap_or(96);
+    let height = q.h.unwrap_or(40);
+
+    if let Some(req_tick) = q.tick {
+        if req_tick != rt.engine.world.tick {
+            if let Ok(Some(hist_world)) = rt.store.load_world_snapshot(req_tick) {
+                return Ok(Json(sim_core::render_ascii_world(
+                    &hist_world,
+                    width,
+                    height,
+                    lens,
+                    actor,
+                )));
+            }
+        }
+    }
+
+    Ok(Json(sim_core::render_ascii_world(
+        &rt.engine.world,
+        width,
+        height,
+        lens,
+        actor,
+    )))
+}
+
+/// Full ground-truth world snapshot for the Web Spectator & TUI clients (live or historical `?tick=T`).
+pub async fn get_world_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorldQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let rt = state.inner.read().await;
+
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let is_historical = historical.is_some();
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
 
     let regions: Vec<serde_json::Value> = w
         .graph
@@ -229,6 +321,20 @@ pub async fn get_world_snapshot(
                 })
                 .collect();
 
+            let (sp_food, sp_unr, sp_sal) = if !is_historical {
+                rt.region_history
+                    .get(&r.id)
+                    .map(|h| {
+                        let f: Vec<f64> = h.food_days.iter().copied().collect();
+                        let u: Vec<f64> = h.unrest.iter().copied().collect();
+                        let s: Vec<f64> = h.salinity.iter().copied().collect();
+                        (sim_core::sparkline(&f), sim_core::sparkline(&u), sim_core::sparkline(&s))
+                    })
+                    .unwrap_or_default()
+            } else {
+                (String::new(), String::new(), String::new())
+            };
+
             serde_json::json!({
                 "id": r.id,
                 "name": r.name,
@@ -242,6 +348,9 @@ pub async fn get_world_snapshot(
                 "measured": tdata.map(|t| &t.measured),
                 "hidden": tdata.map(|t| &t.hidden),
                 "symptoms": tdata.map(|t| t.symptoms.iter().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+                "spark_food": sp_food,
+                "spark_unrest": sp_unr,
+                "spark_salinity": sp_sal,
             })
         })
         .collect();
@@ -299,6 +408,7 @@ pub async fn get_world_snapshot(
                 "doctrine_tags": a.doctrine_tags,
                 "policies": policies,
                 "bureaucratic_capacity": w.bureaucratic_capacity(a.id),
+                "activity": rt.actor_activities.get(&a.id),
             })
         })
         .collect();
@@ -306,6 +416,7 @@ pub async fn get_world_snapshot(
     let caravans: Vec<_> = w.graph.caravans.values().filter(|c| c.active).collect();
     let armies: Vec<_> = w.graph.armies.values().filter(|a| a.active).collect();
     let couriers: Vec<_> = w.graph.couriers.values().filter(|c| c.active).collect();
+    let operatives: Vec<_> = w.graph.operatives.values().filter(|o| o.active).collect();
     let archives: Vec<serde_json::Value> = w
         .graph
         .archives
@@ -339,14 +450,22 @@ pub async fn get_world_snapshot(
         })
         .collect();
 
+    let state_hash = if is_historical {
+        "historical".to_string()
+    } else {
+        rt.engine.state_hash()
+    };
+
     Ok(Json(serde_json::json!({
         "world_id": w.world_id,
         "seed": w.seed,
         "tick": w.tick,
+        "live_tick": rt.engine.world.tick,
+        "is_historical": is_historical,
         "season": w.season(),
         "paused": rt.paused,
         "tick_ms": rt.tick_ms,
-        "state_hash": rt.engine.state_hash(),
+        "state_hash": state_hash,
         "physics": w.physics,
         "actors": actors,
         "regions": regions,
@@ -354,6 +473,7 @@ pub async fn get_world_snapshot(
         "caravans": caravans,
         "armies": armies,
         "couriers": couriers,
+        "operatives": operatives,
         "archives": archives,
     })))
 }

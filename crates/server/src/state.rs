@@ -51,6 +51,40 @@ pub struct ActorWakeTracker {
     pub last_season_index: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorActivity {
+    pub actor_id: ActorId,
+    pub state: String, // "thinking" | "tool" | "sleeping"
+    pub detail: String,
+    pub step: Option<u32>,
+    pub max_steps: Option<u32>,
+    pub model: Option<String>,
+    pub tick: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RegionHistoryRing {
+    pub food_days: VecDeque<f64>,
+    pub unrest: VecDeque<f64>,
+    pub salinity: VecDeque<f64>,
+}
+
+impl RegionHistoryRing {
+    pub fn push(&mut self, food_days: f64, unrest: f64, salinity: f64) {
+        const CAP: usize = 24;
+        for (q, v) in [
+            (&mut self.food_days, food_days),
+            (&mut self.unrest, unrest),
+            (&mut self.salinity, salinity),
+        ] {
+            if q.len() >= CAP {
+                q.pop_front();
+            }
+            q.push_back(v);
+        }
+    }
+}
+
 pub struct ServerRuntime {
     pub engine: SimEngine,
     pub store: SqliteStore,
@@ -62,6 +96,8 @@ pub struct ServerRuntime {
     pub actor_to_token: BTreeMap<ActorId, String>,
     pub wake_trackers: BTreeMap<ActorId, ActorWakeTracker>,
     pub wake_channels: BTreeMap<ActorId, broadcast::Sender<WakeTicket>>,
+    pub actor_activities: BTreeMap<ActorId, ActorActivity>,
+    pub region_history: BTreeMap<RegionId, RegionHistoryRing>,
     pub spectator_tx: broadcast::Sender<String>,
     pub last_persisted_seq: u64,
 }
@@ -146,6 +182,8 @@ impl AppState {
             actor_to_token,
             wake_trackers,
             wake_channels,
+            actor_activities: BTreeMap::new(),
+            region_history: BTreeMap::new(),
             spectator_tx,
             last_persisted_seq,
         };
@@ -227,8 +265,35 @@ impl ServerRuntime {
             let _ = self.store.append_events(&new_events);
             self.last_persisted_seq = self.engine.bus.next_seq;
         }
-        if tick % 50 == 0 {
+        if tick % 15 == 0 {
             let _ = self.store.save_snapshot(&self.engine);
+        }
+
+        // Record rolling sparkline samples for every region
+        let rids: Vec<RegionId> = self.engine.world.graph.regions.keys().copied().collect();
+        for rid in rids {
+            let fd = self
+                .engine
+                .world
+                .truth
+                .get_measured(rid, "reported_food_days")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let unr = self
+                .engine
+                .world
+                .truth
+                .get_measured(rid, "unrest")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            let sal = self
+                .engine
+                .world
+                .truth
+                .get_hidden(rid, "eco.salinity")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.0);
+            self.region_history.entry(rid).or_default().push(fd, unr, sal);
         }
 
         // Broadcast spectator tick delta

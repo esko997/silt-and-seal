@@ -766,6 +766,39 @@ pub async fn post_courier_send(
     }))
 }
 
+#[derive(Deserialize)]
+pub struct ActivityPostBody {
+    pub state: String,
+    pub detail: Option<String>,
+    pub step: Option<u32>,
+    pub max_steps: Option<u32>,
+    pub model: Option<String>,
+}
+
+pub async fn post_activity(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ActivityPostBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    let aid = auth_actor(&state, &headers).await?;
+    let mut rt = state.inner.write().await;
+    let tick = rt.engine.world.tick;
+    let act = crate::state::ActorActivity {
+        actor_id: aid,
+        state: req.state,
+        detail: req.detail.unwrap_or_default(),
+        step: req.step,
+        max_steps: req.max_steps,
+        model: req.model,
+        tick,
+    };
+    rt.actor_activities.insert(aid, act.clone());
+    let _ = rt.spectator_tx.send(
+        serde_json::json!({ "type": "activity", "activity": act }).to_string(),
+    );
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
 pub async fn post_thought(
     State(state): State<AppState>,
     headers: HeaderMap,

@@ -84,6 +84,38 @@ def exec_silt(silt_bin: str, server: str, token: str, arg_str: str) -> tuple[int
     return proc.returncode, combined
 
 
+def post_activity(
+    server: str,
+    token: str,
+    state: str,
+    detail: str = "",
+    step: int | None = None,
+    max_steps: int | None = None,
+    model: str | None = None,
+) -> None:
+    try:
+        url = f"{server.rstrip('/')}/v1/actor/activity"
+        body = {
+            "state": state,
+            "detail": detail[:120],
+            "step": step,
+            "max_steps": max_steps,
+            "model": model,
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(body).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        urllib.request.urlopen(req, timeout=3).read()
+    except Exception:
+        pass
+
+
 def chat_completion(
     api_base: str,
     api_key: str,
@@ -135,6 +167,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
     ]
 
     for step in range(1, args.max_steps + 1):
+        post_activity(args.server, args.token, "thinking", "deliberating", step, args.max_steps, args.model)
         resp = chat_completion(args.api_base, args.api_key, args.model, messages, args.temperature)
         choice = resp["choices"][0]["message"]
         messages.append(choice)
@@ -163,6 +196,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
                 cli_args = str(parsed.get("args", "")).strip()
                 if cli_args.startswith("silt "):
                     cli_args = cli_args[5:].strip()
+                post_activity(args.server, args.token, "tool", f"silt {cli_args}", step, args.max_steps, args.model)
                 rc, output = exec_silt(args.silt_bin, args.server, args.token, cli_args)
                 preview = output.replace("\n", " | ")[:180]
                 print(f"[step {step}] silt {cli_args} -> rc={rc} :: {preview}")
@@ -184,6 +218,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> No
 
         if finished:
             break
+    post_activity(args.server, args.token, "sleeping", "awaiting next wake ticket", None, None, args.model)
 
 
 def main() -> int:

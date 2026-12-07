@@ -1,3 +1,4 @@
+pub mod ascii_map;
 pub mod engine;
 pub mod graph;
 pub mod legends;
@@ -6,6 +7,7 @@ pub mod persistence;
 pub mod truth;
 pub mod world;
 
+pub use ascii_map::*;
 pub use engine::*;
 pub use graph::*;
 pub use legends::*;
