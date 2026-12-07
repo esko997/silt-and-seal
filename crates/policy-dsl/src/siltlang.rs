@@ -1,6 +1,8 @@
 use crate::ast::*;
+use crate::fsm::{CompiledFsm, FsmTransition};
 use protocol::EntityId;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use thiserror::Error;
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -24,6 +26,8 @@ pub enum Collection {
     Pops,      // @p
     Markets,   // @m
     Currency,  // @cur
+    Districts, // @d
+    Fsms,      // @fsm
 }
 
 impl Collection {
@@ -41,6 +45,8 @@ impl Collection {
             "p" | "pop" | "pops" | "cohorts" => Some(Self::Pops),
             "m" | "mkt" | "market" | "markets" => Some(Self::Markets),
             "cur" | "currency" | "coin" | "mint" => Some(Self::Currency),
+            "d" | "dist" | "district" | "districts" | "city" | "cities" => Some(Self::Districts),
+            "fsm" | "fsms" | "automaton" | "automata" => Some(Self::Fsms),
             _ => None,
         }
     }
@@ -59,6 +65,8 @@ impl Collection {
             Self::Pops => "@p",
             Self::Markets => "@m",
             Self::Currency => "@cur",
+            Self::Districts => "@d",
+            Self::Fsms => "@fsm",
         }
     }
 }
@@ -137,6 +145,10 @@ pub enum SiltStmt {
     PolicyRemove {
         name: String,
     },
+    FsmSet(CompiledFsm),
+    FsmRemove {
+        name: String,
+    },
     Agenda(AgendaOp),
 }
 
@@ -201,6 +213,11 @@ pub fn parse_siltlang_stmt(raw: &str) -> Result<SiltStmt, SiltParseError> {
     // Specialized Royal Agenda shorthand: `ag: doing=... | why=... | next=...` or `ag: clear` / `ag: show`
     if let Some(rest) = strip_agenda_prefix(trimmed) {
         return parse_agenda_stmt(rest);
+    }
+
+    // Classical Finite State Machine mini-AI: `fsm:<name> ...` or `fsm:<name> -`
+    if let Some(rest) = strip_fsm_prefix(trimmed) {
+        return parse_fsm_stmt(trimmed, rest);
     }
 
     let tokens = lex_siltlang(trimmed)?;
@@ -296,6 +313,376 @@ fn strip_quotes(s: &str) -> &str {
     } else {
         s
     }
+}
+
+fn strip_fsm_prefix(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].eq_ignore_ascii_case(&b'f')
+        && bytes[1].eq_ignore_ascii_case(&b's')
+        && bytes[2].eq_ignore_ascii_case(&b'm')
+        && bytes[3] == b':'
+    {
+        return Some(&s[4..]);
+    }
+    None
+}
+
+fn split_fsm_clauses(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'\n' || b == b'\r' {
+            let seg = input[start..i].trim();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            i += 1;
+            start = i;
+            continue;
+        }
+        if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+            let seg = input[start..i].trim();
+            if !seg.is_empty() {
+                out.push(seg);
+            }
+            i += 2;
+            start = i;
+            continue;
+        }
+        i += 1;
+    }
+    let tail = input[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn find_outside_quotes(input: &str, needle: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || bytes.len() < nb.len() {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut i = 0usize;
+    while i + nb.len() <= bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if &bytes[i..i + nb.len()] == nb {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn rfind_outside_quotes(input: &str, needle: &str) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() || bytes.len() < nb.len() {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut last = None;
+    let mut i = 0usize;
+    while i + nb.len() <= bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if &bytes[i..i + nb.len()] == nb {
+            last = Some(i);
+            i += nb.len();
+            continue;
+        }
+        i += 1;
+    }
+    last
+}
+
+fn is_valid_state_name(s: &str) -> bool {
+    !s.is_empty()
+        && (s.as_bytes()[0].is_ascii_alphabetic() || s.as_bytes()[0] == b'_')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn parse_fsm_stmt(full_source: &str, rest: &str) -> Result<SiltStmt, SiltParseError> {
+    let segments = split_fsm_clauses(rest);
+    if segments.is_empty() {
+        return Err(SiltParseError {
+            col: 5,
+            message: "empty fsm statement (expected `fsm:<name> @r[own] init=STATE :: ...` or `fsm:<name> -`)"
+                .into(),
+        });
+    }
+
+    let header = segments[0];
+    let clauses = &segments[1..];
+
+    let header_tokens = lex_siltlang(header)?;
+    let mut hp = SiltParser {
+        tokens: header_tokens,
+        pos: 0,
+    };
+    let raw_name = hp.parse_slug_ident("fsm name")?;
+    let name = raw_name.replace('-', "_");
+
+    // Removal shorthand: `fsm:<name> -` (or `rm` / `del` / `delete`)
+    if clauses.is_empty()
+        && (matches!(hp.peek().kind, Tok::Minus)
+            || matches!(&hp.peek().kind, Tok::Ident(s) if matches!(s.to_ascii_lowercase().as_str(), "rm" | "del" | "delete")))
+    {
+        hp.advance();
+        if !matches!(hp.peek().kind, Tok::Eof) {
+            let t = hp.peek();
+            return Err(SiltParseError {
+                col: t.col,
+                message: format!("unexpected trailing token {:?} after fsm remove", t.kind),
+            });
+        }
+        return Ok(SiltStmt::FsmRemove { name });
+    }
+
+    let mut selector: Option<Selector> = None;
+    let mut init_state: Option<String> = None;
+
+    while !matches!(hp.peek().kind, Tok::Eof) {
+        match hp.peek().kind.clone() {
+            Tok::At => {
+                if selector.is_some() {
+                    return Err(SiltParseError {
+                        col: hp.peek().col,
+                        message: "duplicate scope selector in fsm header".into(),
+                    });
+                }
+                selector = Some(hp.parse_selector()?);
+            }
+            Tok::Ident(k)
+                if matches!(k.to_ascii_lowercase().as_str(), "init" | "start" | "initial") =>
+            {
+                hp.advance();
+                hp.expect(Tok::Eq, "'=' after init")?;
+                let st = match hp.peek().kind.clone() {
+                    Tok::Str(s) => {
+                        hp.advance();
+                        s
+                    }
+                    _ => hp.parse_slug_ident("init state name")?,
+                };
+                if !is_valid_state_name(&st) {
+                    return Err(SiltParseError {
+                        col: hp.peek().col,
+                        message: format!("invalid fsm init state '{st}'"),
+                    });
+                }
+                init_state = Some(st);
+            }
+            other => {
+                return Err(SiltParseError {
+                    col: hp.peek().col,
+                    message: format!("unexpected token {other:?} in fsm header"),
+                });
+            }
+        }
+    }
+
+    let sel = selector.ok_or_else(|| SiltParseError {
+        col: 1,
+        message: "fsm requires a scope selector (e.g. `@r[own]`)".into(),
+    })?;
+    let (scope, scope_cond) = compile_selector_to_policy(&sel)?;
+
+    if clauses.is_empty() {
+        return Err(SiltParseError {
+            col: 1,
+            message: "fsm requires at least one transition clause (`:: FROM: cond -> actions => TO`)"
+                .into(),
+        });
+    }
+
+    let mut transitions = Vec::with_capacity(clauses.len());
+    for clause in clauses {
+        let Some(colon_idx) = find_outside_quotes(clause, ":") else {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!(
+                    "fsm transition '{clause}' missing `<FROM_STATE>:` prefix"
+                ),
+            });
+        };
+        let from_state = strip_quotes(clause[..colon_idx].trim()).to_string();
+        if from_state != "*" && !is_valid_state_name(&from_state) {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!("invalid fsm from-state '{from_state}'"),
+            });
+        }
+        let body = clause[colon_idx + 1..].trim();
+        let Some(fat_idx) = rfind_outside_quotes(body, "=>") else {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!(
+                    "fsm transition '{clause}' missing `=> <TO_STATE>` target"
+                ),
+            });
+        };
+        let lhs = body[..fat_idx].trim();
+        let to_state = strip_quotes(body[fat_idx + 2..].trim()).to_string();
+        if !is_valid_state_name(&to_state) {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!("invalid fsm to-state '{to_state}'"),
+            });
+        }
+
+        let (cond_str, acts_str) = if let Some(arrow_idx) = find_outside_quotes(lhs, "->") {
+            (lhs[..arrow_idx].trim(), lhs[arrow_idx + 2..].trim())
+        } else {
+            (lhs, "")
+        };
+
+        if cond_str.is_empty() {
+            return Err(SiltParseError {
+                col: 1,
+                message: format!("fsm transition '{clause}' has empty condition"),
+            });
+        }
+
+        let cond_tokens = lex_siltlang(cond_str)?;
+        let mut cp = SiltParser {
+            tokens: cond_tokens,
+            pos: 0,
+        };
+        let filter_expr = cp.parse_filter_or()?;
+        if !matches!(cp.peek().kind, Tok::Eof) {
+            let t = cp.peek();
+            return Err(SiltParseError {
+                col: t.col,
+                message: format!(
+                    "unexpected trailing token {:?} in fsm condition '{cond_str}'",
+                    t.kind
+                ),
+            });
+        }
+        let mut condition = compile_filter_expr(&filter_expr)?;
+        if let Some(ref extra) = scope_cond {
+            condition = BoolExpr::And(Box::new(extra.clone()), Box::new(condition));
+        }
+
+        let actions = if acts_str.is_empty() {
+            Vec::new()
+        } else {
+            let act_tokens = lex_siltlang(acts_str)?;
+            let mut ap = SiltParser {
+                tokens: act_tokens,
+                pos: 0,
+            };
+            let mut list = vec![ap.parse_policy_action_item()?];
+            while matches!(ap.peek().kind, Tok::Comma) {
+                ap.advance();
+                list.push(ap.parse_policy_action_item()?);
+            }
+            if !matches!(ap.peek().kind, Tok::Eof) {
+                let t = ap.peek();
+                return Err(SiltParseError {
+                    col: t.col,
+                    message: format!(
+                        "unexpected trailing token {:?} in fsm actions '{acts_str}'",
+                        t.kind
+                    ),
+                });
+            }
+            list
+        };
+
+        transitions.push(FsmTransition {
+            from_state,
+            condition,
+            actions,
+            to_state,
+        });
+    }
+
+    let init_state = match init_state {
+        Some(st) => st,
+        None => {
+            let first = &transitions[0].from_state;
+            if first == "*" {
+                return Err(SiltParseError {
+                    col: 1,
+                    message: "fsm starting with wildcard `*:` requires explicit `init=<STATE>`".into(),
+                });
+            }
+            first.clone()
+        }
+    };
+
+    Ok(SiltStmt::FsmSet(CompiledFsm {
+        name,
+        source: full_source.to_string(),
+        scope,
+        init_state,
+        transitions,
+        entity_states: BTreeMap::new(),
+        trigger_count: 0,
+        last_fired_tick: 0,
+        created_tick: 0,
+    }))
 }
 
 /// Map terse SiltLang metric aliases to canonical `EpistemicLedger` / `PolicySchemaRegistry` keys.
@@ -926,6 +1313,11 @@ impl SiltParser {
                     | "abdicate"
                     | "hire_mercs"
                     | "hire"
+                    | "build"
+                    | "zone"
+                    | "charter"
+                    | "adopt_codex"
+                    | "adopt"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1016,12 +1408,12 @@ impl SiltParser {
     fn parse_selector(&mut self) -> Result<Selector, SiltParseError> {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
-        let tag = self.expect_ident("collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur)")?;
+        let tag = self.expect_ident("collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm)")?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm)"
                 ),
             });
         };
@@ -1460,7 +1852,9 @@ fn compile_selector_to_policy(
         | Collection::Officials
         | Collection::Pops
         | Collection::Markets
-        | Collection::Currency => {
+        | Collection::Currency
+        | Collection::Districts
+        | Collection::Fsms => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -1935,6 +2329,145 @@ mod tests {
                 assert_eq!(actions[0].args[0].value, ValueLit::Int(250));
             }
             other => panic!("expected region-targeted hire_mercs Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_fsm_mini_ai_and_remove() {
+        let prog = concat!(
+            "fsm:granary @r[own] init=CALM ",
+            ":: CALM: food_d<22 | ?crust -> ration(.75), !M:low => ALERT ",
+            ":: ALERT: food_d>=28 -> ration(1.0) => CALM; ",
+            "fsm:granary -"
+        );
+        let stmts = parse_siltlang(prog).expect("fsm mini-ai and remove should parse");
+        assert_eq!(stmts.len(), 2);
+
+        match &stmts[0] {
+            SiltStmt::FsmSet(fsm) => {
+                assert_eq!(fsm.name, "granary");
+                assert_eq!(fsm.scope, ScopeExpr::OwnRegions);
+                assert_eq!(fsm.init_state, "CALM");
+                assert_eq!(fsm.transitions.len(), 2);
+
+                let t0 = &fsm.transitions[0];
+                assert_eq!(t0.from_state, "CALM");
+                assert_eq!(t0.to_state, "ALERT");
+                assert_eq!(t0.actions.len(), 2);
+                assert_eq!(t0.actions[0].name, "set_ration");
+                assert_eq!(t0.actions[0].args[0].value, ValueLit::Float(0.75));
+                assert_eq!(t0.actions[1].name, "alert");
+                assert!(matches!(t0.condition, BoolExpr::Or(_, _)));
+
+                let t1 = &fsm.transitions[1];
+                assert_eq!(t1.from_state, "ALERT");
+                assert_eq!(t1.to_state, "CALM");
+                assert_eq!(t1.actions.len(), 1);
+                assert_eq!(t1.actions[0].name, "set_ration");
+                assert_eq!(
+                    t1.condition,
+                    BoolExpr::Compare {
+                        metric: "reported_food_days".into(),
+                        op: CompOp::Ge,
+                        value: ValueLit::Int(28),
+                    }
+                );
+            }
+            other => panic!("expected FsmSet, got {other:?}"),
+        }
+
+        assert_eq!(
+            stmts[1],
+            SiltStmt::FsmRemove {
+                name: "granary".into()
+            }
+        );
+
+        // Also verify newline-separated clauses and action-less transitions (`->` omitted)
+        let multiline = "fsm:watch @r[own] init=CALM\nCALM: food_d<18 => ALERT\nALERT: food_d>=25 -> ration(1.0) => CALM";
+        let m_stmt = parse_siltlang_stmt(multiline).expect("multiline fsm should parse");
+        match m_stmt {
+            SiltStmt::FsmSet(fsm) => {
+                assert_eq!(fsm.name, "watch");
+                assert_eq!(fsm.transitions.len(), 2);
+                assert!(fsm.transitions[0].actions.is_empty());
+                assert_eq!(fsm.transitions[0].to_state, "ALERT");
+                assert_eq!(fsm.transitions[1].actions[0].name, "set_ration");
+            }
+            other => panic!("expected FsmSet for multiline, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_city_building_and_codex_actions() {
+        let prog = concat!(
+            "@d{region,charter,roads,buildings}; ",
+            "@fsm{name,init,triggers}; ",
+            "! charter(e5, planned); ",
+            "build(granary, e5); ",
+            "zone(e5, road, 6, 8); ",
+            "adopt_codex(codex_fsm_granary)"
+        );
+        let stmts = parse_siltlang(prog).expect("city building and codex actions should parse");
+        assert_eq!(stmts.len(), 6);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Districts);
+                assert_eq!(fields, &["region", "charter", "roads", "buildings"]);
+            }
+            other => panic!("expected @d Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Fsms);
+                assert_eq!(fields, &["name", "init", "triggers"]);
+            }
+            other => panic!("expected @fsm Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "charter");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e5".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("planned".into()));
+            }
+            other => panic!("expected charter Action, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "build");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("granary".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e5".into()));
+            }
+            other => panic!("expected build Action, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "zone");
+                assert_eq!(actions[0].args.len(), 4);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e5".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("road".into()));
+                assert_eq!(actions[0].args[2].value, ValueLit::Int(6));
+                assert_eq!(actions[0].args[3].value, ValueLit::Int(8));
+            }
+            other => panic!("expected zone Action, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "adopt_codex");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(
+                    actions[0].args[0].value,
+                    ValueLit::Ident("codex_fsm_granary".into())
+                );
+            }
+            other => panic!("expected adopt_codex Action, got {other:?}"),
         }
     }
 }

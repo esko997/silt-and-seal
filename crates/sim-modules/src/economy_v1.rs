@@ -42,6 +42,32 @@ fn ensure_currency(world: &mut WorldState, actor_id: ActorId) -> &mut CurrencySt
         .or_insert_with(|| CurrencyState::new(actor_id, format!("C{}", actor_id.0)))
 }
 
+fn region_has_sect_tenet(
+    world: &WorldState,
+    rid: RegionId,
+    tenet: SectTenet,
+    min_pop: i64,
+) -> bool {
+    let Some(sid) = world.graph.region_primary_site(rid) else {
+        return false;
+    };
+    let Some(cohorts) = world.pops.get(&sid) else {
+        return false;
+    };
+    let adherents: i64 = cohorts
+        .iter()
+        .filter(|c| {
+            world
+                .sects
+                .get(&c.creed)
+                .map(|s| s.tenets.contains(&tenet))
+                .unwrap_or(false)
+        })
+        .map(|c| c.size.max(0))
+        .sum();
+    adherents >= min_pop
+}
+
 fn execute_default(
     actor_id: ActorId,
     tick: u64,
@@ -618,6 +644,11 @@ impl SimModule for EconomyV1 {
             let mut demand_spores = 0.0;
             let mut site_tax_coin = 0.0;
 
+            let refuses_canal_tax =
+                region_has_sect_tenet(ctx.world, rid, SectTenet::RefusesCanalTax, 30);
+            let has_black_market_guild =
+                region_has_sect_tenet(ctx.world, rid, SectTenet::BlackMarketGuild, 30);
+
             if let Some(cohorts) = ctx.world.pops.get_mut(&sid) {
                 for cohort in cohorts.iter_mut() {
                     let headcount = (cohort.size.max(0) as f64) / 100.0;
@@ -631,6 +662,19 @@ impl SimModule for EconomyV1 {
                     site_tax_coin += (gross_wage * region_tax) * headcount * 0.45;
 
                     cohort.wealth += net_wage;
+                    if refuses_canal_tax
+                        && ctx
+                            .world
+                            .sects
+                            .get(&cohort.creed)
+                            .map(|s| s.tenets.contains(&SectTenet::RefusesCanalTax))
+                            .unwrap_or(false)
+                    {
+                        cohort.wealth += 0.4;
+                    }
+                    if has_black_market_guild {
+                        cohort.wealth += 0.25;
+                    }
 
                     // Priority spending: Survival -> Everyday -> Status
                     let spend_surv = cohort.wealth.min(surv_cost);
@@ -662,11 +706,14 @@ impl SimModule for EconomyV1 {
             }
 
             if let Some(aid) = controller {
-                let effective_tax = if ctx.world.seized_customs.contains_key(&rid) {
+                let mut effective_tax = if ctx.world.seized_customs.contains_key(&rid) {
                     site_tax_coin * 0.60
                 } else {
                     site_tax_coin
                 };
+                if refuses_canal_tax {
+                    effective_tax *= 0.80;
+                }
                 *actor_tax_income.entry(aid).or_insert(0.0) += effective_tax;
             }
 
@@ -1038,12 +1085,17 @@ impl SimModule for EconomyV1 {
                             .get(&res)
                             .copied()
                             .unwrap_or_else(|| base_resource_price(res));
-                        let tariff = ctx
+                        let mut tariff = ctx
                             .world
                             .route_tariffs
                             .get(&(route.id, res))
                             .copied()
                             .unwrap_or(0.0);
+                        if region_has_sect_tenet(ctx.world, origin, SectTenet::BlackMarketGuild, 30)
+                            || region_has_sect_tenet(ctx.world, dest, SectTenet::BlackMarketGuild, 30)
+                        {
+                            tariff *= 0.50;
+                        }
                         let spread = (dest_p * dest_fx) - orig_p - tariff;
                         if spread > 0.45 && best.map(|b| spread > b.3).unwrap_or(true) {
                             best = Some((origin, dest, res, spread));

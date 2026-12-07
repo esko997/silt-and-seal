@@ -132,6 +132,13 @@ pub enum EventKind {
     MercenaryContracted,
     MercenaryDefected,
     CultProselytized,
+    // Slice 5 (D5): Mutating Sects, Living Cities, FSM Mini-AIs & Codex-Chips
+    SectFounded,
+    BuildingStarted,
+    BuildingCompleted,
+    FsmTransitioned,
+    CodexInscribed,
+    CodexAdopted,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

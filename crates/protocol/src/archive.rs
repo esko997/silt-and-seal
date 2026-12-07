@@ -9,6 +9,7 @@ pub enum EntryKind {
     Dossier,
     Charter,
     RuinFragment,
+    CodexChip,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

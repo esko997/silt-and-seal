@@ -9,6 +9,67 @@ pub struct PopsV1 {
     pub last_schism_tick: BTreeMap<RegionId, u64>,
 }
 
+const SECT_PREFIXES: &[&str] = &[
+    "Brine-Fasters",
+    "Glass-Veiled",
+    "Silt-Tithers",
+    "Ash-Scribes",
+    "Cistern-Breakers",
+    "Amber-Cantors",
+    "Hollow-Watchers",
+    "Salt-Sworn",
+];
+
+const SECT_COLORS: &[&str] = &[
+    "#d96be8", "#e89f43", "#57d6c8", "#e86868", "#9ce062", "#c49cff",
+];
+
+const ALL_TENETS: [SectTenet; 6] = [
+    SectTenet::RefusesCanalTax,
+    SectTenet::HoardsSpores,
+    SectTenet::ProtectsArchives,
+    SectTenet::PacifistLevy,
+    SectTenet::ZealousMilitia,
+    SectTenet::BlackMarketGuild,
+];
+
+fn build_procedural_sect(
+    rid: RegionId,
+    region_name: &str,
+    tick: u64,
+    existing_count: usize,
+) -> SectDefinition {
+    let h = rid.0.wrapping_mul(2_654_435_761) ^ tick.wrapping_mul(40_503);
+    let prefix = SECT_PREFIXES[(h as usize) % SECT_PREFIXES.len()];
+    let color_hex = SECT_COLORS[existing_count % SECT_COLORS.len()].to_string();
+    let t1 = ALL_TENETS[(h as usize) % ALL_TENETS.len()];
+    let mut tenets = vec![t1];
+    if (h >> 4) % 3 != 0 {
+        let mut idx2 = ((h >> 8) as usize + 1) % ALL_TENETS.len();
+        if ALL_TENETS[idx2] == t1 {
+            idx2 = (idx2 + 1) % ALL_TENETS.len();
+        }
+        let mut t2 = ALL_TENETS[idx2];
+        if (t1 == SectTenet::PacifistLevy && t2 == SectTenet::ZealousMilitia)
+            || (t1 == SectTenet::ZealousMilitia && t2 == SectTenet::PacifistLevy)
+        {
+            t2 = ALL_TENETS[(idx2 + 1) % ALL_TENETS.len()];
+            if t2 == t1 {
+                t2 = ALL_TENETS[(idx2 + 2) % ALL_TENETS.len()];
+            }
+        }
+        tenets.push(t2);
+    }
+    SectDefinition {
+        id: format!("sect_{}_{}", rid.0, tick),
+        name: format!("{prefix} of {region_name}"),
+        origin_region: rid,
+        formed_tick: tick,
+        tenets,
+        color_hex,
+    }
+}
+
 fn state_creed_for_region(world: &WorldState, rid: RegionId) -> &'static str {
     if let Some(owner) = world.graph.region_controller.get(&rid).copied().flatten() {
         let tags = world
@@ -221,6 +282,13 @@ impl SimModule for PopsV1 {
                 continue;
             };
             let state_creed = state_creed_for_region(ctx.world, rid);
+            let region_name = ctx
+                .world
+                .graph
+                .regions
+                .get(&rid)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| rid.to_string());
             let region_tax = ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.20);
             let has_archive = ctx
                 .world
@@ -380,6 +448,45 @@ impl SimModule for PopsV1 {
                                         }),
                                         ChronicleTier::Notable,
                                     );
+
+                                    // D5: Mutating Local Sects — mint procedural sect with mechanical tenets
+                                    let region_has_sect = ctx
+                                        .world
+                                        .sects
+                                        .values()
+                                        .any(|s| s.origin_region == rid);
+                                    if ctx.world.sects.len() < 12 && !region_has_sect {
+                                        let sect = build_procedural_sect(
+                                            rid,
+                                            &region_name,
+                                            ctx.tick,
+                                            ctx.world.sects.len(),
+                                        );
+                                        let sect_id = sect.id.clone();
+                                        let sect_name = sect.name.clone();
+                                        let tenet_strs: Vec<&'static str> =
+                                            sect.tenets.iter().map(|t| t.as_str()).collect();
+                                        ctx.world.sects.insert(sect_id.clone(), sect);
+                                        cohorts[min_idx].creed = sect_id.clone();
+                                        cohorts.sort_by(|a, b| {
+                                            a.profession
+                                                .cmp(&b.profession)
+                                                .then_with(|| a.creed.cmp(&b.creed))
+                                        });
+                                        ctx.bus.emit(
+                                            ctx.tick,
+                                            "pops.v1",
+                                            EventKind::SectFounded,
+                                            rid,
+                                            vec![sid],
+                                            serde_json::json!({
+                                                "sect_id": sect_id,
+                                                "name": sect_name,
+                                                "tenets": tenet_strs,
+                                            }),
+                                            ChronicleTier::Historic,
+                                        );
+                                    }
                                 }
                             }
                         }
@@ -544,6 +651,59 @@ impl SimModule for PopsV1 {
                                         (est.influence * 0.85 + pop_share * 0.15).clamp(0.05, 0.65);
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // D. Mechanical Sect Tenet Effects (every 30 ticks)
+            if ctx.tick % 30 == 0 && !ctx.world.sects.is_empty() {
+                let (spores_adherents, militia_adherents) = ctx
+                    .world
+                    .pops
+                    .get(&sid)
+                    .map(|cohorts| {
+                        let mut sp = 0i64;
+                        let mut mil = 0i64;
+                        for c in cohorts {
+                            if let Some(sect) = ctx.world.sects.get(&c.creed) {
+                                let sz = c.size.max(0);
+                                if sect.tenets.contains(&SectTenet::HoardsSpores) {
+                                    sp += sz;
+                                }
+                                if sect.tenets.contains(&SectTenet::ZealousMilitia) {
+                                    mil += sz;
+                                }
+                            }
+                        }
+                        (sp, mil)
+                    })
+                    .unwrap_or((0, 0));
+
+                if spores_adherents >= 40 {
+                    ctx.world
+                        .pending_stock_deltas
+                        .push((sid, ResourceKind::Spores, 8));
+                }
+                if militia_adherents >= 30 {
+                    for est in ctx.world.graph.estates.values_mut() {
+                        if est.region_id == rid {
+                            est.unrest = (est.unrest - 0.03).max(0.02);
+                        }
+                    }
+                    let controller = ctx
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&rid)
+                        .copied()
+                        .flatten();
+                    for army in ctx.world.graph.armies.values_mut() {
+                        if army.active
+                            && army.location.current_region() == rid
+                            && Some(army.owner_actor_id) == controller
+                        {
+                            army.morale = (army.morale + 0.03).min(1.0);
                         }
                     }
                 }

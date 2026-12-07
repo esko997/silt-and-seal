@@ -2,8 +2,8 @@ use crate::module::{LegendsCtx, OrderCtx, PolicyCtx, SimModule, TickCtx};
 use crate::truth::{compute_epistemic_diff, EpistemicLedger};
 use crate::world::{EventBus, WorldState};
 use policy_dsl::{
-    parse_policy, Arg, CompiledPolicy, EpistemicEvalContext, PolicyAction, PolicySchemaRegistry,
-    PolicyVm, ScopeExpr, ValidationReport,
+    parse_policy, Arg, CompiledFsm, CompiledPolicy, EpistemicEvalContext, PolicyAction,
+    PolicySchemaRegistry, PolicyTraceEntry, PolicyVm, ScopeExpr, ValidationReport,
 };
 use protocol::*;
 use rand::SeedableRng;
@@ -193,7 +193,100 @@ impl SimEngine {
         } else {
             list.push(compiled);
         }
+        // Automatically inscribe standing policy onto a physical stealable CodexChip in capital archive!
+        self.inscribe_codex_chip(
+            actor_id,
+            &format!("codex_p_{}", ast.name),
+            &format!("Policy Codex: {}", ast.name),
+            source,
+            vec!["codex".into(), "policy".into(), ast.name.clone()],
+        );
         Ok(report)
+    }
+
+    pub fn set_fsm(&mut self, actor_id: ActorId, mut fsm: CompiledFsm) {
+        fsm.created_tick = self.world.tick;
+        let name = fsm.name.clone();
+        let source = fsm.source.clone();
+        let list = self.world.actor_fsms.entry(actor_id).or_default();
+        if let Some(slot) = list.iter_mut().find(|f| f.name == name) {
+            // Preserve live per-entity states when updating an existing FSM in place
+            fsm.entity_states = slot.entity_states.clone();
+            fsm.trigger_count = slot.trigger_count;
+            *slot = fsm;
+        } else {
+            list.push(fsm);
+        }
+        // Automatically inscribe classical FSM mini-AI onto a physical stealable CodexChip!
+        self.inscribe_codex_chip(
+            actor_id,
+            &format!("codex_fsm_{name}"),
+            &format!("FSM Automaton Chip: {name}"),
+            &source,
+            vec!["codex".into(), "fsm".into(), "automaton".into(), name],
+        );
+    }
+
+    pub fn remove_fsm(&mut self, actor_id: ActorId, name: &str) -> bool {
+        if let Some(list) = self.world.actor_fsms.get_mut(&actor_id) {
+            let before = list.len();
+            list.retain(|f| f.name != name);
+            return list.len() < before;
+        }
+        false
+    }
+
+    /// Inscribe a SiltLang policy or FSM onto a physical CodexChip inside the actor's archive.
+    pub fn inscribe_codex_chip(
+        &mut self,
+        actor_id: ActorId,
+        entry_id: &str,
+        title: &str,
+        code_body: &str,
+        tags: Vec<String>,
+    ) {
+        let own_sites: BTreeSet<SiteId> = self.world.graph.actor_sites(actor_id).into_iter().collect();
+        let target_arc = self
+            .world
+            .graph
+            .archives
+            .values_mut()
+            .find(|a| own_sites.contains(&a.site_id));
+        let Some(arc) = target_arc else {
+            return;
+        };
+        let tick = self.world.tick;
+        if let Some(existing) = arc.entries.get_mut(entry_id) {
+            existing.body = code_body.to_string();
+            existing.clarity = 1.0;
+            existing.last_recopied_tick = tick;
+            existing.record_event(tick, Some(actor_id), "revised", "Archon updated Codex-Chip logic");
+        } else if arc.entries.len() < arc.capacity_slots as usize {
+            let mut entry = ArchiveEntry {
+                entry_id: entry_id.to_string(),
+                kind: EntryKind::CodexChip,
+                tags,
+                title: title.to_string(),
+                body: code_body.to_string(),
+                authored_tick: tick,
+                last_recopied_tick: tick,
+                clarity: 1.0,
+                provenance: EntryProvenance::Authored,
+                biography: Vec::new(),
+            };
+            entry.record_event(tick, Some(actor_id), "inscribed", "Etched onto brass Codex-Chip");
+            let arc_id = arc.id;
+            arc.entries.insert(entry_id.to_string(), entry);
+            self.bus.emit(
+                tick,
+                "kernel",
+                EventKind::CodexInscribed,
+                actor_id,
+                vec![arc_id],
+                serde_json::json!({ "entry_id": entry_id, "title": title }),
+                ChronicleTier::Minor,
+            );
+        }
     }
 
     pub fn remove_policy(&mut self, actor_id: ActorId, name: &str) -> bool {
@@ -323,21 +416,120 @@ impl SimEngine {
             .collect();
 
         let mut all_actions: Vec<PolicyAction> = Vec::new();
+        let mut new_traces: Vec<PolicyTraceEntry> = Vec::new();
+        let mut fsm_transitions_log: Vec<(ActorId, String, EntityId, String, String)> = Vec::new();
         let mut cooldowns = std::mem::take(&mut self.world.policy_cooldowns);
+        let mut all_fsms = std::mem::take(&mut self.world.actor_fsms);
         for aid in actor_ids {
             let policies = self.world.policies.get(&aid).cloned().unwrap_or_default();
-            if policies.is_empty() {
-                continue;
-            }
-            let cap = self.world.bureaucratic_capacity(aid);
             let ctx = WorldEpistemicCtx {
                 world: &self.world,
                 actor_id: aid,
             };
-            let eval = PolicyVm::evaluate_actor(&policies, &mut cooldowns, cap, self.world.seed, &ctx);
-            all_actions.extend(eval.actions);
+            let truth_ctx = WorldTruthEvalCtx {
+                world: &self.world,
+                actor_id: aid,
+            };
+            if !policies.is_empty() {
+                let cap = self.world.bureaucratic_capacity(aid);
+                let eval = PolicyVm::evaluate_actor(&policies, &mut cooldowns, cap, self.world.seed, &ctx);
+                for act in &eval.actions {
+                    new_traces.push(PolicyTraceEntry {
+                        tick,
+                        actor_id: aid,
+                        rule_name: act.policy_name.clone(),
+                        is_fsm: false,
+                        entity_id: act.target_entity,
+                        outcome: "fired".into(),
+                        detail: format!("policy {} -> {}", act.policy_name, act.action_name),
+                        from_state: None,
+                        to_state: None,
+                    });
+                }
+                // Spectator-only `BLINDED BY LIE!` detection for policies
+                if let Some(ledger) = self.world.ledgers.get(&aid) {
+                    for p in &policies {
+                        let ep_matches: BTreeSet<EntityId> = PolicyVm::dry_run(&p.ast, &ctx).into_iter().collect();
+                        let tr_matches = PolicyVm::dry_run(&p.ast, &truth_ctx);
+                        for eid in tr_matches {
+                            if !ep_matches.contains(&eid) && ledger.entity_has_active_deception(eid) {
+                                new_traces.push(PolicyTraceEntry {
+                                    tick,
+                                    actor_id: aid,
+                                    rule_name: p.ast.name.clone(),
+                                    is_fsm: false,
+                                    entity_id: eid,
+                                    outcome: "blinded_by_lie".into(),
+                                    detail: format!("Policy '{}' failed to fire because falsified reports hid true crisis", p.ast.name),
+                                    from_state: None,
+                                    to_state: None,
+                                });
+                            }
+                        }
+                    }
+                }
+                all_actions.extend(eval.actions);
+            }
+
+            // Evaluate classical SiltLang FSM Mini-AIs for this actor
+            if let Some(fsms) = all_fsms.get_mut(&aid) {
+                for fsm in fsms.iter_mut() {
+                    let step_out = fsm.evaluate(&ctx, Some(&truth_ctx));
+                    for (fname, eid, from_s, to_s) in step_out.transitions {
+                        fsm_transitions_log.push((aid, fname.clone(), eid, from_s.clone(), to_s.clone()));
+                        new_traces.push(PolicyTraceEntry {
+                            tick,
+                            actor_id: aid,
+                            rule_name: fname.clone(),
+                            is_fsm: true,
+                            entity_id: eid,
+                            outcome: "transitioned".into(),
+                            detail: format!("FSM {fname}: {from_s} => {to_s}"),
+                            from_state: Some(from_s),
+                            to_state: Some(to_s),
+                        });
+                    }
+                    if let Some(ledger) = self.world.ledgers.get(&aid) {
+                        for (fname, eid, cur_s, would_s) in step_out.blinded {
+                            if ledger.entity_has_active_deception(eid) {
+                                new_traces.push(PolicyTraceEntry {
+                                    tick,
+                                    actor_id: aid,
+                                    rule_name: fname.clone(),
+                                    is_fsm: true,
+                                    entity_id: eid,
+                                    outcome: "blinded_by_lie".into(),
+                                    detail: format!("FSM '{fname}' stuck in {cur_s} (missed => {would_s}) due to falsified reports!"),
+                                    from_state: Some(cur_s),
+                                    to_state: Some(would_s),
+                                });
+                            }
+                        }
+                    }
+                    all_actions.extend(step_out.actions);
+                }
+            }
         }
         self.world.policy_cooldowns = cooldowns;
+        self.world.actor_fsms = all_fsms;
+        for (aid, fname, eid, from_s, to_s) in fsm_transitions_log {
+            self.bus.emit(
+                tick,
+                "policy-vm",
+                EventKind::FsmTransitioned,
+                aid,
+                vec![eid],
+                serde_json::json!({ "fsm": fname, "entity": eid, "from": from_s, "to": to_s }),
+                ChronicleTier::Minor,
+            );
+        }
+        if !new_traces.is_empty() {
+            self.world.policy_traces.extend(new_traces);
+            if self.world.policy_traces.len() > 80 {
+                let excess = self.world.policy_traces.len() - 80;
+                self.world.policy_traces.drain(0..excess);
+            }
+        }
 
         for action in all_actions {
             // Built-in kernel alert handling
@@ -439,6 +631,56 @@ impl SimEngine {
 struct WorldEpistemicCtx<'a> {
     world: &'a WorldState,
     actor_id: ActorId,
+}
+
+/// Ground-truth evaluator used STRICTLY for spectator `BLINDED BY LIE!` telemetry.
+/// Never exposed to actor actions or ledgers.
+struct WorldTruthEvalCtx<'a> {
+    world: &'a WorldState,
+    actor_id: ActorId,
+}
+
+impl<'a> EpistemicEvalContext for WorldTruthEvalCtx<'a> {
+    fn actor_id(&self) -> ActorId {
+        self.actor_id
+    }
+    fn current_tick(&self) -> u64 {
+        self.world.tick
+    }
+    fn resolve_scope(&self, scope: &ScopeExpr) -> Vec<EntityId> {
+        let ep = WorldEpistemicCtx {
+            world: self.world,
+            actor_id: self.actor_id,
+        };
+        ep.resolve_scope(scope)
+    }
+    fn get_metric(&self, entity_id: EntityId, metric: &str) -> Option<FieldValue> {
+        self.world
+            .truth
+            .get_measured(entity_id, metric)
+            .cloned()
+            .or_else(|| self.world.truth.get_hidden(entity_id, metric).cloned())
+    }
+    fn eval_predicate(&self, entity_id: EntityId, name: &str, args: &[Arg]) -> bool {
+        match name {
+            "has_symptom" => {
+                let sym = args.first().and_then(|a| a.value.as_str()).unwrap_or("");
+                self.world
+                    .truth
+                    .entities
+                    .get(&entity_id)
+                    .map(|t| t.symptoms.contains(sym) || t.symptoms.contains(&format!("sym:{sym}")))
+                    .unwrap_or(false)
+            }
+            _ => {
+                let ep = WorldEpistemicCtx {
+                    world: self.world,
+                    actor_id: self.actor_id,
+                };
+                ep.eval_predicate(entity_id, name, args)
+            }
+        }
+    }
 }
 
 impl<'a> EpistemicEvalContext for WorldEpistemicCtx<'a> {

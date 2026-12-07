@@ -171,6 +171,33 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                 Err(format!("policy '{name}' not found"))
             }
         }
+        SiltStmt::FsmRemove { name } => {
+            if rt.engine.remove_fsm(aid, &name) {
+                Ok(format!("fsm '{name}' removed"))
+            } else {
+                Err(format!("fsm '{name}' not found"))
+            }
+        }
+        SiltStmt::FsmSet(fsm) => {
+            let mut states: Vec<String> = vec![fsm.init_state.clone()];
+            for tr in &fsm.transitions {
+                if tr.from_state != "*" && !states.iter().any(|s| s == &tr.from_state) {
+                    states.push(tr.from_state.clone());
+                }
+                if !states.iter().any(|s| s == &tr.to_state) {
+                    states.push(tr.to_state.clone());
+                }
+            }
+            rt.consume_decree_budget(aid).map_err(|(u, l)| {
+                format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+            })?;
+            let name = fsm.name.clone();
+            rt.engine.set_fsm(aid, fsm);
+            Ok(format!(
+                "fsm '{name}' installed (states={}, codex chip inscribed)",
+                states.join(",")
+            ))
+        }
         SiltStmt::PolicySet { ast, canonical } => {
             let (rep, matches) = rt
                 .engine
@@ -289,9 +316,20 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                 ));
             }
             let mut notes = Vec::new();
+            let mut adopted_actions: BTreeSet<usize> = BTreeSet::new();
             for row in targets {
                 let eid = row.entity_id();
-                for act in &actions {
+                for (act_idx, act) in actions.iter().enumerate() {
+                    if matches!(
+                        act.name.to_ascii_lowercase().as_str(),
+                        "adopt_codex" | "adopt"
+                    ) {
+                        if adopted_actions.insert(act_idx) {
+                            let note = exec_adopt_codex(rt, aid, act)?;
+                            notes.push(note);
+                        }
+                        continue;
+                    }
                     let (verb, params) =
                         build_order_from_action(&rt.engine.world, selector.collection, eid, act)?;
                     let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
@@ -307,6 +345,148 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             Ok(notes.join("; "))
         }
     }
+}
+
+fn exec_adopt_codex(
+    rt: &mut ServerRuntime,
+    aid: ActorId,
+    act: &SiltAction,
+) -> Result<String, String> {
+    let entry_id = arg_str(&act.args, 0, &["entry_id", "id", "codex", "chip"])
+        .ok_or_else(|| {
+            "adopt_codex requires an archive entry_id, e.g. `! adopt_codex(codex_fsm_guard)`"
+                .to_string()
+        })?
+        .trim()
+        .to_string();
+
+    let own_sites: BTreeSet<SiteId> = rt.engine.world.graph.actor_sites(aid).into_iter().collect();
+    let found = rt
+        .engine
+        .world
+        .graph
+        .archives
+        .values()
+        .filter(|a| own_sites.contains(&a.site_id))
+        .find_map(|a| {
+            a.entries
+                .get(&entry_id)
+                .map(|e| (a.id, e.kind, e.clarity, e.body.clone()))
+        });
+
+    let Some((arc_id, kind, clarity, body)) = found else {
+        return Err(format!(
+            "codex entry '{entry_id}' not found in your controlled archives"
+        ));
+    };
+
+    let body_trimmed = body.trim();
+    let looks_executable = kind == EntryKind::CodexChip
+        || body_trimmed.contains("fsm:")
+        || body_trimmed.contains("FSM:")
+        || body_trimmed.contains("p:")
+        || body_trimmed.contains("P:")
+        || body_trimmed.contains("POLICY ");
+    if !looks_executable {
+        return Err(format!(
+            "archive entry '{entry_id}' is not a CodexChip or executable policy/FSM"
+        ));
+    }
+
+    if clarity < 0.60 {
+        return Err(
+            "codex chip too blurred (clarity < 0.60); recopy or reconstruct first".to_string(),
+        );
+    }
+
+    let installed_desc = if body_trimmed.len() >= 7
+        && body_trimmed[..7].eq_ignore_ascii_case("policy ")
+    {
+        let (rep, _) = rt
+            .engine
+            .validate_policy(aid, body_trimmed)
+            .map_err(|e| format!("codex policy syntax error: {e}"))?;
+        if !rep.valid {
+            return Err(format!(
+                "codex policy validation error: {}",
+                rep.errors.join("; ")
+            ));
+        }
+        rt.consume_decree_budget(aid).map_err(|(u, l)| {
+            format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+        })?;
+        let _ = rt.engine.set_policy(aid, body_trimmed);
+        format!("policy:{entry_id}")
+    } else {
+        match parse_siltlang_stmt(body_trimmed) {
+            Ok(SiltStmt::FsmSet(fsm)) => {
+                let fname = fsm.name.clone();
+                rt.consume_decree_budget(aid).map_err(|(u, l)| {
+                    format!(
+                        "decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})"
+                    )
+                })?;
+                rt.engine.set_fsm(aid, fsm);
+                format!("fsm:{fname}")
+            }
+            Ok(SiltStmt::PolicySet { ast, canonical }) => {
+                let (rep, _) = rt
+                    .engine
+                    .validate_policy(aid, &canonical)
+                    .map_err(|e| format!("codex policy syntax error: {e}"))?;
+                if !rep.valid {
+                    return Err(format!(
+                        "codex policy validation error: {}",
+                        rep.errors.join("; ")
+                    ));
+                }
+                rt.consume_decree_budget(aid).map_err(|(u, l)| {
+                    format!(
+                        "decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})"
+                    )
+                })?;
+                let _ = rt.engine.set_policy(aid, &canonical);
+                format!("policy:{}", ast.name)
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "codex chip '{entry_id}' does not contain a standing policy or FSM"
+                ));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "codex chip '{entry_id}' could not be parsed as policy or FSM: {e}"
+                ));
+            }
+        }
+    };
+
+    let tick = rt.engine.world.tick;
+    if let Some(arc) = rt.engine.world.graph.archives.get_mut(&arc_id) {
+        if let Some(entry) = arc.entries.get_mut(&entry_id) {
+            entry.record_event(
+                tick,
+                Some(aid),
+                "adopted",
+                format!("Adopted {installed_desc} from Codex-Chip"),
+            );
+        }
+    }
+
+    rt.engine.bus.emit(
+        tick,
+        "siltlang",
+        EventKind::CodexAdopted,
+        aid,
+        vec![arc_id],
+        serde_json::json!({
+            "entry_id": entry_id,
+            "installed": installed_desc,
+        }),
+        ChronicleTier::Notable,
+    );
+
+    Ok(format!("adopted codex '{entry_id}'"))
 }
 
 fn clamp_str(s: String, max_chars: usize) -> String {
@@ -370,6 +550,7 @@ fn exec_agenda(w: &mut WorldState, aid: ActorId, op: AgendaOp) -> Result<String,
 enum RowRef {
     Entity(EntityId),
     Pop { site_id: SiteId, idx: usize },
+    Fsm { actor_id: ActorId, idx: usize },
 }
 
 impl RowRef {
@@ -377,6 +558,7 @@ impl RowRef {
         match *self {
             RowRef::Entity(id) => id,
             RowRef::Pop { site_id, .. } => site_id,
+            RowRef::Fsm { actor_id, .. } => actor_id,
         }
     }
 
@@ -389,6 +571,7 @@ impl RowRef {
                 .and_then(|v| v.get(idx))
                 .map(|c| c.region_id)
                 .unwrap_or(site_id),
+            RowRef::Fsm { actor_id, .. } => actor_id,
         }
     }
 }
@@ -498,6 +681,28 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
                 .collect()
         }
         Collection::Currency => vec![RowRef::Entity(aid)],
+        Collection::Districts => {
+            let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
+            w.graph
+                .regions
+                .keys()
+                .copied()
+                .filter(|rid| {
+                    own_regions.contains(rid)
+                        || ledger.map(|l| l.entities.contains_key(rid)).unwrap_or(false)
+                })
+                .map(RowRef::Entity)
+                .collect()
+        }
+        Collection::Fsms => w
+            .actor_fsms
+            .get(&aid)
+            .map(|list| {
+                (0..list.len())
+                    .map(|idx| RowRef::Fsm { actor_id: aid, idx })
+                    .collect()
+            })
+            .unwrap_or_default(),
     }
 }
 
@@ -528,14 +733,15 @@ fn eval_filter(
                         .map(|c| c.region_id == *target)
                         .unwrap_or(false)
             }
+            RowRef::Fsm { actor_id, .. } => actor_id == *target,
             RowRef::Entity(id) => {
                 id == *target
-                    || (col == Collection::Markets
+                    || (matches!(col, Collection::Markets | Collection::Districts)
                         && w.graph.region_primary_site(id) == Some(*target))
             }
         },
         FilterExpr::Own => match col {
-            Collection::Regions | Collection::Markets => {
+            Collection::Regions | Collection::Markets | Collection::Districts => {
                 w.graph.region_controller.get(&eid).copied().flatten() == Some(aid)
             }
             Collection::Sites => w.graph.site_controller.get(&eid).copied().flatten() == Some(aid),
@@ -565,7 +771,8 @@ fn eval_filter(
             | Collection::Officials
             | Collection::Estates
             | Collection::Archives
-            | Collection::Currency => true,
+            | Collection::Currency
+            | Collection::Fsms => true,
         },
         FilterExpr::BorderAny => match col {
             Collection::Routes => {
@@ -577,7 +784,7 @@ fn eval_filter(
                 let b = w.graph.region_controller.get(&r.to_region).copied().flatten() == Some(aid);
                 a ^ b
             }
-            Collection::Regions | Collection::Markets => {
+            Collection::Regions | Collection::Markets | Collection::Districts => {
                 let own = w.graph.region_controller.get(&eid).copied().flatten() == Some(aid);
                 own && w
                     .graph
@@ -600,7 +807,7 @@ fn eval_filter(
                     let cb = w.graph.region_controller.get(&r.to_region).copied().flatten();
                     (ca == Some(aid) && cb == Some(ta)) || (cb == Some(aid) && ca == Some(ta))
                 }
-                Collection::Regions | Collection::Markets => w
+                Collection::Regions | Collection::Markets | Collection::Districts => w
                     .graph
                     .neighbor_regions(eid)
                     .into_iter()
@@ -724,6 +931,10 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
         Collection::Currency => &[
             "code", "treasury", "reserves", "supply", "purity", "fx", "inf", "debt", "frozen",
         ],
+        Collection::Districts => &[
+            "region", "name", "charter", "roads", "canals", "buildings", "building",
+        ],
+        Collection::Fsms => &["name", "init", "transitions", "triggers", "states"],
     }
 }
 
@@ -1211,6 +1422,102 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Districts => {
+            let reg = w.graph.regions.get(&eid)?;
+            let grid = w.districts.get(&eid);
+            match f.as_str() {
+                "id" | "region" | "region_id" => Some(FieldValue::Entity(eid)),
+                "name" => Some(FieldValue::Text(reg.name.clone())),
+                "charter" => {
+                    let mode = match grid.map(|g| g.charter).unwrap_or_default() {
+                        UrbanCharter::OrganicSprawl => "organic",
+                        UrbanCharter::PlannedGrid => "planned",
+                    };
+                    Some(FieldValue::Text(mode.to_string()))
+                }
+                "roads" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::Road))
+                        .unwrap_or(0) as i64,
+                )),
+                "canals" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::Canal))
+                        .unwrap_or(0) as i64,
+                )),
+                "farms" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::FarmTerrace))
+                        .unwrap_or(0) as i64,
+                )),
+                "quarries" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::Quarry))
+                        .unwrap_or(0) as i64,
+                )),
+                "bazaars" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::Bazaar))
+                        .unwrap_or(0) as i64,
+                )),
+                "tenements" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::Tenement))
+                        .unwrap_or(0) as i64,
+                )),
+                "granaries" => Some(FieldValue::Int(
+                    grid.map(|g| g.count_completed(DistrictTileKind::Granary))
+                        .unwrap_or(0) as i64,
+                )),
+                "buildings" => {
+                    let cnt = grid
+                        .map(|g| {
+                            g.cells
+                                .iter()
+                                .filter(|c| {
+                                    c.is_complete()
+                                        && !matches!(
+                                            c.kind,
+                                            DistrictTileKind::Road
+                                                | DistrictTileKind::Canal
+                                                | DistrictTileKind::Ruin
+                                        )
+                                })
+                                .count()
+                        })
+                        .unwrap_or(0);
+                    Some(FieldValue::Int(cnt as i64))
+                }
+                "building" | "under_construction" => Some(FieldValue::Int(
+                    grid.map(|g| g.active_construction_count()).unwrap_or(0) as i64,
+                )),
+                _ => None,
+            }
+        }
+        Collection::Fsms => {
+            let RowRef::Fsm { actor_id, idx } = row else {
+                return None;
+            };
+            let fsm = w.actor_fsms.get(&actor_id)?.get(idx)?;
+            match f.as_str() {
+                "name" | "id" => Some(FieldValue::Text(fsm.name.clone())),
+                "init" | "init_state" => Some(FieldValue::Text(fsm.init_state.clone())),
+                "transitions" | "rules" => Some(FieldValue::Int(fsm.transitions.len() as i64)),
+                "triggers" | "trigger_count" => Some(FieldValue::Int(fsm.trigger_count as i64)),
+                "last_fired" | "last_fired_tick" => {
+                    Some(FieldValue::Int(fsm.last_fired_tick as i64))
+                }
+                "created" | "created_tick" => Some(FieldValue::Int(fsm.created_tick as i64)),
+                "states" => {
+                    if fsm.entity_states.is_empty() {
+                        Some(FieldValue::Text("-".into()))
+                    } else {
+                        let rendered: Vec<String> = fsm
+                            .entity_states
+                            .iter()
+                            .map(|(k, v)| format!("{k}:{v}"))
+                            .collect();
+                        Some(FieldValue::Text(rendered.join(",")))
+                    }
+                }
+                "source" => Some(FieldValue::Text(fsm.source.clone())),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -1268,7 +1575,7 @@ fn sanitize_tsv(s: &str) -> String {
 
 fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Option<RegionId> {
     match col {
-        Collection::Regions | Collection::Markets => Some(eid),
+        Collection::Regions | Collection::Markets | Collection::Districts => Some(eid),
         Collection::Sites => w.graph.sites.get(&eid).map(|s| s.region_id),
         Collection::Estates => w.graph.estates.get(&eid).map(|e| e.region_id),
         Collection::Archives => w.graph.archives.get(&eid).map(|a| a.region_id),
@@ -1609,8 +1916,232 @@ fn build_order_from_action(
             }
             Ok(("hire_mercs".into(), params))
         }
+        "build" | "zone" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_coord = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "to", "target"]).and_then(extract_entity);
+            let mut kind_raw = named_arg(&["kind", "tile", "building"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut x_coord = named_arg(&["x"]).and_then(extract_coord);
+            let mut y_coord = named_arg(&["y"]).and_then(extract_coord);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut coord_start = pos.len();
+
+            if kind_raw.is_none() && !pos.is_empty() {
+                let first_is_kind = pos[0]
+                    .value
+                    .as_str()
+                    .and_then(DistrictTileKind::parse)
+                    .is_some();
+                let second_is_kind = pos
+                    .get(1)
+                    .and_then(|a| a.value.as_str())
+                    .and_then(DistrictTileKind::parse)
+                    .is_some();
+                let first_is_e_str = matches!(
+                    &pos[0].value,
+                    ValueLit::Ident(s) | ValueLit::Str(s) if parse_entity_str(s).is_some()
+                );
+                let second_is_e_str = pos
+                    .get(1)
+                    .map(|a| {
+                        matches!(
+                            &a.value,
+                            ValueLit::Ident(s) | ValueLit::Str(s) if parse_entity_str(s).is_some()
+                        )
+                    })
+                    .unwrap_or(false);
+
+                if first_is_kind {
+                    kind_raw = pos[0].value.as_str().map(|s| s.to_string());
+                    if region.is_none() && second_is_e_str {
+                        region = extract_entity(&pos[1].value);
+                        coord_start = 2;
+                    } else if region.is_none()
+                        && sel_region.is_none()
+                        && pos.len() >= 2
+                        && pos.len() != 3
+                        && extract_entity(&pos[1].value).is_some()
+                    {
+                        region = extract_entity(&pos[1].value);
+                        coord_start = 2;
+                    } else {
+                        coord_start = 1;
+                    }
+                } else if second_is_kind && extract_entity(&pos[0].value).is_some() {
+                    if region.is_none() {
+                        region = extract_entity(&pos[0].value);
+                    }
+                    kind_raw = pos[1].value.as_str().map(|s| s.to_string());
+                    coord_start = 2;
+                } else if first_is_e_str && pos.len() >= 2 {
+                    if region.is_none() {
+                        region = extract_entity(&pos[0].value);
+                    }
+                    kind_raw = pos[1].value.as_str().map(|s| s.to_string());
+                    coord_start = 2;
+                } else if second_is_e_str && pos.len() >= 2 {
+                    kind_raw = pos[0].value.as_str().map(|s| s.to_string());
+                    if region.is_none() {
+                        region = extract_entity(&pos[1].value);
+                    }
+                    coord_start = 2;
+                } else {
+                    kind_raw = pos[0].value.as_str().map(|s| s.to_string());
+                    coord_start = 1;
+                }
+            } else if region.is_none() && !pos.is_empty() {
+                if let Some(r) = extract_entity(&pos[0].value) {
+                    region = Some(r);
+                    coord_start = 1;
+                } else {
+                    coord_start = 0;
+                }
+            }
+
+            if x_coord.is_none() {
+                x_coord = pos.get(coord_start).and_then(|a| extract_coord(&a.value));
+            }
+            if y_coord.is_none() {
+                y_coord = pos
+                    .get(coord_start + 1)
+                    .and_then(|a| extract_coord(&a.value));
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "build/zone requires a region, e.g. `! build(granary, e5)` or `@r[id=e5] ! build(granary)`"
+                    .to_string()
+            })?;
+            let raw_k = kind_raw.ok_or_else(|| {
+                "build/zone requires a tile kind (road|canal|granary|farm|quarry|bazaar|tenement|workshop|archive|sluice|shrine)"
+                    .to_string()
+            })?;
+            let tile_kind = DistrictTileKind::parse(&raw_k).ok_or_else(|| {
+                format!(
+                    "unknown district tile kind '{raw_k}' (valid: road, canal, granary, farm, quarry, bazaar, tenement, workshop, archive, sluice, shrine, hold, vault)"
+                )
+            })?;
+
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert(
+                "kind".into(),
+                FieldValue::Text(tile_kind.as_str().to_string()),
+            );
+            if let Some(x) = x_coord {
+                params.insert("x".into(), FieldValue::Int(x));
+            }
+            if let Some(y) = y_coord {
+                params.insert("y".into(), FieldValue::Int(y));
+            }
+            Ok(("zone_tile".into(), params))
+        }
+        "charter" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let normalize_charter = |s: &str| -> Option<&'static str> {
+                match s.trim().to_ascii_lowercase().as_str() {
+                    "organic" | "organic_sprawl" | "sprawl" => Some("organic"),
+                    "planned" | "planned_grid" | "grid" => Some("planned"),
+                    _ => None,
+                }
+            };
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = act
+                .args
+                .iter()
+                .find(|a| {
+                    a.name
+                        .as_deref()
+                        .map(|k| k.eq_ignore_ascii_case("region"))
+                        .unwrap_or(false)
+                })
+                .and_then(|a| extract_entity(&a.value));
+            let mut charter_raw = act
+                .args
+                .iter()
+                .find(|a| {
+                    a.name
+                        .as_deref()
+                        .map(|k| {
+                            k.eq_ignore_ascii_case("charter") || k.eq_ignore_ascii_case("mode")
+                        })
+                        .unwrap_or(false)
+                })
+                .and_then(|a| a.value.as_str())
+                .map(|s| s.to_string());
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if pos.len() >= 2 {
+                if pos[0].value.as_str().and_then(normalize_charter).is_some() {
+                    if charter_raw.is_none() {
+                        charter_raw = pos[0].value.as_str().map(|s| s.to_string());
+                    }
+                    if region.is_none() {
+                        region = extract_entity(&pos[1].value);
+                    }
+                } else {
+                    if region.is_none() {
+                        region = extract_entity(&pos[0].value);
+                    }
+                    if charter_raw.is_none() {
+                        charter_raw = pos[1].value.as_str().map(|s| s.to_string());
+                    }
+                }
+            } else if pos.len() == 1 && charter_raw.is_none() {
+                charter_raw = pos[0].value.as_str().map(|s| s.to_string());
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "charter requires a region, e.g. `! charter(e5, planned)` or `@r[id=e5] ! charter(planned)`"
+                    .to_string()
+            })?;
+            let raw_c = charter_raw.ok_or_else(|| {
+                "charter requires a mode (organic|planned), e.g. `! charter(e5, planned)`"
+                    .to_string()
+            })?;
+            let mode = normalize_charter(&raw_c).ok_or_else(|| {
+                format!("unknown urban charter '{raw_c}' (expected organic or planned)")
+            })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("charter".into(), FieldValue::Text(mode.to_string()));
+            Ok(("set_charter".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id))"
         )),
     }
 }
@@ -1952,6 +2483,136 @@ mod tests {
                     && e.payload["reason"] == "outbid"
             }),
             "expected MercenaryDefected(outbid) event via SiltLang autopick outbid"
+        );
+    }
+
+    #[test]
+    fn siltlang_exec_fsm_and_adopt_stolen_codex_chip() {
+        let (state, bundle) =
+            AppState::bootstrap("fsm_codex_unit", 55, None, 1000, true).expect("bootstrap");
+        let mut actors_iter = bundle.actors.values();
+        let sov_a = actors_iter.next().expect("first sovereign").actor_id;
+        let sov_b = actors_iter.next().expect("second sovereign").actor_id;
+
+        let mut rt = state.inner.try_write().unwrap();
+
+        // 1. Actor 1 installs a classical FSM mini-AI via SiltLang
+        let fsm_src = "fsm:guard @r[own] init=CALM :: CALM: food_d<22 | ?crust -> ration(.75), !M:low => ALERT :: ALERT: food_d>=28 -> ration(1.0) => CALM";
+        let stmt = parse_siltlang_stmt(fsm_src).expect("parse fsm:guard");
+        let out = exec_stmt(&mut rt, sov_a, stmt).expect("exec fsm:guard");
+        assert!(out.contains("fsm 'guard' installed"));
+        assert!(out.contains("codex chip inscribed"));
+
+        // Verify @fsm query returns the installed FSM for Actor 1
+        let q_stmt = parse_siltlang_stmt("@fsm{name,init,transitions,triggers,states}")
+            .expect("parse @fsm query");
+        let q_out = exec_stmt(&mut rt, sov_a, q_stmt).expect("exec @fsm query");
+        assert!(q_out.contains("guard\tCALM\t2\t0"));
+
+        // 2. Verify physical CodexChip `codex_fsm_guard` was automatically etched in Actor 1's archive
+        let sites_a: BTreeSet<SiteId> = rt.engine.world.graph.actor_sites(sov_a).into_iter().collect();
+        let (arc_a_site, chip) = rt
+            .engine
+            .world
+            .graph
+            .archives
+            .values()
+            .filter(|a| sites_a.contains(&a.site_id))
+            .find_map(|a| {
+                a.entries
+                    .get("codex_fsm_guard")
+                    .cloned()
+                    .map(|e| (a.site_id, e))
+            })
+            .expect("codex_fsm_guard CodexChip should be inscribed in Actor 1's archive");
+        assert_eq!(chip.kind, EntryKind::CodexChip);
+
+        // 3. Copy the chip into Actor 2's controlled archive (simulating spy theft)
+        let sites_b: BTreeSet<SiteId> = rt.engine.world.graph.actor_sites(sov_b).into_iter().collect();
+        let mut stolen_chip = chip.clone();
+        stolen_chip.provenance = EntryProvenance::StolenFrom(arc_a_site);
+        let mut blurred_chip = stolen_chip.clone();
+        blurred_chip.entry_id = "codex_fsm_guard_blurred".into();
+        blurred_chip.clarity = 0.45;
+        let arc_b_id = {
+            let arc_b = rt
+                .engine
+                .world
+                .graph
+                .archives
+                .values_mut()
+                .find(|a| sites_b.contains(&a.site_id))
+                .expect("Actor 2 should control an archive");
+            arc_b
+                .entries
+                .insert("codex_fsm_guard".into(), stolen_chip);
+            arc_b
+                .entries
+                .insert("codex_fsm_guard_blurred".into(), blurred_chip);
+            arc_b.id
+        };
+
+        // Clarity < 0.60 must be rejected cleanly
+        let blur_stmt = parse_siltlang_stmt("! adopt_codex(codex_fsm_guard_blurred)")
+            .expect("parse blurred adopt_codex");
+        let blur_err = exec_stmt(&mut rt, sov_b, blur_stmt)
+            .expect_err("blurred codex chip should be rejected");
+        assert_eq!(
+            blur_err,
+            "codex chip too blurred (clarity < 0.60); recopy or reconstruct first"
+        );
+
+        // 4. Actor 2 executes `! adopt_codex(codex_fsm_guard)` and installs `guard`!
+        let adopt_stmt = parse_siltlang_stmt("! adopt_codex(codex_fsm_guard)")
+            .expect("parse adopt_codex");
+        let adopt_out = exec_stmt(&mut rt, sov_b, adopt_stmt).expect("exec adopt_codex");
+        assert_eq!(adopt_out, "adopted codex 'codex_fsm_guard'");
+
+        let b_fsms = rt
+            .engine
+            .world
+            .actor_fsms
+            .get(&sov_b)
+            .expect("Actor 2 should now have installed FSMs");
+        assert_eq!(b_fsms.len(), 1);
+        assert_eq!(b_fsms[0].name, "guard");
+        assert_eq!(b_fsms[0].init_state, "CALM");
+        assert_eq!(b_fsms[0].transitions.len(), 2);
+
+        // Verify biography recorded "adopted" and EventKind::CodexAdopted emitted
+        let adopted_entry = rt
+            .engine
+            .world
+            .graph
+            .archives
+            .get(&arc_b_id)
+            .and_then(|a| a.entries.get("codex_fsm_guard"))
+            .expect("adopted entry present in Actor 2 archive");
+        assert!(
+            adopted_entry.biography.iter().any(|ev| ev.action == "adopted"),
+            "expected 'adopted' in CodexChip biography"
+        );
+        assert!(
+            rt.engine.bus.history.iter().any(|ev| {
+                ev.kind == EventKind::CodexAdopted
+                    && ev.primary_entity == sov_b
+                    && ev.chronicle_tier == ChronicleTier::Notable
+                    && ev.payload["entry_id"] == "codex_fsm_guard"
+            }),
+            "expected CodexAdopted Notable event on EventBus"
+        );
+
+        // 5. Verify `fsm:guard -` removes Actor 1's FSM cleanly
+        let rm_stmt = parse_siltlang_stmt("fsm:guard -").expect("parse fsm remove");
+        let rm_out = exec_stmt(&mut rt, sov_a, rm_stmt).expect("exec fsm remove");
+        assert_eq!(rm_out, "fsm 'guard' removed");
+        assert!(
+            rt.engine
+                .world
+                .actor_fsms
+                .get(&sov_a)
+                .map(|v| v.is_empty())
+                .unwrap_or(true)
         );
     }
 }

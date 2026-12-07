@@ -530,6 +530,44 @@ export const GLOSSARY = {
     what: "Plots up to 40 defining turning points across the basin's history directly over the timeline bar — Coups (✦), Exiles/Falls (☠), World Scars (☈), Defaults & Customs Seizures ($), Mutinies & Defections (⚔), and Creed Schisms (☽).",
     counterplay: "Hover any icon notch to read its narrated turning point, or click it to scrub the map straight back to that historic tick (or nearest snapshot).",
   },
+
+  // === SLICE 5: LIVING CITIES, MUTATING SECTS, FSM AUTOMATONS & CODEX-CHIPS ===
+  "codex_chip": {
+    title: "⚡ Physical Codex-Chip Cartridge",
+    subtitle: "Etched SiltLang Logic · Brass-and-Cyan Data Artifact",
+    what: "A durable physical silicon-clay cartridge stored inside a regional Scriptorium containing executable SiltLang policy or FSM code. Unlike fragile parchment, Codex-Chips can be copied, captured, stolen, and directly adopted into active governance by any sovereign who holds the vault.",
+    counterplay: "Guard Scriptorium vaults holding prized Codex-Chips against enemy spy raids; click any glowing brass-and-cyan chip on the [ARCHIVES] shelf to read its SiltLang logic and provenance lineage.",
+  },
+  "fsm_automaton": {
+    title: "⚙ SiltLang FSM Automaton (Mini-AI)",
+    subtitle: "Stateful Deterministic Governance Machine",
+    what: "A multi-state finite state machine installed by a sovereign to automate provincial reactions (e.g. CALM → ALERT → LOCKDOWN) across every scoped region. Strictly evaluates against the ruler's EpistemicLedger — never ground truth.",
+    counterplay: "Inspect live per-region state badges in [PLOTS] and [INSPECT]; remember that falsified governor reports or forged couriers can freeze an automaton in the wrong state.",
+  },
+  "blinded_by_lie": {
+    title: "⚠ Rule Blinded by Lie (rule_blinded)",
+    subtitle: "Epistemic Sabotage · Automaton / Policy Misfire",
+    what: "God-Eye telemetry proves ground truth crossed the threshold for a sovereign's standing Policy or FSM Automaton, yet the rule FAILED to fire because falsified governor reports or forged dispatches masked the crisis inside the ruler's EpistemicLedger.",
+    counterplay: "Watch for flashing crimson BLINDED BY LIE traces in [PLOTS] and [INSPECT]; only a Direct Audit or fresh verified intelligence can clear the lie and wake the blinded automaton.",
+  },
+  "urban_charter": {
+    title: "⌂ Living City Urban Charter",
+    subtitle: "ORGANIC SPRAWL vs. PLANNED GRID · 16×16 District",
+    what: "Determines how a settlement's physical 16×16 isometric district grows. Under ORGANIC SPRAWL, wealthy POPs self-build tenements, workshops, quarries, and bazaars along roads; under PLANNED GRID, growth follows rigid orthogonal avenues and sovereign decrees.",
+    counterplay: "Double-click any region to inspect its real 16×16 living layout, active scaffolding, and road network; compare civilian enterprise against sovereign decree projects.",
+  },
+  "civilian_sprawl": {
+    title: "⚒ Civilian Enterprise Construction",
+    subtitle: "Bottom-Up POP Self-Building · Animated Scaffolding",
+    what: "Prosperous local cohorts (Salvagers, Farmers, Water-Keepers, Scribes) invest accumulated wealth to lay roads, tenements, workshops, quarries, and shrines organically without waiting for royal decrees. Scaffolding ticks up each turn until completion.",
+    counterplay: "Hover any scaffolded tile in the 16×16 District Diorama to see completion percentage and whether Civilian Enterprise or Sovereign Decree initiated the build.",
+  },
+  "mutating_sect": {
+    title: "☽ Mutating Local Sect (SectDefinition)",
+    subtitle: "Procedural Institution · Mechanical Doctrinal Tenets",
+    what: "Born from severe regional creed schisms and unmet survival needs, mutating sects forge procedural identities and enforce real mechanical tenets — such as Refuses Canal Tax, Hoards Spores, Protects Archives, Pacifist Levy, Zealous Militia, or Black Market Guild.",
+    counterplay: "Check [INSPECT] for local sects and their active tenet pills; accommodate their doctrinal incentives or stabilize survival needs before sectarian tenets spread to neighboring hubs.",
+  },
 };
 
 const ALIASES = {
@@ -683,6 +721,30 @@ const ALIASES = {
   "☽": "wandering_cult",
   timeline_milestones: "era_timeline",
   milestones: "era_timeline",
+  // Slice 5: Codex-Chips, FSM Automatons, Blinded by Lie, Urban Charter & Mutating Sects
+  codex: "codex_chip",
+  codex_inscribed: "codex_chip",
+  codex_adopted: "codex_chip",
+  chip: "codex_chip",
+  fsm: "fsm_automaton",
+  automaton: "fsm_automaton",
+  fsm_transitioned: "fsm_automaton",
+  rule_blinded: "blinded_by_lie",
+  blinded: "blinded_by_lie",
+  policy_trace: "blinded_by_lie",
+  charter: "urban_charter",
+  organic_sprawl: "urban_charter",
+  planned_grid: "urban_charter",
+  district: "urban_charter",
+  scaffolding: "civilian_sprawl",
+  civilian_enterprise: "civilian_sprawl",
+  sovereign_decree: "urban_charter",
+  building_started: "civilian_sprawl",
+  building_completed: "civilian_sprawl",
+  sect: "mutating_sect",
+  sects: "mutating_sect",
+  sect_founded: "mutating_sect",
+  tenet: "mutating_sect",
 };
 
 function resolveKey(rawKey) {
@@ -1021,6 +1083,88 @@ export function explainContext(key, regionOrWorld) {
       } else {
         whyHere = `Port tariffs in ${region.name} remain under sovereign collection.`;
       }
+    } else if (canonical === "urban_charter" || canonical === "civilian_sprawl") {
+      const d = region.district;
+      if (d) {
+        const ch = String(d.charter || "organic_sprawl").replaceAll("_", " ").toUpperCase();
+        whyHere = `${region.name} charter: ${ch} · ${d.road_count ?? 0} roads, ${d.building_count ?? 0} buildings, ${d.active_construction ?? 0} active construction site(s) on its ${d.width ?? 16}×${d.height ?? 16} grid.`;
+      } else {
+        whyHere = `${region.name} uses its default 16×16 settlement district layout.`;
+      }
+    } else if (canonical === "mutating_sect") {
+      const sects = (world?.sects || []).filter((s) => s.origin_region === region.id);
+      if (sects.length) {
+        whyHere = sects
+          .slice(0, 2)
+          .map((s) => `${s.name} (t${s.formed_tick}): [${(s.tenets || []).map((t) => String(t).replaceAll("_", " ")).join(", ")}]`)
+          .join("; ") + ".";
+      } else if ((world?.sects || []).length) {
+        whyHere = `${world.sects.length} procedural sect(s) active across the basin; none originated in ${region.name}.`;
+      } else {
+        whyHere = `No procedural mutating sects have emerged in ${region.name} yet.`;
+      }
+    } else if (canonical === "blinded_by_lie" || canonical === "fsm_automaton") {
+      const traces = (world?.policy_traces || []).filter(
+        (tr) => tr.entity_id === region.id || tr.actor_id === region.controller
+      );
+      const blinded = traces.filter((tr) => tr.outcome === "blinded_by_lie");
+      if (blinded.length) {
+        const top = blinded[0];
+        whyHere = `⚠ T${top.tick}: ${top.actor_name}'s ${top.is_fsm ? "FSM" : "policy"} '${top.rule_name}' was BLINDED BY LIE on ${top.entity_name} — ${top.detail}`;
+      } else if (canonical === "fsm_automaton") {
+        const ctrl = (world?.actors || []).find((a) => a.id === region.controller);
+        const fsms = ctrl?.fsms || [];
+        whyHere = fsms.length
+          ? `${ctrl.name} runs ${fsms.length} SiltLang FSM automaton(s): ${fsms.map((f) => `${f.name} (${f.trigger_count}x)`).join(", ")}.`
+          : `No SiltLang FSM automatons installed by ${region.name}'s controller yet.`;
+      } else {
+        whyHere = `No rules or automatons currently blinded by falsified reports in ${region.name}.`;
+      }
+    } else if (canonical === "codex_chip") {
+      const arch = (world?.archives || []).find((a) => a.region_id === region.id);
+      const chips = (arch?.entries || []).filter((e) => String(e.kind || "").toLowerCase() === "codex_chip");
+      whyHere = chips.length
+        ? `${chips.length} physical Codex-Chip(s) stored in ${region.name}'s Scriptorium: ${chips.map((c) => c.title || c.entry_id).join(", ")}.`
+        : `No Codex-Chip cartridges inscribed in ${region.name}'s Scriptorium yet.`;
+    }
+  }
+
+  // Basin-wide fallback for Slice 5 Codex-Chips, FSMs, Blinded Rules, Charters & Mutating Sects
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "codex_chip" ||
+      canonical === "fsm_automaton" ||
+      canonical === "blinded_by_lie" ||
+      canonical === "urban_charter" ||
+      canonical === "civilian_sprawl" ||
+      canonical === "mutating_sect")
+  ) {
+    if (canonical === "blinded_by_lie") {
+      const bl = (world.policy_traces || []).filter((tr) => tr.outcome === "blinded_by_lie");
+      whyHere = bl.length
+        ? `${bl.length} recent BLINDED BY LIE misfire(s) — latest T${bl[0].tick}: ${bl[0].actor_name}'s '${bl[0].rule_name}' on ${bl[0].entity_name}.`
+        : "No standing policies or FSM automatons are currently blinded by falsified reports.";
+    } else if (canonical === "fsm_automaton") {
+      const allFsms = (world.actors || []).flatMap((a) => (a.fsms || []).map((f) => `${a.name}:${f.name}`));
+      whyHere = allFsms.length
+        ? `${allFsms.length} active SiltLang FSM automaton(s) across the basin: ${allFsms.slice(0, 3).join(", ")}.`
+        : "No sovereigns have installed SiltLang FSM automatons yet.";
+    } else if (canonical === "codex_chip") {
+      const allChips = (world.archives || []).flatMap((a) =>
+        (a.entries || []).filter((e) => String(e.kind || "").toLowerCase() === "codex_chip")
+      );
+      whyHere = allChips.length
+        ? `${allChips.length} physical Codex-Chip cartridge(s) catalogued across basin Scriptoriums.`
+        : "No Codex-Chip cartridges etched yet.";
+    } else if (canonical === "mutating_sect") {
+      const sects = world.sects || [];
+      whyHere = sects.length
+        ? `${sects.length} procedural sect(s) active across the basin: ${sects.slice(0, 3).map((s) => s.name).join(", ")}.`
+        : "No mutating local sects have emerged yet.";
+    } else {
+      const totalBuild = (world.regions || []).reduce((acc, reg) => acc + (reg.district?.active_construction ?? 0), 0);
+      whyHere = `${totalBuild} active construction site(s) currently under scaffolding across regional 16×16 districts.`;
     }
   }
 

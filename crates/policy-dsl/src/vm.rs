@@ -133,7 +133,7 @@ impl PolicyVm {
     }
 }
 
-fn eval_bool<C: EpistemicEvalContext>(expr: &BoolExpr, entity_id: EntityId, ctx: &C) -> bool {
+pub(crate) fn eval_bool<C: EpistemicEvalContext>(expr: &BoolExpr, entity_id: EntityId, ctx: &C) -> bool {
     match expr {
         BoolExpr::Or(a, b) => eval_bool(a, entity_id, ctx) || eval_bool(b, entity_id, ctx),
         BoolExpr::And(a, b) => eval_bool(a, entity_id, ctx) && eval_bool(b, entity_id, ctx),

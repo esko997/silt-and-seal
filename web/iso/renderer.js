@@ -9,6 +9,7 @@ import {
   SKIRT_H,
   ELEV_STEP,
 } from "./sprites.js";
+import { getFactionHeraldry } from "./heraldry.js";
 
 const FACTION_PALETTE = [
   "#e09a3e",
@@ -380,11 +381,17 @@ export class IsoViewport {
   // -------------------------------------------------------------------------
   // Helpers
   // -------------------------------------------------------------------------
+  _actorHeraldry(actorId) {
+    if (actorId == null) return getFactionHeraldry(null);
+    const actor = (this.world?.actors || []).find((a) => a.id === actorId);
+    if (actor) return getFactionHeraldry(actor);
+    return getFactionHeraldry(actorId);
+  }
+
   _actorColor(actorId) {
     if (this.cb.getActorColor) return this.cb.getActorColor(actorId);
-    if (!this.world || actorId == null) return "#544a3f";
-    const idx = (this.world.actors || []).findIndex((a) => a.id === actorId);
-    return idx >= 0 ? FACTION_PALETTE[idx % FACTION_PALETTE.length] : "#8d8170";
+    if (actorId == null) return "#544a3f";
+    return this._actorHeraldry(actorId).primary;
   }
 
   _regionById(id) {
@@ -863,8 +870,12 @@ export class IsoViewport {
       }
 
       // Crisp Faction-Colored Territory Border along outer perimeter of 5×5 plot
-      const fCol = this._actorColor(r.controller);
-      this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, fCol, 1.8);
+      const fHeraldry = this._actorHeraldry(r.controller);
+      const fCol = fHeraldry.primary;
+      this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, fCol, 2.0);
+      if (this.selectedActorId === r.controller) {
+        this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, fHeraldry.secondary, 1.0);
+      }
 
       // Golden SC2K Hover Highlight / White-Gold Selected Region Outline
       if (hoveredRid === r.id) {
@@ -2114,6 +2125,79 @@ export class IsoViewport {
     return 0;
   }
 
+  _formatBuilderOrigin(cell) {
+    const b = String(cell?.builder || "").toLowerCase();
+    const prof = cell?.owner_profession
+      ? String(cell.owner_profession)
+          .split("_")
+          .map((w) => w ? w[0].toUpperCase() + w.slice(1) : "")
+          .join(" ")
+      : "";
+    if (b === "civilian_enterprise") {
+      return prof ? `Civilian ${prof}` : "Civilian Enterprise";
+    }
+    if (b === "sovereign_decree") return "Sovereign Decree";
+    if (b === "legends_ancient") return "Ancient Legends";
+    return prof ? `Civilian ${prof}` : "Local Builders";
+  }
+
+  _formatTileKindLabel(kind) {
+    const map = {
+      road: "Stone Causeway",
+      canal: "Irrigation Canal",
+      hold: "Settlement Hold",
+      granary: "Granary Silos",
+      farm_terrace: "Crop Terrace",
+      quarry: "Stone Quarry",
+      bazaar: "District Bazaar",
+      tenement: "Mudbrick Tenements",
+      workshop: "Craft Workshop & Kiln",
+      archive: "District Scriptorium",
+      sluice: "Canal Sluice Gate",
+      shrine: "Basin Shrine",
+      ruin: "Pre-Collapse Ruin",
+      vault: "Armored Treasury Vault",
+    };
+    const k = String(kind || "").toLowerCase();
+    return map[k] || k.replaceAll("_", " ");
+  }
+
+  _drawConstructionProgressBar(ctx, wx, wy, pct, isSovereign) {
+    const bw = 26;
+    const bh = 4;
+    const bx = Math.round(wx - bw / 2);
+    const by = Math.round(wy - 42);
+    const fillW = Math.max(2, Math.round((bw - 2) * clamp(pct / 100, 0, 1)));
+    const accent = isSovereign ? "#63d2ff" : "#f0c451";
+
+    ctx.save();
+    // Percentage text pill above bar
+    const txt = `${pct}%`;
+    ctx.font = '700 8.5px "JetBrains Mono", monospace';
+    const tw = ctx.measureText(txt).width + 6;
+    const tx = Math.round(wx - tw / 2);
+    const ty = by - 12;
+    ctx.fillStyle = "rgba(14, 11, 8, 0.90)";
+    ctx.fillRect(tx, ty, tw, 11);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(tx + 0.5, ty + 0.5, tw - 1, 10);
+    ctx.fillStyle = isSovereign ? "#d6f5ff" : "#fff1b8";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(txt, tx + tw / 2, ty + 6);
+
+    // Miniature progress bar frame
+    ctx.fillStyle = "#120e0a";
+    ctx.fillRect(bx, by, bw, bh);
+    ctx.strokeStyle = "#4d3e2c";
+    ctx.lineWidth = 0.8;
+    ctx.strokeRect(bx + 0.5, by + 0.5, bw - 1, bh - 1);
+    ctx.fillStyle = accent;
+    ctx.fillRect(bx + 1, by + 1, fillW, bh - 2);
+    ctx.restore();
+  }
+
   _renderDistrictSurface(ctx, r, ts) {
     const atlas = this.atlas;
     const frame2 = (this.animTick >> 2) & 1;
@@ -2149,132 +2233,31 @@ export class IsoViewport {
     const stress = numVal(r.hidden?.["eco.sluice_stress"]);
     const stash = r.secret_stash_food || 0;
 
-    // Pre-assign district buildings by (gx, gy) with rich live stats & site biography
-    const buildings = new Map();
+    // Detect real simulated 16×16 DistrictGrid from Slice 5
+    const simDistrict = r.district && Array.isArray(r.district.cells) && r.district.cells.length > 0
+      ? r.district
+      : null;
 
-    // Hold (7,5)
+    // Pre-assign district buildings & surface decals by (gx, gy)
+    const buildings = new Map();
+    const simDecals = new Map(); // for road, canal, farm_terrace when simDistrict is active
+    let holdCoord = [7, 5];
+    let bazaarCoord = [10.5, 8];
+    let granaryCoord = [5.5, 4.5];
+    let hasFirstBazaar = false;
+    let hasFirstGranary = false;
+    let hasGhostAssigned = false;
+
     const holdGovStr = r.governor
       ? `Gov. ${r.governor.name} (L:${r.governor.loyalty.toFixed(2)}${r.governor.plotting_coup ? " ✦ COUP!" : ""})`
       : "No governor";
     const holdInteg = settlementSite ? `Integ ${Math.round((settlementSite.integrity ?? 1) * 100)}%` : "";
     const holdBioBrief = formatSiteBioBrief(settlementSite);
-    buildings.set("7,5", {
-      kind: "hold",
-      hotspotKind: "hold",
-      glyph: "⌂",
-      site: settlementSite,
-      label: settlementSite?.name || `${r.name} Hold`,
-      detail: `${holdGovStr}${holdInteg ? ` · ${holdInteg}` : ""} · Unrest ${unr.toFixed(2)}`,
-      bioBrief: holdBioBrief,
-      tooltipTitle: `⌂ ${settlementSite?.name || `${r.name} Hold`}`,
-      tooltipLive: `${holdGovStr}. Stocks F:${foodStock ?? "?"} / W:${waterStock ?? "?"} / S:${salvageStock ?? "?"}, unrest ${unr.toFixed(2)}${holdInteg ? `, ${holdInteg}` : ""}.${formatSiteBioTooltip(settlementSite)}`,
-    });
-
-    // Granaries (5,5 & 6,4)
     const granBioBrief = formatSiteBioBrief(granarySite || settlementSite);
     const granHoardStr = this.lens === "god" && stash > 0 ? ` · HOARD ${stash}f underground!` : "";
     const granInteg = granarySite ? ` · Integ ${Math.round((granarySite.integrity ?? 1) * 100)}%` : "";
-    buildings.set("5,5", {
-      kind: "granary",
-      hotspotKind: "granary",
-      glyph: "Food Days",
-      site: granarySite || settlementSite,
-      label: granarySite?.name || "West Granary Silos",
-      detail: `${foodStock ?? "—"} food (${fd ?? "—"}d)${granInteg}${granHoardStr}`,
-      bioBrief: granBioBrief,
-      tooltipTitle: `⌂ ${granarySite?.name || "West Granary Silos"}`,
-      tooltipLive: `True granary reserves: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granInteg}${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
-      foodDays: fd,
-    });
-    buildings.set("6,4", {
-      kind: "granary",
-      hotspotKind: "granary",
-      glyph: flags.skimming ? "secret_stash" : "Food Days",
-      site: granarySite || settlementSite,
-      label: "North Granary Silos",
-      detail: flags.skimming
-        ? `Ledger discrepancy! True ${fd ?? "—"}d${granHoardStr}`
-        : `${foodStock ?? "—"} food (${fd ?? "—"}d)`,
-      bioBrief: granBioBrief,
-      tooltipTitle: `⌂ North Granary Silos${flags.skimming ? " (SKIMMING ALERT)" : ""}`,
-      tooltipLive: `${flags.skimming ? "Falsified ledger / skimming detected vs reported silo stock! " : ""}True stores: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
-      foodDays: fd,
-      ghost: flags.skimming,
-    });
-
-    // Scriptorium / Archive (9,5)
-    if (archiveSite || regionArchive || (r.pop_cohorts || []).some((c) => (c.literacy ?? 0) > 0.35)) {
-      const archEntries = regionArchive?.entries || [];
-      const archCap = regionArchive?.capacity_slots ?? 0;
-      const avgCl = archEntries.length
-        ? archEntries.reduce((acc, e) => acc + (e.clarity ?? 1), 0) / archEntries.length
-        : null;
-      const archBioBrief = formatSiteBioBrief(archiveSite);
-      const archStat = regionArchive
-        ? `${archEntries.length}/${archCap} scrolls${avgCl != null ? ` · avg cl ${Math.round(avgCl * 100)}%` : ""}${hasScorched ? " · SCORCHED!" : ""}`
-        : "Regional records & ledger scripts";
-      buildings.set("9,5", {
-        kind: "archive",
-        hotspotKind: "scriptorium",
-        glyph: hasScorched ? "scorched_scriptorium" : "▤",
-        site: archiveSite,
-        archiveId: regionArchive?.id ?? null,
-        label: archiveSite?.name || "District Scriptorium",
-        detail: `${archStat}${archiveSite ? ` · Integ ${Math.round((archiveSite.integrity ?? 1) * 100)}%` : ""}`,
-        bioBrief: archBioBrief,
-        tooltipTitle: `▤ ${archiveSite?.name || "District Scriptorium"}`,
-        tooltipLive: `${archStat}${archiveSite ? ` (integrity ${Math.round((archiveSite.integrity ?? 1) * 100)}%)` : ""}. Click to inspect & open the Scriptorium Bookshelf.${formatSiteBioTooltip(archiveSite)}`,
-      });
-    }
-
-    // Sluice (3,10)
     const sluiceBioBrief = formatSiteBioBrief(sluiceSite);
     const sluiceIntegPct = sluiceSite ? Math.round((sluiceSite.integrity ?? 1) * 100) : null;
-    buildings.set("3,10", {
-      kind: (sluiceSite && (sluiceSite.integrity ?? 1) < 0.55) ? "sluice_damaged" : "sluice_ok",
-      hotspotKind: "sluice",
-      glyph: "≡",
-      site: sluiceSite,
-      label: sluiceSite?.name || "District Canal Sluice",
-      detail: `${sluiceIntegPct != null ? `Integ ${sluiceIntegPct}%` : "Intake gate"} · Stress ${stress != null ? stress.toFixed(2) : "—"} · Aquifer ${Math.round(wt * 100)}%`,
-      bioBrief: sluiceBioBrief,
-      tooltipTitle: `≡ ${sluiceSite?.name || "District Canal Sluice"}`,
-      tooltipLive: `${sluiceIntegPct != null ? `Integrity ${sluiceIntegPct}%` : "Irrigation intake"}, sluice stress ${stress != null ? stress.toFixed(2) : "?"}, aquifer ${Math.round(wt * 100)}%.${formatSiteBioTooltip(sluiceSite)}`,
-    });
-
-    // Shrine (12,5)
-    if (shrineSite) {
-      const shrineBioBrief = formatSiteBioBrief(shrineSite);
-      buildings.set("12,5", {
-        kind: "shrine",
-        hotspotKind: "shrine",
-        glyph: "†",
-        site: shrineSite,
-        label: shrineSite.name,
-        detail: `Integ ${Math.round((shrineSite.integrity ?? 1) * 100)}% · Heresy ${her.toFixed(2)}`,
-        bioBrief: shrineBioBrief,
-        tooltipTitle: `† ${shrineSite.name}`,
-        tooltipLive: `Integrity ${Math.round((shrineSite.integrity ?? 1) * 100)}%, regional heresy pressure ${her.toFixed(2)}, dominant creed ${r.dominant_creed || "—"}.${formatSiteBioTooltip(shrineSite)}`,
-      });
-    }
-
-    // Ruin / Vault (13,12)
-    if (ruinSite) {
-      const ruinBioBrief = formatSiteBioBrief(ruinSite);
-      buildings.set("13,12", {
-        kind: "ruin",
-        hotspotKind: "ruin",
-        glyph: "Ω",
-        site: ruinSite,
-        label: ruinSite.name,
-        detail: `Pre-collapse ${ruinSite.kind} · Integ ${Math.round((ruinSite.integrity ?? 1) * 100)}%`,
-        bioBrief: ruinBioBrief,
-        tooltipTitle: `Ω ${ruinSite.name}`,
-        tooltipLive: `Pre-collapse ${ruinSite.kind} (integrity ${Math.round((ruinSite.integrity ?? 1) * 100)}%) holding excavatable salvage and ancient ecological fragments.${formatSiteBioTooltip(ruinSite)}`,
-      });
-    }
-
-    // Bazaar (10,8 & 11,8)
     const mkt = r.market;
     const bazDetail = mkt
       ? `Street $Food ${mkt.food_price.toFixed(2)} (Off $${(mkt.official_food_price ?? mkt.food_price).toFixed(2)}) · Inf ${(mkt.inflation_ema * 100).toFixed(1)}%${flags.priceFog ? " · PRICE FOG!" : ""}`
@@ -2282,28 +2265,315 @@ export class IsoViewport {
     const bazTooltip = mkt
       ? `Street $Food ${mkt.food_price.toFixed(2)} vs Official $${(mkt.official_food_price ?? mkt.food_price).toFixed(2)}; $Water ${mkt.water_price.toFixed(2)}, $Salv ${mkt.salvage_price.toFixed(2)}, $Spore ${mkt.spores_price.toFixed(2)} (inf ${(mkt.inflation_ema * 100).toFixed(1)}%).${flags.priceFog ? " ⚠ Governor reporting artificially low official price!" : ""}`
       : "Regional grain & salvage exchange.";
-    buildings.set("10,8", {
-      kind: "bazaar",
-      hotspotKind: "bazaar",
-      glyph: flags.priceFog ? "price_fog" : "market_price",
-      label: "District Bazaar",
-      detail: bazDetail,
-      bioBrief: "",
-      tooltipTitle: "◈ District Bazaar",
-      tooltipLive: bazTooltip,
-    });
-    buildings.set("11,8", {
-      kind: "bazaar",
-      hotspotKind: "bazaar",
-      glyph: flags.priceFog ? "price_fog" : "market_price",
-      label: "South Market Stall",
-      detail: flags.priceFog ? `PRICE FOG: street $${mkt?.food_price?.toFixed(2)} vs off $${mkt?.official_food_price?.toFixed(2)}` : bazDetail,
-      bioBrief: "",
-      tooltipTitle: "◈ South Market Stall",
-      tooltipLive: bazTooltip,
-    });
 
-    // Place Permanent World Scars on thematic 16×16 district tiles!
+    if (simDistrict) {
+      for (const cell of simDistrict.cells) {
+        const cx = cell.x;
+        const cy = cell.y;
+        const ck = `${cx},${cy}`;
+        const rawKind = String(cell.kind || "road").toLowerCase();
+        const totalWork = Math.max(1, Number(cell.total_work ?? 1));
+        const progress = Number(cell.progress ?? totalWork);
+        const underConstruction = progress < totalWork;
+        const pct = Math.max(0, Math.min(99, Math.round((progress / totalWork) * 100)));
+        const builderLabel = this._formatBuilderOrigin(cell);
+        const isSovereign = String(cell.builder || "").toLowerCase() === "sovereign_decree";
+        const kindTitle = this._formatTileKindLabel(rawKind);
+
+        if (rawKind === "hold") holdCoord = [cx, cy];
+        if (rawKind === "bazaar" && !hasFirstBazaar) {
+          bazaarCoord = [cx, cy];
+          hasFirstBazaar = true;
+        }
+        if (rawKind === "granary" && !hasFirstGranary) {
+          granaryCoord = [cx, cy];
+          hasFirstGranary = true;
+        }
+
+        // Flat terrain decals (road, canal, farm_terrace) when complete
+        if (!underConstruction && (rawKind === "road" || rawKind === "canal" || rawKind === "farm_terrace")) {
+          simDecals.set(ck, {
+            kind: rawKind,
+            cell,
+            builderLabel,
+            label: kindTitle,
+            detail: rawKind === "farm_terrace"
+              ? `Food ${fd ?? "—"}d · Salinity ${sal.toFixed(2)} · ${builderLabel}`
+              : rawKind === "canal"
+              ? `Aquifer ${Math.round(wt * 100)}% · ${builderLabel}`
+              : `Paved causeway · ${builderLabel}`,
+            glyph: rawKind === "farm_terrace" ? "Food Days" : rawKind === "canal" ? "~" : "urban_charter",
+          });
+          continue;
+        }
+
+        // Build rich metadata per structure kind (including under-construction sites!)
+        let bEntry = {
+          kind: rawKind,
+          hotspotKind: rawKind,
+          glyph: isSovereign ? "urban_charter" : "civilian_sprawl",
+          site: null,
+          label: kindTitle,
+          detail: `Tier ${cell.tier ?? 1} · ${builderLabel}`,
+          bioBrief: "",
+          tooltipTitle: `◈ ${kindTitle} [${cx},${cy}]`,
+          tooltipLive: `Tier ${cell.tier ?? 1} ${kindTitle} built by ${builderLabel}.`,
+          underConstruction,
+          pct,
+          progress,
+          totalWork,
+          builderLabel,
+          isSovereign,
+          cell,
+        };
+
+        if (rawKind === "hold") {
+          bEntry = {
+            ...bEntry,
+            kind: "hold",
+            hotspotKind: "hold",
+            glyph: "⌂",
+            site: settlementSite,
+            label: settlementSite?.name || `${r.name} Hold`,
+            detail: `${holdGovStr}${holdInteg ? ` · ${holdInteg}` : ""} · Unrest ${unr.toFixed(2)}`,
+            bioBrief: holdBioBrief,
+            tooltipTitle: `⌂ ${settlementSite?.name || `${r.name} Hold`}`,
+            tooltipLive: `${holdGovStr}. Stocks F:${foodStock ?? "?"} / W:${waterStock ?? "?"} / S:${salvageStock ?? "?"}, unrest ${unr.toFixed(2)}${holdInteg ? `, ${holdInteg}` : ""}.${formatSiteBioTooltip(settlementSite)}`,
+          };
+        } else if (rawKind === "granary") {
+          const ghostHere = !underConstruction && flags.skimming && !hasGhostAssigned;
+          if (ghostHere) hasGhostAssigned = true;
+          bEntry = {
+            ...bEntry,
+            kind: "granary",
+            hotspotKind: "granary",
+            glyph: ghostHere ? "secret_stash" : "Food Days",
+            site: granarySite || settlementSite,
+            label: granarySite?.name || "District Granary Silos",
+            detail: ghostHere
+              ? `Ledger discrepancy! True ${fd ?? "—"}d${granHoardStr}`
+              : `${foodStock ?? "—"} food (${fd ?? "—"}d)${granInteg}${granHoardStr}`,
+            bioBrief: granBioBrief,
+            tooltipTitle: `⌂ ${granarySite?.name || "District Granary Silos"}${ghostHere ? " (SKIMMING ALERT)" : ""}`,
+            tooltipLive: `${ghostHere ? "Falsified ledger / skimming detected vs reported silo stock! " : ""}True reserves: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granInteg}${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
+            foodDays: fd,
+            ghost: ghostHere,
+          };
+        } else if (rawKind === "archive") {
+          const archEntries = regionArchive?.entries || [];
+          const archCap = regionArchive?.capacity_slots ?? 0;
+          const avgCl = archEntries.length
+            ? archEntries.reduce((acc, e) => acc + (e.clarity ?? 1), 0) / archEntries.length
+            : null;
+          const archStat = regionArchive
+            ? `${archEntries.length}/${archCap} scrolls${avgCl != null ? ` · avg cl ${Math.round(avgCl * 100)}%` : ""}${hasScorched ? " · SCORCHED!" : ""}`
+            : "Regional records & Codex-Chips";
+          bEntry = {
+            ...bEntry,
+            kind: "archive",
+            hotspotKind: "scriptorium",
+            glyph: hasScorched ? "scorched_scriptorium" : "▤",
+            site: archiveSite,
+            archiveId: regionArchive?.id ?? null,
+            label: archiveSite?.name || "District Scriptorium",
+            detail: `${archStat}${archiveSite ? ` · Integ ${Math.round((archiveSite.integrity ?? 1) * 100)}%` : ""}`,
+            bioBrief: formatSiteBioBrief(archiveSite),
+            tooltipTitle: `▤ ${archiveSite?.name || "District Scriptorium"}`,
+            tooltipLive: `${archStat}${archiveSite ? ` (integrity ${Math.round((archiveSite.integrity ?? 1) * 100)}%)` : ""}. Click to inspect & open the Scriptorium Bookshelf.${formatSiteBioTooltip(archiveSite)}`,
+          };
+        } else if (rawKind === "sluice") {
+          bEntry = {
+            ...bEntry,
+            kind: (sluiceSite && (sluiceSite.integrity ?? 1) < 0.55) ? "sluice_damaged" : "sluice_ok",
+            hotspotKind: "sluice",
+            glyph: "≡",
+            site: sluiceSite,
+            label: sluiceSite?.name || "District Canal Sluice",
+            detail: `${sluiceIntegPct != null ? `Integ ${sluiceIntegPct}%` : "Intake gate"} · Stress ${stress != null ? stress.toFixed(2) : "—"} · Aquifer ${Math.round(wt * 100)}%`,
+            bioBrief: sluiceBioBrief,
+            tooltipTitle: `≡ ${sluiceSite?.name || "District Canal Sluice"}`,
+            tooltipLive: `${sluiceIntegPct != null ? `Integrity ${sluiceIntegPct}%` : "Irrigation intake"}, sluice stress ${stress != null ? stress.toFixed(2) : "?"}, aquifer ${Math.round(wt * 100)}%.${formatSiteBioTooltip(sluiceSite)}`,
+          };
+        } else if (rawKind === "shrine") {
+          bEntry = {
+            ...bEntry,
+            kind: "shrine",
+            hotspotKind: "shrine",
+            glyph: "†",
+            site: shrineSite,
+            label: shrineSite?.name || "District Shrine",
+            detail: `${shrineSite ? `Integ ${Math.round((shrineSite.integrity ?? 1) * 100)}% · ` : ""}Heresy ${her.toFixed(2)}`,
+            bioBrief: formatSiteBioBrief(shrineSite),
+            tooltipTitle: `† ${shrineSite?.name || "District Shrine"}`,
+            tooltipLive: `Heresy pressure ${her.toFixed(2)}, dominant creed ${r.dominant_creed || "—"}.${formatSiteBioTooltip(shrineSite)}`,
+          };
+        } else if (rawKind === "ruin") {
+          bEntry = {
+            ...bEntry,
+            kind: "ruin",
+            hotspotKind: "ruin",
+            glyph: "Ω",
+            site: ruinSite,
+            label: ruinSite?.name || "Pre-Collapse Ruin",
+            detail: `Pre-collapse relic · ${builderLabel}`,
+            bioBrief: formatSiteBioBrief(ruinSite),
+            tooltipTitle: `Ω ${ruinSite?.name || "Pre-Collapse Ruin"}`,
+            tooltipLive: `Excavatable pre-collapse ruin holding ancient salvage & fragments.${formatSiteBioTooltip(ruinSite)}`,
+          };
+        } else if (rawKind === "bazaar") {
+          bEntry = {
+            ...bEntry,
+            kind: "bazaar",
+            hotspotKind: "bazaar",
+            glyph: flags.priceFog ? "price_fog" : "market_price",
+            label: "District Bazaar",
+            detail: bazDetail,
+            tooltipTitle: "◈ District Bazaar",
+            tooltipLive: bazTooltip,
+          };
+        }
+
+        if (underConstruction) {
+          bEntry.glyph = isSovereign ? "urban_charter" : "civilian_sprawl";
+          bEntry.label = `${kindTitle} (${pct}%)`;
+          bEntry.detail = `Under Construction (${progress}/${totalWork}) · ${builderLabel}`;
+          bEntry.tooltipTitle = `⚒ ${kindTitle} — Under Construction (${pct}%)`;
+          bEntry.tooltipLive = `Under Construction · ${builderLabel} (${progress}/${totalWork} work done at [${cx},${cy}]).`;
+        }
+
+        buildings.set(ck, bEntry);
+      }
+    } else {
+      // Static fallback diorama when no simulated DistrictGrid is present
+      buildings.set("7,5", {
+        kind: "hold",
+        hotspotKind: "hold",
+        glyph: "⌂",
+        site: settlementSite,
+        label: settlementSite?.name || `${r.name} Hold`,
+        detail: `${holdGovStr}${holdInteg ? ` · ${holdInteg}` : ""} · Unrest ${unr.toFixed(2)}`,
+        bioBrief: holdBioBrief,
+        tooltipTitle: `⌂ ${settlementSite?.name || `${r.name} Hold`}`,
+        tooltipLive: `${holdGovStr}. Stocks F:${foodStock ?? "?"} / W:${waterStock ?? "?"} / S:${salvageStock ?? "?"}, unrest ${unr.toFixed(2)}${holdInteg ? `, ${holdInteg}` : ""}.${formatSiteBioTooltip(settlementSite)}`,
+      });
+
+      buildings.set("5,5", {
+        kind: "granary",
+        hotspotKind: "granary",
+        glyph: "Food Days",
+        site: granarySite || settlementSite,
+        label: granarySite?.name || "West Granary Silos",
+        detail: `${foodStock ?? "—"} food (${fd ?? "—"}d)${granInteg}${granHoardStr}`,
+        bioBrief: granBioBrief,
+        tooltipTitle: `⌂ ${granarySite?.name || "West Granary Silos"}`,
+        tooltipLive: `True granary reserves: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granInteg}${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
+        foodDays: fd,
+      });
+      buildings.set("6,4", {
+        kind: "granary",
+        hotspotKind: "granary",
+        glyph: flags.skimming ? "secret_stash" : "Food Days",
+        site: granarySite || settlementSite,
+        label: "North Granary Silos",
+        detail: flags.skimming
+          ? `Ledger discrepancy! True ${fd ?? "—"}d${granHoardStr}`
+          : `${foodStock ?? "—"} food (${fd ?? "—"}d)`,
+        bioBrief: granBioBrief,
+        tooltipTitle: `⌂ North Granary Silos${flags.skimming ? " (SKIMMING ALERT)" : ""}`,
+        tooltipLive: `${flags.skimming ? "Falsified ledger / skimming detected vs reported silo stock! " : ""}True stores: ${foodStock ?? "?"} food (${fd ?? "?"}d)${granHoardStr}.${formatSiteBioTooltip(granarySite || settlementSite)}`,
+        foodDays: fd,
+        ghost: flags.skimming,
+      });
+
+      if (archiveSite || regionArchive || (r.pop_cohorts || []).some((c) => (c.literacy ?? 0) > 0.35)) {
+        const archEntries = regionArchive?.entries || [];
+        const archCap = regionArchive?.capacity_slots ?? 0;
+        const avgCl = archEntries.length
+          ? archEntries.reduce((acc, e) => acc + (e.clarity ?? 1), 0) / archEntries.length
+          : null;
+        const archBioBrief = formatSiteBioBrief(archiveSite);
+        const archStat = regionArchive
+          ? `${archEntries.length}/${archCap} scrolls${avgCl != null ? ` · avg cl ${Math.round(avgCl * 100)}%` : ""}${hasScorched ? " · SCORCHED!" : ""}`
+          : "Regional records & ledger scripts";
+        buildings.set("9,5", {
+          kind: "archive",
+          hotspotKind: "scriptorium",
+          glyph: hasScorched ? "scorched_scriptorium" : "▤",
+          site: archiveSite,
+          archiveId: regionArchive?.id ?? null,
+          label: archiveSite?.name || "District Scriptorium",
+          detail: `${archStat}${archiveSite ? ` · Integ ${Math.round((archiveSite.integrity ?? 1) * 100)}%` : ""}`,
+          bioBrief: archBioBrief,
+          tooltipTitle: `▤ ${archiveSite?.name || "District Scriptorium"}`,
+          tooltipLive: `${archStat}${archiveSite ? ` (integrity ${Math.round((archiveSite.integrity ?? 1) * 100)}%)` : ""}. Click to inspect & open the Scriptorium Bookshelf.${formatSiteBioTooltip(archiveSite)}`,
+        });
+      }
+
+      buildings.set("3,10", {
+        kind: (sluiceSite && (sluiceSite.integrity ?? 1) < 0.55) ? "sluice_damaged" : "sluice_ok",
+        hotspotKind: "sluice",
+        glyph: "≡",
+        site: sluiceSite,
+        label: sluiceSite?.name || "District Canal Sluice",
+        detail: `${sluiceIntegPct != null ? `Integ ${sluiceIntegPct}%` : "Intake gate"} · Stress ${stress != null ? stress.toFixed(2) : "—"} · Aquifer ${Math.round(wt * 100)}%`,
+        bioBrief: sluiceBioBrief,
+        tooltipTitle: `≡ ${sluiceSite?.name || "District Canal Sluice"}`,
+        tooltipLive: `${sluiceIntegPct != null ? `Integrity ${sluiceIntegPct}%` : "Irrigation intake"}, sluice stress ${stress != null ? stress.toFixed(2) : "?"}, aquifer ${Math.round(wt * 100)}%.${formatSiteBioTooltip(sluiceSite)}`,
+      });
+
+      if (shrineSite) {
+        const shrineBioBrief = formatSiteBioBrief(shrineSite);
+        buildings.set("12,5", {
+          kind: "shrine",
+          hotspotKind: "shrine",
+          glyph: "†",
+          site: shrineSite,
+          label: shrineSite.name,
+          detail: `Integ ${Math.round((shrineSite.integrity ?? 1) * 100)}% · Heresy ${her.toFixed(2)}`,
+          bioBrief: shrineBioBrief,
+          tooltipTitle: `† ${shrineSite.name}`,
+          tooltipLive: `Integrity ${Math.round((shrineSite.integrity ?? 1) * 100)}%, regional heresy pressure ${her.toFixed(2)}, dominant creed ${r.dominant_creed || "—"}.${formatSiteBioTooltip(shrineSite)}`,
+        });
+      }
+
+      if (ruinSite) {
+        const ruinBioBrief = formatSiteBioBrief(ruinSite);
+        buildings.set("13,12", {
+          kind: "ruin",
+          hotspotKind: "ruin",
+          glyph: "Ω",
+          site: ruinSite,
+          label: ruinSite.name,
+          detail: `Pre-collapse ${ruinSite.kind} · Integ ${Math.round((ruinSite.integrity ?? 1) * 100)}%`,
+          bioBrief: ruinBioBrief,
+          tooltipTitle: `Ω ${ruinSite.name}`,
+          tooltipLive: `Pre-collapse ${ruinSite.kind} (integrity ${Math.round((ruinSite.integrity ?? 1) * 100)}%) holding excavatable salvage and ancient ecological fragments.${formatSiteBioTooltip(ruinSite)}`,
+        });
+      }
+
+      buildings.set("10,8", {
+        kind: "bazaar",
+        hotspotKind: "bazaar",
+        glyph: flags.priceFog ? "price_fog" : "market_price",
+        label: "District Bazaar",
+        detail: bazDetail,
+        bioBrief: "",
+        tooltipTitle: "◈ District Bazaar",
+        tooltipLive: bazTooltip,
+      });
+      buildings.set("11,8", {
+        kind: "bazaar",
+        hotspotKind: "bazaar",
+        glyph: flags.priceFog ? "price_fog" : "market_price",
+        label: "South Market Stall",
+        detail: flags.priceFog ? `PRICE FOG: street $${mkt?.food_price?.toFixed(2)} vs off $${mkt?.official_food_price?.toFixed(2)}` : bazDetail,
+        bioBrief: "",
+        tooltipTitle: "◈ South Market Stall",
+        tooltipLive: bazTooltip,
+      });
+    }
+
+    // Place Permanent World Scars on thematic 16×16 district tiles (avoiding collisions)
     const districtScars = new Map();
     const preferredScarCoord = {
       collapsed_aquifer: [6, 10],
@@ -2311,7 +2581,7 @@ export class IsoViewport {
       vitrified_pass: [13, 6],
       scorched_scriptorium: [9, 6],
     };
-    const fallbackScarCoords = [[4, 12], [12, 9], [2, 6], [11, 13], [8, 12], [14, 10]];
+    const fallbackScarCoords = [[4, 12], [12, 9], [2, 6], [11, 13], [8, 12], [14, 10], [1, 13], [14, 2]];
     let fbIdx = 0;
     for (const sc of regScars) {
       const k = String(sc.kind || "collapsed_aquifer").toLowerCase();
@@ -2356,6 +2626,7 @@ export class IsoViewport {
         : null;
     const hoveredCrowd = this.hoveredHit?.hotspotKind === "crowd";
     let hoveredOverlayTag = null;
+    const pendingProgressBars = [];
 
     for (let sum = 0; sum <= 30; sum++) {
       for (let gx = 0; gx < 16; gx++) {
@@ -2368,8 +2639,11 @@ export class IsoViewport {
         const drawY = Math.round(wp.y - TILE_H / 2);
         const key = `${gx},${gy}`;
 
+        const simDecal = simDecals.get(key);
+        const isCanalTile = simDistrict ? (simDecal?.kind === "canal") : (gy === 10);
+
         const variant = hashInt(r.id * 41 + gx * 13 + gy * 29) % 3;
-        const tileBiome = gy === 10 ? "sluice_valley" : r.biome_tag;
+        const tileBiome = isCanalTile ? "sluice_valley" : r.biome_tag;
         ctx.drawImage(atlas.getBiomeTile(tileBiome, variant), drawX, drawY);
 
         let tileMeta = {
@@ -2384,27 +2658,49 @@ export class IsoViewport {
           detail: `${r.biome_tag.replaceAll("_", " ")} terrain`,
         };
 
-        // Central animated water canal cutting across gy === 10
-        if (gy === 10) {
-          ctx.drawImage(atlas.decals.water_canal[frame2], drawX, drawY);
-          tileMeta.kind = "canal";
-          tileMeta.glyph = "~";
-          tileMeta.label = "District Irrigation Canal";
-          tileMeta.detail = `Aquifer level ${Math.round(wt * 100)}%`;
+        if (simDistrict) {
+          if (simDecal) {
+            if (simDecal.kind === "road") {
+              ctx.drawImage(atlas.decals.road, drawX, drawY);
+              tileMeta.kind = "road";
+              tileMeta.glyph = "urban_charter";
+              tileMeta.label = simDecal.label;
+              tileMeta.detail = simDecal.detail;
+            } else if (simDecal.kind === "canal") {
+              ctx.drawImage(atlas.decals.water_canal[frame2], drawX, drawY);
+              tileMeta.kind = "canal";
+              tileMeta.glyph = "~";
+              tileMeta.label = simDecal.label;
+              tileMeta.detail = simDecal.detail;
+            } else if (simDecal.kind === "farm_terrace") {
+              ctx.drawImage(atlas.decals[farmHealthy ? "farm_healthy" : "farm_withered"], drawX, drawY);
+              tileMeta.kind = "farm";
+              tileMeta.glyph = "Food Days";
+              tileMeta.label = farmHealthy ? "Irrigated Crop Terrace" : "Salt-Stressed Crop Terrace";
+              tileMeta.detail = simDecal.detail;
+            }
+          }
+        } else {
+          // Static fallback canal & farms
+          if (gy === 10) {
+            ctx.drawImage(atlas.decals.water_canal[frame2], drawX, drawY);
+            tileMeta.kind = "canal";
+            tileMeta.glyph = "~";
+            tileMeta.label = "District Irrigation Canal";
+            tileMeta.detail = `Aquifer level ${Math.round(wt * 100)}%`;
+          }
+          const isFarm = gy >= 11 && gy <= 14 && gx >= 1 && gx <= 9 && gx !== 5;
+          if (isFarm) {
+            ctx.drawImage(atlas.decals[farmHealthy ? "farm_healthy" : "farm_withered"], drawX, drawY);
+            tileMeta.kind = "farm";
+            tileMeta.glyph = "Food Days";
+            tileMeta.label = farmHealthy ? "Irrigated Crop Terraces" : "Parched / Salt-Stressed Crops";
+            tileMeta.detail = `Food ${fd ?? "—"}d · Salinity ${sal.toFixed(2)}`;
+          }
         }
 
-        // Irrigated terraced farm plots bordering the canal (gy 11..14, gx 1..9)
-        const isFarm = gy >= 11 && gy <= 14 && gx >= 1 && gx <= 9 && gx !== 5;
-        if (isFarm) {
-          ctx.drawImage(atlas.decals[farmHealthy ? "farm_healthy" : "farm_withered"], drawX, drawY);
-          tileMeta.kind = "farm";
-          tileMeta.glyph = "Food Days";
-          tileMeta.label = farmHealthy ? "Irrigated Crop Terraces" : "Parched / Salt-Stressed Crops";
-          tileMeta.detail = `Food ${fd ?? "—"}d · Salinity ${sal.toFixed(2)}`;
-        }
-
-        // Town Square Plaza tiles (gx 6..8, gy 8..9)
-        const isTownSquare = gx >= 6 && gx <= 8 && gy >= 8 && gy <= 9;
+        // Town Square Plaza tiles (gx 6..8, gy 8..9 when static, or unoccupied plaza near Hold)
+        const isTownSquare = !buildings.has(key) && !simDecal && gx >= 6 && gx <= 8 && gy >= 8 && gy <= 9;
         if (isTownSquare) {
           this._drawDiamondFill(
             ctx,
@@ -2423,7 +2719,7 @@ export class IsoViewport {
 
         // Creeping salt crust proportional to real eco.salinity
         const saltSeed = (hashInt(r.id * 17 + gx * 53 + gy * 71) % 100) / 100;
-        if (sal >= 0.35 && gy !== 10 && saltSeed < (sal - 0.28) * 1.15) {
+        if (sal >= 0.35 && !isCanalTile && saltSeed < (sal - 0.28) * 1.15) {
           const tier = sal >= 0.62 ? "salt_3" : sal >= 0.48 ? "salt_2" : "salt_1";
           ctx.drawImage(atlas.decals[tier], drawX, drawY);
         }
@@ -2458,26 +2754,48 @@ export class IsoViewport {
           );
         }
 
-        // Stamp District Building
+        // Stamp District Building (including Living City tiles & animated construction scaffolding!)
         const b = buildings.get(key);
         if (b) {
           let spr = null;
           if (b.kind === "hold") spr = atlas.getHoldSprite(fCol, frame2);
           else if (b.kind === "granary") spr = atlas.getGranarySprite(b.foodDays, false);
-          else spr = atlas.buildings[b.kind];
+          else if (b.kind === "workshop") spr = atlas.buildings.workshop[frame2];
+          else if (b.kind === "road") spr = null;
+          else if (b.kind === "canal") spr = null;
+          else if (b.kind === "farm_terrace") spr = null;
+          else spr = atlas.buildings[b.kind] || null;
 
           if (hoveredTileKey === key) {
             this._drawPulseRing(ctx, wp.x, wp.y - 2, 22, "#ffe478");
             hoveredOverlayTag = { x: wp.x, y: wp.y - 39, text: b.label };
           }
 
-          if (spr) {
-            ctx.drawImage(spr, Math.round(wp.x - 24), Math.round(wp.y - 33));
-          }
-          // Ghosted "reported" silo silhouette + wax seal if Governor is skimming!
-          if (b.ghost) {
-            ctx.drawImage(atlas.getGranarySprite(60, true), Math.round(wp.x - 17), Math.round(wp.y - 38));
-            ctx.drawImage(atlas.decals.wax_fog_stamp, Math.round(wp.x + 6), Math.round(wp.y - 42));
+          if (b.underConstruction) {
+            // Subtle construction site foundation pad + ghosted target silhouette + animated scaffolding!
+            this._drawDiamondFill(
+              ctx,
+              wp.x,
+              wp.y,
+              b.isSovereign ? "rgba(99, 210, 255, 0.22)" : "rgba(240, 196, 81, 0.20)"
+            );
+            if (spr) {
+              ctx.save();
+              ctx.globalAlpha = 0.42;
+              ctx.drawImage(spr, Math.round(wp.x - 24), Math.round(wp.y - 33));
+              ctx.restore();
+            }
+            ctx.drawImage(atlas.buildings.scaffolding[frame2], Math.round(wp.x - 24), Math.round(wp.y - 33));
+            pendingProgressBars.push({ wx: wp.x, wy: wp.y, pct: b.pct, isSovereign: b.isSovereign });
+          } else {
+            if (spr) {
+              ctx.drawImage(spr, Math.round(wp.x - 24), Math.round(wp.y - 33));
+            }
+            // Ghosted "reported" silo silhouette + wax seal if Governor is skimming!
+            if (b.ghost) {
+              ctx.drawImage(atlas.getGranarySprite(60, true), Math.round(wp.x - 17), Math.round(wp.y - 38));
+              ctx.drawImage(atlas.decals.wax_fog_stamp, Math.round(wp.x + 6), Math.round(wp.y - 42));
+            }
           }
 
           tileMeta.kind = b.kind;
@@ -2555,6 +2873,11 @@ export class IsoViewport {
       }
     }
 
+    // Draw miniature progress bars cleanly on top of all scaffolding!
+    for (const pb of pendingProgressBars) {
+      this._drawConstructionProgressBar(ctx, pb.wx, pb.wy, pb.pct, pb.isSovereign);
+    }
+
     // Town Square Crowd of animated pixel figures colored by actual pop_cohorts!
     const sqOrigin = tileToWorld(7.2, 8.5, 1);
     this._drawDistrictCrowd(ctx, r, ts);
@@ -2597,8 +2920,9 @@ export class IsoViewport {
       ctx.restore();
     }
 
-    // Bazaar Floating Price Placard
-    const bazPos = tileToWorld(10.5, 8, 1);
+    // Bazaar Floating Price Placard anchored on actual Bazaar cell
+    const bazElev = this._districtElevation(Math.round(bazaarCoord[0]), Math.round(bazaarCoord[1]));
+    const bazPos = tileToWorld(bazaarCoord[0], bazaarCoord[1], bazElev);
     if (r.market) {
       const fp = r.market.food_price;
       const txt = `$${fp.toFixed(2)}${flags.priceFog ? " FOG!" : ""}`;
@@ -2623,24 +2947,25 @@ export class IsoViewport {
 
     // Weather, Contagion & Looting atmosphere in District Zoom too!
     const centerWp = tileToWorld(7.5, 7.5, 1);
+    const holdElev = this._districtElevation(holdCoord[0], holdCoord[1]);
+    const holdWp = tileToWorld(holdCoord[0], holdCoord[1], holdElev);
     if (sp >= 0.42) this._drawSporeMotes(ctx, centerWp.x, centerWp.y, r.id, sp * 1.4, ts);
     if ((r.contagion_ticks || 0) > 0) {
       this._drawContagionHaze(ctx, centerWp.x, centerWp.y, r.id, r.contagion_ticks, ts, 1.7);
     }
     if (lootedMap.has(r.id)) {
-      const granWp = tileToWorld(5.5, 4.5, 2);
+      const gElev = this._districtElevation(Math.round(granaryCoord[0]), Math.round(granaryCoord[1]));
+      const granWp = tileToWorld(granaryCoord[0], granaryCoord[1], gElev);
       this._drawLootEmbers(ctx, granWp.x, granWp.y - 10, r.id, ts, 1.5);
     }
     if ((r.symptoms || []).includes("sym:glass_storm")) this._drawGlassStorm(ctx, centerWp.x, centerWp.y, r.id, ts);
     if (r.governor?.plotting_coup) {
-      const holdWp = tileToWorld(7, 5, 2);
       this._drawPulseRing(ctx, holdWp.x, holdWp.y - 6, 26 + pulse * 6, `rgba(242, 72, 64, ${(0.55 + 0.45 * pulse).toFixed(2)})`);
     }
 
     // Golden Merchant Balance Scale Customs Seizure Banner in 16×16 District View!
     const seizedInfo = this._seizedCustomsMap().get(r.id);
     if (seizedInfo && atlas.decals.customs_banner) {
-      const holdWp = tileToWorld(7, 5, 2);
       const bobY = Math.round(Math.sin(ts / 340 + r.id) * 1.5);
       const bx = Math.round(holdWp.x - 12);
       const by = Math.round(holdWp.y - 64 + bobY);
@@ -2668,8 +2993,8 @@ export class IsoViewport {
         kind: "district_hotspot",
         hotspotKind: "customs_banner",
         regionId: r.id,
-        gx: 7,
-        gy: 5,
+        gx: holdCoord[0],
+        gy: holdCoord[1],
         x: bx - 4,
         y: py0 - 2,
         w: Math.max(32, tw),

@@ -1,6 +1,8 @@
 // 100% Programmatic Layered 24×24 Dying-Earth Pixel Portraits
 // Deterministic Qud / SC2K-advisor pixel-art portraits for Sovereigns, Governors, and Generals.
 
+import { getFactionHeraldry } from "./heraldry.js";
+
 const SIZE = 24;
 const PORTRAIT_CACHE = new Map();
 const MAX_CACHE = 512;
@@ -135,13 +137,13 @@ function normalizeRole(role) {
 }
 
 // ---------------------------------------------------------------------------
-// Layer 1: Dark Obsidian Frame & Heraldic Banner Backdrop
+// Layer 1: Dark Obsidian Frame & Two-Tone Heraldic Banner Backdrop
 // ---------------------------------------------------------------------------
-function drawBackdrop(ctx, rng, factionColor, danger) {
-  const bgDark = mixHex("#14110d", factionColor, 0.14);
-  const stripeA = mixHex("#1b1611", factionColor, 0.28);
-  const stripeB = mixHex("#100d0a", factionColor, 0.08);
-  const pattern = Math.floor(rng() * 3);
+function drawBackdrop(ctx, rng, factionColor, secondaryColor, darkColor, danger) {
+  const bgDark = mixHex(darkColor || "#14110d", "#100d0a", 0.58);
+  const stripeA = mixHex("#1b1611", factionColor, 0.34);
+  const stripeB = mixHex("#100d0a", secondaryColor, 0.16);
+  const pattern = Math.floor(rng() * 4);
 
   rect(ctx, 2, 2, 20, 20, bgDark);
 
@@ -154,36 +156,48 @@ function drawBackdrop(ctx, rng, factionColor, danger) {
       } else if (pattern === 1) {
         // Diagonal sash stripes
         band = ((x + y) % 6) < 2;
-      } else {
+      } else if (pattern === 2) {
         // Twin flanking banner bars + dark center field
         band = x <= 5 || x >= 18;
+      } else {
+        // Quartered heraldic tapestry
+        band = ((x < 12) !== (y < 12));
       }
       if (band) {
         px(ctx, x, y, stripeA);
-      } else if (((x ^ y) & 3) === 0 && y > 13) {
+      } else if (((x ^ y) & 3) === 0 && y > 12) {
         px(ctx, x, y, stripeB);
       }
     }
   }
 
-  // Subtle corner shadow vignette
+  // Subtle corner heraldic two-tone stripe (top-left sash)
+  for (let i = 0; i < 6; i++) {
+    px(ctx, 2 + i, 2, i < 3 ? factionColor : secondaryColor);
+    if (i < 5) px(ctx, 2 + i, 3, i < 2 ? factionColor : mixHex(bgDark, secondaryColor, 0.5));
+    if (i < 4) px(ctx, 2 + i, 4, i < 1 ? factionColor : mixHex(bgDark, factionColor, 0.45));
+  }
+  // Subtle lower-right accent chevron corner
+  px(ctx, 21, 21, factionColor);
+  px(ctx, 20, 21, secondaryColor);
+  px(ctx, 21, 20, secondaryColor);
+
+  // Subtle top-right & bottom-left corner shadow vignette
   for (const [cx, cy] of [
-    [2, 2], [3, 2], [2, 3],
     [21, 2], [20, 2], [21, 3],
     [2, 21], [3, 21], [2, 20],
-    [21, 21], [20, 21], [21, 20],
   ]) {
     px(ctx, cx, cy, "#0d0b08");
   }
 
-  // Outer obsidian border & inner bronze/crimson bevel
+  // Outer obsidian border & inner two-tone heraldic bevel
   rect(ctx, 0, 0, 24, 1, "#080706");
   rect(ctx, 0, 23, 24, 1, "#080706");
   rect(ctx, 0, 0, 1, 24, "#080706");
   rect(ctx, 23, 0, 1, 24, "#080706");
 
-  const bevelHi = danger ? "#7a2421" : mixHex("#3d3225", factionColor, 0.35);
-  const bevelLo = danger ? "#421412" : mixHex("#201a13", factionColor, 0.18);
+  const bevelHi = danger ? "#8f2622" : mixHex(factionColor, secondaryColor, 0.42);
+  const bevelLo = danger ? "#421412" : mixHex("#201a13", factionColor, 0.28);
   hline(ctx, 1, 22, 1, bevelHi);
   vline(ctx, 1, 1, 22, bevelHi);
   hline(ctx, 1, 22, 22, bevelLo);
@@ -191,16 +205,19 @@ function drawBackdrop(ctx, rng, factionColor, danger) {
 }
 
 // ---------------------------------------------------------------------------
-// Layer 2: Role-Specific Shoulders & Regalia
+// Layer 2: Role-Specific Two-Tone Heraldic Cloak & Regalia
 // ---------------------------------------------------------------------------
-function drawRegalia(ctx, role, factionColor) {
+function drawRegalia(ctx, role, factionColor, secondaryColor) {
   const fBase = factionColor;
   const fHi = shade(factionColor, 1.24);
   const fLo = shade(factionColor, 0.62);
   const fDeep = shade(factionColor, 0.38);
+  const sBase = secondaryColor || "#f0c451";
+  const sHi = shade(sBase, 1.18);
+  const sLo = shade(sBase, 0.66);
 
   if (role === "sovereign") {
-    // Broad regal shoulders + high ochre-trimmed collar + twin seal clasps
+    // Broad regal two-tone mantle + high upturned archon collar + twin heraldic clasps
     hline(ctx, 4, 19, 16, OUTLINE);
     rect(ctx, 3, 17, 18, 5, fLo);
     vline(ctx, 2, 18, 21, OUTLINE);
@@ -208,40 +225,42 @@ function drawRegalia(ctx, role, factionColor) {
     px(ctx, 3, 17, OUTLINE);
     px(ctx, 20, 17, OUTLINE);
 
-    // Mantle shading & royal drape folds
+    // Mantle shading & two-tone heraldic trim
     rect(ctx, 4, 17, 16, 5, fBase);
     rect(ctx, 4, 18, 3, 4, fLo);
     rect(ctx, 17, 18, 3, 4, fLo);
+    vline(ctx, 5, 18, 21, sBase); // left secondary heraldic brocade stripe
     vline(ctx, 6, 18, 21, fHi);
+    vline(ctx, 18, 18, 21, sLo);  // right secondary brocade stripe
     vline(ctx, 17, 18, 21, fDeep);
 
-    // High upturned ochre-trimmed sovereign collar framing the jaw
+    // High upturned sovereign archon collar framing the jaw
     vline(ctx, 5, 13, 17, OUTLINE);
     vline(ctx, 18, 13, 17, OUTLINE);
     rect(ctx, 6, 14, 2, 4, fDeep);
     rect(ctx, 16, 14, 2, 4, fDeep);
-    // Ochre gold collar trim
-    vline(ctx, 6, 13, 17, "#e09a3e");
-    vline(ctx, 17, 13, 17, "#e09a3e");
-    px(ctx, 6, 13, "#f7d572");
-    px(ctx, 17, 13, "#f7d572");
-    hline(ctx, 7, 16, 17, "#d99238");
+    // Secondary heraldic collar trim
+    vline(ctx, 6, 13, 17, sBase);
+    vline(ctx, 17, 13, 17, sBase);
+    px(ctx, 6, 13, sHi);
+    px(ctx, 17, 13, sHi);
+    hline(ctx, 7, 16, 17, sLo);
 
     // Dark inner tunic V + twin wax-seal / brass clasps
     rect(ctx, 9, 17, 6, 5, "#1d1813");
     vline(ctx, 11, 18, 21, "#2e261e");
     // Left clasp
-    rect(ctx, 7, 19, 2, 2, "#e09a3e");
-    px(ctx, 7, 19, "#fff0b0");
-    px(ctx, 8, 20, "#8f2c24");
+    rect(ctx, 7, 19, 2, 2, sBase);
+    px(ctx, 7, 19, "#ffffff");
+    px(ctx, 8, 20, fDeep);
     // Right clasp
-    rect(ctx, 15, 19, 2, 2, "#e09a3e");
-    px(ctx, 15, 19, "#fff0b0");
-    px(ctx, 16, 20, "#8f2c24");
+    rect(ctx, 15, 19, 2, 2, sBase);
+    px(ctx, 15, 19, "#ffffff");
+    px(ctx, 16, 20, fDeep);
     // Clasp chain
-    hline(ctx, 9, 14, 20, "#b88235");
+    hline(ctx, 9, 14, 20, sLo);
   } else if (role === "general") {
-    // Riveted iron-steel pauldrons + ribbed gorget + faction war-tabard
+    // Riveted iron-steel pauldrons + ribbed gorget + two-tone faction war-tabard
     const steel = "#64727d";
     const steelHi = "#9baab8";
     const steelLo = "#3b454d";
@@ -255,10 +274,11 @@ function drawRegalia(ctx, role, factionColor) {
     // Breastplate core
     rect(ctx, 4, 17, 16, 5, steelLo);
     rect(ctx, 8, 18, 8, 4, steelDeep);
-    // Faction war-tabard center stripe
-    rect(ctx, 10, 19, 4, 3, fBase);
+    // Two-tone faction war-tabard center stripe
+    rect(ctx, 9, 19, 6, 3, fBase);
+    vline(ctx, 9, 19, 21, sBase);
     vline(ctx, 10, 19, 21, fHi);
-    vline(ctx, 13, 19, 21, fLo);
+    vline(ctx, 14, 19, 21, sLo);
 
     // Heavy iron-steel pauldrons (left & right)
     rect(ctx, 3, 16, 5, 5, steel);
@@ -266,9 +286,10 @@ function drawRegalia(ctx, role, factionColor) {
     hline(ctx, 3, 7, 19, steelLo);
     hline(ctx, 3, 7, 21, steelDeep);
     vline(ctx, 7, 17, 21, OUTLINE);
-    // Left pauldron rivets
+    // Left pauldron rivets + faction trim
     px(ctx, 4, 17, "#d6e2ec");
     px(ctx, 6, 17, "#d6e2ec");
+    hline(ctx, 3, 6, 18, fBase);
     px(ctx, 4, 20, "#9baab8");
 
     rect(ctx, 16, 16, 5, 5, steel);
@@ -276,23 +297,24 @@ function drawRegalia(ctx, role, factionColor) {
     hline(ctx, 16, 20, 19, steelLo);
     hline(ctx, 16, 20, 21, steelDeep);
     vline(ctx, 16, 17, 21, OUTLINE);
-    // Right pauldron rivets
+    // Right pauldron rivets + faction trim
     px(ctx, 17, 17, "#d6e2ec");
     px(ctx, 19, 17, "#d6e2ec");
+    hline(ctx, 17, 20, 18, fLo);
     px(ctx, 19, 20, "#9baab8");
 
     // Ribbed steel gorget across throat
     rect(ctx, 8, 16, 8, 3, steel);
     hline(ctx, 8, 15, 16, steelHi);
     hline(ctx, 8, 15, 18, steelDeep);
-    px(ctx, 11, 17, "#d6e2ec");
-    px(ctx, 12, 17, "#d6e2ec");
+    px(ctx, 11, 17, sBase);
+    px(ctx, 12, 17, sHi);
   } else {
-    // Governor / Official: layered sandstone desert robe + diagonal faction ledger sash
-    const robe = "#8f7758";
-    const robeHi = "#b89e7a";
-    const robeLo = "#5e4c36";
-    const robeDeep = "#3b2f21";
+    // Governor / Official: layered sandstone desert robe + two-tone heraldic cloak & ledger sash
+    const robe = mixHex("#8f7758", fLo, 0.22);
+    const robeHi = mixHex("#b89e7a", sBase, 0.16);
+    const robeLo = mixHex("#5e4c36", fDeep, 0.26);
+    const robeDeep = "#33281c";
 
     hline(ctx, 5, 18, 16, OUTLINE);
     px(ctx, 4, 17, OUTLINE);
@@ -308,21 +330,21 @@ function drawRegalia(ctx, role, factionColor) {
     vline(ctx, 8, 18, 21, robeDeep);
     vline(ctx, 15, 18, 21, robeHi);
 
-    // Shawl collar folds
+    // Shawl collar folds with secondary hem
     hline(ctx, 7, 16, 16, robeLo);
     hline(ctx, 8, 15, 17, robeDeep);
 
-    // Diagonal faction-colored ledger sash (left shoulder -> right hip)
+    // Diagonal two-tone faction ledger sash (left shoulder -> right hip)
     for (let i = 0; i < 5; i++) {
       const sx = 6 + i * 2;
       const sy = 17 + i;
       rect(ctx, sx, sy, 3, 1, fBase);
-      px(ctx, sx, sy, fHi);
+      px(ctx, sx, sy, sBase);
       px(ctx, sx + 2, sy, fLo);
     }
-    // Brass wax-seal pin on sash
-    px(ctx, 9, 18, "#f0c451");
-    px(ctx, 10, 18, "#fff2b8");
+    // Heraldic wax-seal clasp pin on sash
+    px(ctx, 9, 18, sBase);
+    px(ctx, 10, 18, "#ffffff");
   }
 }
 
@@ -437,20 +459,107 @@ function drawHeadAndFace(ctx, rng, skin, hair, { narrowJaw, facialMark, eyeIris,
     // Brass nose-bridge clip / monocle accent
     px(ctx, 11, 10, "#e09a3e");
     px(ctx, 12, 10, "#f5d77a");
+    px(ctx, 14, 9, "#e09a3e");
+    px(ctx, 14, 11, "#b87a24");
+  } else if (facialMark === 6) {
+    // Ritual forehead ash-sigil & braided chin beard
+    px(ctx, 11, 7, "#f0d48a");
+    px(ctx, 12, 7, "#c99242");
+    px(ctx, 11, 8, "#d9c8a9");
+    hline(ctx, 10, 13, 14, hair.base);
+    px(ctx, 11, 15, hair.hi);
+    px(ctx, 12, 15, hair.lo);
+  } else if (facialMark === 7) {
+    // Twin vertical salt-clan cheek stripes + eye-brow nick scar
+    px(ctx, 9, 8, "#944940");
+    px(ctx, 9, 9, "#7d3d35");
+    vline(ctx, 8, 11, 13, "#62c7e6");
+    vline(ctx, 15, 11, 13, "#62c7e6");
   }
 }
 
 // ---------------------------------------------------------------------------
-// Layer 4: Headgear (Cowl / Brass Salt-Goggles / Bone Diadem / Spore-Veil / Iron Helm)
+// Layer 4: 8 Procedural Headgear Styles
+// (archon_crown / diadem / iron_helm / war_mask / scribe_hood / cowl / goggles / veil)
 // ---------------------------------------------------------------------------
-function drawHeadgear(ctx, headgear, hair, factionColor, hostile) {
+function drawHeadgear(ctx, headgear, hair, factionColor, secondaryColor, hostile) {
   const fBase = factionColor;
   const fHi = shade(factionColor, 1.25);
   const fLo = shade(factionColor, 0.58);
   const fDeep = shade(factionColor, 0.34);
+  const sBase = secondaryColor || "#f0c451";
+  const sHi = shade(sBase, 1.18);
+  const sLo = shade(sBase, 0.65);
 
-  if (headgear === "cowl") {
-    // Hooded Desert Cowl
+  if (headgear === "archon_crown") {
+    // Sovereign-exclusive tall crenellated brass & obsidian archon crown
+    hline(ctx, 7, 16, 4, OUTLINE);
+    rect(ctx, 7, 5, 10, 3, hair.base);
+    hline(ctx, 8, 14, 5, hair.hi);
+    px(ctx, 7, 8, hair.lo);
+    px(ctx, 16, 8, hair.lo);
+    // Tall obsidian & brass crown spires
+    px(ctx, 7, 3, sBase); px(ctx, 7, 4, sLo);
+    px(ctx, 9, 2, sHi);   px(ctx, 9, 3, sBase); px(ctx, 9, 4, sLo);
+    rect(ctx, 11, 1, 2, 4, sBase);
+    px(ctx, 11, 1, "#ffffff");
+    px(ctx, 14, 2, sHi);  px(ctx, 14, 3, sBase); px(ctx, 14, 4, sLo);
+    px(ctx, 16, 3, sBase); px(ctx, 16, 4, sLo);
+    // Crown band with central faction crest stone
+    hline(ctx, 7, 16, 5, sBase);
+    hline(ctx, 7, 16, 6, fDeep);
+    hline(ctx, 8, 15, 7, sLo);
+    rect(ctx, 11, 5, 2, 2, fHi);
+    px(ctx, 11, 5, "#ffffff");
+  } else if (headgear === "scribe_hood") {
+    // Governor-favored deep scholar/scribe hood with pointed peak & brass brow band
+    hline(ctx, 8, 15, 2, OUTLINE);
+    hline(ctx, 6, 17, 3, OUTLINE);
+    vline(ctx, 5, 4, 15, OUTLINE);
+    vline(ctx, 18, 4, 15, OUTLINE);
+    rect(ctx, 7, 3, 10, 4, fLo);
+    hline(ctx, 8, 15, 3, fBase);
+    hline(ctx, 9, 14, 4, fHi);
+    // Deep draping hood sides
+    rect(ctx, 6, 6, 2, 10, fBase);
+    rect(ctx, 16, 6, 2, 10, fDeep);
+    // Brow shadow + crisp secondary scribe headband
+    hline(ctx, 8, 15, 6, sBase);
+    hline(ctx, 8, 15, 7, OUTLINE);
+    px(ctx, 11, 6, "#ffffff");
+    px(ctx, 12, 6, sHi);
+    // Vertical secondary embroidery edging
+    vline(ctx, 7, 7, 15, sBase);
+    vline(ctx, 16, 7, 15, sLo);
+  } else if (headgear === "war_mask") {
+    // General/Mercenary hammered iron & brass war-helm with riveted lower battle-mask
+    const iron = "#59646e";
+    const ironHi = "#96a6b5";
+    const ironLo = "#343b42";
+
+    hline(ctx, 8, 15, 3, OUTLINE);
+    vline(ctx, 6, 4, 14, OUTLINE);
+    vline(ctx, 17, 4, 14, OUTLINE);
+    rect(ctx, 7, 4, 10, 4, iron);
+    hline(ctx, 8, 14, 4, ironHi);
+    hline(ctx, 7, 16, 7, ironLo);
+    hline(ctx, 7, 16, 8, OUTLINE);
+    // Two-tone war crest ridge
+    rect(ctx, 11, 2, 2, 3, fBase);
+    px(ctx, 11, 2, sBase);
+    // Riveted brass-trimmed lower jaw visor mask (leaves fierce eyes open)
+    rect(ctx, 7, 11, 10, 4, iron);
+    hline(ctx, 8, 15, 11, sBase);
+    hline(ctx, 8, 15, 14, ironLo);
+    // Breathing grille slits
+    px(ctx, 10, 12, OUTLINE); px(ctx, 12, 12, OUTLINE); px(ctx, 14, 12, OUTLINE);
+    px(ctx, 10, 13, ironHi);  px(ctx, 13, 13, ironHi);
+    if (hostile) {
+      px(ctx, 10, 10, "#ff4842");
+      px(ctx, 13, 10, "#ff4842");
+    }
+  } else if (headgear === "cowl") {
+    // Hooded Desert Cowl with two-tone piping
     hline(ctx, 7, 16, 3, OUTLINE);
     px(ctx, 6, 4, OUTLINE);
     px(ctx, 17, 4, OUTLINE);
@@ -465,9 +574,9 @@ function drawHeadgear(ctx, headgear, hair, factionColor, hostile) {
     // Cast hood shadow over brow
     hline(ctx, 8, 15, 6, fDeep);
     hline(ctx, 8, 15, 7, OUTLINE);
-    // Ochre hem piping
-    vline(ctx, 7, 7, 14, "#c99242");
-    vline(ctx, 16, 7, 14, "#8a6228");
+    // Secondary heraldic hem piping
+    vline(ctx, 7, 7, 14, sBase);
+    vline(ctx, 16, 7, 14, sLo);
   } else if (headgear === "goggles") {
     // Desert headwrap + riveted brass salt-goggles on forehead/eyes
     hline(ctx, 8, 15, 4, OUTLINE);
@@ -512,12 +621,12 @@ function drawHeadgear(ctx, headgear, hair, factionColor, hostile) {
     px(ctx, 15, 4, "#c9bda3");
     // Circlet band
     hline(ctx, 7, 16, 6, "#d9ccb2");
-    hline(ctx, 8, 15, 5, "#e09a3e");
+    hline(ctx, 8, 15, 5, sBase);
     // Central faction seal jewel
     px(ctx, 11, 5, fHi);
     px(ctx, 12, 5, fBase);
-    px(ctx, 11, 6, "#f7d572");
-    px(ctx, 12, 6, "#b87a24");
+    px(ctx, 11, 6, sHi);
+    px(ctx, 12, 6, sLo);
   } else if (headgear === "veil") {
     // Spore-Veil / Desert Turban & Lower Face Scarf
     hline(ctx, 7, 16, 3, OUTLINE);
@@ -525,19 +634,19 @@ function drawHeadgear(ctx, headgear, hair, factionColor, hostile) {
     hline(ctx, 8, 15, 4, fHi);
     hline(ctx, 7, 16, 6, fLo);
     // Forehead amber talisman
-    px(ctx, 11, 6, "#f0c451");
-    px(ctx, 12, 6, "#e09a3e");
+    px(ctx, 11, 6, sHi);
+    px(ctx, 12, 6, sBase);
     // Side drapery
     vline(ctx, 6, 7, 14, fLo);
     vline(ctx, 17, 7, 14, fDeep);
     // Lower spore-veil scarf wrapping mouth & chin (leaves eyes visible!)
     rect(ctx, 7, 12, 10, 3, fBase);
-    hline(ctx, 8, 15, 12, fHi);
+    hline(ctx, 8, 15, 12, sBase);
     hline(ctx, 8, 15, 14, fLo);
     px(ctx, 10, 13, fLo);
     px(ctx, 13, 13, fLo);
   } else {
-    // Riveted Iron Helm (General-favored domed bascinet + nasal guard)
+    // Riveted Iron Helm (General-favored domed bascinet + nasal guard + two-tone plume)
     const helm = "#6c7a86";
     const helmHi = "#a6b6c4";
     const helmLo = "#414b54";
@@ -556,8 +665,8 @@ function drawHeadgear(ctx, headgear, hair, factionColor, hostile) {
     hline(ctx, 7, 16, 8, helmDeep);
     px(ctx, 8, 7, "#dce8f2");
     px(ctx, 15, 7, "#dce8f2");
-    // Faction plume crest on top
-    hline(ctx, 11, 12, 2, fHi);
+    // Two-tone faction plume crest on top
+    hline(ctx, 11, 12, 2, sBase);
     hline(ctx, 10, 13, 3, fBase);
     // Cheek guards
     rect(ctx, 7, 9, 1, 4, helmLo);
@@ -638,7 +747,10 @@ export function getPortraitDataUrl({
   id = 0,
   name = "",
   role = "governor",
-  factionColor = "#e09a3e",
+  factionColor = null,
+  factionSecondary = null,
+  actorId = null,
+  actorKind = null,
   plotting = false,
   vendetta = false,
   stashing = false,
@@ -646,8 +758,11 @@ export function getPortraitDataUrl({
   fallen = false,
 } = {}) {
   const normRole = normalizeRole(role);
-  const fCol = String(factionColor || "#e09a3e");
-  const key = `${id}|${name}|${normRole}|${fCol}|${plotting ? 1 : 0}|${vendetta ? 1 : 0}|${stashing ? 1 : 0}|${fearful ? 1 : 0}|${fallen ? 1 : 0}`;
+  const heraldry = getFactionHeraldry(actorId ?? id, actorKind, name);
+  const fCol = String(factionColor || heraldry.primary || "#e09a3e");
+  const sCol = String(factionSecondary || heraldry.secondary || "#f6dfad");
+  const dCol = String(heraldry.dark || "#2e2014");
+  const key = `${id}|${name}|${normRole}|${fCol}|${sCol}|${plotting ? 1 : 0}|${vendetta ? 1 : 0}|${stashing ? 1 : 0}|${fearful ? 1 : 0}|${fallen ? 1 : 0}`;
   const cached = PORTRAIT_CACHE.get(key);
   if (cached) return cached;
 
@@ -668,25 +783,25 @@ export function getPortraitDataUrl({
   const hair = pick(rng, HAIR_PALETTES);
   const eyeIris = pick(rng, EYE_IRIS);
   const narrowJaw = rng() < 0.42;
-  const facialMark = Math.floor(rng() * 6); // 0=clean, 1=goatee, 2=beard, 3=warpaint, 4=scar, 5=clip
+  const facialMark = Math.floor(rng() * 8); // 0=clean, 1=goatee, 2=beard, 3=warpaint, 4=scar, 5=monocle, 6=sigil+braid, 7=clan-stripe
 
-  // Role-weighted headgear selection
+  // Role-weighted selection across all 8 distinctive silhouettes
   let headgearPool;
   if (normRole === "sovereign") {
-    headgearPool = ["diadem", "diadem", "diadem", "cowl", "veil", "goggles"];
+    headgearPool = ["archon_crown", "archon_crown", "archon_crown", "diadem", "diadem", "veil", "cowl"];
   } else if (normRole === "general") {
-    headgearPool = ["helm", "helm", "helm", "goggles", "cowl"];
+    headgearPool = ["iron_helm", "iron_helm", "war_mask", "war_mask", "goggles", "cowl"];
   } else {
-    headgearPool = ["cowl", "goggles", "veil", "diadem", "cowl", "goggles", "helm"];
+    headgearPool = ["scribe_hood", "scribe_hood", "goggles", "veil", "cowl", "diadem", "goggles", "scribe_hood"];
   }
   const headgear = pick(rng, headgearPool);
   const hostile = Boolean(!fallen && (plotting || vendetta));
 
   // Compose layers back-to-front
-  drawBackdrop(ctx, rng, fCol, hostile);
-  drawRegalia(ctx, normRole, fCol);
+  drawBackdrop(ctx, rng, fCol, sCol, dCol, hostile);
+  drawRegalia(ctx, normRole, fCol, sCol);
   drawHeadAndFace(ctx, rng, skin, hair, { narrowJaw, facialMark, eyeIris, hostile });
-  drawHeadgear(ctx, headgear, hair, fCol, hostile);
+  drawHeadgear(ctx, headgear, hair, fCol, sCol, hostile);
 
   if (fallen) {
     applyFallenTreatment(ctx);

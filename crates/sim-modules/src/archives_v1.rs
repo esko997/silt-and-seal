@@ -280,7 +280,28 @@ impl SimModule for ArchivesV1 {
                 }
             }
 
-            // Decay entries in poorly funded / unstable archives
+            // Decay entries in poorly funded / unstable archives (halved if ProtectsArchives sect has >= 30 POPs)
+            let protected_by_sect = ctx
+                .world
+                .graph
+                .region_primary_site(rid)
+                .and_then(|sid| ctx.world.pops.get(&sid))
+                .map(|cohorts| {
+                    let adherents: i64 = cohorts
+                        .iter()
+                        .filter(|c| {
+                            ctx.world
+                                .sects
+                                .get(&c.creed)
+                                .map(|s| s.tenets.contains(&SectTenet::ProtectsArchives))
+                                .unwrap_or(false)
+                        })
+                        .map(|c| c.size.max(0))
+                        .sum();
+                    adherents >= 30
+                })
+                .unwrap_or(false);
+            let clarity_decay = if protected_by_sect { 0.05 } else { 0.10 };
             let poor_upkeep = stipend == 0 && scribes.as_ref().map(|s| s.loyalty < 0.58).unwrap_or(true);
             let aids: Vec<ArchiveId> = ctx
                 .world
@@ -296,7 +317,7 @@ impl SimModule for ArchivesV1 {
                     if poor_upkeep {
                         for entry in arc.entries.values_mut() {
                             if ctx.tick.saturating_sub(entry.last_recopied_tick) >= 30 {
-                                entry.clarity = (entry.clarity - 0.10).max(0.10);
+                                entry.clarity = (entry.clarity - clarity_decay).max(0.10);
                                 ctx.bus.emit(
                                     ctx.tick,
                                     "archives.v1",

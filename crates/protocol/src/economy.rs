@@ -151,3 +151,39 @@ pub struct RefugeeSummary {
     pub creed: String,
     pub size: i64,
 }
+
+/// Mechanical tenet carried by a mutating local sect or procedural institution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SectTenet {
+    RefusesCanalTax,
+    HoardsSpores,
+    ProtectsArchives,
+    PacifistLevy,
+    ZealousMilitia,
+    BlackMarketGuild,
+}
+
+impl SectTenet {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SectTenet::RefusesCanalTax => "refuses_canal_tax",
+            SectTenet::HoardsSpores => "hoards_spores",
+            SectTenet::ProtectsArchives => "protects_archives",
+            SectTenet::PacifistLevy => "pacifist_levy",
+            SectTenet::ZealousMilitia => "zealous_militia",
+            SectTenet::BlackMarketGuild => "black_market_guild",
+        }
+    }
+}
+
+/// Procedural local sect or religious/guild institution birthed from severe schisms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SectDefinition {
+    pub id: String,
+    pub name: String,
+    pub origin_region: RegionId,
+    pub formed_tick: u64,
+    pub tenets: Vec<SectTenet>,
+    pub color_hex: String,
+}

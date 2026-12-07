@@ -1,0 +1,55 @@
+# Silt & Seal — Autonomous Implementation & Design Decisions Log (Slices 0–5)
+
+**Date:** 2026-12-07  
+**Scope:** Complete end-to-end execution of the Dual Roadmap ([06-dual-roadmap-iso-gui-and-df-depth.md](./spec/06-dual-roadmap-iso-gui-and-df-depth.md)), plus all overnight additions: Auto-Pause Safety, SimCity 2000 Isometric Pixel-Art Web Desk, DF-Level Emergent Depth (D1–D5), Procedural Faction Heraldry & Character Portraits, Living `16×16` Civilian/Sovereign City Building, SiltLang Classical Finite State Machine Mini-AIs (`fsm:`), and Diegetic Stealable `CodexChip` Espionage.
+
+---
+
+## Verification Summary
+- **Workspace Tests:** **35/35 passing**, **0 compiler warnings** across all 8 Rust crates (`protocol`, `policy-dsl`, `sim-core`, `sim-modules`, `server`, `cli`, `tui`, `sim-soak`).
+- **5-Seed × 1,000-Tick Soak & Determinism Gate:** **ALL 5 SEEDS PASSING** (`~450 ms` per 1,000 ticks, bit-for-bit SHA-256 determinism parity, 5/5 emergence pillars, healthy POP growth `19.7k–25.5k`, balanced food prices `0.89–1.37`, zero runaway extinction or hyperinflation).
+- **Frontend Static & Module Audits:** `node --check` passing on all 8 ES modules (`web/iso/{heraldry,portraits,sprites,renderer}.js`, `web/{app,tooltips}.js`), 76/76 DOM ID references audited with 0 missing.
+- **Live Desk on `chungus2`:** Refreshed with Slice 5 release binaries, 2 `qwen3.8:27b-orcarouter` SiltLang sovereign agents, and the Every-15-Tick World Chronicler at `http://192.168.1.104:7840`.
+
+---
+
+## Autonomous Design Decisions Made & Rationale
+
+### 1. Auto-Pause & Auto-Resume Safety (Slice 0)
+- **Decision:** Auto-pause triggers on two distinct conditions:
+  1. `all_agents_offline`: once at least one agent has connected, if *every* active tracked agent exceeds the 120s heartbeat TTL or sits in `error`/`backoff`, the clock pauses automatically — AND **automatically resumes** if a healthy heartbeat returns (so brief Ollama restarts self-heal cleanly!).
+  2. `era_ended`: checks playable actors (`Sovereign | Exile`) specifically, so autonomous non-state actors (`Syndicate`, `Mercenary`, `Cult`) never prevent an ended era from pausing.
+- **GM Override:** Clicking `Resume` sets `ignore_agent_health_pause = true` until the next manual pause or healthy agent reconnect, keeping intentional headless runs frictionless.
+
+### 2. TokenBundle Separation for Non-State Actors (Slice 4)
+- **Decision:** All 3 non-state actors (`Gilded Cistern Syndicate`, `Ashen Spear Free-Company`, `Order of the Weeping Spore`) receive valid BYOA bearer tokens and wake channels in `ServerRuntime` so you can plug an LLM into any of them later — while `TokenBundle` separates `actors` (starting Sovereigns) from `nonstate_actors` so existing 2-agent scripts never accidentally attach a Sovereign persona to the Mercenary Company.
+- **Mercenary Capture Guard:** Idle camped Mercenary armies do not capture unclaimed frontier territory; contracted Mercenary armies capture territory *on behalf of their employer* and can be outbid mid-contract (`>= 1.25×` current rate) triggering `MercenaryDefected`.
+
+### 3. Closed Physical Conservation via Kernel Delta Queue (Slice 1)
+- **Decision:** Rather than breaking `SimModule` encapsulation to expose `LogisticsV1::site_stocks` mutably across modules, added `WorldState.pending_stock_deltas: Vec<(SiteId, ResourceKind, i64)>`, drained once at the top of `LogisticsV1::tick`.
+- **Why:** Guarantees single-deduction conservation across `PoliticsV1` (governor skimming hoards & coup warchests), `EpistemicV1` (auditor stash seizure), `EconomyV1` (real arbitrage stock drawdown & mutiny granary looting), `CityV1` (quarry salvage & farm terrace yields), and `PopsV1` (sect spore hoarding) while preserving bit-for-bit determinism.
+
+### 4. Living `16×16` City Building — Organic Sprawl vs. Planned Grid (Slice 5)
+- **Decision:** Represented each region's `16×16` settlement as a sparse sorted `Vec<DistrictCell>` inside `WorldState.districts` (`DistrictGrid`), seeded deterministically in `LegendsGenerator` (alternating `OrganicSprawl` and `PlannedGrid` charters across provinces).
+- **Civilian Enterprise Model:** Every 15 ticks, wealthy `Salvagers` lay connecting `Road`s and open `Quarry` pits (yielding real `+Salvage`); `WaterKeepers` extend `Canal` spurs; `Farmers` add `FarmTerrace` plots along water/roads (yielding real `+Food`); growing POPs organically sprout `Tenement`, `Workshop` (`+Coin`), and `Bazaar` clusters along roads. Under `PlannedGrid`, civilian sprawl runs at half cadence and snaps along Sovereign boulevards while rulers can explicitly `! charter(...)`, `! build(kind, region)`, or `! zone(region, kind, x, y)`.
+- **Visual Tie-In:** Incomplete cells (`progress < total_work`) render with animated timber `scaffolding`, moving pixel builders, and `%` progress bars directly inside the `16×16` SC2K Isometric District Diorama.
+
+### 5. Classical `SiltLang` Finite State Machines (`fsm:`) & Diegetic `CodexChip`s (Slice 5)
+- **Syntax Decision:** Used `::` (or newlines) as transition clause separators (`fsm:guard @r[own] init=CALM :: CALM: food_d<22 | ?crust -> ration(.75), !M:low => ALERT :: ALERT: food_d>=28 -> ration(1.0) => CALM`) so `|` remains completely unambiguous as logical OR inside conditions and `;` continues to separate batched statements cleanly.
+- **Diegetic Espionage:** Installing any `p:` policy or `fsm:` automaton automatically inscribes a physical `EntryKind::CodexChip` inside the actor's Capital Archive (rendered as glowing brass-and-cyan Silicon/Clay Data-Chip cartridges on the Pixel Scriptorium Shelf). Spies (`copy_archive`) literally steal rival agents' best FSMs and policies; if clarity decays below `0.60`, `! adopt_codex` rejects the blurred chip until recopied!
+- **Spectator `BLINDED BY LIE!` Detection:** In Phase 7, `SimEngine` evaluates a spectator-only `WorldTruthEvalCtx` purely for `WorldState.policy_traces` (never leaked to actor ledgers). Whenever a policy or FSM fails to fire on the actor's ledger while ground truth satisfies it AND the entity carries an active `DeceptionTrace`, the Desk flashes `⚠ BLINDED BY LIE!` in real time.
+
+### 6. Procedural SC2K Pixel Art, Heraldry & Portraits (Slices 0–5)
+- **Decision:** Built four modular, zero-dependency programmatic pixel-art ES modules under `web/iso/`:
+  - `heraldry.js`: 8 curated high-contrast 2-tone Sovereign palettes + Free Power palettes + 8 cached `16×16` pixel shield crests (`Split Sluice`, `Twin Chalice`, `Salt Chevron`, `Spore Crown`, `Obsidian Eye`, `Gilded Scales`, `Ashen Spear`, `Weeping Spore`).
+  - `portraits.js`: `24×24` layered dying-earth character portraits integrating faction heraldry cloaks, 8 role-weighted headgears (archon crowns, iron helms, brass salt-goggles, scribe hoods), and dynamic mood pips (crimson plot/vendetta eyes, amber stash gleam, cyan fear drop).
+  - `sprites.js`: Palette-locked `48×24` SC2K isometric biome tiles with stepped earth skirts, 14 architectural/city/scar sprites, animated water/scaffolding/smoke, tarnishing pixel coins (`getCoinDataUrl`), and animated route sprites.
+  - `renderer.js`: Two-scale `IsoViewport` (Basin World Atlas `5×5` plots + `16×16` Living District Diorama + iconic SC2K `[U]` Underground Cutaway showing aquifer depth, salinity plumes, stone conduits, and pulsing crimson hidden Governor hoards) with pan/zoom, hover hitboxes, arbitrage trade arcs, and click-on-map GM painting.
+- **Default View:** Set `[ISO]` as the default center view while keeping `[ASCII]` (including `72×28` ASCII Zoom), `[MATRIX]`, `[SVG]`, and `silt-tui` 100% functional one click away.
+
+---
+
+## Optional Next Tuning Ideas (When You Inspect Live)
+1. **Chronicler on Your Qwen Subscription:** Drop your DashScope/Qwen key into `~/.config/silt-and-seal/chronicler.env` (`chmod 600`) on `chungus2` per `runners/chronicler/README.md` and `systemctl --user restart silt-chronicler.service` (currently running smoothly on local `qwen3.8:27b-orcarouter`).
+2. **Playable Non-State LLM Runner:** Attach a 3rd `agent.py` runner to `Gilded Cistern Syndicate` or `Ashen Spear Free-Company` using their token from `aquarium1.tokens.json` (`nonstate_actors`) to watch an AI Merchant House play debt-collector against the two Sovereigns!
+3. **Hero Sprite Overrides:** Because `web/iso/sprites.js` caches every tile/building by key, any individual sprite can later be swapped to a hand-drawn or PixelLab/Retro Diffusion PNG without touching `renderer.js`.

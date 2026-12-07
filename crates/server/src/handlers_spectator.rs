@@ -1637,6 +1637,212 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
                 .unwrap_or(0);
             format!("{cult} proselytized in {rname}, converting {conv} locals!")
         }
+        EventKind::SectFounded => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "origin_region"))
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "origin_region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let name = p
+                .get("name")
+                .or_else(|| p.get("sect_name"))
+                .or_else(|| p.get("sect"))
+                .or_else(|| p.get("id"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("a heterodox sect");
+            let tenets = p
+                .get("tenets")
+                .and_then(|v| {
+                    if let Some(arr) = v.as_array() {
+                        let list: Vec<String> = arr
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .map(|s| s.replace('_', " "))
+                            .collect();
+                        if list.is_empty() {
+                            None
+                        } else {
+                            Some(list.join(", "))
+                        }
+                    } else {
+                        v.as_str().map(|s| s.replace('_', " "))
+                    }
+                })
+                .unwrap_or_else(|| "new doctrines".into());
+            format!("NEW SECT in {rname}: {name} emerged with doctrines [{tenets}]!")
+        }
+        EventKind::BuildingStarted => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let raw_builder = payload_str_or_entity(
+                p,
+                &["builder", "origin", "builder_origin", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .unwrap_or_else(|| "Local builders".into());
+            let builder = match raw_builder.as_str() {
+                "civilian_enterprise" => "Civilian Enterprise".to_string(),
+                "sovereign_decree" => "Sovereign Decree".to_string(),
+                "legends_ancient" => "Ancient Builders".to_string(),
+                other => other.replace('_', " "),
+            };
+            let kind = p
+                .get("kind")
+                .or_else(|| p.get("tile_kind"))
+                .or_else(|| p.get("building"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.replace('_', " "))
+                .unwrap_or_else(|| "structure".into());
+            let x = p.get("x").and_then(|v| v.as_u64()).unwrap_or(0);
+            let y = p.get("y").and_then(|v| v.as_u64()).unwrap_or(0);
+            format!("{builder} began laying a {kind} at ({x},{y}) in {rname}.")
+        }
+        EventKind::BuildingCompleted => {
+            let reg_id = payload_entity(p, "region")
+                .or_else(|| payload_entity(p, "region_id"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let rname = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .unwrap_or_else(|| resolve_region_name(w, reg_id));
+            let raw_builder = payload_str_or_entity(
+                p,
+                &["builder", "origin", "builder_origin", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .unwrap_or_else(|| "civilian enterprise".into());
+            let builder = match raw_builder.as_str() {
+                "civilian_enterprise" => "Civilian Enterprise".to_string(),
+                "sovereign_decree" => "Sovereign Decree".to_string(),
+                "legends_ancient" => "Ancient Builders".to_string(),
+                other => other.replace('_', " "),
+            };
+            let kind = p
+                .get("kind")
+                .or_else(|| p.get("tile_kind"))
+                .or_else(|| p.get("building"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.replace('_', " "))
+                .unwrap_or_else(|| "structure".into());
+            format!("{rname} completed a new {kind} ({builder}).")
+        }
+        EventKind::FsmTransitioned => {
+            let actor = payload_entity(p, "actor")
+                .or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        None
+                    }
+                })
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| resolve_actor_name(w, prim));
+            let fsm = p
+                .get("fsm")
+                .or_else(|| p.get("name"))
+                .or_else(|| p.get("rule_name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("automaton");
+            let entity = payload_entity(p, "entity")
+                .or_else(|| payload_entity(p, "entity_id"))
+                .or(sec0)
+                .map(|id| resolve_entity_name(w, id))
+                .unwrap_or_else(|| "domain".into());
+            let from = p
+                .get("from")
+                .or_else(|| p.get("from_state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let to = p
+                .get("to")
+                .or_else(|| p.get("to_state"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            format!("{actor}'s automaton [{fsm}] shifted {entity}: {from} → {to}.")
+        }
+        EventKind::CodexInscribed => {
+            let actor = payload_entity(p, "actor")
+                .or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        sec0
+                    }
+                })
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| resolve_actor_name(w, prim));
+            let title = p
+                .get("title")
+                .or_else(|| p.get("entry_id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("codex");
+            format!("{actor} etched '{title}' onto a physical Codex-Chip.")
+        }
+        EventKind::CodexAdopted => {
+            let actor = payload_entity(p, "actor")
+                .or_else(|| {
+                    if w.graph.actors.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        sec0
+                    }
+                })
+                .map(|a| resolve_actor_name(w, a))
+                .unwrap_or_else(|| resolve_actor_name(w, prim));
+            let entry_id = p
+                .get("entry_id")
+                .or_else(|| p.get("title"))
+                .or_else(|| p.get("name"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("codex");
+            format!("{actor} adopted Codex-Chip '{entry_id}' into active governance!")
+        }
         EventKind::PolicyFired => {
             let aname = resolve_actor_name(w, prim);
             let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
@@ -2367,6 +2573,53 @@ fn compute_crises_and_digest(
         });
     }
 
+    // 8. Slice 5 (D5): Policy / FSM rules blinded by falsified reports in last 20 ticks
+    let mut blinded_alerts: Vec<String> = Vec::new();
+    let mut seen_blinded: std::collections::BTreeSet<(ActorId, String, EntityId)> =
+        std::collections::BTreeSet::new();
+    for tr in w.policy_traces.iter().rev() {
+        if tr.outcome != "blinded_by_lie" {
+            continue;
+        }
+        if tr.tick > w.tick || w.tick.saturating_sub(tr.tick) > 20 {
+            continue;
+        }
+        if !seen_blinded.insert((tr.actor_id, tr.rule_name.clone(), tr.entity_id)) {
+            continue;
+        }
+        let aname = resolve_actor_name(w, tr.actor_id);
+        let ename = resolve_entity_name(w, tr.entity_id);
+        let reg_id = if w.graph.regions.contains_key(&tr.entity_id) {
+            tr.entity_id
+        } else {
+            w.graph
+                .actor_capital_region(tr.actor_id)
+                .or_else(|| w.graph.actor_regions(tr.actor_id).into_iter().next())
+                .unwrap_or(fallback_rid)
+        };
+        let kind_lbl = if tr.is_fsm { "FSM" } else { "policy" };
+        let detail = format!(
+            "BLINDED BY LIE: {aname}'s {kind_lbl} '{}' failed to trigger on {ename} (t{}) — {}",
+            tr.rule_name, tr.tick, tr.detail
+        );
+        blinded_alerts.push(detail.clone());
+        entries.push(CrisisEntry {
+            sev_rank: 1,
+            region_id: reg_id,
+            json: serde_json::json!({
+                "kind": "rule_blinded",
+                "severity": "fog",
+                "label": format!("{} blinded ({})", aname, tr.rule_name),
+                "region_id": reg_id,
+                "actor_id": tr.actor_id,
+                "detail": detail,
+            }),
+        });
+        if seen_blinded.len() >= 6 {
+            break;
+        }
+    }
+
     entries.sort_by_key(|e| (e.sev_rank, e.region_id.0));
     let crises: Vec<serde_json::Value> = entries.into_iter().map(|e| e.json).collect();
 
@@ -2434,6 +2687,9 @@ fn compute_crises_and_digest(
     }
     if let Some(l) = leak_alerts.first() {
         digest.push(l.clone());
+    }
+    if let Some(bl) = blinded_alerts.first() {
+        digest.push(bl.clone());
     }
     if let Some((gov_name, reg_name, loy)) = coup_alerts.first() {
         let extra = if coup_alerts.len() > 1 {
@@ -2979,6 +3235,34 @@ pub async fn get_world_snapshot(
                 })
             });
 
+            let district_json: serde_json::Value = match w.districts.get(&r.id) {
+                Some(grid) => {
+                    let road_count = grid.count_completed(DistrictTileKind::Road);
+                    let building_count = grid
+                        .cells
+                        .iter()
+                        .filter(|c| {
+                            c.is_complete()
+                                && !matches!(
+                                    c.kind,
+                                    DistrictTileKind::Road | DistrictTileKind::Canal
+                                )
+                        })
+                        .count();
+                    let active_construction = grid.active_construction_count();
+                    serde_json::json!({
+                        "charter": grid.charter,
+                        "width": grid.width,
+                        "height": grid.height,
+                        "cells": grid.cells,
+                        "road_count": road_count,
+                        "building_count": building_count,
+                        "active_construction": active_construction,
+                    })
+                }
+                None => serde_json::Value::Null,
+            };
+
             serde_json::json!({
                 "id": r.id,
                 "name": r.name,
@@ -3007,6 +3291,7 @@ pub async fn get_world_snapshot(
                 "pop_militancy": pop_militancy,
                 "pop_cohorts": pop_cohorts,
                 "market": market_json,
+                "district": district_json,
             })
         })
         .collect();
@@ -3201,6 +3486,37 @@ pub async fn get_world_snapshot(
 
             activities.push(activity_json.clone());
 
+            let fsms: Vec<serde_json::Value> = w
+                .actor_fsms
+                .get(&a.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|f| {
+                            let entity_states: Vec<serde_json::Value> = f
+                                .entity_states
+                                .iter()
+                                .map(|(&eid, st)| {
+                                    serde_json::json!({
+                                        "entity_id": eid,
+                                        "entity_name": resolve_entity_name(w, eid),
+                                        "state": st,
+                                    })
+                                })
+                                .collect();
+                            serde_json::json!({
+                                "name": f.name,
+                                "init_state": f.init_state,
+                                "source": f.source,
+                                "trigger_count": f.trigger_count,
+                                "last_fired_tick": f.last_fired_tick,
+                                "entity_states": entity_states,
+                                "transition_count": f.transitions.len(),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
             serde_json::json!({
                 "id": a.id,
                 "name": a.name,
@@ -3210,6 +3526,7 @@ pub async fn get_world_snapshot(
                 "region_count": owned_regions.len(),
                 "doctrine_tags": a.doctrine_tags,
                 "policies": policies,
+                "fsms": fsms,
                 "bureaucratic_capacity": w.bureaucratic_capacity(a.id),
                 "activity": activity_json,
                 "currency": actor_currency,
@@ -3474,7 +3791,7 @@ pub async fn get_world_snapshot(
                 EventKind::WorldScarFormed => "☈",
                 EventKind::DebtDefaulted | EventKind::CustomsSeized => "$",
                 EventKind::ArmyMutinied | EventKind::MercenaryDefected => "⚔",
-                EventKind::CreedSchism => "☽",
+                EventKind::CreedSchism | EventKind::SectFounded => "☽",
                 _ => return None,
             };
             let reg_id = payload_entity(&ev.payload, "region")
@@ -3509,6 +3826,28 @@ pub async fn get_world_snapshot(
         .collect();
     timeline_milestones.reverse();
 
+    let sects: Vec<&SectDefinition> = w.sects.values().collect();
+    let trace_start = w.policy_traces.len().saturating_sub(40);
+    let policy_traces: Vec<serde_json::Value> = w.policy_traces[trace_start..]
+        .iter()
+        .rev()
+        .map(|tr| {
+            serde_json::json!({
+                "tick": tr.tick,
+                "actor_id": tr.actor_id,
+                "actor_name": resolve_actor_name(w, tr.actor_id),
+                "rule_name": tr.rule_name,
+                "is_fsm": tr.is_fsm,
+                "entity_id": tr.entity_id,
+                "entity_name": resolve_entity_name(w, tr.entity_id),
+                "outcome": tr.outcome,
+                "detail": tr.detail,
+                "from_state": tr.from_state,
+                "to_state": tr.to_state,
+            })
+        })
+        .collect();
+
     let (crises, situation_digest) =
         compute_crises_and_digest(w, &rt.engine.bus.history, &activity_alerts);
 
@@ -3539,6 +3878,8 @@ pub async fn get_world_snapshot(
         "refugees": refugees,
         "seized_customs": seized_customs,
         "merc_contracts": merc_contracts,
+        "sects": sects,
+        "policy_traces": policy_traces,
         "timeline_milestones": timeline_milestones,
         "relationships": relationships,
         "characters": characters,

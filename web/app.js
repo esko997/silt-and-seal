@@ -7,6 +7,7 @@ import {
 } from "./tooltips.js";
 import { IsoViewport } from "./iso/renderer.js";
 import { getCoinDataUrl } from "./iso/sprites.js";
+import { getFactionHeraldry } from "./iso/heraldry.js";
 import { getPortraitDataUrl } from "/iso/portraits.js";
 
 const FACTION_PALETTE = [
@@ -94,10 +95,23 @@ function fmtInt(n) {
   return Math.round(Number(n)).toLocaleString("en-US");
 }
 
+function actorHeraldry(actorOrId) {
+  if (actorOrId == null) return getFactionHeraldry(null);
+  if (typeof actorOrId === "object") return getFactionHeraldry(actorOrId);
+  const a = (state.world?.actors || []).find((x) => x.id === actorOrId);
+  if (a) return getFactionHeraldry(a);
+  return getFactionHeraldry(actorOrId);
+}
+
 function actorColor(actorId) {
-  if (!state.world || actorId == null) return "#544a3f";
-  const idx = (state.world.actors || []).findIndex((a) => a.id === actorId);
-  return idx >= 0 ? FACTION_PALETTE[idx % FACTION_PALETTE.length] : "#8d8170";
+  if (actorId == null) return "#544a3f";
+  return actorHeraldry(actorId).primary;
+}
+
+function heraldryCrestImg(actorOrId, size = 20) {
+  const h = actorHeraldry(actorOrId);
+  if (!h.crestDataUrl) return "";
+  return `<img class="heraldry-crest" src="${h.crestDataUrl}" width="${size}" height="${size}" alt="${esc(h.crestName)}" title="Heraldry: ${esc(h.crestName)}" />`;
 }
 
 function actorShortName(actorId) {
@@ -490,13 +504,17 @@ function getCharacterRelations(charId, world) {
   return out;
 }
 
-function officialPortraitUrl(c, factionColor) {
+function officialPortraitUrl(c, factionColor, actorId = null) {
   if (!c) return "";
+  const aid = actorId ?? c.home_actor_id ?? null;
+  const h = aid != null ? actorHeraldry(aid) : null;
   return getPortraitDataUrl({
     id: c.id ?? 0,
     name: c.name || "",
     role: c.office || "governor",
-    factionColor: factionColor || "#e09a3e",
+    actorId: aid,
+    factionColor: factionColor || h?.primary || "#e09a3e",
+    factionSecondary: h?.secondary || null,
     plotting: Boolean(c.plotting_coup),
     vendetta: Boolean(c.has_vendetta),
     stashing: (c.secret_food_stash || 0) > 0,
@@ -507,11 +525,15 @@ function officialPortraitUrl(c, factionColor) {
 
 function sovereignPortraitUrl(actor, rStatus) {
   if (!actor) return "";
+  const h = actorHeraldry(actor);
   return getPortraitDataUrl({
     id: actor.id ?? 0,
     name: actor.name || "",
     role: "sovereign",
-    factionColor: actorColor(actor.id),
+    actorId: actor.id,
+    actorKind: actor.actor_kind,
+    factionColor: h.primary,
+    factionSecondary: h.secondary,
     plotting: false,
     vendetta: false,
     stashing: false,
@@ -611,7 +633,49 @@ function renderBlurredProseHtml(text) {
 }
 
 function buildPixelScrollSvg(entry, tier, isScorched) {
-  const isTablet = String(entry?.kind || "").toLowerCase() === "ruin_fragment";
+  const kind = String(entry?.kind || "").toLowerCase();
+  const isChip = kind === "codex_chip";
+  const isTablet = kind === "ruin_fragment";
+
+  if (isChip) {
+    // Crisp 24×28 glowing brass-and-cyan Silicon/Clay Data-Chip Cartridge
+    return `
+      <svg class="scroll-pixel-svg chip-pixel-svg" viewBox="0 0 24 28" width="28" height="32" shape-rendering="crispEdges">
+        <rect x="2" y="2" width="20" height="24" fill="#4ce8dc" fill-opacity="0.16"/>
+        <!-- Outer obsidian housing -->
+        <rect x="4" y="3" width="16" height="20" fill="#101518"/>
+        <rect x="6" y="2" width="12" height="2" fill="#101518"/>
+        <!-- Notched brass cartridge frame -->
+        <rect x="5" y="4" width="14" height="18" fill="#9c732e"/>
+        <rect x="5" y="4" width="14" height="2" fill="#f0c451"/>
+        <rect x="5" y="4" width="2" height="18" fill="#d9a542"/>
+        <rect x="17" y="5" width="2" height="17" fill="#6b4b1a"/>
+        <!-- Corner notch & brass mounting rivets -->
+        <rect x="17" y="4" width="2" height="2" fill="#101518"/>
+        <rect x="6" y="5" width="1" height="1" fill="#fff3b8"/>
+        <rect x="6" y="20" width="1" height="1" fill="#fff3b8"/>
+        <rect x="16" y="20" width="1" height="1" fill="#f0c451"/>
+        <!-- Inner obsidian-silicon die window -->
+        <rect x="7" y="7" width="10" height="12" fill="#0d1c22"/>
+        <rect x="8" y="8" width="8" height="10" fill="#132b34"/>
+        <!-- Glowing cyan SiltLang circuit traces & core -->
+        <rect x="9" y="9" width="6" height="1" fill="#6bf7ec"/>
+        <rect x="9" y="9" width="1" height="4" fill="#46cfc4"/>
+        <rect x="14" y="9" width="1" height="6" fill="#46cfc4"/>
+        <rect x="10" y="12" width="4" height="3" fill="#5ef2e8"/>
+        <rect x="11" y="13" width="2" height="1" fill="#e6fffd"/>
+        <rect x="9" y="16" width="5" height="1" fill="#f0c451"/>
+        <rect x="15" y="16" width="1" height="1" fill="#6bf7ec"/>
+        <!-- Gold edge connector contact pins at bottom -->
+        <rect x="6" y="22" width="12" height="4" fill="#101518"/>
+        <rect x="7" y="23" width="2" height="2" fill="#f0c451"/>
+        <rect x="10" y="23" width="2" height="2" fill="#ffe484"/>
+        <rect x="13" y="23" width="2" height="2" fill="#f0c451"/>
+        <rect x="16" y="23" width="1" height="2" fill="#d9a542"/>
+        ${isScorched ? `<rect x="5" y="19" width="5" height="3" fill="#140f0c" fill-opacity="0.55"/>` : ""}
+      </svg>`;
+  }
+
   const pal = tier === "gold"
     ? { body: "#f2dfaa", hi: "#fff6d6", sh: "#c7a35a", rod: "#8f5b28", rodHi: "#cf9348", seal: "#e0463f", sealHi: "#ff9b8a", ink: "#6e4e24", glow: "#f0c451" }
     : tier === "frayed"
@@ -1328,11 +1392,15 @@ function renderFactionRail() {
       }
 
       const portraitUrl = sovereignPortraitUrl(a, rStatus);
+      const crestHtml = heraldryCrestImg(a, 20);
 
       return `
         <div class="faction-card ${isSel ? "selected" : ""} realm-${esc(rStatus)}" data-actor-id="${a.id}" style="border-left-color:${color}">
           <div class="fc-head-row">
-            <img class="portrait-img portrait-34 ${rStatus === "fallen" ? "portrait-fallen" : ""}" src="${portraitUrl}" width="34" height="34" alt="${esc(a.name)}" title="${esc(a.name)} (e${a.id})" />
+            <div class="portrait-crest-stack">
+              <img class="portrait-img portrait-34 ${rStatus === "fallen" ? "portrait-fallen" : ""}" src="${portraitUrl}" width="34" height="34" alt="${esc(a.name)}" title="${esc(a.name)} (e${a.id})" />
+              ${crestHtml}
+            </div>
             <div class="fc-head-main">
               <div class="fc-top">
                 <span class="fc-name-wrap">
@@ -1349,7 +1417,7 @@ function renderFactionRail() {
           </div>
           <div class="fc-stats">
             <span>${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtInt(totalPops)} pop</span>
-            <span>${(a.policies || []).length} pol${mind.model ? ` · ${esc(mind.model.slice(0, 8))}` : ""}</span>
+            <span>${(a.policies || []).length} pol${(a.fsms || []).length ? ` · ${a.fsms.length} fsm` : ""}${mind.model ? ` · ${esc(mind.model.slice(0, 8))}` : ""}</span>
           </div>
           ${curHtml}
         </div>`;
@@ -1399,20 +1467,25 @@ function renderFreePowersRail() {
   rail.innerHTML = freeActors.map((a) => {
     const kind = String(a.actor_kind || "").toLowerCase();
     const meta = freePowerMeta(kind);
-    const col = actorColor(a.id);
+    const h = actorHeraldry(a);
+    const col = h.primary;
     const cur = actorCurrency(a.id);
     const isSel = state.selectedActorId === a.id;
     const portraitUrl = getPortraitDataUrl({
       id: a.id ?? 0,
       name: a.name || "",
       role: meta.role,
-      factionColor: col,
+      actorId: a.id,
+      actorKind: a.actor_kind,
+      factionColor: h.primary,
+      factionSecondary: h.secondary,
       plotting: false,
       vendetta: false,
       stashing: false,
       fearful: false,
       fallen: a.active === false,
     });
+    const crestHtml = heraldryCrestImg(a, 20);
 
     let statusLine = "";
     let focusRegionId = null;
@@ -1441,7 +1514,10 @@ function renderFreePowersRail() {
 
     return `
       <div class="free-power-card ${meta.cls} ${isSel ? "selected" : ""}" data-fp-actor="${a.id}" ${focusRegionId != null ? `data-fp-region="${focusRegionId}"` : ""} data-actor-id="${a.id}" data-tip="${esc(meta.tip)}">
-        <img class="portrait-img portrait-28 ${a.active === false ? "portrait-fallen" : ""}" src="${portraitUrl}" width="28" height="28" alt="${esc(a.name)}" />
+        <div class="portrait-crest-stack compact">
+          <img class="portrait-img portrait-28 ${a.active === false ? "portrait-fallen" : ""}" src="${portraitUrl}" width="28" height="28" alt="${esc(a.name)}" />
+          ${crestHtml}
+        </div>
         <div class="fp-main">
           <div class="fp-top">
             <span class="fp-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
@@ -1483,6 +1559,7 @@ const CRISIS_META = {
   price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 10 },
   world_scar: { tag: "[SCAR]", sevCls: "high", tip: "world_scar", rank: 11 },
   refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 12 },
+  rule_blinded: { tag: "[BLINDED!]", sevCls: "fog", tip: "blinded_by_lie", rank: 12.5 },
   intel_leak: { tag: "[LEAK]", sevCls: "fog", tip: "intel_leak", rank: 13 },
   hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 14 },
   price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 15 },
@@ -2246,10 +2323,11 @@ function renderStoryTab() {
     if (it.type === "mind") {
       const t = it.data;
       const col = actorColor(t.actor_id);
+      const crest = heraldryCrestImg(t.actor_id, 20);
       return `
         <article class="story-card story-mind" style="border-left-color:${col}">
           <div class="story-meta">
-            <span class="story-kind" style="color:${col}">◉ ${esc(actorShortName(t.actor_id))}</span>
+            <span class="story-kind story-kind-heraldic" style="color:${col}">${crest}<span>◉ ${esc(actorShortName(t.actor_id))}</span></span>
             <span>T${t.tick ?? "?"} · private thought</span>
           </div>
           <div class="story-prose">${esc(t.body)}</div>
@@ -2269,14 +2347,16 @@ function renderStoryTab() {
       const transit = c.active ? "IN FLIGHT" : "DELIVERED";
       const bodyStr = String(p.body || "");
       const excerpt = bodyStr.length > 260 ? `${bodyStr.slice(0, 259)}…` : bodyStr;
+      const senderCrest = heraldryCrestImg(p.claimed_sender, 20);
+      const forgedDiffHtml = forged && p.original_body ? renderForgedLetterDiffHtml(c, true) : "";
       return `
         <article class="story-card story-letter ${forged ? "forged" : ""}">
           <div class="story-meta">
-            <span class="story-kind">✉ ${esc(actorShortName(p.claimed_sender))} → ${esc(actorShortName(p.intended_recipient))}</span>
+            <span class="story-kind story-kind-heraldic">${senderCrest}<span>✉ ${esc(actorShortName(p.claimed_sender))} → ${esc(actorShortName(p.intended_recipient))}</span></span>
             <span>${sealBadge} ${esc(transit)}</span>
           </div>
           <div class="story-headline">${esc(p.subject || "(no subject)")}</div>
-          <div class="story-prose">${esc(excerpt)}</div>
+          ${forgedDiffHtml || `<div class="story-prose">${esc(excerpt)}</div>`}
         </article>`;
     }
 
@@ -2333,6 +2413,280 @@ function renderStoryTab() {
   if (prevScroll > 16) el.scrollTop = prevScroll;
 }
 
+// === SLICE 5C HELPERS: FORGED LETTER DIFF, FSM AUTOMATONS, URBAN CHARTER & MUTATING SECTS ===
+function highlightDiffWords(text, otherText, cls) {
+  const otherSet = new Set(
+    String(otherText || "")
+      .toLowerCase()
+      .split(/\s+/)
+      .map((w) => w.replace(/[^a-z0-9]/g, ""))
+      .filter(Boolean)
+  );
+  return String(text || "")
+    .split(/(\s+)/)
+    .map((tok) => {
+      if (!tok || /^\s+$/.test(tok)) return esc(tok);
+      const norm = tok.toLowerCase().replace(/[^a-z0-9]/g, "");
+      if (norm && !otherSet.has(norm)) {
+        return `<span class="${cls}">${esc(tok)}</span>`;
+      }
+      return esc(tok);
+    })
+    .join("");
+}
+
+function renderForgedLetterDiffHtml(courier, compact = false) {
+  const p = courier?.payload || {};
+  if (!p.tampered || !p.original_body) return "";
+  const orig = String(p.original_body || "");
+  const delivered = String(p.body || "");
+  const origHtml = highlightDiffWords(orig, delivered, "diff-tok-orig");
+  const delivHtml = highlightDiffWords(delivered, orig, "diff-tok-altered");
+  return `
+    <div class="forged-diff-box ${compact ? "compact" : ""}" data-tip="sym:seal_remelted">
+      <div class="forged-diff-grid">
+        <div class="forged-diff-col diff-col-orig">
+          <div class="diff-col-head">📜 ORIGINAL WRITTEN</div>
+          <div class="diff-col-body">${origHtml}</div>
+        </div>
+        <div class="forged-diff-col diff-col-altered">
+          <div class="diff-col-head">🔥 ALTERED DELIVERED (REMELTED SEAL)</div>
+          <div class="diff-col-body">${delivHtml}</div>
+        </div>
+      </div>
+    </div>`;
+}
+
+function fsmStateClass(stateName) {
+  const s = String(stateName || "").toUpperCase();
+  if (/ALERT|CRISIS|WAR|PURGE|EMERG|LOCK|FAMINE|HOSTILE|CRITICAL|SIEGE|STRIKE/.test(s)) return "fsm-st-crit";
+  if (/WATCH|WARN|TENSE|CONSERVE|RATION|AUDIT|DEFEND|PREP/.test(s)) return "fsm-st-warn";
+  if (/CALM|IDLE|NORMAL|STABLE|PEACE|OK|REST/.test(s)) return "fsm-st-ok";
+  return "fsm-st-info";
+}
+
+function renderAutomatonCardHtml(w, { filterActorId = null, filterRegionId = null } = {}) {
+  const actors = (w.actors || []).filter((a) =>
+    filterActorId != null ? a.id === filterActorId : !isFreePowerActor(a)
+  );
+  const fsmRows = [];
+  for (const a of actors) {
+    const fsms = Array.isArray(a.fsms) ? a.fsms : [];
+    const col = actorColor(a.id);
+    const crest = heraldryCrestImg(a, 18);
+    for (const f of fsms) {
+      const statesArr = Array.isArray(f.entity_states)
+        ? f.entity_states
+        : f.entity_states && typeof f.entity_states === "object"
+        ? Object.entries(f.entity_states).map(([eid, st]) => ({
+            entity_id: Number(String(eid).replace(/^e/i, "")),
+            entity_name: regionName(Number(String(eid).replace(/^e/i, ""))),
+            state: st,
+          }))
+        : [];
+      const filteredStates = filterRegionId != null
+        ? statesArr.filter((es) => es.entity_id === filterRegionId)
+        : statesArr;
+      const shownStates = filteredStates.length ? filteredStates : statesArr;
+      const badgesHtml = shownStates.length
+        ? shownStates
+            .slice(0, 8)
+            .map((es) => {
+              const stCls = fsmStateClass(es.state);
+              const eName = es.entity_name || regionName(es.entity_id);
+              const isReg = regionById(es.entity_id) != null;
+              return `<span class="fsm-state-pill ${stCls}" ${isReg ? `data-region="${es.entity_id}"` : ""} data-tip="fsm_automaton">${esc(eName)} <strong>[${esc(es.state)}]</strong></span>`;
+            })
+            .join("")
+        : `<span class="fsm-state-pill fsm-st-ok">init <strong>[${esc(f.init_state || "INIT")}]</strong></span>`;
+
+      fsmRows.push(`
+        <div class="fsm-item" style="border-left-color:${col}">
+          <div class="fsm-item-head">
+            <span class="fsm-title-wrap">
+              ${crest}
+              <strong class="fsm-name" data-tip="fsm_automaton">${esc(f.name)}</strong>
+              <span class="fsm-owner" style="color:${col}">${esc(a.name)}</span>
+            </span>
+            <span class="fsm-stats">⚡ ${f.trigger_count ?? 0}× · ${f.transition_count ?? 0} rules${f.last_fired_tick ? ` · t${f.last_fired_tick}` : ""}</span>
+          </div>
+          <div class="fsm-state-strip">${badgesHtml}</div>
+          ${f.source ? `<details class="fsm-src-details"><summary>SiltLang source</summary><pre class="fsm-src-pre">${esc(f.source)}</pre></details>` : ""}
+        </div>`);
+    }
+  }
+
+  const allTraces = Array.isArray(w.policy_traces) ? w.policy_traces : [];
+  const relevantTraces = allTraces.filter((tr) => {
+    if (filterRegionId != null && filterActorId != null) {
+      return tr.entity_id === filterRegionId || tr.actor_id === filterActorId;
+    }
+    if (filterRegionId != null) return tr.entity_id === filterRegionId;
+    if (filterActorId != null) return tr.actor_id === filterActorId;
+    return true;
+  });
+
+  const blindedTraces = relevantTraces.filter((tr) => tr.outcome === "blinded_by_lie");
+  const normalTraces = relevantTraces.filter((tr) => tr.outcome !== "blinded_by_lie");
+  const maxShown = filterRegionId != null ? 6 : 12;
+  const orderedTraces = [...blindedTraces.slice(0, maxShown), ...normalTraces.slice(0, Math.max(0, maxShown - blindedTraces.length))];
+
+  const tracesHtml = orderedTraces.map((tr) => {
+    const isBlinded = tr.outcome === "blinded_by_lie";
+    const isReg = regionById(tr.entity_id) != null;
+    const stateShift = tr.from_state && tr.to_state
+      ? (isBlinded
+          ? `<span class="trace-shift blinded">${esc(tr.from_state)} ✕→ ${esc(tr.to_state)}</span>`
+          : `<span class="trace-shift">${esc(tr.from_state)} → ${esc(tr.to_state)}</span>`)
+      : "";
+    return `
+      <div class="trace-row ${isBlinded ? "trace-blinded" : "trace-ok"}" ${isReg ? `data-region="${tr.entity_id}"` : ""} data-tip="${isBlinded ? "blinded_by_lie" : "fsm_automaton"}">
+        <div class="trace-row-top">
+          <span class="trace-left">
+            ${isBlinded ? `<span class="blinded-flash-badge">⚠ BLINDED BY LIE!</span>` : `<span class="trace-ok-badge">${tr.is_fsm ? "⚙ FSM" : "◆ POL"}</span>`}
+            <strong style="color:${actorColor(tr.actor_id)}">${esc(tr.actor_name || actorShortName(tr.actor_id))}</strong>
+            <span class="trace-rule">[${esc(tr.rule_name)}]</span>
+            ${stateShift}
+          </span>
+          <span class="trace-right">
+            <span class="trace-tick">T${tr.tick ?? "?"}</span>
+            ${isReg ? `<button class="jump-link" data-jump-region="${tr.entity_id}">[→ ${esc(tr.entity_name || regionName(tr.entity_id))}]</button>` : `<span class="trace-ent">${esc(tr.entity_name || "")}</span>`}
+          </span>
+        </div>
+        ${tr.detail ? `<div class="trace-detail">${esc(tr.detail)}</div>` : ""}
+      </div>`;
+  }).join("");
+
+  const blindedBadge = blindedTraces.length
+    ? `<span class="blinded-flash-badge" data-tip="blinded_by_lie">⚠ ${blindedTraces.length} BLINDED!</span>`
+    : `<span class="rail-count">${fsmRows.length} FSM · ${relevantTraces.length} trace</span>`;
+
+  return `
+    <div class="card automaton-card ${blindedTraces.length ? "has-blinded" : ""}">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="fsm_automaton">┌─ AUTOMATON MINDS &amp; POLICY TRACE ─┐</span></h3>
+        ${blindedBadge}
+      </div>
+      ${fsmRows.length ? `<div class="fsm-list">${fsmRows.join("")}</div>` : `<div class="empty-hint">No SiltLang FSM automatons installed${filterActorId != null ? " by this sovereign" : ""} yet.</div>`}
+      ${tracesHtml ? `<div class="trace-list"><div class="prov-head">LIVE POLICY &amp; FSM EXECUTION TRACE</div>${tracesHtml}</div>` : ""}
+    </div>`;
+}
+
+const TENET_LABELS = {
+  refuses_canal_tax: { label: "Refuses Canal Tax", cls: "tenet-warn" },
+  hoards_spores: { label: "Hoards Spores", cls: "tenet-spore" },
+  protects_archives: { label: "Protects Archives", cls: "tenet-ok" },
+  pacifist_levy: { label: "Pacifist Levy", cls: "tenet-info" },
+  zealous_militia: { label: "Zealous Militia", cls: "tenet-crit" },
+  black_market_guild: { label: "Black Market Guild", cls: "tenet-warn" },
+};
+
+function renderDistrictCharterCardHtml(r) {
+  const d = r?.district;
+  if (!d) return "";
+  const rawCharter = String(d.charter || "organic_sprawl").toLowerCase();
+  const isPlanned = rawCharter === "planned_grid";
+  const charterLbl = isPlanned ? "PLANNED GRID" : "ORGANIC SPRAWL";
+  const cells = Array.isArray(d.cells) ? d.cells : [];
+  const queue = cells.filter((c) => Number(c.progress ?? 0) < Number(c.total_work ?? 1));
+
+  const queueHtml = queue.length
+    ? `<div class="build-queue-list">
+        <div class="prov-head" data-tip="civilian_sprawl">ACTIVE CONSTRUCTION QUEUE (${queue.length})</div>
+        ${queue.slice(0, 8).map((c) => {
+          const total = Math.max(1, Number(c.total_work ?? 1));
+          const prog = Number(c.progress ?? 0);
+          const pct = Math.min(99, Math.round((prog / total) * 100));
+          const isSov = String(c.builder || "").toLowerCase() === "sovereign_decree";
+          const profStr = c.owner_profession ? ` ${String(c.owner_profession).replaceAll("_", " ")}` : "";
+          const originLbl = isSov ? "Sovereign Decree" : `Civilian${profStr || " Enterprise"}`;
+          return `
+            <div class="build-q-row" data-tip="${isSov ? "urban_charter" : "civilian_sprawl"}">
+              <div class="build-q-top">
+                <span><strong>${esc(String(c.kind || "tile").replaceAll("_", " "))}</strong> <span class="build-coord">(${c.x},${c.y})</span></span>
+                <span class="badge ${isSov ? "stale" : "ok"}">${esc(originLbl)}</span>
+              </div>
+              <div class="build-q-bar-wrap">
+                <div class="build-q-track"><div class="build-q-fill ${isSov ? "sov" : "civ"}" style="width:${pct}%"></div></div>
+                <span class="build-q-pct">${pct}% (${prog}/${total})</span>
+              </div>
+            </div>`;
+        }).join("")}
+      </div>`
+    : `<div class="empty-hint" style="margin-top:4px">No buildings currently under scaffolding.</div>`;
+
+  return `
+    <div class="card charter-card" data-region="${r.id}">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="urban_charter">⌂ Living City Charter</span></h3>
+        <span class="charter-pill ${isPlanned ? "charter-planned" : "charter-organic"}" data-tip="urban_charter">${charterLbl}</span>
+      </div>
+      <div class="kv-grid">
+        <div class="kv-row"><span class="kv-k" data-tip="urban_charter">Grid</span><span>${d.width ?? 16}×${d.height ?? 16} (${cells.length} tiles)</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="urban_charter">Roads</span><span>${d.road_count ?? 0}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="civilian_sprawl">Buildings</span><span>${d.building_count ?? 0}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="civilian_sprawl">Scaffolding</span><span class="${(d.active_construction ?? 0) > 0 ? "sem-warn" : "sem-ok"}">${d.active_construction ?? 0} active</span></div>
+      </div>
+      ${queueHtml}
+    </div>`;
+}
+
+function renderMutatingSectsCardHtml(r, w) {
+  const allSects = Array.isArray(w?.sects) ? w.sects : [];
+  if (!allSects.length) return "";
+  const localCreeds = new Set(
+    [
+      r.dominant_creed,
+      ...(r.pop_cohorts || []).map((c) => c.creed),
+    ]
+      .filter(Boolean)
+      .map((s) => String(s).toLowerCase())
+  );
+  const localSects = allSects.filter((s) => {
+    if (s.origin_region === r.id) return true;
+    const nm = String(s.name || "").toLowerCase();
+    const sid = String(s.id || "").toLowerCase();
+    for (const cr of localCreeds) {
+      if ((nm && cr.includes(nm)) || (sid && cr.includes(sid))) return true;
+    }
+    return false;
+  });
+
+  const shown = localSects.length ? localSects : allSects.slice(0, 3);
+  const headerSub = localSects.length
+    ? `${localSects.length} local`
+    : `${allSects.length} basin-wide`;
+
+  return `
+    <div class="card sect-card" data-region="${r.id}">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="mutating_sect">☽ Mutating Local Sects</span></h3>
+        <span class="rail-count">${esc(headerSub)}</span>
+      </div>
+      <div class="sect-list">
+        ${shown.map((s) => {
+          const hex = s.color_hex || "#b975eb";
+          const tenets = (s.tenets || []).map((t) => {
+            const k = String(t || "").toLowerCase();
+            const meta = TENET_LABELS[k] || { label: k.replaceAll("_", " "), cls: "tenet-info" };
+            return `<span class="tenet-pill ${meta.cls}" data-tip="mutating_sect">${esc(meta.label)}</span>`;
+          }).join("");
+          return `
+            <div class="sect-item" style="border-left-color:${esc(hex)}" data-tip="mutating_sect">
+              <div class="sect-head">
+                <span class="sect-name-wrap">
+                  <span class="swatch" style="background:${esc(hex)}"></span>
+                  <strong style="color:${esc(hex)}">${esc(s.name)}</strong>
+                </span>
+                <span class="sect-origin">origin: ${esc(regionName(s.origin_region))} · t${s.formed_tick ?? "?"}</span>
+              </div>
+              <div class="sect-tenets">${tenets || '<span class="badge">emerging creed</span>'}</div>
+            </div>`;
+        }).join("")}
+      </div>
+    </div>`;
+}
+
 // === [INSPECT] TAB: HUMAN-FIRST STATUS + FULL TELEMETRY ===
 function renderInspectTab() {
   const el = $("tab-inspect");
@@ -2351,20 +2705,21 @@ function renderInspectTab() {
         : co.intercepted
         ? `<span class="badge stale" data-tip="sym:seal_remelted">INTERCEPTED</span>`
         : `<span class="badge ok">INTACT</span>`;
+      const forgedDiffHtml = renderForgedLetterDiffHtml(co, false);
       courierCard = `
-        <div class="card">
+        <div class="card ${p.tampered ? "forged-dossier-card" : ""}">
           <div class="card-head-row">
             <h3>✉ Courier e${co.id} (${co.active ? "IN FLIGHT" : "DELIVERED"})</h3>
             <button class="tbtn" id="btn-view-letters">[All Letters →]</button>
           </div>
           <div class="kv-grid">
-            <div class="kv-row"><span class="kv-k">From</span><span>${esc(actorName(p.claimed_sender))}</span></div>
-            <div class="kv-row"><span class="kv-k">To</span><span>${esc(actorName(p.intended_recipient))}</span></div>
+            <div class="kv-row"><span class="kv-k">From</span><span class="inline-heraldry">${heraldryCrestImg(p.claimed_sender, 16)}${esc(actorName(p.claimed_sender))}</span></div>
+            <div class="kv-row"><span class="kv-k">To</span><span class="inline-heraldry">${heraldryCrestImg(p.intended_recipient, 16)}${esc(actorName(p.intended_recipient))}</span></div>
             <div class="kv-row"><span class="kv-k">Type</span><span>${co.is_bureaucratic ? "Bureaucratic" : "Diplomatic"}</span></div>
             <div class="kv-row"><span class="kv-k">Seal</span><span>${seal}</span></div>
           </div>
           <div style="margin-top:6px;color:var(--ochre);font-weight:700">${esc(p.subject || "(no subject)")}</div>
-          <div class="entry-item"><pre>${esc(p.body || "")}</pre></div>
+          ${forgedDiffHtml || `<div class="entry-item"><pre>${esc(p.body || "")}</pre></div>`}
         </div>`;
     }
   }
@@ -2573,7 +2928,7 @@ function renderInspectTab() {
   }
 
   const renderOfficialCard = (c) => {
-    const pUrl = officialPortraitUrl(c, regionColor);
+    const pUrl = officialPortraitUrl(c, regionColor, r.controller);
     const officeLbl = String(c.office || "official").replaceAll("_", " ").toUpperCase();
     const stash = c.secret_food_stash ?? 0;
     const hoardPill = state.lens === "god" && stash > 0
@@ -2640,6 +2995,13 @@ function renderInspectTab() {
     ? allOfficials.map(renderOfficialCard).join("")
     : `<div class="empty-hint">No governor or officials appointed.</div>`;
 
+  const charterCard = renderDistrictCharterCardHtml(r);
+  const sectsCard = renderMutatingSectsCardHtml(r, w);
+  const automatonCard = renderAutomatonCardHtml(w, {
+    filterActorId: r.controller ?? null,
+    filterRegionId: r.id,
+  });
+
   el.innerHTML = `
     ${navBar}
     ${courierCard}
@@ -2647,7 +3009,7 @@ function renderInspectTab() {
     <div class="card" data-region="${r.id}">
       <div class="card-head-row">
         <h3>⌂ ${esc(r.name)} (e${r.id})</h3>
-        <span style="color:${actorColor(r.controller)};font-weight:700">${esc(actorShortName(r.controller))}</span>
+        <span class="inline-heraldry" style="color:${actorColor(r.controller)};font-weight:700">${heraldryCrestImg(r.controller, 18)}${esc(actorShortName(r.controller))}</span>
       </div>
       ${statusStrip}
       <div class="kv-grid">
@@ -2660,6 +3022,9 @@ function renderInspectTab() {
         ${(r.symptoms || []).length ? r.symptoms.map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s)}</span>`).join("") : '<span class="badge">no symptoms</span>'}
       </div>
     </div>
+    ${charterCard}
+    ${sectsCard}
+    ${automatonCard}
     ${scarsCard}
     ${diffCard}
     ${marketCard}
@@ -2737,6 +3102,12 @@ function bindInspectNav(r) {
       switchTab("archives");
       renderArchivesTab();
     };
+  }
+  const inspectEl = $("tab-inspect");
+  if (inspectEl) {
+    for (const jBtn of inspectEl.querySelectorAll("[data-jump-region]")) {
+      jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+    }
   }
 }
 
@@ -3235,8 +3606,50 @@ function renderConspiracyTab() {
     .map(([k, n]) => `<div class="kv-row"><span class="kv-k">${esc(k)}</span><span>${n} letter${n === 1 ? "" : "s"}</span></div>`)
     .join("");
 
+  // Slice 5C: Automaton Minds & Policy Trace (`BLINDED BY LIE!`)
+  const automatonCardHtml = renderAutomatonCardHtml(w);
+
+  // Slice 5C: Side-by-Side Wax-Sealed Forged Letter Diffs
+  const allCouriers = [
+    ...(state.couriersAll || []),
+    ...(w.couriers || []),
+  ];
+  const seenCourierIds = new Set();
+  const forgedCouriers = [];
+  for (const c of allCouriers) {
+    if (!c || seenCourierIds.has(c.id)) continue;
+    seenCourierIds.add(c.id);
+    if (c.payload?.tampered) forgedCouriers.push(c);
+  }
+  forgedCouriers.sort((a, b) => (b.payload?.dispatched_tick ?? b.id ?? 0) - (a.payload?.dispatched_tick ?? a.id ?? 0));
+
+  const forgedLettersHtml = forgedCouriers.slice(0, 6).map((c) => {
+    const p = c.payload || {};
+    const diffHtml = renderForgedLetterDiffHtml(c, false);
+    return `
+      <div class="forged-letter-entry">
+        <div class="forged-letter-head">
+          <span class="inline-heraldry">
+            ${heraldryCrestImg(p.claimed_sender, 16)}
+            <strong>${esc(actorShortName(p.claimed_sender))} → ${esc(actorShortName(p.intended_recipient))}</strong>
+          </span>
+          <span class="badge deceived" data-tip="sym:seal_remelted">REMELTED SEAL · e${c.id}</span>
+        </div>
+        <div class="forged-letter-subj">${esc(p.subject || "Sealed Dispatch")}</div>
+        ${diffHtml || `<div class="entry-item"><pre>${esc(p.body || "")}</pre></div>`}
+      </div>`;
+  }).join("");
+
   el.innerHTML = `
     ${corkboardHtml}
+    ${automatonCardHtml}
+    <div class="card forged-letters-card">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="sym:seal_remelted">✉ Forged Dispatches (Wax Seal Diff)</span></h3>
+        <span class="rail-count">${forgedCouriers.length} tampered</span>
+      </div>
+      ${forgedLettersHtml || '<div class="empty-hint">No tampered or forged couriers intercepted yet.</div>'}
+    </div>
     <div class="card">
       <h3>Vendettas &amp; Intel Leaks (⚔)</h3>
       ${vendettas}${leaksHtml}
@@ -3309,24 +3722,28 @@ function renderArchivesTab() {
           const e = entries[idx];
           if (e) {
             const cl = Number(e.clarity ?? 1);
+            const isChip = String(e.kind || "").toLowerCase() === "codex_chip";
             const tier = cl >= 0.75 ? "gold" : cl >= 0.40 ? "frayed" : "ash";
             const scrollKey = `${a.id}:${e.entry_id}`;
             const isSel = state.selectedScrollKey === scrollKey;
             if (isSel) selectedEntry = e;
-            const shortTitle = String(e.title || e.entry_id || "Scroll");
+            const shortTitle = String(e.title || e.entry_id || (isChip ? "Codex-Chip" : "Scroll"));
             const displayLbl = shortTitle.length > 13 ? `${shortTitle.slice(0, 12)}…` : shortTitle;
             const bioCount = (e.biography || []).length;
-            const tipDetail = `${e.title} (${e.entry_id}) · ${String(e.kind || "").replaceAll("_", " ")} · clarity ${Math.round(cl * 100)}% · ${bioCount} provenance event(s). Click to unroll.`;
+            const tipKey = isChip ? "codex_chip" : "provenance";
+            const tipDetail = isChip
+              ? `[⚡ CODEX-CHIP] ${e.title} (${e.entry_id}) · Executable SiltLang logic · clarity ${Math.round(cl * 100)}% · ${bioCount} provenance event(s). Click to inspect cartridge.`
+              : `${e.title} (${e.entry_id}) · ${String(e.kind || "").replaceAll("_", " ")} · clarity ${Math.round(cl * 100)}% · ${bioCount} provenance event(s). Click to unroll.`;
 
             cells.push(`
               <button type="button"
-                class="shelf-slot slot-filled cl-${tier} ${isSel ? "active-scroll" : ""}"
+                class="shelf-slot slot-filled cl-${tier} ${isChip ? "slot-codex-chip" : ""} ${isSel ? "active-scroll" : ""}"
                 data-scroll-key="${esc(scrollKey)}"
-                data-tip="provenance"
+                data-tip="${tipKey}"
                 data-tip-detail="${esc(tipDetail)}">
                 ${buildPixelScrollSvg(e, tier, isScorched)}
                 <span class="slot-title">${esc(displayLbl)}</span>
-                <span class="slot-cl cl-${tier}">${Math.round(cl * 100)}%</span>
+                ${isChip ? `<span class="slot-cl chip-badge">[⚡ CHIP]</span>` : `<span class="slot-cl cl-${tier}">${Math.round(cl * 100)}%</span>`}
               </button>`);
           } else {
             cells.push(`
@@ -3344,8 +3761,9 @@ function renderArchivesTab() {
       if (selectedEntry) {
         const cl = Number(selectedEntry.clarity ?? 1);
         const clPct = Math.round(cl * 100);
+        const isChip = String(selectedEntry.kind || "").toLowerCase() === "codex_chip";
         const tier = cl >= 0.75 ? "gold" : cl >= 0.40 ? "frayed" : "ash";
-        const clSem = cl >= 0.75 ? "PRISTINE" : cl >= 0.40 ? "FRAYED" : "CRUMBLED";
+        const clSem = isChip ? "SILICON-CLAY" : cl >= 0.75 ? "PRISTINE" : cl >= 0.40 ? "FRAYED" : "CRUMBLED";
         const isBlurred = cl < 0.60;
         const showTrue = Boolean(state.readerShowTrueText);
         const bodyHtml = showTrue
@@ -3364,20 +3782,20 @@ function renderArchivesTab() {
         const tagsHtml = (selectedEntry.tags || []).map((t) => `<span class="badge">${esc(t)}</span>`).join("");
 
         readerHtml = `
-          <div class="parchment-reader cl-${tier}">
+          <div class="parchment-reader cl-${tier} ${isChip ? "reader-codex-chip" : ""}">
             <div class="pr-head">
               <div class="pr-title-wrap">
-                <span class="pr-kind-tag">${esc(String(selectedEntry.kind || "scroll").replaceAll("_", " ").toUpperCase())}</span>
+                <span class="pr-kind-tag ${isChip ? "chip-kind-tag" : ""}" ${isChip ? 'data-tip="codex_chip"' : ""}>${isChip ? "⚡ CODEX-CHIP" : esc(String(selectedEntry.kind || "scroll").replaceAll("_", " ").toUpperCase())}</span>
                 <strong class="pr-title">${esc(selectedEntry.title || selectedEntry.entry_id)}</strong>
                 <span class="pr-id">${esc(selectedEntry.entry_id)}</span>
               </div>
               <button type="button" class="tbtn" id="btn-reader-close">[×]</button>
             </div>
             <div class="pr-meta-bar">
-              <div class="pr-clarity-wrap" data-tip="Clarity">
-                <span class="pr-cl-lbl">CLARITY</span>
-                <div class="pr-cl-track"><div class="pr-cl-fill cl-${tier}" style="width:${clPct}%"></div></div>
-                <span class="pr-cl-val cl-${tier}">${clPct}% · ${clSem}</span>
+              <div class="pr-clarity-wrap" data-tip="${isChip ? "codex_chip" : "Clarity"}">
+                <span class="pr-cl-lbl">${isChip ? "INTEGRITY" : "CLARITY"}</span>
+                <div class="pr-cl-track"><div class="pr-cl-fill ${isChip ? "cl-chip" : `cl-${tier}`}" style="width:${clPct}%"></div></div>
+                <span class="pr-cl-val ${isChip ? "cl-chip" : `cl-${tier}`}">${clPct}% · ${clSem}</span>
               </div>
               <button type="button"
                 class="tbtn pr-godeye-btn ${showTrue ? "active" : ""}"
@@ -3387,7 +3805,7 @@ function renderArchivesTab() {
               </button>
             </div>
             ${showTrue && isBlurred ? `<div class="pr-godeye-banner">👁 GOD-EYE UNBLURRED TRUTH — Scribes currently read ${clPct}% clarity with missing gaps.</div>` : ""}
-            <div class="pr-prose ${showTrue ? "pr-true-text" : ""}">${bodyHtml}</div>
+            <div class="pr-prose ${isChip ? "pr-codex-code" : ""} ${showTrue ? "pr-true-text" : ""}">${bodyHtml}</div>
             ${tagsHtml ? `<div class="pr-tags">${tagsHtml}<span class="badge">${esc(formatEntryProvenance(selectedEntry.provenance))}</span></div>` : ""}
             <div class="pr-provenance" data-tip="provenance">
               <div class="prov-head">◈ OBJECT PROVENANCE BIOGRAPHY (${bioList.length})</div>
@@ -3508,6 +3926,7 @@ function renderMintTab() {
               <img class="coin-pixel-img" src="${coinUrl}" width="24" height="24" alt="${esc(c.code)} coin (${purityPct}%)" data-tip="debasement" />
               <div class="mint-head-info">
                 <div class="mint-title-row">
+                  ${heraldryCrestImg(c.actor_id, 18)}
                   <strong class="mint-actor" style="color:${col}">${esc(c.actor_name || actorShortName(c.actor_id))}</strong>
                   <span class="mint-code">${esc(c.code)}</span>
                   ${isSynd ? `<span class="fp-kind-badge fp-syndicate" data-tip="syndicate">⚖ Syndicate</span>` : ""}

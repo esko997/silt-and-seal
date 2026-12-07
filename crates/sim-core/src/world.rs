@@ -1,6 +1,6 @@
 use crate::graph::EntityGraph;
 use crate::truth::{EpistemicLedger, TruthRegistry};
-use policy_dsl::{CompiledPolicy, PolicyCooldowns};
+use policy_dsl::{CompiledFsm, CompiledPolicy, PolicyCooldowns, PolicyTraceEntry};
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -185,6 +185,18 @@ pub struct WorldState {
     /// Active mercenary company contracts keyed by mercenary ActorId.
     #[serde(default)]
     pub merc_contracts: BTreeMap<ActorId, MercenaryContract>,
+    /// Persistent 16x16 SimCity-style local settlement grids per Region.
+    #[serde(default)]
+    pub districts: BTreeMap<RegionId, DistrictGrid>,
+    /// Procedural mutating local sects birthed by severe schisms.
+    #[serde(default)]
+    pub sects: BTreeMap<String, SectDefinition>,
+    /// Classical SiltLang Finite State Machine mini-AIs installed per Actor.
+    #[serde(default)]
+    pub actor_fsms: BTreeMap<ActorId, Vec<CompiledFsm>>,
+    /// Rolling spectator-only trace of Policy & FSM firings and `BLINDED BY LIE!` detections.
+    #[serde(default)]
+    pub policy_traces: Vec<PolicyTraceEntry>,
 }
 
 impl WorldState {
@@ -221,6 +233,10 @@ impl WorldState {
             region_contagion_ticks: BTreeMap::new(),
             seized_customs: BTreeMap::new(),
             merc_contracts: BTreeMap::new(),
+            districts: BTreeMap::new(),
+            sects: BTreeMap::new(),
+            actor_fsms: BTreeMap::new(),
+            policy_traces: Vec::new(),
         }
     }
 

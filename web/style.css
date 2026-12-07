@@ -2443,6 +2443,504 @@ input:focus, select:focus, textarea:focus {
   color: #ffd0cd;
 }
 
+/* ======================== SLICE 5C: HERALDRY, CODEX-CHIPS, FSM BLINDED TRACE, FORGED DIFF, CHARTER & SECTS ======================== */
+/* Procedural Faction Heraldry Crests */
+.heraldry-crest {
+  display: inline-block;
+  flex-shrink: 0;
+  image-rendering: pixelated;
+  image-rendering: crisp-edges;
+  vertical-align: middle;
+  filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.75));
+}
+.portrait-crest-stack {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.portrait-crest-stack.compact {
+  gap: 2px;
+}
+.inline-heraldry,
+.story-kind-heraldic {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Pixel Scriptorium Shelf: Brass-and-Cyan Codex-Chip Cartridges */
+.shelf-slot.slot-filled.slot-codex-chip {
+  border-color: #3dbab0;
+  background: linear-gradient(180deg, #102026 0%, #14120c 100%);
+  box-shadow: inset 0 0 10px rgba(94, 242, 232, 0.22), 0 0 6px rgba(94, 242, 232, 0.14);
+}
+.shelf-slot.slot-filled.slot-codex-chip:hover {
+  border-color: #70fff4;
+  background: linear-gradient(180deg, #163038 0%, #1c1810 100%);
+}
+.shelf-slot.slot-codex-chip.active-scroll {
+  border-color: #70fff4 !important;
+  box-shadow: 0 0 0 1px #5ef2e8, inset 0 0 12px rgba(94, 242, 232, 0.34) !important;
+}
+.slot-cl.chip-badge {
+  color: #7efffa;
+  background: #0d2b30;
+  border-color: #46cfc4;
+  letter-spacing: 0.04em;
+}
+.parchment-reader.reader-codex-chip {
+  background: linear-gradient(180deg, #0f1b20 0%, #111314 100%);
+  border: 1px solid #3dbab0;
+  border-top: 3px double #5ef2e8;
+  box-shadow: inset 0 0 16px rgba(32, 160, 152, 0.14);
+}
+.pr-kind-tag.chip-kind-tag {
+  background: linear-gradient(90deg, #d9a542, #5ef2e8);
+  color: #081214;
+}
+.pr-cl-fill.cl-chip {
+  background: linear-gradient(90deg, #c9942c, #5ef2e8);
+}
+.pr-cl-val.cl-chip {
+  color: #7efffa;
+}
+.pr-prose.pr-codex-code {
+  font-family: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  font-size: 10.2px;
+  line-height: 1.5;
+  background: #091317;
+  border: 1px solid #2b6e6c;
+  border-left: 3px solid #5ef2e8;
+  color: #bdfaf5;
+  overflow-x: auto;
+}
+
+/* Policy & FSM Automaton Visualizer + Flashing BLINDED BY LIE! */
+@keyframes blindedPulse {
+  0%, 100% {
+    background: #6b1114;
+    border-color: #ff4b45;
+    box-shadow: 0 0 6px rgba(255, 68, 60, 0.55);
+  }
+  50% {
+    background: #a3191e;
+    border-color: #ffe078;
+    box-shadow: 0 0 12px rgba(255, 84, 74, 0.85);
+  }
+}
+.automaton-card.has-blinded {
+  border-color: #a82a27;
+  border-left: 3px solid #ff4b45;
+  background: linear-gradient(180deg, #1d1010 0%, #14100d 100%);
+}
+.fsm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fsm-item {
+  background: #120f0b;
+  border: 1px solid #2f271e;
+  border-left: 3px solid var(--ochre);
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.fsm-item-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.fsm-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.fsm-name {
+  color: #fff0cc;
+  font-size: 10.6px;
+  cursor: help;
+}
+.fsm-owner {
+  font-size: 9.4px;
+  font-weight: 700;
+}
+.fsm-stats {
+  font-size: 9.4px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.fsm-state-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.fsm-state-pill {
+  font-size: 9.3px;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  background: #191510;
+  color: #dfd2b8;
+  cursor: help;
+}
+.fsm-state-pill.fsm-st-crit {
+  background: #381111;
+  border-color: #c93832;
+  color: #ffb8b4;
+}
+.fsm-state-pill.fsm-st-warn {
+  background: #33240c;
+  border-color: #b58326;
+  color: #ffe394;
+}
+.fsm-state-pill.fsm-st-ok {
+  background: #122621;
+  border-color: #368f7f;
+  color: #9bf2e5;
+}
+.fsm-state-pill.fsm-st-info {
+  background: #141f30;
+  border-color: #4678b8;
+  color: #bedaff;
+}
+.fsm-src-details {
+  margin-top: 2px;
+  font-size: 9.4px;
+  color: var(--muted);
+}
+.fsm-src-details summary {
+  cursor: pointer;
+  user-select: none;
+  color: #9bb8c9;
+}
+.fsm-src-pre {
+  margin: 4px 0 0 0;
+  padding: 5px 6px;
+  background: #0a0f12;
+  border: 1px solid #263a42;
+  color: #b8f2eb;
+  font-size: 9.4px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-x: auto;
+}
+.trace-list {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px dotted #382e22;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.trace-row {
+  padding: 5px 6px;
+  background: #100e0b;
+  border: 1px solid #2c251c;
+  border-left: 3px solid #48bfb0;
+  font-size: 9.8px;
+}
+.trace-row.trace-blinded {
+  background: linear-gradient(90deg, #2b0f11 0%, #190d0e 100%);
+  border-color: #9c2522;
+  border-left: 3px solid #ff4540;
+}
+.trace-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.trace-left,
+.trace-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.trace-rule {
+  color: #e6d8bd;
+  font-weight: 700;
+}
+.trace-shift {
+  font-size: 9.2px;
+  padding: 0 4px;
+  background: #142622;
+  border: 1px solid #357d71;
+  color: #8cf2e4;
+}
+.trace-shift.blinded {
+  background: #3d1212;
+  border-color: #c93832;
+  color: #ffd0cc;
+}
+.trace-tick {
+  font-size: 9px;
+  color: var(--muted);
+}
+.trace-ent {
+  font-size: 9.2px;
+  color: #cfc2aa;
+}
+.trace-detail {
+  margin-top: 3px;
+  font-size: 9.6px;
+  color: #e0cfbd;
+  line-height: 1.35;
+}
+.trace-ok-badge {
+  font-size: 8.8px;
+  font-weight: 700;
+  padding: 0 4px;
+  background: #122925;
+  border: 1px solid #3b9c8e;
+  color: #82f0e2;
+}
+.blinded-flash-badge {
+  display: inline-block;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 1px 5px;
+  color: #fff0ed;
+  border: 1px solid #ff4b45;
+  animation: blindedPulse 1.35s ease-in-out infinite;
+  white-space: nowrap;
+}
+
+/* Side-by-Side Wax-Sealed Forged Letter Diff */
+.forged-dossier-card,
+.forged-letters-card {
+  border-color: #7d2925;
+}
+.forged-letter-entry {
+  padding: 6px 0;
+  border-bottom: 1px dotted #3a2a24;
+}
+.forged-letter-entry:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+.forged-letter-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 10.2px;
+}
+.forged-letter-subj {
+  margin-top: 3px;
+  font-size: 10.2px;
+  font-weight: 700;
+  color: var(--ochre);
+}
+.forged-diff-box {
+  margin-top: 5px;
+}
+.forged-diff-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.forged-diff-col {
+  background: #120f0b;
+  border: 1px solid #3d3224;
+  padding: 5px 6px;
+  min-width: 0;
+}
+.forged-diff-col.diff-col-orig {
+  border-top: 2px solid #8ec06c;
+  background: #12150f;
+}
+.forged-diff-col.diff-col-altered {
+  border-top: 2px solid #ff4b45;
+  background: #1b0e0e;
+}
+.diff-col-head {
+  font-size: 8.6px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  margin-bottom: 4px;
+  padding-bottom: 2px;
+  border-bottom: 1px dotted #382c22;
+}
+.diff-col-orig .diff-col-head {
+  color: #a9d988;
+}
+.diff-col-altered .diff-col-head {
+  color: #ff8c86;
+}
+.diff-col-body {
+  font-size: 9.8px;
+  line-height: 1.42;
+  color: #e6dac2;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.forged-diff-box.compact .diff-col-body {
+  font-size: 9.4px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+.diff-tok-orig {
+  background: rgba(142, 192, 108, 0.22);
+  color: #d6f5be;
+  padding: 0 2px;
+}
+.diff-tok-altered {
+  background: rgba(235, 68, 60, 0.30);
+  color: #ffd0cd;
+  padding: 0 2px;
+  text-decoration: underline wavy rgba(255, 100, 92, 0.75);
+}
+
+/* [INSPECT] Living City Urban Charter & Construction Queue */
+.charter-pill {
+  font-size: 9.2px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  cursor: help;
+}
+.charter-pill.charter-organic {
+  color: #ffe28c;
+  background: #2e220c;
+  border-color: #a87b27;
+}
+.charter-pill.charter-planned {
+  color: #b5ecff;
+  background: #102433;
+  border-color: #3f90c2;
+}
+.build-queue-list {
+  margin-top: 6px;
+  padding-top: 5px;
+  border-top: 1px dotted #352b1f;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.build-q-row {
+  background: #120f0b;
+  border: 1px solid #2d251b;
+  padding: 4px 6px;
+  font-size: 9.8px;
+}
+.build-q-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.build-coord {
+  color: var(--muted);
+  font-size: 9.2px;
+}
+.build-q-bar-wrap {
+  margin-top: 3px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.build-q-track {
+  flex: 1;
+  height: 6px;
+  background: #0b0907;
+  border: 1px solid #3a3022;
+  overflow: hidden;
+}
+.build-q-fill {
+  height: 100%;
+}
+.build-q-fill.civ {
+  background: linear-gradient(90deg, #b88128, #f0c451);
+}
+.build-q-fill.sov {
+  background: linear-gradient(90deg, #3b89c4, #70e0ff);
+}
+.build-q-pct {
+  font-size: 9.2px;
+  color: #dfd0b4;
+  white-space: nowrap;
+}
+
+/* [INSPECT] Mutating Local Sects & Mechanical Tenet Pills */
+.sect-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.sect-item {
+  background: #13100d;
+  border: 1px solid #302720;
+  border-left: 3px solid #b975eb;
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.sect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.sect-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10.6px;
+}
+.sect-origin {
+  font-size: 9.2px;
+  color: var(--muted);
+}
+.sect-tenets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tenet-pill {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  cursor: help;
+}
+.tenet-pill.tenet-warn {
+  color: #ffe28a;
+  background: #30220b;
+  border-color: #9c7222;
+}
+.tenet-pill.tenet-spore {
+  color: #e3b8ff;
+  background: #231233;
+  border-color: #7c42b0;
+}
+.tenet-pill.tenet-ok {
+  color: #a4f0df;
+  background: #102b27;
+  border-color: #368f82;
+}
+.tenet-pill.tenet-info {
+  color: #c2dfff;
+  background: #122036;
+  border-color: #4678b8;
+}
+.tenet-pill.tenet-crit {
+  color: #ffb8b3;
+  background: #361211;
+  border-color: #b5322d;
+}
+
 /* ======================== RESPONSIVE BREAKPOINTS ======================== */
 @media (max-width: 1240px) {
   .workspace {

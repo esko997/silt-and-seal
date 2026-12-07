@@ -1,4 +1,5 @@
 pub mod archives_v1;
+pub mod city_v1;
 pub mod ecology_v1;
 pub mod economy_v1;
 pub mod epistemic_v1;
@@ -15,6 +16,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(ecology_v1::EcologyV1::default()),
         Box::new(logistics_v1::LogisticsV1::default()),
         Box::new(economy_v1::EconomyV1::default()),
+        Box::new(city_v1::CityV1::default()),
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
@@ -999,5 +1001,361 @@ mod tests {
         let contract = &engine.world.merc_contracts[&merc_id];
         assert_eq!(contract.employer_actor_id, sov_b);
         assert!((contract.coin_per_season - 260.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn living_city_civilian_sprawl_and_sovereign_zoning() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("city_test", 5511, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sprawl_rid = engine
+            .world
+            .districts
+            .iter()
+            .find(|(_, g)| g.charter == UrbanCharter::OrganicSprawl)
+            .map(|(&rid, _)| rid)
+            .expect("expected Legends to seed an OrganicSprawl district");
+        let initial_cells = engine.world.districts[&sprawl_rid].cells.len();
+
+        // Step 35 ticks so bottom-up civilian enterprise lays out new construction on the 16x16 grid
+        engine.step_n(35);
+        assert!(
+            engine.world.districts[&sprawl_rid].cells.len() > initial_cells,
+            "expected civilian enterprise to expand 16x16 DistrictGrid over 35 ticks"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::BuildingStarted
+                    && e.primary_entity == sprawl_rid
+                    && e.payload["builder"] == "civilian_enterprise"
+            }),
+            "expected civilian_enterprise BuildingStarted event on OrganicSprawl region"
+        );
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active Sovereign actor");
+        let owned_rid = engine.world.graph.actor_regions(actor_id)[0];
+
+        // Switch urban charter to PlannedGrid
+        let mut charter_params = BTreeMap::new();
+        charter_params.insert("region".into(), FieldValue::Entity(owned_rid));
+        charter_params.insert("charter".into(), FieldValue::Text("planned".into()));
+        engine.submit_order(actor_id, "set_charter", charter_params);
+        engine.step_n(1);
+        assert_eq!(
+            engine.world.districts[&owned_rid].charter,
+            UrbanCharter::PlannedGrid,
+            "expected set_charter to switch region to PlannedGrid"
+        );
+
+        // Zone a Granary and a Quarry via sovereign decree and step until completion
+        if let Some(curr) = engine.world.currencies.get_mut(&actor_id) {
+            curr.treasury_coin = curr.treasury_coin.max(200.0);
+        }
+        let granaries_before =
+            engine.world.districts[&owned_rid].count_completed(DistrictTileKind::Granary);
+        let quarries_before =
+            engine.world.districts[&owned_rid].count_completed(DistrictTileKind::Quarry);
+
+        let mut zone_granary = BTreeMap::new();
+        zone_granary.insert("region".into(), FieldValue::Entity(owned_rid));
+        zone_granary.insert("kind".into(), FieldValue::Text("granary".into()));
+        engine.submit_order(actor_id, "zone_tile", zone_granary);
+
+        let mut zone_quarry = BTreeMap::new();
+        zone_quarry.insert("region".into(), FieldValue::Entity(owned_rid));
+        zone_quarry.insert("kind".into(), FieldValue::Text("quarry".into()));
+        engine.submit_order(actor_id, "zone_tile", zone_quarry);
+
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::BuildingStarted
+                    && e.primary_entity == owned_rid
+                    && e.payload["kind"] == "granary"
+                    && e.payload["builder"] == "sovereign_decree"
+            }),
+            "expected sovereign_decree BuildingStarted event for granary"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::BuildingStarted
+                    && e.primary_entity == owned_rid
+                    && e.payload["kind"] == "quarry"
+                    && e.payload["builder"] == "sovereign_decree"
+            }),
+            "expected sovereign_decree BuildingStarted event for quarry"
+        );
+
+        engine.step_n(12);
+        let granaries_after =
+            engine.world.districts[&owned_rid].count_completed(DistrictTileKind::Granary);
+        let quarries_after =
+            engine.world.districts[&owned_rid].count_completed(DistrictTileKind::Quarry);
+        assert!(
+            granaries_after >= granaries_before + 1,
+            "expected zoned Granary to complete ({granaries_before} -> {granaries_after})"
+        );
+        assert!(
+            quarries_after >= quarries_before + 1,
+            "expected zoned Quarry to complete ({quarries_before} -> {quarries_after})"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::BuildingCompleted
+                    && e.primary_entity == owned_rid
+                    && e.payload["kind"] == "granary"
+            }),
+            "expected BuildingCompleted event for granary"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::BuildingCompleted
+                    && e.primary_entity == owned_rid
+                    && e.payload["kind"] == "quarry"
+            }),
+            "expected BuildingCompleted event for quarry"
+        );
+    }
+
+    #[test]
+    fn mutating_sect_founded_with_mechanical_tenets() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("sect_test", 7722, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let rid = *engine.world.graph.regions.keys().next().unwrap();
+        let sid = engine.world.graph.region_primary_site(rid).unwrap();
+
+        // Advance to tick 34 so tick 35 hits the 35-tick CreedSchism window
+        engine.step_n(34);
+        if let Some(cohorts) = engine.world.pops.get_mut(&sid) {
+            let state_creed = cohorts
+                .iter()
+                .find(|c| c.profession == Profession::Soldiers)
+                .map(|c| c.creed.clone())
+                .unwrap_or_else(|| "cistern_orthodox".to_string());
+            for c in cohorts.iter_mut() {
+                if c.creed != state_creed {
+                    c.militancy = 0.90;
+                    c.need_survival = 0.40;
+                    c.size = c.size.max(80);
+                } else {
+                    c.size = c.size.max(120);
+                }
+            }
+        }
+
+        engine.step_n(1);
+
+        assert!(
+            !engine.world.sects.is_empty(),
+            "expected world.sects to be populated after severe schism"
+        );
+        let sect = engine
+            .world
+            .sects
+            .values()
+            .find(|s| s.origin_region == rid)
+            .expect("expected a procedural sect founded in primed region");
+        assert!(
+            !sect.tenets.is_empty() && sect.tenets.len() <= 2,
+            "expected 1-2 mechanical tenets on founded sect, got {:?}",
+            sect.tenets
+        );
+        let sect_id = sect.id.clone();
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::SectFounded
+                    && e.primary_entity == rid
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["sect_id"] == sect_id
+            }),
+            "expected Historic SectFounded event for {sect_id}"
+        );
+        assert!(
+            engine.world.pops[&sid].iter().any(|c| c.creed == sect_id),
+            "expected schism cohort to convert its creed to {sect_id}"
+        );
+    }
+
+    #[test]
+    fn fsm_mini_ai_transitions_and_blinded_by_lie_and_codex_chip() {
+        use policy_dsl::{
+            ActionCall, Arg, BoolExpr, CompOp, CompiledFsm, FsmTransition, ScopeExpr, ValueLit,
+        };
+
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("fsm_test", 9944, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let (actor_id, cap_rid, prov_rid) = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .find_map(|a| {
+                let cap = engine.world.graph.actor_capital_region(a.id)?;
+                let prov = engine
+                    .world
+                    .graph
+                    .actor_regions(a.id)
+                    .into_iter()
+                    .find(|&r| r != cap)?;
+                Some((a.id, cap, prov))
+            })
+            .expect("expected Sovereign with capital and at least one non-capital province");
+        let cap_sid = engine.world.graph.region_primary_site(cap_rid).unwrap();
+        let prov_sid = engine.world.graph.region_primary_site(prov_rid).unwrap();
+
+        let fsm = CompiledFsm {
+            name: "famine_watch".into(),
+            source: "FSM famine_watch SCOPE own.regions INIT CALM ON CALM WHEN stocks.food < 100 => ALERT DO alert(HIGH, famine_watch)".into(),
+            scope: ScopeExpr::OwnRegions,
+            init_state: "CALM".into(),
+            transitions: vec![FsmTransition {
+                from_state: "CALM".into(),
+                condition: BoolExpr::Compare {
+                    metric: "stocks.food".into(),
+                    op: CompOp::Lt,
+                    value: ValueLit::Int(100),
+                },
+                actions: vec![ActionCall {
+                    name: "alert".into(),
+                    args: vec![
+                        Arg {
+                            name: None,
+                            value: ValueLit::Ident("HIGH".into()),
+                        },
+                        Arg {
+                            name: None,
+                            value: ValueLit::Str("famine_watch".into()),
+                        },
+                    ],
+                }],
+                to_state: "ALERT".into(),
+            }],
+            entity_states: BTreeMap::new(),
+            trigger_count: 0,
+            last_fired_tick: 0,
+            created_tick: 0,
+        };
+        engine.set_fsm(actor_id, fsm);
+
+        // Verify automatic CodexChip inscription in Capital Archive
+        let own_sites = engine.world.graph.actor_sites(actor_id);
+        let cap_arc = engine
+            .world
+            .graph
+            .archives
+            .values()
+            .find(|a| own_sites.contains(&a.site_id))
+            .expect("expected actor to own a capital archive");
+        let codex = cap_arc
+            .entries
+            .get("codex_fsm_famine_watch")
+            .expect("expected set_fsm to auto-inscribe CodexChip in capital archive");
+        assert_eq!(codex.kind, EntryKind::CodexChip);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CodexInscribed
+                    && e.primary_entity == actor_id
+                    && e.payload["entry_id"] == "codex_fsm_famine_watch"
+            }),
+            "expected CodexInscribed event when installing FSM"
+        );
+
+        // Drain true food below 100 in both capital and province, but falsify province ledger report
+        engine
+            .world
+            .pending_stock_deltas
+            .push((cap_sid, ResourceKind::Food, -1000));
+        engine
+            .world
+            .pending_stock_deltas
+            .push((prov_sid, ResourceKind::Food, -1000));
+
+        let gov_id = engine
+            .world
+            .graph
+            .office_assignment
+            .get(&(prov_rid, OfficeKind::Governor))
+            .copied()
+            .unwrap_or(prov_rid);
+        engine
+            .world
+            .ledgers
+            .get_mut(&actor_id)
+            .expect("expected actor ledger")
+            .upsert_field(
+                prov_rid,
+                EntityKind::Region,
+                "stocks.food",
+                BeliefRecord {
+                    value: FieldValue::Int(280),
+                    observed_tick: 0,
+                    received_tick: 0,
+                    source: InfoSource::OfficialReport(gov_id),
+                    audit_status: AuditStatus::Official,
+                    deception_trace: Some(DeceptionTrace {
+                        perpetrator: gov_id,
+                        motive: DeceptionMotive::CoverEmbezzlement,
+                        true_value_at_obs: FieldValue::Int(0),
+                        reported_value: FieldValue::Int(280),
+                        tick_committed: 0,
+                        summary: "Governor falsified granary tally".into(),
+                    }),
+                },
+            );
+
+        engine.step_n(1);
+
+        // Capital (direct truth) transitioned CALM => ALERT
+        let installed = engine.world.actor_fsms[&actor_id]
+            .iter()
+            .find(|f| f.name == "famine_watch")
+            .expect("expected famine_watch FSM");
+        assert_eq!(
+            installed.entity_states.get(&cap_rid).map(|s| s.as_str()),
+            Some("ALERT"),
+            "expected capital region to transition CALM => ALERT"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::FsmTransitioned
+                    && e.primary_entity == actor_id
+                    && e.payload["fsm"] == "famine_watch"
+                    && e.payload["from"] == "CALM"
+                    && e.payload["to"] == "ALERT"
+            }),
+            "expected FsmTransitioned event for CALM => ALERT"
+        );
+
+        // Province (falsified BeliefRecord with DeceptionTrace) stayed CALM and recorded blinded_by_lie
+        assert_eq!(
+            installed.entity_states.get(&prov_rid).map(|s| s.as_str()),
+            Some("CALM"),
+            "expected falsified province to remain stuck in CALM"
+        );
+        assert!(
+            engine.world.policy_traces.iter().any(|t| {
+                t.actor_id == actor_id
+                    && t.is_fsm
+                    && t.rule_name == "famine_watch"
+                    && t.entity_id == prov_rid
+                    && t.outcome == "blinded_by_lie"
+                    && t.from_state.as_deref() == Some("CALM")
+                    && t.to_state.as_deref() == Some("ALERT")
+            }),
+            "expected PolicyTraceEntry with outcome == blinded_by_lie for falsified province"
+        );
     }
 }

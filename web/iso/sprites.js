@@ -1128,6 +1128,355 @@ function buildBazaarSprite() {
 }
 
 // ---------------------------------------------------------------------------
+// 3A. SLICE 5C LIVING CITY TILE SPRITES
+// (road, quarry, tenement, workshop [2f], vault, scaffolding [2f])
+// ---------------------------------------------------------------------------
+function buildRoadSprite() {
+  const { canvas, ctx } = makeCanvas(TILE_W, TILE_H);
+  // Paved dressed-stone causeway diamond with sandstone flagstones & raised curbs
+  for (let y = 1; y < TILE_H - 1; y++) {
+    const [x0, x1] = diamondRowSpan(y);
+    for (let x = x0 + 1; x <= x1 - 1; x++) {
+      const distEdge = Math.min(x - x0, x1 - x);
+      const n = hash2d(x, y, 613);
+      if (distEdge <= 2) {
+        // Raised dressed-stone road curb
+        px(ctx, x, y, y < 12 ? "#c2b396" : "#6e624e");
+      } else {
+        // Interlocking stone paver grid with wheel-track wear
+        const paverSeam = ((x + y * 2) % 8 === 0) || ((x - y * 2 + 48) % 8 === 0);
+        const centerLine = Math.abs(x - 24) <= 1 && (y % 4 < 2);
+        let col = "#968872";
+        if (paverSeam) col = "#635847";
+        else if (centerLine) col = "#c7b899";
+        else if (n > 0.78) col = "#aba08a";
+        else if (n < 0.20) col = "#7d705c";
+        px(ctx, x, y, col);
+      }
+    }
+  }
+  return canvas;
+}
+
+function buildQuarrySprite() {
+  const { canvas, ctx } = makeCanvas(48, 48);
+  const cy = 33;
+
+  // Stepped stone excavation pit carved inside isometric diamond
+  for (let dy = -9; dy <= 9; dy++) {
+    const y = cy + dy;
+    const span = diamondRowSpan(dy + 12);
+    if (!span) continue;
+    const [x0, x1] = span;
+    for (let x = x0 + 3; x <= x1 - 3; x++) {
+      const nx = (x - 24) / 16;
+      const ny = dy / 7.5;
+      const d = Math.abs(nx) + Math.abs(ny);
+      const n = hash2d(x, y, 739);
+      if (d > 1.0) continue;
+      if (d < 0.34) {
+        // Deepest quarried bedrock floor
+        px(ctx, x, y, n > 0.7 ? "#4d453b" : "#332d26");
+      } else if (d < 0.62) {
+        // Mid terraced limestone bench
+        px(ctx, x, y, dy < 0 ? (n > 0.5 ? "#877c69" : "#706656") : (n > 0.5 ? "#574e41" : "#453e33"));
+      } else {
+        // Upper cut stone rim
+        px(ctx, x, y, dy < 0 ? "#b8ab92" : "#7d715e");
+      }
+    }
+  }
+
+  // Stacked cut limestone ashlar blocks at south-east rim
+  drawIsoBox(ctx, 32, 36, 4, 2, 4, {
+    top: "#d6cab2",
+    topHi: "#ede3cc",
+    left: "#b5a88f",
+    right: "#7d725e",
+  });
+  drawIsoBox(ctx, 14, 36, 3, 2, 3, {
+    top: "#c7ba9f",
+    topHi: "#e0d4ba",
+    left: "#a3967e",
+    right: "#6e6452",
+  });
+
+  // Wooden A-frame quarry derrick crane rising from NW pit rim
+  for (let i = 0; i < 16; i++) {
+    const lx = Math.round(14 + i * 0.45);
+    const rx = Math.round(23 - i * 0.15);
+    const y = 31 - i;
+    px(ctx, lx, y, "#8f6235");
+    px(ctx, lx + 1, y, "#593b1d");
+    px(ctx, rx, y, "#754f28");
+  }
+  // Angled crane boom arm reaching over excavation pit
+  for (let i = 0; i < 12; i++) {
+    const bx = 20 + i;
+    const by = 15 - Math.floor(i * 0.35);
+    px(ctx, bx, by, "#b58246");
+    px(ctx, bx, by + 1, "#6b4722");
+  }
+  // Iron pulley & hanging rope hoisting a cut stone block!
+  rect(ctx, 30, 12, 2, 2, "#4a525a");
+  vline(ctx, 30, 14, 25, "#d4c39a");
+  drawIsoBox(ctx, 30, 29, 3, 2, 3, {
+    top: "#e0d4bc",
+    topHi: "#f5ebd6",
+    left: "#bfb298",
+    right: "#857a65",
+  });
+
+  return addPixelOutline(canvas, "#1a140f");
+}
+
+function buildTenementSprite() {
+  const { canvas, ctx } = makeCanvas(48, 48);
+
+  // Warm compacted mudbrick courtyard base
+  drawIsoBox(ctx, 24, 41, 15, 7, 3, {
+    top: "#b5966a",
+    topHi: "#cfaF80",
+    left: "#997c54",
+    right: "#6b5538",
+  });
+
+  // Rear tall adobe dwelling block (NW)
+  drawIsoBox(ctx, 18, 34, 7, 4, 12, {
+    top: "#cfa876",
+    topHi: "#e8c592",
+    left: "#bd9562",
+    leftShade: "#a88252",
+    right: "#82623c",
+    rightShade: "#6b4f2f",
+  });
+  // Second mid-height courtyard house (NE)
+  drawIsoBox(ctx, 30, 35, 6, 3, 9, {
+    top: "#d9b482",
+    topHi: "#f0cea0",
+    left: "#c49d6a",
+    leftShade: "#ad8858",
+    right: "#876741",
+    rightShade: "#705333",
+  });
+  // Lower front mudbrick hovel (S)
+  drawIsoBox(ctx, 23, 39, 6, 3, 6, {
+    top: "#c79e6b",
+    topHi: "#e0ba87",
+    left: "#b08857",
+    right: "#755736",
+  });
+
+  // Colorful woven cloth rooftop shade awnings
+  hline(ctx, 14, 21, 19, "#c95244");
+  hline(ctx, 15, 20, 20, "#f0d49c");
+  hline(ctx, 27, 32, 23, "#49a69a");
+  hline(ctx, 28, 31, 24, "#e6c36e");
+
+  // Warm lit evening hearth windows & doorways
+  rect(ctx, 15, 27, 2, 2, "#ffd166");
+  rect(ctx, 19, 29, 1, 2, "#f0a93a");
+  rect(ctx, 27, 30, 2, 2, "#ffd166");
+  rect(ctx, 20, 35, 2, 3, "#2b1d12"); // courtyard doorway
+  px(ctx, 26, 35, "#f5be4f");
+
+  // Wooden rooftop ladder
+  vline(ctx, 23, 21, 28, "#6e4b28");
+  vline(ctx, 25, 21, 28, "#52361b");
+  px(ctx, 24, 23, "#9c7040");
+  px(ctx, 24, 26, "#9c7040");
+
+  return addPixelOutline(canvas, "#1a140f");
+}
+
+function buildWorkshopSprite(frame = 0) {
+  const { canvas, ctx } = makeCanvas(48, 48);
+
+  // Sooty stone craftyard plinth
+  drawIsoBox(ctx, 24, 41, 15, 7, 3, {
+    top: "#8a7e6e",
+    topHi: "#a89b88",
+    left: "#73685a",
+    right: "#52493f",
+  });
+
+  // Main brick workshop hall (left-center)
+  drawIsoBox(ctx, 20, 37, 9, 5, 10, {
+    top: "#a36e4b",
+    topHi: "#c28861",
+    left: "#8f5c3d",
+    leftShade: "#7a4c31",
+    right: "#5c3823",
+    rightShade: "#4a2c1b",
+  });
+
+  // Glowing open forge / kiln mouth on SW face!
+  const fireHot = frame % 2 === 0 ? "#ff8c2e" : "#ffd24d";
+  const fireCore = frame % 2 === 0 ? "#fff0a6" : "#ff6836";
+  rect(ctx, 14, 30, 4, 5, "#24130c");
+  rect(ctx, 15, 31, 2, 3, fireHot);
+  px(ctx, 15, 32, fireCore);
+  px(ctx, 16, 33, "#ff4d36");
+
+  // Domed brick kiln chimney rising on right-back
+  drawIsoBox(ctx, 30, 35, 5, 3, 15, {
+    top: "#6b5f58",
+    topHi: "#8a7c73",
+    left: "#7d543c",
+    leftShade: "#66432f",
+    right: "#4f3324",
+    rightShade: "#3d261a",
+  });
+  // Chimney rim
+  rect(ctx, 27, 17, 6, 2, "#3b3532");
+  rect(ctx, 28, 17, 4, 1, "#1e1a18");
+
+  // Tiny anvil & salvage ingot pile in yard
+  rect(ctx, 27, 36, 4, 2, "#59646e");
+  hline(ctx, 27, 30, 36, "#9aa8b5");
+  rect(ctx, 21, 38, 3, 2, "#d9a441");
+
+  // Animated 2-frame rising pixel smoke wisp from kiln chimney!
+  const drift = frame % 2 === 0 ? 0 : 1;
+  const smoke = [
+    [29, 14, "#6e6a6e"],
+    [28 + drift, 12, "#8c878c"],
+    [30 - drift, 9, "#a39da3"],
+    [29 + drift, 7, "#7d777d"],
+    [31, 5, "#b5afb5"],
+  ];
+  for (const [sx, sy, col] of smoke) {
+    rect(ctx, sx, sy, 2, 2, col);
+  }
+
+  return addPixelOutline(canvas, "#17120e");
+}
+
+function buildVaultSprite() {
+  const { canvas, ctx } = makeCanvas(48, 48);
+
+  // Heavy stepped basalt treasury foundation
+  drawIsoBox(ctx, 24, 41, 15, 7, 5, {
+    top: "#5c6069",
+    topHi: "#7e848f",
+    left: "#4a4e57",
+    leftShade: "#3d4047",
+    right: "#2e3138",
+    rightShade: "#23252b",
+  });
+
+  // Armored ironclad treasury bunker body
+  drawIsoBox(ctx, 24, 35, 11, 6, 11, {
+    top: "#4e5561",
+    topHi: "#757f8f",
+    left: "#414854",
+    leftShade: "#353b45",
+    right: "#282c36",
+    rightShade: "#1e2229",
+  });
+
+  // Horizontal brass armor banding straps around vault walls
+  for (let dx = 0; dx < 11; dx++) {
+    const xL = 13 + dx;
+    const yL = Math.round(28 + (dx / 11) * 6);
+    px(ctx, xL, yL, "#e0a93e");
+    px(ctx, xL, yL + 1, "#9c6d1c");
+    const xR = 24 + dx;
+    const yR = Math.round(34 - (dx / 11) * 6);
+    px(ctx, xR, yR, "#b58228");
+    px(ctx, xR, yR + 1, "#6e4c14");
+  }
+
+  // Brass corner pilasters & rivets
+  vline(ctx, 13, 21, 30, "#f0c451");
+  vline(ctx, 23, 24, 34, "#ffe082");
+  vline(ctx, 34, 21, 30, "#a87a24");
+
+  // Circular riveted vault lock-door on SW face
+  rect(ctx, 16, 26, 5, 6, "#242830");
+  rect(ctx, 17, 27, 3, 4, "#e0a93e");
+  px(ctx, 18, 28, "#fff2b3");
+  px(ctx, 18, 29, "#8a5c14");
+
+  // Gilded roof dome seal & skylight bars
+  drawIsoBox(ctx, 24, 21, 5, 3, 4, {
+    top: "#f0c451",
+    topHi: "#fff2a6",
+    left: "#c9942c",
+    right: "#875f18",
+  });
+
+  return addPixelOutline(canvas, "#121318");
+}
+
+function buildScaffoldingSprite(frame = 0) {
+  const { canvas, ctx } = makeCanvas(48, 48);
+  const timber = "#b88246";
+  const timberHi = "#deb06f";
+  const timberLo = "#754d24";
+  const plank = "#cfa063";
+
+  // 4 vertical corner timber scaffolding poles rising around tile perimeter
+  const poles = [
+    [11, 20, 36],
+    [23, 25, 42],
+    [36, 20, 36],
+    [24, 15, 29],
+  ];
+  for (const [px0, y0, y1] of poles) {
+    vline(ctx, px0, y0, y1, timber);
+    vline(ctx, px0 + 1, y0, y1, timberLo);
+    px(ctx, px0, y0, timberHi);
+  }
+
+  // Horizontal wooden catwalk planks (2 tiers)
+  // Lower deck
+  for (let i = 0; i <= 12; i++) {
+    px(ctx, 11 + i, 31 + Math.floor(i * 0.45), plank);
+    px(ctx, 11 + i, 32 + Math.floor(i * 0.45), timberLo);
+    px(ctx, 24 + i, 36 - Math.floor(i * 0.45), plank);
+    px(ctx, 24 + i, 37 - Math.floor(i * 0.45), timberLo);
+  }
+  // Upper deck
+  for (let i = 0; i <= 12; i++) {
+    px(ctx, 11 + i, 23 + Math.floor(i * 0.45), timberHi);
+    px(ctx, 11 + i, 24 + Math.floor(i * 0.45), timber);
+    px(ctx, 24 + i, 28 - Math.floor(i * 0.45), timberHi);
+    px(ctx, 24 + i, 29 - Math.floor(i * 0.45), timber);
+  }
+
+  // Diagonal X cross-bracing timbers
+  for (let i = 0; i < 10; i++) {
+    px(ctx, 12 + i, 25 + i, timberLo);
+    px(ctx, 35 - i, 25 + i, timberLo);
+  }
+
+  // Top crane jib & rope
+  hline(ctx, 20, 31, 15, timberHi);
+  hline(ctx, 20, 31, 16, timberLo);
+  vline(ctx, 30, 16, 22 + (frame & 1) * 2, "#e8dec8");
+  rect(ctx, 29, 22 + (frame & 1) * 2, 3, 2, "#a39a8a"); // hoisted stone block
+
+  // Two tiny animated pixel builders working on the planks!
+  const b1x = frame === 0 ? 15 : 17;
+  const b1y = 21 + Math.floor((b1x - 11) * 0.45);
+  // Builder 1 (amber tunic + swinging hammer)
+  rect(ctx, b1x, b1y - 4, 2, 2, "#f0cfa8"); // head
+  rect(ctx, b1x, b1y - 2, 2, 3, "#e09a3e"); // tunic
+  px(ctx, b1x + 2, frame === 0 ? b1y - 4 : b1y - 2, "#dce6f0"); // hammer head
+  px(ctx, b1x + 1, b1y - 3, "#754d24");
+
+  const b2x = frame === 0 ? 29 : 27;
+  const b2y = 33 - Math.floor((b2x - 24) * 0.45);
+  // Builder 2 (teal worker tunic carrying mortar stone)
+  rect(ctx, b2x, b2y - 4, 2, 2, "#d9b58e"); // head
+  rect(ctx, b2x, b2y - 2, 2, 3, "#52b2a5"); // tunic
+  rect(ctx, b2x - 2, b2y - 2 - (frame & 1), 2, 2, "#c7ba9f"); // carried block
+
+  return addPixelOutline(canvas, "#1a130c");
+}
+
+// ---------------------------------------------------------------------------
 // 3B. SC2K PERMANENT WORLD SCAR SPRITES (48×48, diamond centered at (24, 33))
 // ---------------------------------------------------------------------------
 function buildScarCollapsedAquifer(frame = 0) {
@@ -1560,6 +1909,7 @@ export function getSpriteAtlas() {
       farm_healthy: buildFarmDecal(true),
       farm_withered: buildFarmDecal(false),
       water_canal: [buildWaterCanal(0), buildWaterCanal(1)],
+      road: buildRoadSprite(),
       wax_fog_stamp: buildWaxFogStamp(),
       customs_banner: buildCustomsBanner(),
     },
@@ -1570,6 +1920,11 @@ export function getSpriteAtlas() {
       shrine: buildShrineSprite(),
       archive: buildArchiveSprite(),
       bazaar: buildBazaarSprite(),
+      quarry: buildQuarrySprite(),
+      tenement: buildTenementSprite(),
+      workshop: [buildWorkshopSprite(0), buildWorkshopSprite(1)],
+      vault: buildVaultSprite(),
+      scaffolding: [buildScaffoldingSprite(0), buildScaffoldingSprite(1)],
       granary: {
         empty: buildGranarySprite("empty", false),
         low: buildGranarySprite("low", false),

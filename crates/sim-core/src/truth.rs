@@ -137,6 +137,13 @@ impl EpistemicLedger {
         self.entities.get(&entity_id)?.fields.get(key)
     }
 
+    pub fn entity_has_active_deception(&self, entity_id: EntityId) -> bool {
+        self.entities
+            .get(&entity_id)
+            .map(|b| b.fields.values().any(|r| r.deception_trace.is_some()))
+            .unwrap_or(false)
+    }
+
     pub fn has_symptom(&self, entity_id: EntityId, token: &str) -> bool {
         let norm = token.strip_prefix("sym:").unwrap_or(token);
         self.entities

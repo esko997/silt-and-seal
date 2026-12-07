@@ -654,6 +654,53 @@ impl LegendsGenerator {
             }
             cohorts.sort_by(|a, b| a.profession.cmp(&b.profession).then_with(|| a.creed.cmp(&b.creed)));
             world.pops.insert(primary_sid, cohorts);
+
+            // Seed persistent 16x16 SimCity-style DistrictGrid for this region
+            let charter = if rid.0 % 2 == 0 {
+                UrbanCharter::OrganicSprawl
+            } else {
+                UrbanCharter::PlannedGrid
+            };
+            let mut grid = DistrictGrid::new(rid, charter);
+            // Central Hold + civic roads + main irrigation canal
+            grid.set_cell(DistrictCell::completed(7, 7, DistrictTileKind::Hold, BuilderOrigin::LegendsAncient, None));
+            for x in 3..=12 {
+                if x != 7 {
+                    grid.set_cell(DistrictCell::completed(x, 7, DistrictTileKind::Road, BuilderOrigin::LegendsAncient, Some(Profession::Salvagers)));
+                }
+            }
+            for y in 4..=12 {
+                if y != 7 {
+                    grid.set_cell(DistrictCell::completed(7, y, DistrictTileKind::Road, BuilderOrigin::LegendsAncient, Some(Profession::Salvagers)));
+                }
+            }
+            for x in 2..=13 {
+                grid.set_cell(DistrictCell::completed(x, 10, DistrictTileKind::Canal, BuilderOrigin::LegendsAncient, Some(Profession::WaterKeepers)));
+            }
+            // Granaries, Bazaar, initial FarmTerraces, Tenements, Quarry
+            grid.set_cell(DistrictCell::completed(6, 6, DistrictTileKind::Granary, BuilderOrigin::LegendsAncient, Some(Profession::Farmers)));
+            grid.set_cell(DistrictCell::completed(8, 6, DistrictTileKind::Granary, BuilderOrigin::LegendsAncient, Some(Profession::Farmers)));
+            grid.set_cell(DistrictCell::completed(8, 8, DistrictTileKind::Bazaar, BuilderOrigin::CivilianEnterprise, Some(Profession::Salvagers)));
+            grid.set_cell(DistrictCell::completed(5, 8, DistrictTileKind::Tenement, BuilderOrigin::CivilianEnterprise, Some(Profession::Farmers)));
+            grid.set_cell(DistrictCell::completed(6, 8, DistrictTileKind::Tenement, BuilderOrigin::CivilianEnterprise, Some(Profession::WaterKeepers)));
+            grid.set_cell(DistrictCell::completed(11, 5, DistrictTileKind::Quarry, BuilderOrigin::CivilianEnterprise, Some(Profession::Salvagers)));
+            for &(fx, fy) in &[(4, 9), (5, 9), (9, 9), (10, 9), (5, 11), (9, 11)] {
+                grid.set_cell(DistrictCell::completed(fx, fy, DistrictTileKind::FarmTerrace, BuilderOrigin::CivilianEnterprise, Some(Profession::Farmers)));
+            }
+            // Place regional landmark sites (Sluice, Archive, Shrine, Ruin)
+            for &sid in &world.graph.regions[&rid].site_ids {
+                if let Some(site) = world.graph.sites.get(&sid) {
+                    match site.site_kind {
+                        SiteKind::Sluice => grid.set_cell(DistrictCell::completed(3, 10, DistrictTileKind::Sluice, BuilderOrigin::LegendsAncient, Some(Profession::WaterKeepers))),
+                        SiteKind::Archive => grid.set_cell(DistrictCell::completed(6, 5, DistrictTileKind::Archive, BuilderOrigin::SovereignDecree, Some(Profession::Scribes))),
+                        SiteKind::Shrine => grid.set_cell(DistrictCell::completed(9, 6, DistrictTileKind::Shrine, BuilderOrigin::LegendsAncient, Some(Profession::Clergy))),
+                        SiteKind::Ruin => grid.set_cell(DistrictCell::completed(12, 4, DistrictTileKind::Ruin, BuilderOrigin::LegendsAncient, None)),
+                        SiteKind::Vault => grid.set_cell(DistrictCell::completed(8, 5, DistrictTileKind::Vault, BuilderOrigin::SovereignDecree, None)),
+                        _ => {}
+                    }
+                }
+            }
+            world.districts.insert(rid, grid);
         }
 
         // 7. Seed Autonomous Non-State Actors (Merchant Syndicate, Mercenary Free-Company, Wandering Cult)
