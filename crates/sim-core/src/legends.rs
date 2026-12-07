@@ -410,6 +410,8 @@ impl LegendsGenerator {
                         honor: rng.gen_range(0.25..0.75),
                         audit_fear: 0.10,
                         plotting_coup: false,
+                        secret_food_stash: 0,
+                        secret_coin_stash: 0.0,
                     },
                 );
                 world
@@ -443,6 +445,8 @@ impl LegendsGenerator {
                     honor: rng.gen_range(0.30..0.75),
                     audit_fear: 0.10,
                     plotting_coup: false,
+                    secret_food_stash: 0,
+                    secret_coin_stash: 0.0,
                 },
             );
             let army_id = world.graph.alloc_id();

@@ -81,6 +81,10 @@ pub struct Character {
     pub honor: f64,
     pub audit_fear: f64,
     pub plotting_coup: bool,
+    #[serde(default)]
+    pub secret_food_stash: i64,
+    #[serde(default)]
+    pub secret_coin_stash: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +200,8 @@ pub struct RefugeeWave {
     pub creed: String,
     pub size: i64,
     pub active: bool,
+    #[serde(default)]
+    pub carries_spore_cough: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]

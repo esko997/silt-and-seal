@@ -117,6 +117,10 @@ pub enum EventKind {
     ExileRevoltIncited,
     ExileSanctuaryPetitioned,
     ActorAbdicated,
+    // Slice 1 (D1): Closed Physical Conservation Loops
+    StashSeized,
+    ContagionSpread,
+    GranaryLooted,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

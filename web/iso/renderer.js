@@ -197,9 +197,6 @@ export class IsoViewport {
     const changed = this.mode !== nextMode || this.districtRegionId !== regionId;
     this.mode = nextMode;
     this.districtRegionId = nextMode === "district" ? regionId : null;
-    if (nextMode === "world") {
-      this.underground = false;
-    }
     this.hoveredHit = null;
     if (changed) {
       this.resetCamera(false);
@@ -210,20 +207,8 @@ export class IsoViewport {
 
   toggleUnderground(force) {
     const next = typeof force === "boolean" ? force : !this.underground;
-    if (this.mode !== "district") {
-      // If toggled from world mode, zoom into selected/first region in underground cutaway!
-      const rid = this.selectedRegionId ?? this.world?.regions?.[0]?.id ?? null;
-      if (rid != null) {
-        this.mode = "district";
-        this.districtRegionId = rid;
-        this.underground = true;
-        this.resetCamera(false);
-        this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground);
-        this.dirty = true;
-        return this.underground;
-      }
-    }
     this.underground = next;
+    this.hoveredHit = null;
     this.cb.onModeChange?.(this.mode, this.districtRegionId, this.underground);
     this.dirty = true;
     return this.underground;
@@ -326,11 +311,46 @@ export class IsoViewport {
     const mkt = region.market;
     const priceFog = mkt && Math.abs((mkt.food_price ?? 1) - (mkt.official_food_price ?? mkt.food_price ?? 1)) > 0.35;
     const thinSym = (region.symptoms || []).includes("sym:granary_thin");
+    const hasStash = (region.secret_stash_food || 0) > 0;
     return {
       deceived: hasDec,
       priceFog: Boolean(priceFog),
-      skimming: Boolean(hasDec || (thinSym && (region.governor?.greed ?? 0) >= 0.45) || (priceFog && (region.governor?.greed ?? 0) >= 0.45)),
+      skimming: Boolean(hasStash || hasDec || (thinSym && (region.governor?.greed ?? 0) >= 0.45) || (priceFog && (region.governor?.greed ?? 0) >= 0.45)),
     };
+  }
+
+  _recentlyLootedRegions() {
+    const map = new Map();
+    const w = this.world;
+    if (!w) return map;
+    const curTick = w.tick ?? 0;
+    for (const ev of w.recent_events || []) {
+      const k = String(ev?.kind || "").toLowerCase();
+      if (k !== "granary_looted" && k !== "granarylooted") continue;
+      const evTick = ev.tick ?? 0;
+      if (evTick > curTick || curTick - evTick > 10) continue;
+      const p = ev.payload && typeof ev.payload === "object" ? ev.payload : {};
+      const candidates = [
+        p.region_id,
+        p.region,
+        ev.primary_entity,
+        ...(Array.isArray(ev.secondary_entities) ? ev.secondary_entities : []),
+      ];
+      for (const cid of candidates) {
+        const num = typeof cid === "number" ? cid : Number(String(cid || "").replace(/^e/i, ""));
+        if (Number.isFinite(num) && this.plotById.has(num)) {
+          const prev = map.get(num);
+          if (!prev || evTick >= prev.tick) {
+            map.set(num, {
+              tick: evTick,
+              amount: p.food_looted ?? p.amount ?? p.food ?? p.looted_food ?? 0,
+            });
+          }
+          break;
+        }
+      }
+    }
+    return map;
   }
 
   // -------------------------------------------------------------------------
@@ -480,7 +500,7 @@ export class IsoViewport {
     ctx.imageSmoothingEnabled = false;
 
     // Deep dying-earth parchment/basalt void backdrop
-    if (this.mode === "district" && this.underground) {
+    if (this.underground) {
       ctx.fillStyle = "#08090f";
     } else {
       ctx.fillStyle = "#0c0a08";
@@ -513,8 +533,8 @@ export class IsoViewport {
 
     ctx.restore();
 
-    // Screen-space HUD overlay for Underground Cutaway or World Legend hints
-    if (this.mode === "district" && this.underground) {
+    // Screen-space HUD overlay for Underground Cutaway (World & District modes)
+    if (this.underground) {
       this._drawUndergroundHud(ctx, rect.width, rect.height);
     }
 
@@ -541,10 +561,16 @@ export class IsoViewport {
   // SCALE 1: BASIN WORLD ATLAS (5×5 stepped isometric plots)
   // =========================================================================
   _renderWorld(ctx, ts) {
+    if (this.underground) {
+      this._renderWorldUnderground(ctx, ts);
+      return;
+    }
+
     const atlas = this.atlas;
     const frame2 = (this.animTick >> 2) & 1; // ~3 Hz crisp pixel animation
     const pulse = 0.5 + 0.5 * Math.sin(ts / 240);
     const diffByReg = this._diffMapForRegions();
+    const lootedMap = this._recentlyLootedRegions();
     const hl = this.highlightedGlyphs;
 
     // 1. Collect all tile draw ops (border trenches + 5x5 region plots) for true painter's order
@@ -697,6 +723,19 @@ export class IsoViewport {
       // Apply Active Overlay Diamond Tints
       this._drawWorldOverlayTint(ctx, wp.x, wp.y, r, { sal, wt, unr, regDiffs, lx: t.lx, ly: t.ly, pulse });
 
+      // Sickly violet-green spore contagion ground wash when contagion_ticks > 0
+      if ((r.contagion_ticks || 0) > 0) {
+        const cAlpha = (0.14 + 0.10 * pulse).toFixed(2);
+        this._drawDiamondFill(
+          ctx,
+          wp.x,
+          wp.y,
+          ((t.lx + t.ly) & 1) === 0
+            ? `rgba(124, 214, 68, ${cAlpha})`
+            : `rgba(166, 78, 224, ${cAlpha})`
+        );
+      }
+
       // Crisp Faction-Colored Territory Border along outer perimeter of 5×5 plot
       const fCol = this._actorColor(r.controller);
       this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, fCol, 1.8);
@@ -750,6 +789,14 @@ export class IsoViewport {
       if (sp >= 0.42) {
         this._drawSporeMotes(ctx, pl.cx, pl.cy, r.id, sp, ts);
       }
+      // Sickly violet-green pulsing spore contagion haze!
+      if ((r.contagion_ticks || 0) > 0) {
+        this._drawContagionHaze(ctx, pl.cx, pl.cy, r.id, r.contagion_ticks, ts, 1.0);
+      }
+      // Flickering amber/crimson loot embers when GranaryLooted occurred in last 10 ticks!
+      if (lootedMap.has(r.id)) {
+        this._drawLootEmbers(ctx, pl.cx, pl.cy - 6, r.id, ts, 1.0);
+      }
       // Diagonal silica lightning & dust streaks for Glass Storms
       if (syms.includes("sym:glass_storm")) {
         this._drawGlassStorm(ctx, pl.cx, pl.cy, r.id, ts);
@@ -772,6 +819,231 @@ export class IsoViewport {
     }
 
     // 6. Crisp Pixel-Framed Floating Region Nameplates (clean, below each Hold)
+    for (const pl of this.plots) {
+      const r = pl.region;
+      const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
+      this._drawRegionNameplate(ctx, pl, diffByReg.get(r.id) || [], dimmed);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // SCALE 1 UNDERGROUND: BASIN-WIDE SC2K [U] SUBTERRANEAN STRATA CUTAWAY
+  // -------------------------------------------------------------------------
+  _renderWorldUnderground(ctx, ts) {
+    const atlas = this.atlas;
+    const frame2 = (this.animTick >> 2) & 1;
+    const pulse = 0.5 + 0.5 * Math.sin(ts / 250);
+    const diffByReg = this._diffMapForRegions();
+    this.entityHitboxes = [];
+
+    // 1. Collect sunken border trenches + 5x5 plot strata tiles in painter's order
+    const tiles = [];
+    const plotTileMap = new Map();
+    const channelKeys = new Set();
+    const plotStructures = new Map();
+
+    for (const pl of this.plots) {
+      for (let i = -1; i <= 5; i++) {
+        const edgeCoords = [
+          [pl.tx0 + i, pl.ty0 - 1],
+          [pl.tx0 + i, pl.ty0 + 5],
+          [pl.tx0 - 1, pl.ty0 + i],
+          [pl.tx0 + 5, pl.ty0 + i],
+        ];
+        for (const [tx, ty] of edgeCoords) {
+          const k = `${tx},${ty}`;
+          if (channelKeys.has(k)) continue;
+          channelKeys.add(k);
+          tiles.push({ kind: "channel", tx, ty, sum: tx + ty, elev: -1 });
+        }
+      }
+
+      const r = pl.region;
+      const flankSlots = [[1, 1], [3, 1], [1, 3], [3, 3], [3, 2], [2, 3]];
+      let slotIdx = 0;
+      let sluiceCoord = [1, 4];
+      const granaryCoords = [];
+      for (const s of r.sites || []) {
+        const sk = String(s.kind || "").toLowerCase();
+        if (sk === "settlement") continue;
+        if (slotIdx >= flankSlots.length) break;
+        const coord = flankSlots[slotIdx++];
+        if (sk === "sluice") sluiceCoord = coord;
+        else if (sk === "granary") granaryCoords.push(coord);
+      }
+      if (!granaryCoords.length) granaryCoords.push([2, 2]);
+      plotStructures.set(pl.id, { sluiceCoord, granaryCoords });
+
+      for (let ly = 0; ly < 5; ly++) {
+        for (let lx = 0; lx < 5; lx++) {
+          const tx = pl.tx0 + lx;
+          const ty = pl.ty0 + ly;
+          plotTileMap.set(`${tx},${ty}`, true);
+          tiles.push({
+            kind: "region",
+            plot: pl,
+            lx,
+            ly,
+            tx,
+            ty,
+            sum: tx + ty,
+            elev: pl.elev,
+          });
+        }
+      }
+    }
+
+    const filteredTiles = tiles.filter((t) => t.kind === "region" || !plotTileMap.has(`${t.tx},${t.ty}`));
+    filteredTiles.sort((a, b) => a.sum - b.sum || a.tx - b.tx);
+    const hoveredRid = this.hoveredHit?.kind === "region" ? this.hoveredHit.regionId : null;
+
+    // 2. Render dark subterranean slate strata + verdigris aquifer + crystalline alkali veins
+    for (const t of filteredTiles) {
+      const wp = tileToWorld(t.tx, t.ty, t.elev);
+      const drawX = Math.round(wp.x - TILE_W / 2);
+      const drawY = Math.round(wp.y - TILE_H / 2);
+
+      if (t.kind === "channel") {
+        ctx.save();
+        ctx.globalAlpha = 0.55;
+        ctx.drawImage(atlas.getBiomeTile("strata_dark", (t.tx + t.ty) % 3), drawX, drawY);
+        ctx.restore();
+        continue;
+      }
+
+      const pl = t.plot;
+      const r = pl.region;
+      const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
+      const wt = clamp(numVal(r.hidden?.["eco.water_table"]) ?? 0.5, 0, 1);
+      const sal = clamp(numVal(r.hidden?.["eco.salinity"]) ?? 0, 0, 1);
+      const sp = clamp(numVal(r.hidden?.["eco.spore_density"]) ?? 0, 0, 1);
+
+      if (dimmed) ctx.globalAlpha = 0.34;
+      ctx.drawImage(atlas.getBiomeTile("strata_dark", (t.lx + t.ly + r.id) % 3), drawX, drawY);
+
+      // Glowing verdigris aquifer depth scaled by water_table
+      const hWater = (hashInt(r.id * 31 + t.lx * 19 + t.ly * 43) % 100) / 100;
+      const distCenter = Math.hypot(t.lx - 2, t.ly - 2) / 2.8;
+      if ((t.ly === 3 && wt > 0.10) || (distCenter < wt * 1.15 && hWater < wt * 0.96)) {
+        const wAlpha = clamp(0.24 + wt * 0.54 + pulse * 0.08, 0.2, 0.88);
+        this._drawDiamondFill(ctx, wp.x, wp.y, `rgba(42, 198, 178, ${wAlpha.toFixed(2)})`);
+        // Subterranean aquifer ripple highlight
+        ctx.fillStyle = `rgba(148, 255, 240, ${(0.35 + 0.35 * pulse).toFixed(2)})`;
+        ctx.fillRect(Math.round(wp.x - 5 + frame2 * 3), Math.round(wp.y), 6, 1);
+      }
+
+      // Creeping crystalline white alkali veins scaled by salinity
+      const hSalt = (hashInt(r.id * 73 + t.lx * 37 + t.ly * 11) % 100) / 100;
+      if (sal > 0.14 && hSalt < sal * 0.92) {
+        ctx.strokeStyle = sal >= 0.52 ? "rgba(255, 252, 242, 0.90)" : "rgba(224, 214, 190, 0.62)";
+        ctx.lineWidth = sal >= 0.52 ? 1.8 : 1.1;
+        ctx.beginPath();
+        ctx.moveTo(wp.x - 10, wp.y - 2);
+        ctx.lineTo(wp.x - 1, wp.y + 3);
+        ctx.lineTo(wp.x + 10, wp.y - 3);
+        ctx.stroke();
+        if (sal >= 0.45) {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(Math.round(wp.x - 1), Math.round(wp.y + 2), 2, 2);
+        }
+      }
+
+      // Underground mycelia / contagion roots
+      if ((sp >= 0.38 || (r.contagion_ticks || 0) > 0) && ((t.lx * 3 + t.ly * 5) % 4 === 0)) {
+        ctx.fillStyle = (r.contagion_ticks || 0) > 0
+          ? `rgba(146, 232, 74, ${(0.55 + 0.3 * pulse).toFixed(2)})`
+          : `rgba(182, 114, 240, ${(0.45 + 0.3 * pulse).toFixed(2)})`;
+        ctx.fillRect(Math.round(wp.x - 2), Math.round(wp.y - 1), 3, 2);
+      }
+
+      // Subtle faction perimeter & hover/selection outlines
+      const fCol = this._actorColor(r.controller);
+      this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, hexToRgba(fCol, 0.6), 1.4);
+      if (hoveredRid === r.id) {
+        this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, "#7be8f5", 2.4);
+      } else if (this.selectedRegionId === r.id) {
+        this._drawPlotPerimeterEdges(ctx, wp.x, wp.y, t.lx, t.ly, "#fff3d6", 2.2);
+      }
+
+      ctx.globalAlpha = 1;
+    }
+
+    // 3. Inter-regional subterranean canal aqueduct pipes along world canal routes
+    for (const rt of this.world?.routes || []) {
+      if (String(rt.route_kind || "").toLowerCase() !== "canal") continue;
+      const a = this.plotById.get(rt.from_region);
+      const b = this.plotById.get(rt.to_region);
+      if (!a || !b) continue;
+      this._drawStoneConduitPipe(ctx, [{ x: a.cx, y: a.cy + 4 }, { x: b.cx, y: b.cy + 4 }], frame2, true);
+    }
+
+    // 4. Per-region stone conduit pipes (Sluice -> Granary/Hold), ghosted silhouettes, & Secret Hoard Vaults!
+    for (const pl of this.plots) {
+      const r = pl.region;
+      const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
+      const wt = clamp(numVal(r.hidden?.["eco.water_table"]) ?? 0.5, 0, 1);
+      const struct = plotStructures.get(pl.id);
+      const [slx, sly] = struct.sluiceCoord;
+      const sluiceWp = tileToWorld(pl.tx0 + slx, pl.ty0 + sly, pl.elev);
+      const holdWp = tileToWorld(pl.tx0 + 2, pl.ty0 + 2, pl.elev);
+
+      ctx.save();
+      if (dimmed) ctx.globalAlpha = 0.34;
+
+      // Pre-collapse stone conduit pipe linking Sluice -> Granary -> Hold
+      for (const [gx, gy] of struct.granaryCoords) {
+        const granWp = tileToWorld(pl.tx0 + gx, pl.ty0 + gy, pl.elev);
+        const elbowWp = tileToWorld(pl.tx0 + gx, pl.ty0 + sly, pl.elev);
+        this._drawStoneConduitPipe(ctx, [sluiceWp, elbowWp, granWp], frame2, wt > 0.14);
+        if (gx !== 2 || gy !== 2) {
+          this._drawStoneConduitPipe(ctx, [granWp, holdWp], frame2, wt > 0.14);
+        }
+      }
+
+      // Ghosted X-ray surface silhouettes (Hold + Sluice) for crisp orientation
+      ctx.save();
+      ctx.globalAlpha = dimmed ? 0.10 : 0.22;
+      ctx.drawImage(atlas.getHoldSprite(this._actorColor(r.controller), 0), Math.round(holdWp.x - 24), Math.round(holdWp.y - 33));
+      ctx.drawImage(atlas.buildings.sluice_ok, Math.round(sluiceWp.x - 24), Math.round(sluiceWp.y - 33));
+      ctx.restore();
+
+      // Pulsing Crimson Secret Skimming Vault chests/crates sized by region.secret_stash_food!
+      const stash = r.secret_stash_food || 0;
+      const regDiffs = diffByReg.get(r.id) || [];
+      const flags = this._isSkimmingOrDeceived(r, regDiffs);
+      if (stash > 0 || flags.skimming || flags.deceived) {
+        const vaultWp = tileToWorld(pl.tx0 + 3, pl.ty0 + 2, pl.elev);
+        this._drawHoardVault(
+          ctx,
+          vaultWp.x,
+          vaultWp.y,
+          stash,
+          frame2,
+          pulse,
+          true,
+          "! SKIM VAULT"
+        );
+        this.entityHitboxes.push({
+          kind: "hoard_vault",
+          id: r.id,
+          x: Math.round(vaultWp.x - 18),
+          y: Math.round(vaultWp.y - 28),
+          w: 36,
+          h: 34,
+          glyph: "secret_stash",
+          label: stash > 0 ? `Secret Vault (HOARD: ${stash}f)` : "Suspected Skimming Vault",
+          detail: stash > 0
+            ? `${r.name} officials hide ${stash} skimmed food underground — dispatch Auditor to seize`
+            : `${r.name} ledger discrepancy — suspected skimming vault`,
+          regionId: r.id,
+          raw: r,
+        });
+      }
+
+      ctx.restore();
+    }
+
+    // 5. Floating region nameplates
     for (const pl of this.plots) {
       const r = pl.region;
       const dimmed = this.selectedActorId != null && r.controller !== this.selectedActorId;
@@ -1054,14 +1326,21 @@ export class IsoViewport {
     // Refugees
     for (const rw of w.refugees || []) {
       const pos = this._resolveEntityPos(parseLocation(rw.location), 0, slots);
-      stamp(atlas.entities.refugee[frame2], pos, {
+      const infected = Boolean(rw.carries_spore_cough);
+      const spr = infected ? atlas.entities.refugee_infected[frame2] : atlas.entities.refugee[frame2];
+      stamp(spr, pos, {
         kind: "refugee",
         id: rw.id,
         glyph: "☻",
-        label: `Refugees (${rw.size} ${rw.profession})`,
-        detail: `${rw.origin_name || `e${rw.origin_region}`} → ${rw.dest_name || `e${rw.dest_region}`}`,
+        label: infected
+          ? `☣ Infected Refugees (${rw.size} ${rw.profession})`
+          : `Refugees (${rw.size} ${rw.profession})`,
+        detail: `${rw.origin_name || `e${rw.origin_region}`} → ${rw.dest_name || `e${rw.dest_region}`}${infected ? " · ☣ CARRIES SPORE-COUGH" : ""}`,
         raw: rw,
       });
+      if (infected && pos) {
+        this._drawInfectedRefugeeAura(ctx, pos.x, pos.y - 6, pulse);
+      }
     }
 
     // Operatives
@@ -1135,6 +1414,204 @@ export class IsoViewport {
     ctx.restore();
   }
 
+  _drawStoneConduitPipe(ctx, points, frame2, activeWater = true) {
+    if (!points || points.length < 2) return;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+
+    const trace = () => {
+      ctx.beginPath();
+      ctx.moveTo(points[0].x, points[0].y);
+      for (let i = 1; i < points.length; i++) {
+        ctx.lineTo(points[i].x, points[i].y);
+      }
+    };
+
+    // Deep trench casing
+    ctx.strokeStyle = "rgba(8, 10, 15, 0.92)";
+    ctx.lineWidth = 8.5;
+    trace();
+    ctx.stroke();
+
+    // Dressed pre-collapse masonry conduit walls
+    ctx.strokeStyle = "#6e685c";
+    ctx.lineWidth = 6;
+    trace();
+    ctx.stroke();
+
+    // Cut-stone masonry joint ticks
+    ctx.strokeStyle = "#9e9684";
+    ctx.lineWidth = 4.6;
+    ctx.setLineDash([5, 5]);
+    trace();
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Inner glowing verdigris water core
+    ctx.strokeStyle = activeWater ? "#269e8f" : "#3a352e";
+    ctx.lineWidth = 2.6;
+    trace();
+    ctx.stroke();
+
+    if (activeWater) {
+      ctx.strokeStyle = "#88fff2";
+      ctx.lineWidth = 1.4;
+      ctx.setLineDash([4, 7]);
+      ctx.lineDashOffset = -frame2 * 5;
+      trace();
+      ctx.stroke();
+    }
+
+    // Stone junction collars at each node
+    for (const pt of points) {
+      ctx.fillStyle = "#8f8778";
+      ctx.fillRect(Math.round(pt.x - 3), Math.round(pt.y - 3), 6, 6);
+      ctx.fillStyle = activeWater ? "#7ef5e7" : "#4a433a";
+      ctx.fillRect(Math.round(pt.x - 1), Math.round(pt.y - 1), 2, 2);
+    }
+
+    ctx.restore();
+  }
+
+  _drawHoardVault(ctx, wx, wy, stashFood, frame2, pulse, showLabel = true, fallbackLabel = "! HIDDEN VAULT") {
+    const stash = Math.max(0, Math.round(stashFood || 0));
+    const glowAlpha = (0.45 + 0.35 * pulse).toFixed(2);
+    this._drawDiamondFill(ctx, wx, wy, `rgba(230, 48, 44, ${glowAlpha})`);
+    const ringR = stash >= 100 ? 22 : stash >= 30 ? 18 : 14;
+    this._drawPulseRing(ctx, wx, wy, ringR + pulse * 6, `rgba(255, 96, 90, ${(0.55 + 0.45 * pulse).toFixed(2)})`);
+
+    const vaultSprite = this.atlas.getHoardVaultSprite(Math.max(stash, 10), frame2);
+    ctx.drawImage(vaultSprite, Math.round(wx - 16), Math.round(wy - 24));
+
+    if (showLabel) {
+      const msg = stash > 0 ? `HOARD: ${stash}f` : fallbackLabel;
+      ctx.save();
+      ctx.font = '700 9.5px "JetBrains Mono", monospace';
+      const tw = ctx.measureText(msg).width + 10;
+      const bx = Math.round(wx - tw / 2);
+      const by = Math.round(wy - 39);
+      ctx.fillStyle = "rgba(68, 12, 14, 0.94)";
+      ctx.fillRect(bx, by, tw, 15);
+      ctx.strokeStyle = "#ff5c57";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 14);
+      ctx.fillStyle = "#ffd6d4";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText(msg, bx + tw / 2, by + 8);
+      ctx.restore();
+    }
+  }
+
+  _drawContagionHaze(ctx, cx, cy, seedId, ticks, ts, scale = 1) {
+    const pulse = 0.5 + 0.5 * Math.sin(ts / 260 + seedId);
+    ctx.save();
+    // Pulsing sickly green-violet mist ellipse over the province
+    const rx = 54 * scale;
+    const ry = 27 * scale;
+    const grad = ctx.createRadialGradient(cx, cy - 4, 4, cx, cy - 4, rx);
+    grad.addColorStop(0, `rgba(128, 224, 68, ${(0.22 + 0.12 * pulse).toFixed(2)})`);
+    grad.addColorStop(0.55, `rgba(164, 72, 224, ${(0.18 + 0.10 * pulse).toFixed(2)})`);
+    grad.addColorStop(1, "rgba(120, 48, 168, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy - 4, rx, ry, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Rising toxic green & violet spore-cough clouds
+    const count = Math.round(10 * scale);
+    for (let i = 0; i < count; i++) {
+      const h = hashInt(seedId * 131 + i * 47);
+      const phase = ((ts / 1300) + (h % 100) / 100) % 1;
+      const spreadX = 82 * scale;
+      const ox = ((h % spreadX) - spreadX / 2) + Math.sin(ts / 500 + i) * 5;
+      const oy = 14 * scale - phase * 42 * scale + (((h >> 8) % 20) - 10);
+      const alpha = Math.sin(phase * Math.PI) * 0.9;
+      ctx.fillStyle = i % 2 === 0
+        ? `rgba(156, 245, 86, ${alpha.toFixed(2)})`
+        : `rgba(198, 112, 255, ${alpha.toFixed(2)})`;
+      ctx.fillRect(Math.round(cx + ox), Math.round(cy + oy), 3, 2);
+    }
+
+    // Crisp pulsing ☣ contagion pill overhead
+    const tag = `☣ ${ticks}t`;
+    ctx.font = '700 9.5px "JetBrains Mono", monospace';
+    const tw = ctx.measureText(tag).width + 8;
+    const bx = Math.round(cx - tw / 2);
+    const by = Math.round(cy - 44 * Math.min(scale, 1.35));
+    ctx.fillStyle = "rgba(24, 34, 18, 0.92)";
+    ctx.fillRect(bx, by, tw, 14);
+    ctx.strokeStyle = pulse > 0.5 ? "#9cf558" : "#c778ff";
+    ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 13);
+    ctx.fillStyle = "#b8ff78";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(tag, bx + tw / 2, by + 7.5);
+    ctx.restore();
+  }
+
+  _drawInfectedRefugeeAura(ctx, x, y, pulse) {
+    ctx.save();
+    // Pulsing green-violet biohazard aura around refugee sprite
+    ctx.strokeStyle = `rgba(148, 242, 78, ${(0.55 + 0.4 * pulse).toFixed(2)})`;
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 3, 12 + pulse * 3, 6 + pulse * 1.5, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.strokeStyle = `rgba(186, 98, 245, ${(0.45 + 0.35 * (1 - pulse)).toFixed(2)})`;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(x, y + 3, 15 + (1 - pulse) * 2, 7.5 + (1 - pulse), 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // Floating ☣ biohazard icon above refugee sprite
+    ctx.font = '700 10px "JetBrains Mono", monospace';
+    ctx.fillStyle = "#182412";
+    ctx.fillRect(Math.round(x - 6), Math.round(y - 24), 12, 12);
+    ctx.strokeStyle = "#a8ff62";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(Math.round(x - 6) + 0.5, Math.round(y - 24) + 0.5, 11, 11);
+    ctx.fillStyle = "#b8ff78";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("☣", x, y - 17.5);
+    ctx.restore();
+  }
+
+  _drawLootEmbers(ctx, cx, cy, seedId, ts, scale = 1) {
+    const flicker = 0.5 + 0.5 * Math.sin(ts / 95 + seedId * 3);
+    ctx.save();
+    // Warm amber/crimson loot glow near granaries
+    const grad = ctx.createRadialGradient(cx, cy, 2, cx, cy, 34 * scale);
+    grad.addColorStop(0, `rgba(255, 108, 42, ${(0.30 + 0.16 * flicker).toFixed(2)})`);
+    grad.addColorStop(0.6, `rgba(220, 38, 38, ${(0.14 + 0.10 * flicker).toFixed(2)})`);
+    grad.addColorStop(1, "rgba(220, 38, 38, 0)");
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, 34 * scale, 18 * scale, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Flickering rising amber & crimson embers
+    const count = Math.round(12 * scale);
+    for (let i = 0; i < count; i++) {
+      const h = hashInt(seedId * 193 + i * 59);
+      const phase = ((ts / 780) + (h % 100) / 100) % 1;
+      const spread = 46 * scale;
+      const ox = ((h % spread) - spread / 2) + Math.sin(ts / 190 + i * 2.1) * 4;
+      const oy = 8 * scale - phase * 44 * scale;
+      const alpha = (1 - phase) * (0.65 + 0.35 * (((Math.floor(ts / 85) + i) & 1)));
+      ctx.fillStyle = i % 3 === 0
+        ? `rgba(255, 62, 48, ${alpha.toFixed(2)})`
+        : i % 3 === 1
+        ? `rgba(255, 166, 46, ${alpha.toFixed(2)})`
+        : `rgba(255, 228, 120, ${alpha.toFixed(2)})`;
+      ctx.fillRect(Math.round(cx + ox), Math.round(cy + oy), 2, 2);
+    }
+    ctx.restore();
+  }
+
   _drawRegionNameplate(ctx, pl, regDiffs, dimmed) {
     const r = pl.region;
     const fd = numVal(r.measured?.["reported_food_days"]);
@@ -1147,10 +1624,26 @@ export class IsoViewport {
     let badgeBg = "#1b2618";
     let badgeFg = "#9ed67e";
 
-    if (r.governor?.plotting_coup) {
+    if (this.underground) {
+      const stash = r.secret_stash_food || 0;
+      const wt = clamp(numVal(r.hidden?.["eco.water_table"]) ?? 0.5, 0, 1);
+      if (stash > 0) {
+        badgeText = `HOARD:${stash}f`;
+        badgeBg = "#6b1518";
+        badgeFg = "#ffd1cf";
+      } else {
+        badgeText = `H2O ${Math.round(wt * 100)}%`;
+        badgeBg = wt <= 0.25 ? "#4d1a16" : "#0f3338";
+        badgeFg = wt <= 0.25 ? "#ff9c94" : "#80f5e8";
+      }
+    } else if (r.governor?.plotting_coup) {
       badgeText = "COUP!";
       badgeBg = "#7a1c19";
       badgeFg = "#fff0ee";
+    } else if ((r.contagion_ticks || 0) > 0) {
+      badgeText = `☣ ${r.contagion_ticks}t`;
+      badgeBg = "#243618";
+      badgeFg = "#b4ff70";
     } else if (flags.deceived || flags.priceFog) {
       badgeText = "FOG!";
       badgeBg = "#521a3b";
@@ -1248,6 +1741,7 @@ export class IsoViewport {
     const farmHealthy = sal < 0.54 && wt > 0.30 && (fd == null || fd >= 12);
 
     const diffByReg = this._diffMapForRegions();
+    const lootedMap = this._recentlyLootedRegions();
     const regDiffs = diffByReg.get(r.id) || [];
     const flags = this._isSkimmingOrDeceived(r, regDiffs);
 
@@ -1355,6 +1849,19 @@ export class IsoViewport {
           this._drawDiamondFill(ctx, wp.x, wp.y, "rgba(255, 226, 122, 0.24)");
         }
 
+        // Sickly violet-green spore contagion haze wash on afflicted district tiles
+        if ((r.contagion_ticks || 0) > 0) {
+          const cAlpha = (0.12 + 0.08 * pulse).toFixed(2);
+          this._drawDiamondFill(
+            ctx,
+            wp.x,
+            wp.y,
+            ((gx + gy) & 1) === 0
+              ? `rgba(124, 214, 68, ${cAlpha})`
+              : `rgba(166, 78, 224, ${cAlpha})`
+          );
+        }
+
         // Stamp District Building
         const b = buildings.get(key);
         if (b) {
@@ -1406,11 +1913,18 @@ export class IsoViewport {
     }
 
     // Perimeter Gates: arriving / departing Caravans, Refugees, Armies, Couriers
-    this._drawDistrictGateEntities(ctx, r, frame2);
+    this._drawDistrictGateEntities(ctx, r, frame2, pulse);
 
-    // Weather atmosphere in District Zoom too!
+    // Weather, Contagion & Looting atmosphere in District Zoom too!
     const centerWp = tileToWorld(7.5, 7.5, 1);
     if (sp >= 0.42) this._drawSporeMotes(ctx, centerWp.x, centerWp.y, r.id, sp * 1.4, ts);
+    if ((r.contagion_ticks || 0) > 0) {
+      this._drawContagionHaze(ctx, centerWp.x, centerWp.y, r.id, r.contagion_ticks, ts, 1.7);
+    }
+    if (lootedMap.has(r.id)) {
+      const granWp = tileToWorld(5.5, 4.5, 2);
+      this._drawLootEmbers(ctx, granWp.x, granWp.y - 10, r.id, ts, 1.5);
+    }
     if ((r.symptoms || []).includes("sym:glass_storm")) this._drawGlassStorm(ctx, centerWp.x, centerWp.y, r.id, ts);
     if (r.governor?.plotting_coup) {
       const holdWp = tileToWorld(7, 5, 2);
@@ -1468,7 +1982,7 @@ export class IsoViewport {
     }
   }
 
-  _drawDistrictGateEntities(ctx, r, frame2) {
+  _drawDistrictGateEntities(ctx, r, frame2, pulse = 0.5) {
     const atlas = this.atlas;
     const w = this.world;
     const westGate = tileToWorld(0.6, 7.5, 0);
@@ -1497,10 +2011,18 @@ export class IsoViewport {
       const gx = Math.round(base.x - 12 + (idx % 2) * 14);
       const gy = Math.round(base.y - 18 + Math.floor(idx / 2) * 14);
       ctx.drawImage(spr, gx, gy);
+      return { gx, gy };
     };
 
     for (const _c of localCaravans.slice(0, 3)) drawAtGate(atlas.entities.caravan[frame2], true);
-    for (const rw of localRefs.slice(0, 3)) drawAtGate(atlas.entities.refugee[frame2], rw.dest_region === r.id);
+    for (const rw of localRefs.slice(0, 3)) {
+      const infected = Boolean(rw.carries_spore_cough);
+      const spr = infected ? atlas.entities.refugee_infected[frame2] : atlas.entities.refugee[frame2];
+      const pos = drawAtGate(spr, rw.dest_region === r.id);
+      if (infected) {
+        this._drawInfectedRefugeeAura(ctx, pos.gx + 12, pos.gy + 12, pulse);
+      }
+    }
     for (const a of localArmies.slice(0, 2)) drawAtGate(atlas.getArmySprite(this._actorColor(a.owner_actor_id), frame2), false);
     for (const co of localCouriers.slice(0, 2)) {
       drawAtGate(co.is_bureaucratic ? atlas.entities.courier_bur[frame2] : atlas.entities.courier_dip[frame2], true);
@@ -1508,20 +2030,23 @@ export class IsoViewport {
   }
 
   // -------------------------------------------------------------------------
-  // SC2K [U] UNDERGROUND CUTAWAY X-RAY VIEW
+  // SC2K [U] UNDERGROUND CUTAWAY X-RAY VIEW (16×16 DISTRICT)
   // -------------------------------------------------------------------------
   _renderDistrictUnderground(ctx, r, ts) {
     const atlas = this.atlas;
+    const frame2 = (this.animTick >> 2) & 1;
     const pulse = 0.5 + 0.5 * Math.sin(ts / 260);
     const wt = clamp(numVal(r.hidden?.["eco.water_table"]) ?? 0.5, 0, 1);
     const sal = clamp(numVal(r.hidden?.["eco.salinity"]) ?? 0, 0, 1);
     const sp = clamp(numVal(r.hidden?.["eco.spore_density"]) ?? 0, 0, 1);
+    const stash = r.secret_stash_food || 0;
     const diffByReg = this._diffMapForRegions();
     const flags = this._isSkimmingOrDeceived(r, diffByReg.get(r.id) || []);
+    const showVault = stash > 0 || flags.skimming || flags.deceived;
 
     this.districtHitTiles = [];
 
-    // 1. Subterranean dark slate strata blocks + glowing aquifer water + creeping salt veins
+    // 1. Subterranean dark slate strata blocks + glowing verdigris aquifer + crystalline alkali veins
     for (let sum = 0; sum <= 30; sum++) {
       for (let gx = 0; gx < 16; gx++) {
         const gy = sum - gx;
@@ -1535,104 +2060,156 @@ export class IsoViewport {
         const variant = (gx + gy) % 3;
         ctx.drawImage(atlas.getBiomeTile("strata_dark", variant), drawX, drawY);
 
-        // Glowing Blue-Teal Aquifer Water Layer scaled directly to real eco.water_table!
-        // Fill tiles along central subterranean basin & feeder veins proportional to wt
+        // Glowing Verdigris Aquifer Water Layer scaled directly to real eco.water_table!
         const distFromAquifer = Math.abs(gy - 10) / 8;
         const h = (hashInt(r.id * 31 + gx * 19 + gy * 43) % 100) / 100;
         const hasWater = (gy === 10 && wt > 0.08) || (distFromAquifer < wt * 0.95 && h < wt * 0.92);
         if (hasWater) {
-          const alpha = clamp(0.28 + wt * 0.52 + pulse * 0.08, 0.2, 0.88);
-          this._drawDiamondFill(ctx, wp.x, wp.y, `rgba(45, 198, 218, ${alpha.toFixed(2)})`);
-          // Subterranean water conduit pipes running along gy === 10
+          const alpha = clamp(0.28 + wt * 0.54 + pulse * 0.08, 0.2, 0.88);
+          this._drawDiamondFill(ctx, wp.x, wp.y, `rgba(42, 198, 178, ${alpha.toFixed(2)})`);
+          // Verdigris water depth shimmer
           if (gy === 10) {
-            ctx.strokeStyle = "#8bf6ff";
+            ctx.strokeStyle = "#8bfef0";
             ctx.lineWidth = 2;
             ctx.beginPath();
             ctx.moveTo(wp.x - 14, wp.y - 6);
             ctx.lineTo(wp.x + 14, wp.y + 6);
             ctx.stroke();
+          } else {
+            ctx.fillStyle = `rgba(148, 255, 240, ${(0.3 + 0.35 * pulse).toFixed(2)})`;
+            ctx.fillRect(Math.round(wp.x - 4 + frame2 * 2), Math.round(wp.y), 6, 1);
           }
         }
 
-        // Creeping Pale-Crystalline Alkali Salt Veins scaled directly to real eco.salinity!
+        // Creeping Crystalline White Alkali Salt Veins scaled directly to real eco.salinity!
         const saltProb = (hashInt(r.id * 73 + gx * 37 + gy * 11) % 100) / 100;
-        if (sal > 0.12 && saltProb < sal * 0.85) {
-          ctx.strokeStyle = sal >= 0.55 ? "rgba(255, 250, 232, 0.88)" : "rgba(222, 208, 178, 0.62)";
-          ctx.lineWidth = sal >= 0.55 ? 2 : 1.2;
+        if (sal > 0.12 && saltProb < sal * 0.88) {
+          ctx.strokeStyle = sal >= 0.55 ? "rgba(255, 252, 244, 0.92)" : "rgba(232, 224, 204, 0.68)";
+          ctx.lineWidth = sal >= 0.55 ? 2 : 1.25;
           ctx.beginPath();
-          ctx.moveTo(wp.x - 10, wp.y - 2);
-          ctx.lineTo(wp.x, wp.y + 3);
+          ctx.moveTo(wp.x - 11, wp.y - 2);
+          ctx.lineTo(wp.x - 1, wp.y + 3);
           ctx.lineTo(wp.x + 11, wp.y - 3);
           ctx.stroke();
+          // Crystalline white mineral glint
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(Math.round(wp.x - 1), Math.round(wp.y + 2), 2, 2);
         }
 
-        // Underground Violet Spore Mycelia Filaments if spore_density >= 0.35
-        if (sp >= 0.35 && ((gx * 7 + gy * 13) % 5 === 0)) {
-          ctx.fillStyle = `rgba(182, 114, 240, ${(0.45 + 0.3 * pulse).toFixed(2)})`;
+        // Underground Violet / Contagion Spore Mycelia Filaments
+        if ((sp >= 0.35 || (r.contagion_ticks || 0) > 0) && ((gx * 7 + gy * 13) % 5 === 0)) {
+          ctx.fillStyle = (r.contagion_ticks || 0) > 0
+            ? `rgba(146, 232, 74, ${(0.55 + 0.3 * pulse).toFixed(2)})`
+            : `rgba(182, 114, 240, ${(0.45 + 0.3 * pulse).toFixed(2)})`;
           ctx.fillRect(Math.round(wp.x - 2), Math.round(wp.y - 1), 4, 3);
         }
 
+        const isVaultTile = showVault && gx === 6 && gy === 5;
         this.districtHitTiles.push({
           gx,
           gy,
           wx: wp.x,
           wy: wp.y,
           elev,
-          kind: "strata",
-          glyph: hasWater ? "Water Table" : "Salinity",
-          label: `Subterranean Strata [${gx},${gy}]`,
-          detail: `Aquifer ${Math.round(wt * 100)}% · Salinity ${Math.round(sal * 100)}% · Spores ${Math.round(sp * 100)}%`,
+          kind: isVaultTile ? "hoard_vault" : "strata",
+          glyph: isVaultTile ? "secret_stash" : hasWater ? "Water Table" : "Salinity",
+          label: isVaultTile
+            ? (stash > 0 ? `Secret Skimming Vault (HOARD: ${stash}f)` : "Suspected Skimming Vault")
+            : `Subterranean Strata [${gx},${gy}]`,
+          detail: isVaultTile
+            ? (stash > 0 ? `${stash} hidden skimmed food — dispatch Auditor to seize` : "Ledger discrepancy detected beneath granaries")
+            : `Aquifer ${Math.round(wt * 100)}% · Salinity ${Math.round(sal * 100)}% · Spores ${Math.round(sp * 100)}%`,
         });
       }
     }
 
-    // 2. Ghosted X-Ray Surface Silhouettes (Hold, Granary, Sluice) so orientation stays crystal clear
+    // 2. Pre-Collapse Stone Conduit Pipes linking Sluice -> West & North Granaries -> Hold!
+    const sluiceWp = tileToWorld(3, 10, 0);
+    const canalElbowWp = tileToWorld(5, 10, 0);
+    const terraceRiseWp = tileToWorld(5, 8, 1);
+    const westGranWp = tileToWorld(5, 5, 2);
+    const northGranWp = tileToWorld(6, 4, 2);
+    const holdWp = tileToWorld(7, 5, 2);
+    const eastCanalWp = tileToWorld(12, 10, 0);
+
+    const conduitActive = wt > 0.14;
+    this._drawStoneConduitPipe(ctx, [sluiceWp, canalElbowWp, eastCanalWp], frame2, conduitActive);
+    this._drawStoneConduitPipe(ctx, [canalElbowWp, terraceRiseWp, westGranWp, northGranWp, holdWp], frame2, conduitActive);
+
+    // 3. Ghosted X-Ray Surface Silhouettes (Hold, Granaries, Sluice) so orientation stays crystal clear
     ctx.save();
     ctx.globalAlpha = 0.24;
-    const holdWp = tileToWorld(7, 5, 2);
-    const granWp = tileToWorld(5, 5, 2);
-    const sluiceWp = tileToWorld(3, 10, 0);
     ctx.drawImage(atlas.getHoldSprite(this._actorColor(r.controller), 0), Math.round(holdWp.x - 24), Math.round(holdWp.y - 33));
-    ctx.drawImage(atlas.getGranarySprite(numVal(r.measured?.["reported_food_days"]), true), Math.round(granWp.x - 24), Math.round(granWp.y - 33));
+    ctx.drawImage(atlas.getGranarySprite(numVal(r.measured?.["reported_food_days"]), true), Math.round(westGranWp.x - 24), Math.round(westGranWp.y - 33));
+    ctx.drawImage(atlas.getGranarySprite(numVal(r.measured?.["reported_food_days"]), true), Math.round(northGranWp.x - 24), Math.round(northGranWp.y - 33));
     ctx.drawImage(atlas.buildings.sluice_ok, Math.round(sluiceWp.x - 24), Math.round(sluiceWp.y - 33));
     ctx.restore();
 
-    // 3. Pulsing Crimson Hidden Vault Indicator if Governor is actively skimming!
-    if (flags.skimming || flags.deceived) {
+    // 4. Pulsing Crimson Secret Skimming Vault chests/crates sized by region.secret_stash_food!
+    if (showVault) {
       const vaultWp = tileToWorld(6, 5, 2);
-      this._drawDiamondFill(ctx, vaultWp.x, vaultWp.y, `rgba(235, 56, 52, ${(0.55 + 0.35 * pulse).toFixed(2)})`);
-      this._drawPulseRing(ctx, vaultWp.x, vaultWp.y, 20 + pulse * 8, `rgba(255, 102, 96, ${(0.6 + 0.4 * pulse).toFixed(2)})`);
-      ctx.drawImage(atlas.decals.wax_fog_stamp, Math.round(vaultWp.x - 10), Math.round(vaultWp.y - 16));
-
-      ctx.save();
-      ctx.font = '700 10px "JetBrains Mono", monospace';
-      const msg = "! HIDDEN SKIMMING VAULT";
-      const tw = ctx.measureText(msg).width + 12;
-      const bx = Math.round(vaultWp.x - tw / 2);
-      const by = Math.round(vaultWp.y - 38);
-      ctx.fillStyle = "#4d1212";
-      ctx.fillRect(bx, by, tw, 16);
-      ctx.strokeStyle = "#ff6862";
-      ctx.strokeRect(bx + 0.5, by + 0.5, tw - 1, 15);
-      ctx.fillStyle = "#ffd1cf";
-      ctx.textAlign = "center";
-      ctx.textBaseline = "middle";
-      ctx.fillText(msg, bx + tw / 2, by + 8);
-      ctx.restore();
+      this._drawHoardVault(ctx, vaultWp.x, vaultWp.y, stash, frame2, pulse, true, "! SKIMMING VAULT");
     }
   }
 
   _drawUndergroundHud(ctx, viewW, viewH) {
-    const r = this._regionById(this.districtRegionId);
-    if (!r) return;
-    const wt = numVal(r.hidden?.["eco.water_table"]) ?? 0;
-    const sal = numVal(r.hidden?.["eco.salinity"]) ?? 0;
-    const sp = numVal(r.hidden?.["eco.spore_density"]) ?? 0;
-    const str = numVal(r.hidden?.["eco.sluice_stress"]) ?? 0;
-
     ctx.save();
-    const x = 12, y = 12, w = 236, h = 74;
-    ctx.fillStyle = "rgba(10, 12, 20, 0.88)";
+    if (this.mode === "district") {
+      const r = this._regionById(this.districtRegionId);
+      if (!r) {
+        ctx.restore();
+        return;
+      }
+      const wt = numVal(r.hidden?.["eco.water_table"]) ?? 0;
+      const sal = numVal(r.hidden?.["eco.salinity"]) ?? 0;
+      const sp = numVal(r.hidden?.["eco.spore_density"]) ?? 0;
+      const str = numVal(r.hidden?.["eco.sluice_stress"]) ?? 0;
+      const stash = r.secret_stash_food || 0;
+
+      const x = 12, y = 12, w = 248, h = stash > 0 ? 90 : 74;
+      ctx.fillStyle = "rgba(10, 12, 20, 0.90)";
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeStyle = "#49b8c9";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+
+      ctx.font = '700 10.5px "JetBrains Mono", monospace';
+      ctx.fillStyle = "#7be8f5";
+      ctx.fillText("◈ SC2K UNDERGROUND STRATA [U]", x + 8, y + 16);
+
+      ctx.font = '10px "JetBrains Mono", monospace';
+      ctx.fillStyle = "#4be0cc";
+      ctx.fillText(`■ AQUIFER:  ${Math.round(wt * 100)}%`, x + 10, y + 34);
+      ctx.fillStyle = "#fff8e8";
+      ctx.fillText(`╱ SALT VEIN:${Math.round(sal * 100)}%`, x + 128, y + 34);
+      ctx.fillStyle = "#c98df2";
+      ctx.fillText(`· MYCELIA:  ${Math.round(sp * 100)}%`, x + 10, y + 50);
+      ctx.fillStyle = str >= 0.65 ? "#ff7e78" : "#e6b85c";
+      ctx.fillText(`≡ CONDUIT:  ${Math.round(str * 100)}%`, x + 128, y + 50);
+
+      if (stash > 0) {
+        ctx.fillStyle = "#ff706b";
+        ctx.fillText(`■ SECRET HOARD: ${stash}f (God-Eye)`, x + 10, y + 66);
+        ctx.fillStyle = "#8896a8";
+        ctx.fillText("Press [U] for surface · [Esc] basin", x + 10, y + 82);
+      } else {
+        ctx.fillStyle = "#8896a8";
+        ctx.fillText("Press [U] for surface · [Esc] basin", x + 10, y + 66);
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Basin World Atlas Underground HUD
+    const regions = this.world?.regions || [];
+    const n = Math.max(1, regions.length);
+    const avgWt = regions.reduce((acc, r) => acc + (numVal(r.hidden?.["eco.water_table"]) ?? 0), 0) / n;
+    const avgSal = regions.reduce((acc, r) => acc + (numVal(r.hidden?.["eco.salinity"]) ?? 0), 0) / n;
+    const totalHoard = regions.reduce((acc, r) => acc + (r.secret_stash_food || 0), 0);
+    const hoardCount = regions.filter((r) => (r.secret_stash_food || 0) > 0).length;
+
+    const x = 12, y = 12, w = 264, h = 76;
+    ctx.fillStyle = "rgba(10, 12, 20, 0.90)";
     ctx.fillRect(x, y, w, h);
     ctx.strokeStyle = "#49b8c9";
     ctx.lineWidth = 1;
@@ -1640,20 +2217,25 @@ export class IsoViewport {
 
     ctx.font = '700 10.5px "JetBrains Mono", monospace';
     ctx.fillStyle = "#7be8f5";
-    ctx.fillText("◈ SC2K UNDERGROUND STRATA [U]", x + 8, y + 16);
+    ctx.fillText("◈ BASIN UNDERGROUND CUTAWAY [U]", x + 8, y + 16);
 
     ctx.font = '10px "JetBrains Mono", monospace';
-    ctx.fillStyle = "#5edcf0";
-    ctx.fillText(`■ AQUIFER:  ${Math.round(wt * 100)}%`, x + 10, y + 34);
-    ctx.fillStyle = "#f0e6cc";
-    ctx.fillText(`╱ SALT VEIN:${Math.round(sal * 100)}%`, x + 124, y + 34);
-    ctx.fillStyle = "#c98df2";
-    ctx.fillText(`· MYCELIA:  ${Math.round(sp * 100)}%`, x + 10, y + 50);
-    ctx.fillStyle = str >= 0.65 ? "#ff7e78" : "#e6b85c";
-    ctx.fillText(`≡ STRESS:   ${Math.round(str * 100)}%`, x + 124, y + 50);
+    ctx.fillStyle = "#4be0cc";
+    ctx.fillText(`■ AVG AQUIFER: ${Math.round(avgWt * 100)}%`, x + 10, y + 34);
+    ctx.fillStyle = "#fff8e8";
+    ctx.fillText(`╱ ALKALI: ${Math.round(avgSal * 100)}%`, x + 148, y + 34);
+
+    ctx.fillStyle = totalHoard > 0 ? "#ff706b" : "#8896a8";
+    ctx.fillText(
+      totalHoard > 0
+        ? `■ HOARD VAULTS: ${totalHoard}f (${hoardCount} reg)`
+        : "■ HOARD VAULTS: none detected",
+      x + 10,
+      y + 50
+    );
 
     ctx.fillStyle = "#8896a8";
-    ctx.fillText("Press [U] for surface · [Esc] basin", x + 10, y + 66);
+    ctx.fillText("[U] Surface · Dbl-click 16×16 strata", x + 10, y + 66);
     ctx.restore();
   }
 

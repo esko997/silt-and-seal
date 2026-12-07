@@ -820,6 +820,69 @@ function buildGranarySprite(fillBucket = "mid", ghost = false) {
   return addPixelOutline(canvas, ghost ? "#1f5750" : "#1a140f");
 }
 
+function buildHoardVaultSprite(tier = "med", frame = 0) {
+  const { canvas, ctx } = makeCanvas(32, 32);
+  const glow = frame % 2 === 0 ? "#ff4c45" : "#ff9b8f";
+  const sealHi = frame % 2 === 0 ? "#ffd19c" : "#ffffff";
+
+  const crateColors = {
+    top: "#9c2a2a",
+    topHi: "#cf4642",
+    left: "#7d2022",
+    leftShade: "#63181a",
+    right: "#4f1215",
+    rightShade: "#3d0d10",
+    edge: "#2a090b",
+  };
+  const grainColors = {
+    top: "#d49a3a",
+    topHi: "#f5cc62",
+    left: "#a87128",
+    leftShade: "#8f5e20",
+    right: "#6e4618",
+    rightShade: "#573612",
+  };
+
+  if (tier === "small") {
+    // Single iron-bound skimming crate with crimson wax seal
+    drawIsoBox(ctx, 16, 26, 6, 3, 6, crateColors);
+    // Iron clasp & glowing crimson seal
+    hline(ctx, 11, 20, 21, "#3b3538");
+    rect(ctx, 15, 21, 2, 2, glow);
+    px(ctx, 15, 20, sealHi);
+  } else if (tier === "med") {
+    // Rear grain crate + front locked crimson hoard chest
+    drawIsoBox(ctx, 12, 24, 6, 3, 7, grainColors);
+    drawIsoBox(ctx, 19, 27, 7, 4, 7, crateColors);
+    // Iron bands + pulsing lockplate
+    hline(ctx, 13, 25, 21, "#353036");
+    rect(ctx, 18, 21, 2, 3, glow);
+    px(ctx, 18, 21, sealHi);
+    // Spilled grain pixels
+    px(ctx, 10, 26, "#f5cc4c");
+    px(ctx, 12, 27, "#e0a538");
+  } else {
+    // Large subterranean hoard: stacked vault chests + overflowing stolen grain sacks
+    drawIsoBox(ctx, 11, 24, 6, 3, 8, crateColors);
+    drawIsoBox(ctx, 21, 24, 6, 3, 8, grainColors);
+    drawIsoBox(ctx, 16, 28, 8, 4, 8, crateColors);
+    // Upper stacked strongbox
+    drawIsoBox(ctx, 16, 17, 5, 3, 5, crateColors);
+    // Iron straps & pulsing crimson vault seals
+    hline(ctx, 9, 23, 21, "#2f2a30");
+    rect(ctx, 15, 21, 2, 3, glow);
+    px(ctx, 15, 21, sealHi);
+    rect(ctx, 15, 13, 2, 2, glow);
+    px(ctx, 16, 12, sealHi);
+    // Overflowing stolen grain mound at base
+    hline(ctx, 12, 19, 29, "#f0bf46");
+    hline(ctx, 14, 18, 28, "#ffe47a");
+    px(ctx, 23, 27, "#f0bf46");
+  }
+
+  return addPixelOutline(canvas, "#1c0909");
+}
+
 function buildBazaarSprite() {
   const { canvas, ctx } = makeCanvas(48, 48);
 
@@ -937,24 +1000,40 @@ function buildCourierSprite(diplomatic = true, frame = 0) {
   return addPixelOutline(canvas, "#1a0f0e");
 }
 
-function buildRefugeeSprite(frame = 0) {
+function buildRefugeeSprite(frame = 0, infected = false) {
   const { canvas, ctx } = makeCanvas(24, 24);
   const bob = frame % 2;
 
-  // Tattered amber-cloaked family column (2 adults + child)
+  // Tattered cloaked family column (2 adults + child)
+  // Infected spore-cough columns carry sickly violet-green cloaks & drifting bio-motes
+  const headCol = infected ? "#b8c79b" : "#d9b991";
+  const c1 = infected ? "#73a642" : "#d48535";
+  const c2 = infected ? "#9b64c7" : "#e6a34c";
+  const c3 = infected ? "#548238" : "#b86b2a";
+
   const drawFig = (x, y, h, col) => {
-    rect(ctx, x, y, 2, 2, "#d9b991"); // head
+    rect(ctx, x, y, 2, 2, headCol); // head
     rect(ctx, x - 1, y + 2, 4, h, col); // cloak
     px(ctx, x, y + 2 + h, "#4a3c2e");
     px(ctx, x + 1, y + 2 + h, "#4a3c2e");
   };
 
-  drawFig(6, 10 + bob, 5, "#d48535");
-  rect(ctx, 4, 11 + bob, 2, 3, "#8a6d48"); // pack bundle
-  drawFig(12, 12 - bob, 3, "#e6a34c"); // child
-  drawFig(16, 10 + bob, 5, "#b86b2a");
+  drawFig(6, 10 + bob, 5, c1);
+  rect(ctx, 4, 11 + bob, 2, 3, infected ? "#5c4a6b" : "#8a6d48"); // pack bundle
+  drawFig(12, 12 - bob, 3, c2); // child
+  drawFig(16, 10 + bob, 5, c3);
 
-  return addPixelOutline(canvas, "#1a120b");
+  if (infected) {
+    // Floating toxic green & violet spore-cough motes
+    const sporeA = frame % 2 === 0 ? "#a9ff5c" : "#d67aff";
+    const sporeB = frame % 2 === 0 ? "#d67aff" : "#a9ff5c";
+    px(ctx, 5, 6 + bob, sporeA);
+    px(ctx, 12, 5 - bob, sporeB);
+    px(ctx, 18, 7 + bob, sporeA);
+    px(ctx, 9, 8 - bob, sporeB);
+  }
+
+  return addPixelOutline(canvas, infected ? "#16101c" : "#1a120b");
 }
 
 function buildOperativeSprite(frame = 0) {
@@ -1026,12 +1105,18 @@ export function getSpriteAtlas() {
         full: buildGranarySprite("full", false),
         ghost: buildGranarySprite("full", true),
       },
+      hoard_vault: {
+        small: [buildHoardVaultSprite("small", 0), buildHoardVaultSprite("small", 1)],
+        med: [buildHoardVaultSprite("med", 0), buildHoardVaultSprite("med", 1)],
+        large: [buildHoardVaultSprite("large", 0), buildHoardVaultSprite("large", 1)],
+      },
     },
     entities: {
       caravan: [buildCaravanSprite(0), buildCaravanSprite(1)],
       courier_dip: [buildCourierSprite(true, 0), buildCourierSprite(true, 1)],
       courier_bur: [buildCourierSprite(false, 0), buildCourierSprite(false, 1)],
-      refugee: [buildRefugeeSprite(0), buildRefugeeSprite(1)],
+      refugee: [buildRefugeeSprite(0, false), buildRefugeeSprite(1, false)],
+      refugee_infected: [buildRefugeeSprite(0, true), buildRefugeeSprite(1, true)],
       operative: [buildOperativeSprite(0), buildOperativeSprite(1)],
     },
 
@@ -1063,6 +1148,13 @@ export function getSpriteAtlas() {
       if (foodDays < 18) return atlas.buildings.granary.low;
       if (foodDays < 38) return atlas.buildings.granary.mid;
       return atlas.buildings.granary.full;
+    },
+
+    getHoardVaultSprite(stashFood = 0, frame = 0) {
+      const f = frame & 1;
+      if (stashFood >= 100) return atlas.buildings.hoard_vault.large[f];
+      if (stashFood >= 30) return atlas.buildings.hoard_vault.med[f];
+      return atlas.buildings.hoard_vault.small[f];
     },
   };
 

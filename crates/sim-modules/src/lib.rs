@@ -416,4 +416,242 @@ mod tests {
             "expected ActorAbdicated event"
         );
     }
+
+    #[test]
+    fn conservation_skim_hoard_seized_by_auditor() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("conservation_test", 31415, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let (owner, prov_rid, prov_sid, gov_id) = engine
+            .world
+            .graph
+            .office_assignment
+            .iter()
+            .find_map(|(&(rid, office), &cid)| {
+                if office != OfficeKind::Governor {
+                    return None;
+                }
+                let owner = engine.world.graph.region_controller.get(&rid).copied().flatten()?;
+                let cap_r = engine.world.graph.actor_capital_region(owner)?;
+                if rid == cap_r {
+                    return None;
+                }
+                engine.world.graph.shortest_path(cap_r, rid)?;
+                let sid = engine.world.graph.region_primary_site(rid)?;
+                let ch = engine.world.graph.characters.get(&cid)?;
+                if ch.alive && ch.home_actor_id == owner {
+                    Some((owner, rid, sid, cid))
+                } else {
+                    None
+                }
+            })
+            .expect("expected a reachable non-capital province with an alive governor");
+
+        // Configure governor to skim on tick 15, then be deterred once audited
+        if let Some(gov) = engine.world.graph.characters.get_mut(&gov_id) {
+            gov.greed = 0.85;
+            gov.loyalty = 0.55;
+            gov.audit_fear = 0.05;
+            gov.ambition = 0.10;
+        }
+        // Buffer granary food and halt food exports so conservation accounting is unperturbed
+        engine
+            .world
+            .pending_stock_deltas
+            .push((prov_sid, ResourceKind::Food, 200));
+        engine
+            .world
+            .halted_exports
+            .entry(prov_rid)
+            .or_default()
+            .push(ResourceKind::Food);
+
+        // Advance to tick 14 and snapshot granary food prior to the tick-15 skim
+        engine.step_n(14);
+        let food_before_skim = engine
+            .world
+            .truth
+            .get_measured(prov_rid, "stocks.food")
+            .and_then(|v| v.as_i64())
+            .expect("expected stocks.food truth on province");
+
+        // Tick 15 triggers PoliticsV1 skim (+stash, -pending_stock_deltas); tick 16 drains delta into granary
+        engine.step_n(2);
+        let stash = engine.world.graph.characters[&gov_id].secret_food_stash;
+        assert!(stash > 0, "expected greedy governor to accumulate secret_food_stash");
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::SkimCommitted
+                    && e.primary_entity == prov_rid
+                    && e.payload["amount"].as_i64() == Some(stash)
+            }),
+            "expected SkimCommitted event matching secret_food_stash"
+        );
+        let food_after_skim = engine
+            .world
+            .truth
+            .get_measured(prov_rid, "stocks.food")
+            .and_then(|v| v.as_i64())
+            .expect("expected stocks.food truth after skim");
+        assert!(
+            food_after_skim <= food_before_skim - stash,
+            "expected granary food ({food_after_skim}) to drop by at least skimmed stash ({stash}) from {food_before_skim}"
+        );
+
+        // Dispatch physical Auditor to the province and step until StashSeized fires
+        let mut audit_params = BTreeMap::new();
+        audit_params.insert("region".into(), FieldValue::Entity(prov_rid));
+        engine.submit_order(owner, "audit", audit_params);
+
+        let mut seized = false;
+        for _ in 0..25 {
+            engine.step_n(1);
+            if engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::StashSeized
+                    && e.primary_entity == prov_rid
+                    && e.secondary_entities == vec![gov_id, owner]
+                    && e.payload["food_seized"].as_i64() == Some(stash)
+                    && e.chronicle_tier == ChronicleTier::Notable
+            }) {
+                seized = true;
+                break;
+            }
+        }
+        assert!(seized, "expected Auditor to emit Notable StashSeized event");
+        assert_eq!(
+            engine.world.graph.characters[&gov_id].secret_food_stash, 0,
+            "expected governor secret_food_stash to be zeroed after seizure"
+        );
+
+        // Capture granary food right before LogisticsV1 drains the recovery delta on the next tick
+        let food_before_recovery = engine
+            .world
+            .truth
+            .get_measured(prov_rid, "stocks.food")
+            .and_then(|v| v.as_i64())
+            .expect("expected stocks.food before recovery drain");
+        engine.step_n(1);
+        let food_after_recovery = engine
+            .world
+            .truth
+            .get_measured(prov_rid, "stocks.food")
+            .and_then(|v| v.as_i64())
+            .expect("expected stocks.food after recovery drain");
+        assert!(
+            food_after_recovery >= food_before_recovery + stash - 10,
+            "expected seized stash ({stash}) to flow back into granary ({food_before_recovery} -> {food_after_recovery})"
+        );
+        assert_eq!(
+            engine.world.graph.characters[&gov_id].secret_food_stash, 0,
+            "expected secret_food_stash to remain zeroed"
+        );
+    }
+
+    #[test]
+    fn refugee_contagion_spreads_spore_cough() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("contagion_test", 6789, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let origin_r = engine
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&rid| !engine.world.graph.neighbor_regions(rid).is_empty())
+            .expect("expected region with neighbor");
+        let origin_sid = engine.world.graph.region_primary_site(origin_r).unwrap();
+        let neighbors = engine.world.graph.neighbor_regions(origin_r);
+
+        // Advance to tick 24 so tick 25 triggers the 25-tick refugee spawn check
+        engine.step_n(24);
+
+        // Seed active contagion and severe distress on origin, calm/cheap food on neighbors
+        engine.world.region_contagion_ticks.insert(origin_r, 30);
+        if let Some(cohorts) = engine.world.pops.get_mut(&origin_sid) {
+            for c in cohorts.iter_mut() {
+                c.need_survival = 0.20;
+                c.militancy = 0.88;
+                if c.size < 100 {
+                    c.size = 120;
+                }
+            }
+        }
+        if let Some(mkt) = engine.world.markets.get_mut(&origin_sid) {
+            mkt.prices.insert(ResourceKind::Food, 3.2);
+        }
+        for &nb in &neighbors {
+            engine.world.region_contagion_ticks.remove(&nb);
+            if let Some(ns) = engine.world.graph.region_primary_site(nb) {
+                if let Some(mkt) = engine.world.markets.get_mut(&ns) {
+                    mkt.prices.insert(ResourceKind::Food, 0.85);
+                }
+                if let Some(cohorts) = engine.world.pops.get_mut(&ns) {
+                    for c in cohorts.iter_mut() {
+                        c.need_survival = 0.90;
+                        c.militancy = 0.08;
+                    }
+                }
+            }
+        }
+
+        // Tick 25 spawns a contagious RefugeeWave
+        engine.step_n(1);
+        let (wave_id, dest_r) = engine
+            .world
+            .graph
+            .refugees
+            .values()
+            .find(|w| w.origin_region == origin_r)
+            .map(|w| (w.id, w.dest_region))
+            .expect("expected a physical RefugeeWave to spawn from contagious origin");
+        assert!(
+            engine.world.graph.refugees[&wave_id].carries_spore_cough,
+            "expected spawned RefugeeWave to carry spore cough"
+        );
+
+        // Step until the RefugeeWave arrives at destination
+        for _ in 0..25 {
+            if !engine.world.graph.refugees[&wave_id].active {
+                break;
+            }
+            engine.step_n(1);
+        }
+        assert!(
+            !engine.world.graph.refugees[&wave_id].active,
+            "expected contagious RefugeeWave to arrive at destination"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ContagionSpread
+                    && e.primary_entity == dest_r
+                    && e.secondary_entities == vec![wave_id, origin_r]
+                    && e.payload["symptom"] == "sym:spore_cough"
+                    && e.chronicle_tier == ChronicleTier::Notable
+            }),
+            "expected Notable ContagionSpread event on destination region"
+        );
+        assert!(
+            engine
+                .world
+                .region_contagion_ticks
+                .get(&dest_r)
+                .copied()
+                .unwrap_or(0)
+                > 0,
+            "expected active contagion timer on destination region"
+        );
+        assert!(
+            engine
+                .world
+                .truth
+                .entities
+                .get(&dest_r)
+                .map(|t| t.symptoms.contains("sym:spore_cough"))
+                .unwrap_or(false),
+            "expected sym:spore_cough symptom published on destination region"
+        );
+    }
 }

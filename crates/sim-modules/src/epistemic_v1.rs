@@ -633,6 +633,43 @@ impl SimModule for EpistemicV1 {
                             serde_json::json!({ "caught": details }),
                             ChronicleTier::Historic,
                         );
+
+                        if let Some(&gov_id) = ctx
+                            .world
+                            .graph
+                            .office_assignment
+                            .get(&(rid, OfficeKind::Governor))
+                        {
+                            let stash = ctx
+                                .world
+                                .graph
+                                .characters
+                                .get(&gov_id)
+                                .map(|c| c.secret_food_stash)
+                                .unwrap_or(0);
+                            if stash > 0 {
+                                if let Some(gov) = ctx.world.graph.characters.get_mut(&gov_id) {
+                                    gov.secret_food_stash = 0;
+                                }
+                                if let Some(primary_sid) = ctx.world.graph.region_primary_site(rid) {
+                                    ctx.world
+                                        .pending_stock_deltas
+                                        .push((primary_sid, ResourceKind::Food, stash));
+                                }
+                                ctx.bus.emit(
+                                    ctx.tick,
+                                    "epistemic.v1",
+                                    EventKind::StashSeized,
+                                    rid,
+                                    vec![gov_id, owner],
+                                    serde_json::json!({
+                                        "governor": gov_id,
+                                        "food_seized": stash,
+                                    }),
+                                    ChronicleTier::Notable,
+                                );
+                            }
+                        }
                     } else {
                         ctx.bus.emit(
                             ctx.tick,

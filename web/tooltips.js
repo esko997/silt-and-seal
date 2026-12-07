@@ -408,6 +408,32 @@ export const GLOSSARY = {
     what: "Roll-up political and fiscal standing of a faction: SOVEREIGN (stable holds & credit), DISTRESSED (famine, high unrest, or acute fiscal strain), BANKRUPT (credit frozen / sovereign default), EXILED (no holds, active in diaspora), or FALLEN (inactive / extinct).",
     counterplay: "Click any faction card in the left rail to highlight its holdings on the map, or switch the top Lens dropdown to inspect its ruler's beliefs.",
   },
+
+  // === SLICE 1: CLOSED CONSERVATION TELEMETRY & SC2K UNDERGROUND CUTAWAY ===
+  "secret_stash": {
+    title: "Secret Skimming Vault (HOARD)",
+    subtitle: "God-Eye Conservation Telemetry · Hidden Embezzled Food",
+    what: "Skimmed granary food never vanishes into thin air — corrupt officials divert physical rations into hidden subterranean vaults (secret_food_stash) while falsifying official reports. Totals of 30f+ trigger a God-Eye hidden_hoard crisis alert.",
+    counterplay: "Toggle [U] Underground Cutaway to locate pulsing crimson hoard vaults beneath provinces, then dispatch an Auditor to raid the stash and return every seized ration back to the regional granary.",
+  },
+  "contagion": {
+    title: "☣ Spore-Cough Contagion",
+    subtitle: "Refugee-Borne Outbreak (contagion_ticks)",
+    what: "Refugee columns fleeing spore-choked basins can carry airborne spore-cough (carries_spore_cough) across overland routes into healthy settlements, igniting a multi-tick regional outbreak that depresses POP survival and harvests.",
+    counterplay: "Stabilize spore blooms at the origin before migration begins, track ☣-marked refugee waves in transit, and stage food/water relief in receiving hubs until contagion_ticks subside.",
+  },
+  "granary_looted": {
+    title: "Granary Looted (Mutiny Plunder)",
+    subtitle: "Closed Conservation · Military Breakdown",
+    what: "When unpaid or starving armies mutiny, soldiers physically break into local regional granaries and carry off stored food rather than vanishing cleanly — leaving flickering amber/crimson loot embers across the province.",
+    counterplay: "Keep field armies provisioned and avoid sovereign credit freezes while hosts are mobilized; after a mutiny, audit physical granary levels immediately and ship relief caravans.",
+  },
+  "underground_cutaway": {
+    title: "◈ SC2K [U] Underground Cutaway",
+    subtitle: "Subterranean X-Ray Layer · Basin Atlas & 16×16 District",
+    what: "Peels back the dying-earth crust in both Basin World Atlas and 16×16 Local District modes to expose glowing verdigris aquifer depth (water_table), creeping crystalline white alkali veins (salinity), pre-collapse stone conduits linking Sluices to Granaries, and pulsing crimson Secret Skimming Vaults.",
+    counterplay: "Press [U] or click [U: UNDERGROUND] at any zoom level to inspect subterranean hydrology and hidden embezzlement hoards directly; press [U] again to return to the surface.",
+  },
 };
 
 const ALIASES = {
@@ -497,6 +523,23 @@ const ALIASES = {
   distressed: "realm_status",
   bankrupt: "realm_status",
   fallen: "realm_status",
+  // Slice 1: Closed Conservation & Underground Cutaway aliases
+  hidden_hoard: "secret_stash",
+  secret_food_stash: "secret_stash",
+  secret_stash_food: "secret_stash",
+  stash_seized: "secret_stash",
+  hoard: "secret_stash",
+  contagion_outbreak: "contagion",
+  contagion_spread: "contagion",
+  contagion_ticks: "contagion",
+  "sym:spore_cough": "contagion",
+  spore_cough: "contagion",
+  carries_spore_cough: "contagion",
+  "☣": "contagion",
+  looting: "granary_looted",
+  looted: "granary_looted",
+  strata: "underground_cutaway",
+  underground: "underground_cutaway",
 };
 
 function resolveKey(rawKey) {
@@ -698,6 +741,49 @@ export function explainContext(key, regionOrWorld) {
       const mStr = m ? `Local market inflation ${(m.inflation_ema * 100).toFixed(1)}%` : "No local market data";
       const cStr = cur ? `; ${cur.code} currency inflation ${(cur.inflation_rate * 100).toFixed(1)}%.` : ".";
       whyHere = `${region.name}: ${mStr}${cStr}`;
+    } else if (canonical === "secret_stash") {
+      const stash = region.secret_stash_food || 0;
+      const hoarders = (region.officials || []).filter((c) => (c.secret_food_stash || 0) > 0);
+      if (stash > 0) {
+        const whoStr = hoarders.length
+          ? ` Held by ${hoarders.map((c) => `${c.name} (${c.secret_food_stash}f)`).join(", ")}.`
+          : region.governor && (region.governor.secret_food_stash || 0) > 0
+          ? ` Held by Gov. ${region.governor.name} (${region.governor.secret_food_stash}f).`
+          : "";
+        whyHere = `${region.name} hides ${stash} skimmed food in underground vaults.${whoStr}`;
+      } else {
+        whyHere = `No hidden skimmed food hoard detected beneath ${region.name}.`;
+      }
+    } else if (canonical === "contagion") {
+      const ticks = region.contagion_ticks || 0;
+      const infRefs = (world?.refugees || []).filter(
+        (rw) => rw.carries_spore_cough && (rw.dest_region === region.id || rw.origin_region === region.id)
+      );
+      const refNote = infRefs.length
+        ? ` ${infRefs.length} spore-cough refugee wave(s) currently linked to ${region.name}.`
+        : "";
+      whyHere = ticks > 0
+        ? `Spore-cough contagion is active in ${region.name} (${ticks} ticks remaining).${refNote}`
+        : `${region.name} currently has no active spore-cough outbreak.${refNote}`;
+    } else if (canonical === "granary_looted") {
+      const curTick = world?.tick ?? 0;
+      const lootEv = (world?.recent_events || []).find((ev) => {
+        const k = String(ev?.kind || "").toLowerCase();
+        if (k !== "granary_looted" && k !== "granarylooted") return false;
+        const p = ev.payload || {};
+        return ev.primary_entity === region.id || p.region_id === region.id || p.region === region.id;
+      });
+      if (lootEv) {
+        const age = Math.max(0, curTick - (lootEv.tick ?? curTick));
+        whyHere = `${region.name} granaries were looted ${age}t ago: ${lootEv.narration || `at tick ${lootEv.tick}`}`;
+      } else {
+        whyHere = `No recent mutiny granary looting recorded in ${region.name}.`;
+      }
+    } else if (canonical === "underground_cutaway") {
+      const wtPct = wt != null ? `${Math.round(wt * 100)}%` : "?";
+      const salPct = sal != null ? `${Math.round(sal * 100)}%` : "?";
+      const stash = region.secret_stash_food || 0;
+      whyHere = `Under ${region.name}: aquifer ${wtPct}, alkali veins ${salPct}${stash > 0 ? `, crimson hoard vault ${stash}f` : ", no hidden hoard"}.`;
     }
   }
 
@@ -767,7 +853,8 @@ export function explainContext(key, regionOrWorld) {
     } else if (canonical === "☻" || canonical === "refugees") {
       const rw = (world.refugees || []).find((x) => x.id === entityId);
       if (rw) {
-        whyHere = `Refugee wave e${rw.id}: ${rw.size} ${rw.profession} (${rw.creed}) fleeing ${rw.origin_name || `e${rw.origin_region}`} → ${rw.dest_name || `e${rw.dest_region}`}.`;
+        const bioTxt = rw.carries_spore_cough ? " ☣ CARRIES SPORE-COUGH CONTAGION!" : "";
+        whyHere = `Refugee wave e${rw.id}: ${rw.size} ${rw.profession} (${rw.creed}) fleeing ${rw.origin_name || `e${rw.origin_region}`} → ${rw.dest_name || `e${rw.dest_region}`}.${bioTxt}`;
       }
     }
   }
@@ -775,7 +862,9 @@ export function explainContext(key, regionOrWorld) {
     const waves = world.refugees || [];
     if (waves.length) {
       const total = waves.reduce((acc, w) => acc + (w.size || 0), 0);
-      whyHere = `${waves.length} active refugee wave(s) totaling ${total} POPs moving across the basin.`;
+      const infectedCount = waves.filter((w) => w.carries_spore_cough).length;
+      const bioNote = infectedCount > 0 ? ` (${infectedCount} carrying ☣ spore-cough!)` : "";
+      whyHere = `${waves.length} active refugee wave(s) totaling ${total} POPs moving across the basin${bioNote}.`;
     } else {
       whyHere = "No active refugee waves on basin roads right now.";
     }

@@ -174,6 +174,8 @@ impl SimModule for LogisticsV1 {
                         honor: 1.0 - greed * 0.6,
                         audit_fear: 0.15,
                         plotting_coup: false,
+                        secret_food_stash: 0,
+                        secret_coin_stash: 0.0,
                     },
                 );
 
@@ -285,7 +287,12 @@ impl SimModule for LogisticsV1 {
     }
 
     fn tick(&mut self, ctx: &mut TickCtx) {
-        // 1. Apply HarvestProduced / HarvestFailed from Environment phase & SkimCommitted from previous tick
+        // 0. Drain cross-module physical stock conservation deltas
+        for (site_id, res, delta) in ctx.world.pending_stock_deltas.drain(..) {
+            self.add_stock(site_id, res, delta);
+        }
+
+        // 1. Apply HarvestProduced / HarvestFailed from Environment phase (coupled to Farmers & WaterKeepers)
         let harvests: Vec<(RegionId, i64, i64, i64, i64)> = ctx
             .bus
             .current_tick_events
@@ -303,23 +310,30 @@ impl SimModule for LogisticsV1 {
             .collect();
         for (rid, food, water, spores, salvage) in harvests {
             if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
-                self.add_stock(sid, ResourceKind::Food, food);
-                self.add_stock(sid, ResourceKind::Water, water);
+                let (farmer_factor, water_factor) = if let Some(cohorts) = ctx.world.pops.get(&sid) {
+                    let farmers: i64 = cohorts
+                        .iter()
+                        .filter(|c| c.profession == Profession::Farmers)
+                        .map(|c| c.size.max(0))
+                        .sum();
+                    let water_keepers: i64 = cohorts
+                        .iter()
+                        .filter(|c| c.profession == Profession::WaterKeepers)
+                        .map(|c| c.size.max(0))
+                        .sum();
+                    (
+                        (farmers as f64 / 450.0).clamp(0.60, 1.40),
+                        (water_keepers as f64 / 150.0).clamp(0.65, 1.35),
+                    )
+                } else {
+                    (1.0, 1.0)
+                };
+                let adj_food = ((food as f64) * farmer_factor).round() as i64;
+                let adj_water = ((water as f64) * water_factor).round() as i64;
+                self.add_stock(sid, ResourceKind::Food, adj_food);
+                self.add_stock(sid, ResourceKind::Water, adj_water);
                 self.add_stock(sid, ResourceKind::Spores, spores);
                 self.add_stock(sid, ResourceKind::Salvage, salvage);
-            }
-        }
-
-        let skims: Vec<(RegionId, i64)> = ctx
-            .bus
-            .previous_tick_events
-            .iter()
-            .filter(|e| e.kind == EventKind::SkimCommitted)
-            .map(|e| (e.primary_entity, e.payload["amount"].as_i64().unwrap_or(0)))
-            .collect();
-        for (rid, amt) in skims {
-            if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
-                self.add_stock(sid, ResourceKind::Food, -amt);
             }
         }
 

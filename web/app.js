@@ -481,10 +481,10 @@ async function enterSiteZoom(regionId) {
 function exitSiteZoom() {
   state.zoomedRegionId = null;
   state.asciiSite = null;
-  state.isoUnderground = false;
   if (isoViewport && isoViewport.mode !== "world") {
     isoViewport.setMode("world", null);
   }
+  state.isoUnderground = Boolean(isoViewport?.underground);
   hideTooltip();
   updateChips();
   updateZoomBreadcrumb();
@@ -543,13 +543,17 @@ function updateZoomBreadcrumb() {
     isoSep.classList.add("hidden");
     isoReg.classList.add("hidden");
     isoBack.classList.add("hidden");
-    isoBar.classList.remove("district-mode", "strata-mode");
-    isoHint.textContent = "Drag pan · Scroll zoom · Dbl-click 16×16 district · [R] reset";
+    isoBar.classList.remove("district-mode");
+    isoBar.classList.toggle("strata-mode", state.isoUnderground);
+    isoHint.textContent = state.isoUnderground
+      ? "BASIN UNDERGROUND STRATA · [U] Surface · Dbl-click 16×16 strata · [R] reset"
+      : "Drag pan · Scroll zoom · [U] Underground · Dbl-click 16×16 district · [R] reset";
   }
 
   if (isoUnd) {
     isoUnd.classList.toggle("strata-on", state.isoUnderground);
-    isoUnd.textContent = state.isoUnderground ? "[U: SURFACE]" : "[U: STRATA]";
+    isoUnd.textContent = state.isoUnderground ? "[U: SURFACE]" : "[U: UNDERGROUND]";
+    isoUnd.setAttribute("data-tip", "underground_cutaway");
   }
 }
 
@@ -974,13 +978,15 @@ const CRISIS_META = {
   sovereign_default: { tag: "[CRIT]", sevCls: "critical", tip: "sovereign_debt", rank: 3 },
   actor_exiled: { tag: "[EXILE]", sevCls: "critical", tip: "exile", rank: 4 },
   agent_offline: { tag: "[OFFLINE]", sevCls: "high", tip: "agent_offline", rank: 5 },
-  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 6 },
-  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 7 },
-  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 8 },
-  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 9 },
-  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 10 },
-  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 11 },
-  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 12 },
+  contagion_outbreak: { tag: "[☣ BIO]", sevCls: "high", tip: "contagion_outbreak", rank: 6 },
+  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 7 },
+  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 8 },
+  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 9 },
+  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 10 },
+  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 11 },
+  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 12 },
+  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 13 },
+  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 14 },
 };
 
 function renderCrisisRail() {
@@ -1017,6 +1023,8 @@ function renderCrisisRail() {
       tag = "[WARN]";
     } else if (rawSev === "critical" || rawSev === "crit") {
       sevCls = "critical";
+    } else if (rawSev === "fog") {
+      sevCls = "fog";
     }
     const hasRegion = c.region_id != null && regionById(c.region_id) != null;
     const title = c.label || c.kind.replaceAll("_", " ").toUpperCase();
@@ -1062,13 +1070,19 @@ function formatRegionHoverHtml(r, hint) {
   const uSt = unrestStatus(unr);
   const fp = r.market?.food_price != null ? ` · $${r.market.food_price.toFixed(2)}` : "";
   const pop = r.pop_total != null ? ` · ${fmtInt(r.pop_total)} pop` : "";
+  const bio = (r.contagion_ticks || 0) > 0
+    ? ` · <span class="hb-warn" style="color:#a8f06c">☣ CONTAGION (${r.contagion_ticks}t)</span>`
+    : "";
+  const hoard = state.lens === "god" && (r.secret_stash_food || 0) > 0
+    ? ` · <span class="hb-crit">HOARD: ${fmtInt(r.secret_stash_food)}f</span>`
+    : "";
   return (
     `<span class="hb-name">${esc(r.name)}</span>` +
     ` · <span style="color:${actorColor(r.controller)}">${esc(actorShortName(r.controller))}</span>` +
     ` · Food: <span class="hb-${fSt.cls}">${esc(fSt.short)}</span>` +
     ` · Salinity: <span class="hb-${sSt.cls}">${esc(sSt.label)}</span>` +
     ` · Unrest: <span class="hb-${uSt.cls}">${esc(uSt.label)}</span>` +
-    `${esc(fp)}${esc(pop)}<span style="color:var(--dim)">${hint}</span>`
+    `${esc(fp)}${esc(pop)}${bio}${hoard}<span style="color:var(--dim)">${hint}</span>`
   );
 }
 
@@ -1084,7 +1098,9 @@ function ensureIsoViewport() {
         if (bar) {
           bar.textContent = state.zoomedRegionId != null
             ? "16×16 District Diorama · Hover buildings/strata · [U] Underground Cutaway · [Esc] Back to Basin"
-            : "Drag to pan · Scroll to zoom · Click a region to inspect · Double-click for 16×16 District Diorama.";
+            : state.isoUnderground
+            ? "Basin Underground Cutaway · Verdigris Aquifers, Alkali Veins, Stone Conduits & Hoard Vaults · [U] Surface"
+            : "Drag to pan · Scroll to zoom · [U] Underground Cutaway · Click to inspect · Dbl-click for 16×16 District.";
         }
         hideTooltip();
         return;
@@ -1352,10 +1368,16 @@ function renderMatrixView() {
     const mktOff = r.market?.official_food_price ?? null;
     const sel = r.id === state.selectedRegionId ? "selected" : "";
     const decCls = dec.length ? "has-deceived" : "";
+    const hoardPill = state.lens === "god" && (r.secret_stash_food || 0) > 0
+      ? ` <span class="badge coup" data-tip="hidden_hoard">HOARD:${fmtInt(r.secret_stash_food)}f</span>`
+      : "";
+    const bioPill = (r.contagion_ticks || 0) > 0
+      ? `<span class="badge stale" style="border-color:#9e5ad4;background:#1c2614;color:#a8f06c" data-tip="contagion_outbreak">☣ ${r.contagion_ticks}t</span>`
+      : "";
 
     return `
       <tr class="${sel} ${decCls}" data-region="${r.id}">
-        <td><strong>${esc(r.name)}</strong> ${r.governor?.plotting_coup ? '<span class="badge coup" data-tip="✦">✦</span>' : ""}</td>
+        <td><strong>${esc(r.name)}</strong> ${r.governor?.plotting_coup ? '<span class="badge coup" data-tip="✦">✦</span>' : ""}${hoardPill}</td>
         <td style="color:${actorColor(r.controller)}">${esc(actorShortName(r.controller))}</td>
         <td data-tip="pops">${popCell}</td>
         <td data-tip="market_price">${priceBadge(mktFp, mktOff)}</td>
@@ -1364,7 +1386,7 @@ function renderMatrixView() {
         <td data-tip="Salinity">${salinityBar(sal)} <span class="spark warn">${esc(r.spark_salinity || "")}</span></td>
         <td data-tip="Unrest">${unrestBar(unr)} <span class="spark warn">${esc(r.spark_unrest || "")}</span></td>
         <td data-tip="Heresy">${her != null ? her.toFixed(2) : "—"}</td>
-        <td>${(r.symptoms || []).map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s.replace("sym:", ""))}</span>`).join("")}</td>
+        <td>${bioPill}${(r.symptoms || []).map((s) => `<span class="badge sym" data-tip="${esc(s)}">${esc(s.replace("sym:", ""))}</span>`).join("")}</td>
         <td>${diffBadge}</td>
       </tr>`;
   }).join("");
@@ -1475,7 +1497,7 @@ function renderDramaSpotlight() {
 
   // 2. Fallback: Top dramatic turning point or live Situation Digest
   const events = getMergedEvents();
-  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism/i;
+  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism|stash|contagion|loot/i;
   const topEv = events
     .slice()
     .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0))
@@ -1777,6 +1799,8 @@ function renderInspectTab() {
       <span class="hstatus hs-${wSt.cls}" data-tip="Water Table"><span class="hs-k">Aquifer:</span> ${esc(wSt.label)}</span>
       <span class="hstatus hs-${uSt.cls}" data-tip="Unrest"><span class="hs-k">Unrest:</span> ${esc(uSt.label)}</span>
       <span class="hstatus hs-${fogSt.cls}" data-tip="price_fog"><span class="hs-k">Price Fog:</span> ${esc(fogSt.label)}</span>
+      ${(r.contagion_ticks || 0) > 0 ? `<span class="hstatus hs-warn" style="border-color:#9e5ad4;background:#1c2614;color:#a8f06c" data-tip="contagion_outbreak">☣ SPORE CONTAGION (${r.contagion_ticks}t)</span>` : ""}
+      ${state.lens === "god" && (r.secret_stash_food || 0) > 0 ? `<span class="hstatus hs-crit" data-tip="hidden_hoard">HOARD: ${fmtInt(r.secret_stash_food)}f</span>` : ""}
       ${r.governor?.plotting_coup ? `<span class="hstatus hs-crit" data-tip="✦">✦ COUP PLOT</span>` : ""}
     </div>`;
 
@@ -1856,7 +1880,10 @@ function renderInspectTab() {
         const dir = rw.origin_region === r.id
           ? `departing → ${esc(rw.dest_name || regionName(rw.dest_region))}`
           : `arriving ← ${esc(rw.origin_name || regionName(rw.origin_region))}`;
-        return `<div class="entry-item deceived" data-tip="refugees"><strong style="color:#ff9436">☻ ${fmtInt(rw.size)} ${esc(rw.profession)}</strong> (${esc(rw.creed)}) ${dir}</div>`;
+        const bioBadge = rw.carries_spore_cough
+          ? ` <span class="badge stale" style="border-color:#9e5ad4;background:#1c2614;color:#a8f06c" data-tip="contagion">☣ SPORE CONTAGION</span>`
+          : "";
+        return `<div class="entry-item deceived" data-tip="refugees"><strong style="color:${rw.carries_spore_cough ? "#a8f06c" : "#ff9436"}">☻ ${fmtInt(rw.size)} ${esc(rw.profession)}</strong> (${esc(rw.creed)}) ${dir}${bioBadge}</div>`;
       }).join("")}</div>`
     : "";
   const popsCard = `
@@ -1873,16 +1900,31 @@ function renderInspectTab() {
     </div>`;
 
   // Governor / Officials
+  const govStash = r.governor?.secret_food_stash ?? 0;
+  const govHoardPill = state.lens === "god" && govStash > 0
+    ? ` <span class="badge coup" data-tip="secret_stash">HOARD: ${fmtInt(govStash)}f</span>`
+    : "";
+  const otherOfficials = (r.officials || []).filter((c) => !r.governor || c.id !== r.governor.id);
+  const otherOfficialsHtml = otherOfficials.length
+    ? `<div style="margin-top:6px">${otherOfficials.map((c) => {
+        const st = c.secret_food_stash ?? 0;
+        const hPill = state.lens === "god" && st > 0
+          ? ` <span class="badge coup" data-tip="secret_stash">HOARD: ${fmtInt(st)}f</span>`
+          : "";
+        const officeLbl = String(c.office || "official").replaceAll("_", " ");
+        return `<div class="kv-row"><span class="kv-k">${esc(officeLbl)}</span><span>${esc(c.name)} (e${c.id}) · L:${loyaltyBar(c.loyalty, true)}${hPill}</span></div>`;
+      }).join("")}</div>`
+    : "";
   const govHtml = r.governor
     ? `<div class="kv-grid">
-        <div class="kv-row"><span class="kv-k">Name</span><span>${esc(r.governor.name)} (e${r.governor.id})</span></div>
+        <div class="kv-row"><span class="kv-k">Name</span><span>${esc(r.governor.name)} (e${r.governor.id})${govHoardPill}</span></div>
         <div class="kv-row"><span class="kv-k">Status</span><span>${r.governor.plotting_coup ? '<span class="badge coup" data-tip="✦">✦ PLOTTING COUP</span>' : "Serving"}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Loyalty">Loyalty</span><span>${loyaltyBar(r.governor.loyalty)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Greed">Greed</span><span>${riskTraitBar(r.governor.greed, "GREEDY")}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Ambition">Ambition</span><span>${riskTraitBar(r.governor.ambition, "AMBITIOUS")}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="Audit Fear">Audit Fear</span><span>${riskTraitBar(r.governor.audit_fear, "TERRIFIED")}</span></div>
-      </div>`
-    : `<div class="empty-hint">No governor appointed.</div>`;
+      </div>${otherOfficialsHtml}`
+    : otherOfficialsHtml || `<div class="empty-hint">No governor appointed.</div>`;
 
   el.innerHTML = `
     ${navBar}

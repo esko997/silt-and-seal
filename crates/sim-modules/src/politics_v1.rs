@@ -129,6 +129,8 @@ impl SimModule for PoliticsV1 {
                         honor: ctx.rng.gen_range(0.30..0.75),
                         audit_fear: 0.35,
                         plotting_coup: false,
+                        secret_food_stash: 0,
+                        secret_coin_stash: 0.0,
                     },
                 );
                 ctx.world.graph.office_assignment.insert((rid, office), new_id);
@@ -521,26 +523,34 @@ impl SimModule for PoliticsV1 {
                     if real_food > 70 {
                         let skim = ((real_food as f64) * ctx.rng.gen_range(0.18..0.32)).round() as i64;
                         if skim > 10 {
-                            ctx.bus.emit(
-                                ctx.tick,
-                                "politics.v1",
-                                EventKind::SkimCommitted,
-                                rid,
-                                vec![cid, owner],
-                                serde_json::json!({ "governor": cid, "amount": skim }),
-                                ChronicleTier::Minor,
-                            );
-                            ctx.bus.push_deception(DeceptionIntent {
-                                tick: ctx.tick,
-                                target_actor_id: owner,
-                                entity_id: rid,
-                                field: "stocks.food".into(),
-                                perpetrator: cid,
-                                motive: DeceptionMotive::CoverEmbezzlement,
-                                delta_add: Some(skim as f64),
-                                override_value: None,
-                                summary: format!("{} skimmed {} food; padded granary ledger", ch.name, skim),
-                            });
+                            if let Some(primary_sid) = ctx.world.graph.region_primary_site(rid) {
+                                ctx.world
+                                    .pending_stock_deltas
+                                    .push((primary_sid, ResourceKind::Food, -skim));
+                                if let Some(gov) = ctx.world.graph.characters.get_mut(&cid) {
+                                    gov.secret_food_stash += skim;
+                                }
+                                ctx.bus.emit(
+                                    ctx.tick,
+                                    "politics.v1",
+                                    EventKind::SkimCommitted,
+                                    rid,
+                                    vec![cid, owner],
+                                    serde_json::json!({ "governor": cid, "amount": skim }),
+                                    ChronicleTier::Minor,
+                                );
+                                ctx.bus.push_deception(DeceptionIntent {
+                                    tick: ctx.tick,
+                                    target_actor_id: owner,
+                                    entity_id: rid,
+                                    field: "stocks.food".into(),
+                                    perpetrator: cid,
+                                    motive: DeceptionMotive::CoverEmbezzlement,
+                                    delta_add: Some(skim as f64),
+                                    override_value: None,
+                                    summary: format!("{} skimmed {} food; padded granary ledger", ch.name, skim),
+                                });
+                            }
                         }
                     }
                 }
@@ -655,11 +665,51 @@ impl SimModule for PoliticsV1 {
             for &sid in &ctx.world.graph.regions[&rid].site_ids.clone() {
                 ctx.world.graph.site_controller.insert(sid, Some(new_actor_id));
             }
+            let mut stash = 0i64;
             if let Some(ch) = ctx.world.graph.characters.get_mut(&conspirator_id) {
                 ch.home_actor_id = new_actor_id;
                 ch.loyalty = 0.90;
                 ch.plotting_coup = false;
+                if ch.secret_food_stash > 0 {
+                    stash = ch.secret_food_stash;
+                    ch.secret_food_stash = 0;
+                }
             }
+            if stash > 0 {
+                if let Some(primary_sid) = cap_site {
+                    ctx.world
+                        .pending_stock_deltas
+                        .push((primary_sid, ResourceKind::Food, stash));
+                }
+            }
+
+            // Spawn physical Coup Banner Army funded by the conspirator's stashed reserves
+            let coup_army_id = ctx.world.graph.alloc_id();
+            let coup_army_loc = match cap_site {
+                Some(sid) => EntityLocation::AtSite {
+                    site_id: sid,
+                    region_id: rid,
+                },
+                None => EntityLocation::InRegion { region_id: rid },
+            };
+            let coup_strength = (65 + (stash / 2).min(85)).max(65);
+            let coup_food = (120 + stash).min(400);
+            ctx.world.graph.armies.insert(
+                coup_army_id,
+                Army {
+                    id: coup_army_id,
+                    name: format!("{cname}'s Coup Banner"),
+                    owner_actor_id: new_actor_id,
+                    commander_char_id: Some(conspirator_id),
+                    location: coup_army_loc,
+                    path: Vec::new(),
+                    strength: coup_strength,
+                    morale: 0.80,
+                    food_supply: coup_food,
+                    water_supply: 180,
+                    active: true,
+                },
+            );
 
             // Reset local unrest & enforce post-revolution grace window
             self.region_coup_cooldown.insert(rid, ctx.tick + 90);

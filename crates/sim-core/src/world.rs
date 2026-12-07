@@ -164,6 +164,12 @@ pub struct WorldState {
     /// Per-site resource subsidy amounts set by standing Policy DSL or orders.
     #[serde(default, with = "protocol::vec_map")]
     pub site_subsidies: BTreeMap<(SiteId, ResourceKind), f64>,
+    /// Cross-module physical stock conservation deltas applied & drained by LogisticsV1 each tick.
+    #[serde(default)]
+    pub pending_stock_deltas: Vec<(SiteId, ResourceKind, i64)>,
+    /// Active refugee-borne spore-cough contagion countdown ticks per region.
+    #[serde(default)]
+    pub region_contagion_ticks: BTreeMap<RegionId, u32>,
 }
 
 impl WorldState {
@@ -196,6 +202,8 @@ impl WorldState {
             debts: Vec::new(),
             next_debt_id: 1,
             site_subsidies: BTreeMap::new(),
+            pending_stock_deltas: Vec::new(),
+            region_contagion_ticks: BTreeMap::new(),
         }
     }
 

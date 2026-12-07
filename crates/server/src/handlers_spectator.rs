@@ -1024,6 +1024,118 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
                 None => format!("{aname} abdicated and passed into history."),
             }
         }
+        EventKind::StashSeized => {
+            let amt = p
+                .get("food_seized")
+                .or_else(|| p.get("amount"))
+                .or_else(|| p.get("food"))
+                .or_else(|| p.get("seized_food"))
+                .or_else(|| p.get("stash"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let gov = p
+                .get("governor_name")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    payload_entity(p, "governor")
+                        .or_else(|| payload_entity(p, "official"))
+                        .or_else(|| payload_entity(p, "character"))
+                        .or_else(|| {
+                            ev.secondary_entities
+                                .iter()
+                                .copied()
+                                .find(|id| w.graph.characters.contains_key(id))
+                        })
+                        .or_else(|| {
+                            if w.graph.characters.contains_key(&prim) {
+                                Some(prim)
+                            } else {
+                                None
+                            }
+                        })
+                        .map(|c| resolve_char_name(w, c))
+                })
+                .unwrap_or_else(|| "an official".into());
+            let rname = payload_entity(p, "region")
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            format!("Auditor seized {amt} hidden skimmed food from Governor {gov} in {rname}!")
+        }
+        EventKind::ContagionSpread => {
+            let origin = payload_entity(p, "origin")
+                .or_else(|| payload_entity(p, "origin_region"))
+                .or_else(|| payload_entity(p, "from"))
+                .or(sec0)
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| "a blighted basin".into());
+            let dest = payload_entity(p, "dest")
+                .or_else(|| payload_entity(p, "dest_region"))
+                .or_else(|| payload_entity(p, "to"))
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        sec1
+                    }
+                })
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            format!("Refugees from {origin} carried spore-cough contagion into {dest}!")
+        }
+        EventKind::GranaryLooted => {
+            let army_id = payload_entity(p, "army")
+                .or_else(|| {
+                    if w.graph.armies.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.armies.contains_key(id))
+                    }
+                })
+                .unwrap_or(prim);
+            let army = p
+                .get("army_name")
+                .or_else(|| p.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| resolve_army_name(w, army_id));
+            let amt = p
+                .get("food_looted")
+                .or_else(|| p.get("amount"))
+                .or_else(|| p.get("food"))
+                .or_else(|| p.get("looted_food"))
+                .or_else(|| p.get("loot"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let rname = payload_entity(p, "region")
+                .or_else(|| {
+                    if w.graph.regions.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.regions.contains_key(id))
+                    }
+                })
+                .or_else(|| w.graph.armies.get(&army_id).map(|a| a.location.current_region()))
+                .map(|r| resolve_region_name(w, r))
+                .unwrap_or_else(|| resolve_region_name(w, prim));
+            format!("Mutinying {army} looted {amt} food from {rname}'s granaries!")
+        }
         EventKind::PolicyFired => {
             let aname = resolve_actor_name(w, prim);
             let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
@@ -1098,6 +1210,8 @@ fn compute_crises_and_digest(
     let mut retired_actors: Vec<String> = Vec::new();
     let mut mutiny_alerts: Vec<String> = Vec::new();
     let mut offline_alerts: Vec<String> = Vec::new();
+    let mut contagion_alerts: Vec<(u32, String)> = Vec::new();
+    let mut hoard_alerts: Vec<(i64, String)> = Vec::new();
     let fallback_rid = w.graph.regions.keys().next().copied().unwrap_or(EntityId(0));
 
     for r in w.graph.regions.values() {
@@ -1280,6 +1394,56 @@ fn compute_crises_and_digest(
                     });
                 }
             }
+        }
+
+        // 4b2. Spore-cough contagion outbreak
+        let contagion_ticks = w.region_contagion_ticks.get(&r.id).copied().unwrap_or(0);
+        if contagion_ticks > 0 {
+            contagion_alerts.push((contagion_ticks, r.name.clone()));
+            entries.push(CrisisEntry {
+                sev_rank: 1,
+                region_id: r.id,
+                json: serde_json::json!({
+                    "kind": "contagion_outbreak",
+                    "severity": "warn",
+                    "label": format!("☣ {} contagion ({}t)", r.name, contagion_ticks),
+                    "region_id": r.id,
+                    "detail": format!(
+                        "Spore-cough contagion active in {} ({} ticks remaining) — stressing local cohorts and harvests",
+                        r.name, contagion_ticks
+                    ),
+                }),
+            });
+        }
+
+        // 4b3. God-Eye telemetry: hidden skimmed food hoard
+        let secret_stash_food: i64 = w
+            .graph
+            .characters
+            .values()
+            .filter(|c| {
+                c.alive
+                    && (c.location_region_id == r.id
+                        || w.graph.office_assignment.get(&(r.id, c.office)).copied() == Some(c.id))
+            })
+            .map(|c| c.secret_food_stash.max(0))
+            .sum();
+        if secret_stash_food >= 30 {
+            hoard_alerts.push((secret_stash_food, r.name.clone()));
+            entries.push(CrisisEntry {
+                sev_rank: 1,
+                region_id: r.id,
+                json: serde_json::json!({
+                    "kind": "hidden_hoard",
+                    "severity": "fog",
+                    "label": format!("{} hoard ({}f)", r.name, secret_stash_food),
+                    "region_id": r.id,
+                    "detail": format!(
+                        "God-Eye: officials in {} hold {} skimmed food in hidden subterranean vaults (seizable via Audit)",
+                        r.name, secret_stash_food
+                    ),
+                }),
+            });
         }
     }
 
@@ -1704,6 +1868,24 @@ fn compute_crises_and_digest(
         ));
     }
 
+    contagion_alerts.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((ticks, rname)) = contagion_alerts.first() {
+        let extra = if contagion_alerts.len() > 1 {
+            format!(" ({} regions afflicted)", contagion_alerts.len())
+        } else {
+            String::new()
+        };
+        digest.push(format!(
+            "Spore-cough contagion is spreading in {rname} ({ticks}t remaining){extra}."
+        ));
+    }
+    hoard_alerts.sort_by(|a, b| b.0.cmp(&a.0));
+    if let Some((stash, rname)) = hoard_alerts.first() {
+        digest.push(format!(
+            "God-Eye: officials in {rname} are hiding {stash} skimmed food in underground vaults."
+        ));
+    }
+
     // Bullet D: Failing sluices or glass storms or severe salinity
     sluice_alerts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
     if let Some((integ, sname, rname)) = sluice_alerts.first() {
@@ -1889,8 +2071,47 @@ pub async fn get_world_snapshot(
                         "ambition": c.ambition,
                         "audit_fear": c.audit_fear,
                         "plotting_coup": c.plotting_coup,
+                        "secret_food_stash": c.secret_food_stash,
+                        "secret_coin_stash": c.secret_coin_stash,
                     })
                 });
+            let region_officials: Vec<&sim_core::Character> = w
+                .graph
+                .characters
+                .values()
+                .filter(|c| {
+                    c.alive
+                        && (c.location_region_id == r.id
+                            || w.graph.office_assignment.get(&(r.id, c.office)).copied()
+                                == Some(c.id))
+                })
+                .collect();
+            let secret_stash_food: i64 = region_officials
+                .iter()
+                .map(|c| c.secret_food_stash.max(0))
+                .sum();
+            let contagion_ticks: u32 = w
+                .region_contagion_ticks
+                .get(&r.id)
+                .copied()
+                .unwrap_or(0);
+            let officials: Vec<serde_json::Value> = region_officials
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "id": c.id,
+                        "name": c.name,
+                        "office": c.office,
+                        "loyalty": c.loyalty,
+                        "greed": c.greed,
+                        "ambition": c.ambition,
+                        "audit_fear": c.audit_fear,
+                        "plotting_coup": c.plotting_coup,
+                        "secret_food_stash": c.secret_food_stash,
+                        "secret_coin_stash": c.secret_coin_stash,
+                    })
+                })
+                .collect();
             let sites: Vec<serde_json::Value> = r
                 .site_ids
                 .iter()
@@ -2073,6 +2294,9 @@ pub async fn get_world_snapshot(
                 "coords": r.coords,
                 "controller": ctrl,
                 "governor": gov,
+                "officials": officials,
+                "secret_stash_food": secret_stash_food,
+                "contagion_ticks": contagion_ticks,
                 "sites": sites,
                 "estates": estates,
                 "measured": tdata.map(|t| &t.measured),
@@ -2393,6 +2617,7 @@ pub async fn get_world_snapshot(
                 "creed": rw.creed,
                 "size": rw.size,
                 "active": rw.active,
+                "carries_spore_cough": rw.carries_spore_cough,
             })
         })
         .collect();

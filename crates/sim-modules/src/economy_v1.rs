@@ -929,6 +929,24 @@ impl SimModule for EconomyV1 {
                             }),
                             ChronicleTier::Historic,
                         );
+                        if let Some(primary_sid) = ctx.world.graph.region_primary_site(rid) {
+                            let loot = (strength / 2).clamp(35, 95);
+                            ctx.world
+                                .pending_stock_deltas
+                                .push((primary_sid, ResourceKind::Food, -loot));
+                            ctx.bus.emit(
+                                ctx.tick,
+                                "economy.v1",
+                                EventKind::GranaryLooted,
+                                rid,
+                                vec![army_id, owner],
+                                serde_json::json!({
+                                    "army_name": army_name,
+                                    "food_looted": loot,
+                                }),
+                                ChronicleTier::Notable,
+                            );
+                        }
                     }
                 }
             }
@@ -1050,6 +1068,9 @@ impl SimModule for EconomyV1 {
                     };
                     let mut cargo = BTreeMap::new();
                     cargo.insert(res, amount);
+                    ctx.world
+                        .pending_stock_deltas
+                        .push((orig_sid, res, -amount));
                     let cid = ctx.world.graph.alloc_id();
                     ctx.world.graph.caravans.insert(
                         cid,

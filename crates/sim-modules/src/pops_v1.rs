@@ -98,7 +98,10 @@ impl SimModule for PopsV1 {
                     policy_readable: true,
                 },
             ],
-            symptoms: vec![],
+            symptoms: vec![SymptomDescriptor {
+                token: "sym:spore_cough".into(),
+                gloss: "Refugee-borne spore cough spreading across settlements".into(),
+            }],
             order_verbs: vec![],
             policy_predicates: vec![],
             policy_actions: vec![],
@@ -108,6 +111,12 @@ impl SimModule for PopsV1 {
     fn init_legends(&mut self, _ctx: &mut LegendsCtx) {}
 
     fn tick(&mut self, ctx: &mut TickCtx) {
+        // 0. Tick down active refugee-borne spore-cough contagion timers
+        ctx.world.region_contagion_ticks.retain(|_, ticks| {
+            *ticks = ticks.saturating_sub(1);
+            *ticks > 0
+        });
+
         // A. Merge arrived physical RefugeeWaves
         let wave_ids: Vec<EntityId> = ctx.world.graph.refugees.keys().copied().collect();
         for wid in wave_ids {
@@ -178,6 +187,23 @@ impl SimModule for PopsV1 {
                 }),
                 ChronicleTier::Minor,
             );
+
+            if wave.carries_spore_cough {
+                ctx.world.region_contagion_ticks.insert(wave.dest_region, 35);
+                ctx.bus.emit(
+                    ctx.tick,
+                    "pops.v1",
+                    EventKind::ContagionSpread,
+                    wave.dest_region,
+                    vec![wid, wave.origin_region],
+                    serde_json::json!({
+                        "origin": wave.origin_region,
+                        "size": wave.size,
+                        "symptom": "sym:spore_cough",
+                    }),
+                    ChronicleTier::Notable,
+                );
+            }
         }
 
         // B. Update every Site's PopCohorts, Creed Schism/Assimilation, and Refugee Spawning
@@ -203,7 +229,14 @@ impl SimModule for PopsV1 {
                 .values()
                 .any(|a| a.region_id == rid && !a.entries.is_empty());
 
-            let (has_spore, has_water_bitter, has_soil_crust, has_glass_storm) = ctx
+            let has_contagion = ctx
+                .world
+                .region_contagion_ticks
+                .get(&rid)
+                .copied()
+                .unwrap_or(0)
+                > 0;
+            let (has_spore_sym, has_water_bitter, has_soil_crust, has_glass_storm) = ctx
                 .world
                 .truth
                 .entities
@@ -218,6 +251,7 @@ impl SimModule for PopsV1 {
                     )
                 })
                 .unwrap_or((false, false, false, false));
+            let has_spore_or_contagion = has_spore_sym || has_contagion;
 
             if let Some(cohorts) = ctx.world.pops.get_mut(&sid) {
                 let total_pop: i64 = cohorts.iter().map(|c| c.size.max(0)).sum();
@@ -243,7 +277,7 @@ impl SimModule for PopsV1 {
                     } else if c.need_survival < 0.45 {
                         h_delta -= 0.015;
                     }
-                    if has_spore {
+                    if has_spore_or_contagion {
                         h_delta -= 0.008;
                     }
                     if has_water_bitter {
@@ -446,6 +480,7 @@ impl SimModule for PopsV1 {
                                     creed: creed.clone(),
                                     size: wave_size,
                                     active: true,
+                                    carries_spore_cough: has_spore_or_contagion,
                                 },
                             );
                             active_waves += 1;
@@ -519,6 +554,9 @@ impl SimModule for PopsV1 {
     fn publish_truth(&self, world: &mut WorldState) {
         let rids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
         for rid in rids {
+            if world.region_contagion_ticks.get(&rid).copied().unwrap_or(0) > 0 {
+                world.truth.add_symptom(rid, "sym:spore_cough");
+            }
             let Some(sid) = world.graph.region_primary_site(rid) else {
                 continue;
             };
