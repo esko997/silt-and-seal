@@ -1,5 +1,5 @@
 use clap::Parser;
-use server::build_router;
+use server::build_router_with_web;
 use server::state::AppState;
 use std::path::PathBuf;
 
@@ -18,6 +18,9 @@ struct Args {
     /// Directory for SQLite database and tokens.json
     #[arg(long, default_value = "./runs")]
     data_dir: PathBuf,
+    /// Directory containing static Web Spectator UI assets
+    #[arg(long, default_value = "./web")]
+    web_dir: PathBuf,
     /// Milliseconds per simulation tick
     #[arg(long, default_value_t = 10000)]
     tick_ms: u64,
@@ -50,12 +53,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let _clock = state.spawn_clock_loop();
-    let app = build_router(state);
+    let app = build_router_with_web(state, Some(args.web_dir.clone()));
     let listener = tokio::net::TcpListener::bind(&args.bind).await?;
     println!(
         "silt-server listening on http://{} | world={} seed={} paused={} tick_ms={}",
         args.bind, args.world_id, args.seed, args.paused, args.tick_ms
     );
+    if args.web_dir.exists() {
+        println!("web spectator desk: http://{}/", args.bind);
+    }
     println!("tokens written to {}", tokens_path.display());
 
     axum::serve(listener, app).await?;

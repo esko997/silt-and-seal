@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Silt &amp; Seal — Spectator &amp; Game Master Desk</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="seal-mark">◈</span>
+      <div>
+        <h1>SILT &amp; SEAL</h1>
+        <div class="subline" id="world-meta">disconnected</div>
+      </div>
+    </div>
+
+    <div class="clock-bar">
+      <span class="pill" id="tick-badge">TICK 0</span>
+      <span class="pill season" id="season-badge">DRY</span>
+      <span class="ws-dot" id="ws-dot" title="WebSocket stream"></span>
+      <button id="btn-pause" class="btn">Pause</button>
+      <button id="btn-step-1" class="btn">+1</button>
+      <button id="btn-step-10" class="btn">+10</button>
+      <button id="btn-step-30" class="btn accent">+30 (Season)</button>
+      <label class="speed-wrap">
+        <span>ms/tick</span>
+        <select id="sel-speed">
+          <option value="250">250</option>
+          <option value="1000">1000</option>
+          <option value="3000">3000</option>
+          <option value="10000" selected>10000</option>
+          <option value="30000">30000</option>
+        </select>
+      </label>
+    </div>
+
+    <div class="auth-bar">
+      <label class="lens-wrap">
+        <span>Lens</span>
+        <select id="sel-lens">
+          <option value="god">God-Eye (Ground Truth)</option>
+        </select>
+      </label>
+      <input id="input-token" type="password" placeholder="GM Bearer Token (from *.tokens.json)" />
+      <button id="btn-connect" class="btn accent">Connect</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="map-pane">
+      <div class="map-toolbar">
+        <div class="overlay-group">
+          <span>Overlay:</span>
+          <button class="chip active" data-overlay="control">Control</button>
+          <button class="chip" data-overlay="salinity">Salinity</button>
+          <button class="chip" data-overlay="water">Aquifer</button>
+          <button class="chip" data-overlay="unrest">Unrest</button>
+          <button class="chip" data-overlay="belief">Truth vs Belief</button>
+        </div>
+        <div class="legend" id="map-legend">
+          <span><i class="dot caravan"></i>Caravan</span>
+          <span><i class="dot army"></i>Army</span>
+          <span><i class="dot courier"></i>Courier</span>
+          <span><i class="dot deceived"></i>Deceived</span>
+          <span><i class="dot stale"></i>Stale</span>
+        </div>
+      </div>
+
+      <div class="svg-stage">
+        <svg id="world-svg" viewBox="-60 -60 440 440" preserveAspectRatio="xMidYMid meet"></svg>
+      </div>
+
+      <div class="faction-strip" id="faction-strip"></div>
+    </section>
+
+    <aside class="inspector-pane">
+      <nav class="tabs">
+        <button class="tab active" data-tab="inspect">Inspect</button>
+        <button class="tab" data-tab="minds">Minds &amp; Letters</button>
+        <button class="tab" data-tab="archives">Archives &amp; DSL</button>
+        <button class="tab" data-tab="chronicle">Chronicle</button>
+        <button class="tab" data-tab="gm">GM Desk</button>
+      </nav>
+
+      <div class="tab-body active" id="tab-inspect">
+        <div class="empty-hint">Connect with your GM token and click any Region or Courier on the map.</div>
+      </div>
+      <div class="tab-body" id="tab-minds"></div>
+      <div class="tab-body" id="tab-archives"></div>
+      <div class="tab-body" id="tab-chronicle"></div>
+      <div class="tab-body" id="tab-gm"></div>
+    </aside>
+  </main>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

@@ -5,10 +5,16 @@ pub mod state;
 use axum::routing::{delete, get, post};
 use axum::Router;
 use state::AppState;
+use std::path::PathBuf;
 use tower_http::cors::CorsLayer;
+use tower_http::services::ServeDir;
 
 pub fn build_router(state: AppState) -> Router {
-    Router::new()
+    build_router_with_web(state, None)
+}
+
+pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Router {
+    let mut router = Router::new()
         .route("/health", get(|| async { "ok" }))
         // Actor BYOA endpoints (per-actor Bearer token, strictly EpistemicLedger-scoped)
         .route("/v1/actor/status", get(handlers_actor::get_status))
@@ -31,6 +37,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/actor/events", get(handlers_actor::ws_actor_events))
         // Spectator & Game Master endpoints (gm_token, full TruthRegistry access)
         .route("/v1/spectator/state", get(handlers_spectator::get_state))
+        .route("/v1/spectator/world", get(handlers_spectator::get_world_snapshot))
         .route("/v1/spectator/epistemic-diff", get(handlers_spectator::get_epistemic_diff))
         .route("/v1/spectator/couriers", get(handlers_spectator::get_all_couriers))
         .route("/v1/spectator/thoughts", get(handlers_spectator::get_thoughts))
@@ -39,5 +46,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/gm/clock", post(handlers_spectator::post_gm_clock))
         .route("/v1/gm/inject", post(handlers_spectator::post_gm_inject))
         .layer(CorsLayer::permissive())
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(dir) = web_dir {
+        if dir.exists() {
+            router = router.fallback_service(ServeDir::new(dir));
+        }
+    }
+    router
 }

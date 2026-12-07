@@ -8,6 +8,7 @@ members = [
     "crates/sim-soak",
     "crates/server",
     "crates/cli",
+    "crates/tui",
 ]
 
 [workspace.package]
@@ -26,10 +27,12 @@ hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.8", features = ["ws"] }
-tower-http = { version = "0.6", features = ["cors"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
 clap = { version = "4", features = ["derive", "env"] }
 ureq = { version = "3", features = ["json"] }
 serde_yaml = "0.9"
+ratatui = "0.29"
+crossterm = "0.28"
 
 protocol = { path = "crates/protocol" }
 policy-dsl = { path = "crates/policy-dsl" }

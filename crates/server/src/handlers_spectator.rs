@@ -166,6 +166,198 @@ pub async fn get_chronicle(
     Ok(Json(list))
 }
 
+/// Full ground-truth world snapshot for the Web Spectator & TUI clients.
+pub async fn get_world_snapshot(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+
+    let regions: Vec<serde_json::Value> = w
+        .graph
+        .regions
+        .values()
+        .map(|r| {
+            let tdata = w.truth.entities.get(&r.id);
+            let ctrl = w.graph.region_controller.get(&r.id).copied().flatten();
+            let gov = w
+                .graph
+                .office_assignment
+                .get(&(r.id, OfficeKind::Governor))
+                .and_then(|cid| w.graph.characters.get(cid))
+                .map(|c| {
+                    serde_json::json!({
+                        "id": c.id,
+                        "name": c.name,
+                        "loyalty": c.loyalty,
+                        "greed": c.greed,
+                        "ambition": c.ambition,
+                        "audit_fear": c.audit_fear,
+                        "plotting_coup": c.plotting_coup,
+                    })
+                });
+            let sites: Vec<serde_json::Value> = r
+                .site_ids
+                .iter()
+                .filter_map(|sid| w.graph.sites.get(sid))
+                .map(|s| {
+                    serde_json::json!({
+                        "id": s.id,
+                        "name": s.name,
+                        "kind": s.site_kind,
+                        "tier": s.tier,
+                        "integrity": s.integrity,
+                    })
+                })
+                .collect();
+            let estates: Vec<serde_json::Value> = w
+                .graph
+                .estates
+                .values()
+                .filter(|e| e.region_id == r.id)
+                .map(|e| {
+                    serde_json::json!({
+                        "id": e.id,
+                        "kind": e.estate_kind,
+                        "influence": e.influence,
+                        "loyalty": e.loyalty,
+                        "wealth": e.wealth,
+                        "unrest": e.unrest,
+                    })
+                })
+                .collect();
+
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "basin_id": r.basin_id,
+                "biome_tag": r.biome_tag,
+                "coords": r.coords,
+                "controller": ctrl,
+                "governor": gov,
+                "sites": sites,
+                "estates": estates,
+                "measured": tdata.map(|t| &t.measured),
+                "hidden": tdata.map(|t| &t.hidden),
+                "symptoms": tdata.map(|t| t.symptoms.iter().cloned().collect::<Vec<_>>()).unwrap_or_default(),
+            })
+        })
+        .collect();
+
+    let routes: Vec<serde_json::Value> = w
+        .graph
+        .routes
+        .values()
+        .map(|r| {
+            let hazard = w
+                .truth
+                .get_measured(r.id, "route_hazard")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(0.10);
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "from_region": r.from_region,
+                "to_region": r.to_region,
+                "route_kind": r.route_kind,
+                "base_travel_ticks": r.base_travel_ticks,
+                "hazard": hazard,
+                "inspection_rate": w.route_inspections.get(&r.id).copied().unwrap_or(0.0),
+            })
+        })
+        .collect();
+
+    let actors: Vec<serde_json::Value> = w
+        .graph
+        .actors
+        .values()
+        .map(|a| {
+            let policies: Vec<serde_json::Value> = w
+                .policies
+                .get(&a.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|p| {
+                            serde_json::json!({
+                                "name": p.ast.name,
+                                "priority": p.ast.priority,
+                                "cooldown": p.ast.cooldown,
+                                "source": p.source,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            serde_json::json!({
+                "id": a.id,
+                "name": a.name,
+                "actor_kind": a.actor_kind,
+                "active": a.active,
+                "region_count": w.graph.actor_regions(a.id).len(),
+                "doctrine_tags": a.doctrine_tags,
+                "policies": policies,
+                "bureaucratic_capacity": w.bureaucratic_capacity(a.id),
+            })
+        })
+        .collect();
+
+    let caravans: Vec<_> = w.graph.caravans.values().filter(|c| c.active).collect();
+    let armies: Vec<_> = w.graph.armies.values().filter(|a| a.active).collect();
+    let couriers: Vec<_> = w.graph.couriers.values().filter(|c| c.active).collect();
+    let archives: Vec<serde_json::Value> = w
+        .graph
+        .archives
+        .values()
+        .map(|a| {
+            let owner = w.graph.site_controller.get(&a.site_id).copied().flatten();
+            let entries: Vec<serde_json::Value> = a
+                .entries
+                .values()
+                .map(|e| {
+                    serde_json::json!({
+                        "entry_id": e.entry_id,
+                        "kind": e.kind,
+                        "title": e.title,
+                        "tags": e.tags,
+                        "clarity": e.clarity,
+                        "provenance": e.provenance,
+                        "body": e.body,
+                        "rendered_body": e.rendered_body(),
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": a.id,
+                "site_id": a.site_id,
+                "region_id": a.region_id,
+                "owner": owner,
+                "capacity_slots": a.capacity_slots,
+                "entries": entries,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "world_id": w.world_id,
+        "seed": w.seed,
+        "tick": w.tick,
+        "season": w.season(),
+        "paused": rt.paused,
+        "tick_ms": rt.tick_ms,
+        "state_hash": rt.engine.state_hash(),
+        "physics": w.physics,
+        "actors": actors,
+        "regions": regions,
+        "routes": routes,
+        "caravans": caravans,
+        "armies": armies,
+        "couriers": couriers,
+        "archives": archives,
+    })))
+}
+
 pub async fn post_gm_clock(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -316,13 +508,33 @@ pub async fn post_gm_inject(
     Ok(Json(serde_json::json!({ "ok": true, "tick": tick, "note": note })))
 }
 
+#[derive(Deserialize)]
+pub struct WsAuthQuery {
+    pub token: Option<String>,
+}
+
 pub async fn ws_spectator_stream(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(q): Query<WsAuthQuery>,
     ws: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, (StatusCode, Json<ApiErrorBody>)> {
-    auth_gm(&state, &headers).await?;
-    let rx = state.inner.read().await.spectator_tx.subscribe();
+    let tok = bearer_token(&headers)
+        .map(|s| s.to_string())
+        .or(q.token);
+    let rx = {
+        let rt = state.inner.read().await;
+        if tok.as_deref() != Some(rt.gm_token.as_str()) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                Json(ApiErrorBody {
+                    code: "forbidden".into(),
+                    message: "invalid or missing GM token".into(),
+                }),
+            ));
+        }
+        rt.spectator_tx.subscribe()
+    };
     Ok(ws.on_upgrade(move |socket| handle_spectator_ws(socket, rx)))
 }
 
