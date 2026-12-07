@@ -1,8 +1,51 @@
 use crate::engine::SimEngine;
+use flate2::read::GzDecoder;
+use flate2::write::GzEncoder;
+use flate2::Compression;
 use protocol::WorldEvent;
+use rusqlite::types::{Type, ValueRef};
 use rusqlite::{params, Connection};
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
+
+fn compress_json(json: &str) -> rusqlite::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+    encoder
+        .write_all(json.as_bytes())
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    encoder
+        .finish()
+        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
+fn decompress_value(col_idx: usize, val: ValueRef<'_>) -> rusqlite::Result<String> {
+    match val {
+        ValueRef::Text(bytes) => String::from_utf8(bytes.to_vec()).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(col_idx, Type::Text, Box::new(e))
+        }),
+        ValueRef::Blob(bytes) => {
+            if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+                let mut decoder = GzDecoder::new(bytes);
+                let mut out = String::new();
+                decoder.read_to_string(&mut out).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(col_idx, Type::Blob, Box::new(e))
+                })?;
+                Ok(out)
+            } else {
+                String::from_utf8(bytes.to_vec()).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(col_idx, Type::Blob, Box::new(e))
+                })
+            }
+        }
+        other => Err(rusqlite::Error::InvalidColumnType(
+            col_idx,
+            "snapshot_json".into(),
+            other.data_type(),
+        )),
+    }
+}
 
 pub struct SqliteStore {
     conn: Mutex<Connection>,
@@ -86,8 +129,12 @@ impl SqliteStore {
     pub fn save_snapshot(&self, engine: &SimEngine) -> rusqlite::Result<()> {
         let mstates = engine.module_states();
         let hash = engine.world.canonical_hash(&mstates);
-        let world_json = serde_json::to_string(&engine.world).unwrap();
-        let modules_json = serde_json::to_string(&mstates).unwrap();
+        let world_json = serde_json::to_string(&engine.world)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let modules_json = serde_json::to_string(&mstates)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let world_blob = compress_json(&world_json)?;
+        let modules_blob = compress_json(&modules_json)?;
 
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -96,7 +143,7 @@ impl SqliteStore {
         )?;
         conn.execute(
             "INSERT OR REPLACE INTO snapshots (tick, world_json, modules_json, state_hash) VALUES (?1, ?2, ?3, ?4)",
-            params![engine.world.tick as i64, world_json, modules_json, hash],
+            params![engine.world.tick as i64, world_blob, modules_blob, hash],
         )?;
         Ok(())
     }
@@ -256,12 +303,174 @@ impl SqliteStore {
         let mut stmt = conn.prepare("SELECT world_json FROM snapshots WHERE tick = ?1")?;
         let mut rows = stmt.query(params![tick as i64])?;
         if let Some(row) = rows.next()? {
-            let json: String = row.get(0)?;
-            let world: crate::world::WorldState =
-                serde_json::from_str(&json).map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let json = decompress_value(0, row.get_ref(0)?)?;
+            let world: crate::world::WorldState = serde_json::from_str(&json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
+            })?;
             Ok(Some(world))
         } else {
             Ok(None)
         }
+    }
+
+    pub fn load_snapshot_at(
+        &self,
+        tick: u64,
+    ) -> rusqlite::Result<Option<(crate::world::WorldState, BTreeMap<String, serde_json::Value>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt =
+            conn.prepare("SELECT world_json, modules_json FROM snapshots WHERE tick = ?1")?;
+        let mut rows = stmt.query(params![tick as i64])?;
+        if let Some(row) = rows.next()? {
+            let world_json = decompress_value(0, row.get_ref(0)?)?;
+            let modules_json = decompress_value(1, row.get_ref(1)?)?;
+            let world: crate::world::WorldState =
+                serde_json::from_str(&world_json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
+                })?;
+            let modules: BTreeMap<String, serde_json::Value> = serde_json::from_str(&modules_json)
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(e))
+                })?;
+            Ok(Some((world, modules)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn load_latest_snapshot(
+        &self,
+    ) -> rusqlite::Result<Option<(crate::world::WorldState, BTreeMap<String, serde_json::Value>)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT world_json, modules_json FROM snapshots ORDER BY tick DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            let world_json = decompress_value(0, row.get_ref(0)?)?;
+            let modules_json = decompress_value(1, row.get_ref(1)?)?;
+            let world: crate::world::WorldState =
+                serde_json::from_str(&world_json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))
+                })?;
+            let modules: BTreeMap<String, serde_json::Value> = serde_json::from_str(&modules_json)
+                .map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(1, Type::Text, Box::new(e))
+                })?;
+            Ok(Some((world, modules)))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn snapshot_blob_bytes(&self, tick: u64) -> rusqlite::Result<Option<usize>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT LENGTH(CAST(world_json AS BLOB)) + LENGTH(CAST(modules_json AS BLOB)) FROM snapshots WHERE tick = ?1",
+        )?;
+        let mut rows = stmt.query(params![tick as i64])?;
+        if let Some(row) = rows.next()? {
+            let total: i64 = row.get(0)?;
+            Ok(Some(total.max(0) as usize))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::legends::{LegendsConfig, LegendsGenerator};
+
+    #[test]
+    fn gzip_snapshot_roundtrip_and_compression_ratio() {
+        let cfg = LegendsConfig {
+            region_count: 6,
+            actor_count: 3,
+            prehistory_years: 50,
+        };
+        let (world, bus) = LegendsGenerator::generate("gzip_roundtrip", 1337, &cfg);
+        let mut engine = SimEngine::new(world, bus, Vec::new());
+        engine.world.tick = 42;
+
+        let mstates = engine.module_states();
+        let raw_bytes = serde_json::to_string(&engine.world).unwrap().len()
+            + serde_json::to_string(&mstates).unwrap().len();
+
+        let store = SqliteStore::open_in_memory().expect("open in-memory store");
+        store.save_snapshot(&engine).expect("save gzipped snapshot");
+
+        let blob_bytes = store
+            .snapshot_blob_bytes(42)
+            .expect("query snapshot bytes")
+            .expect("snapshot row must exist");
+        assert!(
+            blob_bytes * 100 < raw_bytes * 40,
+            "expected gzip snapshot (<40% of raw): blob_bytes={blob_bytes}, raw_bytes={raw_bytes}"
+        );
+
+        let (loaded, loaded_modules) = store
+            .load_latest_snapshot()
+            .expect("load latest snapshot")
+            .expect("latest snapshot must exist");
+        assert_eq!(loaded.tick, engine.world.tick);
+        assert_eq!(loaded.seed, engine.world.seed);
+        assert_eq!(loaded.world_id, engine.world.world_id);
+        assert_eq!(loaded.graph.regions.len(), engine.world.graph.regions.len());
+        assert_eq!(loaded.graph.actors.len(), engine.world.graph.actors.len());
+        assert_eq!(loaded.people.len(), engine.world.people.len());
+        assert_eq!(loaded.biospheres.len(), engine.world.biospheres.len());
+        assert_eq!(loaded_modules, mstates);
+
+        let loaded_at = store
+            .load_world_snapshot(42)
+            .expect("load world snapshot at 42")
+            .expect("snapshot at 42 must exist");
+        assert_eq!(loaded_at.tick, 42);
+        assert_eq!(loaded_at.people.len(), engine.world.people.len());
+    }
+
+    #[test]
+    fn legacy_uncompressed_text_snapshot_still_loads() {
+        let cfg = LegendsConfig {
+            region_count: 4,
+            actor_count: 2,
+            prehistory_years: 20,
+        };
+        let (mut world, _bus) = LegendsGenerator::generate("legacy_text", 9001, &cfg);
+        world.tick = 7;
+
+        let world_json = serde_json::to_string(&world).unwrap();
+        let modules_json = "{}".to_string();
+
+        let store = SqliteStore::open_in_memory().expect("open in-memory store");
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO snapshots (tick, world_json, modules_json, state_hash) VALUES (?1, ?2, ?3, ?4)",
+                params![7i64, world_json, modules_json, "legacy_hash"],
+            )
+            .expect("insert legacy uncompressed TEXT snapshot");
+        }
+
+        let loaded_world = store
+            .load_world_snapshot(7)
+            .expect("load legacy world snapshot")
+            .expect("legacy snapshot at tick 7 must exist");
+        assert_eq!(loaded_world.tick, 7);
+        assert_eq!(loaded_world.seed, 9001);
+        assert_eq!(loaded_world.world_id, "legacy_text");
+        assert_eq!(loaded_world.graph.regions.len(), world.graph.regions.len());
+        assert_eq!(loaded_world.people.len(), world.people.len());
+
+        let (latest_world, latest_modules) = store
+            .load_latest_snapshot()
+            .expect("load latest legacy snapshot")
+            .expect("latest legacy snapshot must exist");
+        assert_eq!(latest_world.tick, 7);
+        assert_eq!(latest_world.seed, 9001);
+        assert_eq!(latest_world.people.len(), world.people.len());
+        assert!(latest_modules.is_empty());
     }
 }

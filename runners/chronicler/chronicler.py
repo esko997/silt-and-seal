@@ -22,29 +22,39 @@ from typing import Any
 
 
 SYSTEM_PROMPT = """\
-You are the Basin Chronicler of SILT & SEAL, a Dying Earth / Dwarf Fortress \
-geopolitical simulation where autonomous AI factions vie over arid salt basins, \
-failing sluices, corrupted governors, refugee flights, debased coin, and forged couriers.
+You are the Basin Chronicler of SILT & SEAL, a Dying Earth / Caves of Qud / Dwarf Fortress \
+living-valley chronicle where autonomous AI Stewards govern arid salt basins, cellular \
+canals and reed-beds, evolving pathogens, emergent sects, FSM automata, forged couriers, \
+and named individual citizens living out their daily vocations.
 
-Your job is to turn raw simulation telemetry from the latest tick window into a \
-crisp, evocative, spectator-friendly Chronicle Dispatch.
+Your job is to turn raw simulation telemetry and town-level human dossiers from the latest \
+tick window into a vivid, grounded, literary Chronicle Dispatch.
 
 RULES:
-- Ground every single claim strictly in the provided facts. NEVER invent regions, \
-factions, characters, battles, or numbers that are not in the dossier.
-- Use real region and faction names (never raw entity IDs like e12 in prose).
-- Write in vivid, clear, high-signal English (not purple fluff): tell the spectator \
-what actually changed in this window and why it matters.
+- Ground every single claim strictly in the provided dossier. NEVER invent regions, \
+factions, citizens, pathogens, battles, or numbers that are not in the dossier.
+- Use real region, faction, and citizen names (never raw entity IDs like e12 in prose).
+- MANDATORY HUMAN SCALE: Weave at least 1-2 named individual citizens from the town dossiers \
+(citing their vocation, household, illness, or concrete deed—tending the sick, cutting salt reeds, \
+laying roads, celebrating a festival, mourning an elder, surviving a canal outbreak) alongside \
+the stewards' policies, FSM doctrines, civic orders, or diplomatic letters.
+- ANTI-BOILERPLATE: Avoid repetitive "harvest failed again" / "grain shortages loom" phrasing \
+unless a genuine new famine crisis occurred in this exact window. Spotlight ecology (salt reeds, \
+amber mycelia, canal water, pathogen strains), civic works (roads, granaries, festivals, healer \
+commissions, quarantines), emergent sects, permanent world scars, Codex-Chips, and personal \
+human stories.
+- DO NOT repeat or closely paraphrase the headlines or framing of the previous dispatches listed \
+in PREVIOUS DISPATCH HEADLINES.
 - Respond with STRICT JSON ONLY matching this exact schema (no prose before or after):
 {
-  "headline": "Short punchy 5-9 word chronicle headline",
-  "body": "2-3 vivid, crystal-clear sentences explaining what actually changed and why it matters to a spectator watching the basins.",
-  "bullets": ["Up to 3 crisp concrete bullet facts using real region/faction names"],
+  "headline": "Short punchy 5-9 word chronicle headline (fresh angle, not repeating recent headlines)",
+  "body": "2-4 vivid, grounded literary sentences weaving named citizens' lives with valley ecology, civic works, or steward politics.",
+  "bullets": ["Up to 3 crisp concrete bullet facts using real citizen, region, and faction names"],
   "spotlight_region": "e1",
-  "tags": ["famine", "intrigue"]
+  "tags": ["ecology", "civic"]
 }
 - `spotlight_region` must be one of the exact region IDs listed in VALID REGIONS (e.g. "e1") or null.
-- `tags` must be 1-4 short lowercase topic tags (e.g. "famine", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "ecology").
+- `tags` must be 1-4 short lowercase topic tags (e.g. "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
 """
 
 
@@ -197,6 +207,160 @@ def normalize_dispatch(
     }
 
 
+def _fv_num(mapping: Any, key: str) -> float:
+    """Extract numeric value from a raw number or serialized FieldValue ({type, val})."""
+    if not isinstance(mapping, dict):
+        return 0.0
+    raw = mapping.get(key)
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, dict):
+        val = raw.get("val")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return 0.0
+
+
+def _human_vocation(role: Any) -> str:
+    r = str(role or "citizen").strip().lower()
+    mapping = {
+        "farmer": "Farmer",
+        "water_bearer": "Water-Bearer",
+        "stonecutter": "Mason",
+        "builder": "Builder",
+        "baker": "Baker",
+        "spore_forager": "Spore-Forager",
+        "scribe": "Scribe",
+        "healer": "Healer",
+        "guard": "Guard",
+        "trader": "Trader",
+        "elder": "Elder",
+    }
+    return mapping.get(r, r.replace("_", " ").title() or "Citizen")
+
+
+def _select_spotlight_regions(
+    regions: list[dict[str, Any]],
+    window_events: list[dict[str, Any]],
+    to_tick: int,
+    max_count: int = 2,
+) -> list[dict[str, Any]]:
+    """Pick the 2 most interesting regions: outbreak/event/mood hotspot + contrasting/rotating town."""
+    if not regions:
+        return []
+
+    event_hits: dict[int, int] = {}
+    for ev in window_events:
+        pe = ev.get("primary_entity")
+        if isinstance(pe, int):
+            event_hits[pe] = event_hits.get(pe, 0) + 1
+        p = ev.get("payload") or {}
+        if isinstance(p, dict):
+            for k in ("region", "region_id"):
+                rv = p.get(k)
+                if isinstance(rv, int):
+                    event_hits[rv] = event_hits.get(rv, 0) + 1
+
+    chosen: list[dict[str, Any]] = []
+    chosen_ids: set[int] = set()
+
+    # 1. Primary spotlight: highest active sick_count, else highest event activity, else most extreme mood
+    def primary_key(r: dict[str, Any]) -> tuple[int, int, float, int]:
+        rid = int(r.get("id", 0))
+        ls = r.get("living_summary") or {}
+        sick = int(ls.get("sick_count") or 0)
+        hits = event_hits.get(rid, 0)
+        mood = float(ls.get("avg_mood") or 0.0)
+        return (sick, hits, abs(mood), -rid)
+
+    by_primary = sorted(regions, key=primary_key, reverse=True)
+    if by_primary:
+        chosen.append(by_primary[0])
+        chosen_ids.add(int(by_primary[0]["id"]))
+
+    if len(chosen) >= max_count or len(regions) <= 1:
+        return chosen
+
+    remaining = [r for r in regions if int(r["id"]) not in chosen_ids]
+    if not remaining:
+        return chosen
+
+    # 2. Secondary spotlight: alternate between highest-mood prosperous town and tick-rotating tour
+    slot = (to_tick // 15) % 2
+    if slot == 0:
+        # Contrasting mood: if primary was sick/low-mood pick happiest, else pick lowest-mood
+        prim_ls = chosen[0].get("living_summary") or {}
+        prim_sick = int(prim_ls.get("sick_count") or 0)
+        prim_mood = float(prim_ls.get("avg_mood") or 0.0)
+        if prim_sick > 0 or prim_mood < 10.0:
+            second = max(
+                remaining,
+                key=lambda r: (float((r.get("living_summary") or {}).get("avg_mood") or 0.0), -int(r["id"])),
+            )
+        else:
+            second = min(
+                remaining,
+                key=lambda r: (float((r.get("living_summary") or {}).get("avg_mood") or 0.0), int(r["id"])),
+            )
+    else:
+        ordered = sorted(regions, key=lambda r: int(r["id"]))
+        start_idx = (to_tick // 15) % len(ordered)
+        second = remaining[0]
+        for offset in range(len(ordered)):
+            cand = ordered[(start_idx + offset) % len(ordered)]
+            if int(cand["id"]) not in chosen_ids:
+                second = cand
+                break
+
+    chosen.append(second)
+    return chosen
+
+
+def _select_notable_citizens(people: list[dict[str, Any]], limit: int = 6) -> list[dict[str, Any]]:
+    """Rank individual citizens in a town for rich human storytelling."""
+    def score(p: dict[str, Any]) -> tuple[int, int]:
+        diary = p.get("journal") or p.get("diary") or []
+        s = min(len(diary), 4) * 50
+        stage = str(p.get("infection_stage") or "healthy").lower()
+        if stage != "healthy":
+            s += 70
+        role = str(p.get("role") or "").lower()
+        if role in ("healer", "builder", "scribe", "elder", "trader", "stonecutter"):
+            s += 40
+        fsm = str(p.get("fsm_state") or "").lower()
+        if fsm in ("healing_neighbor", "building_tile", "sick_at_home", "socializing", "migrating"):
+            s += 35
+        mood = int(p.get("mood") or 0)
+        s += abs(mood) // 3
+        s += int(p.get("skill") or 0) // 4
+        s += int(p.get("age_seasons") or 0) // 12
+        return (s, -int(p.get("id") or 0))
+
+    ranked = sorted(people, key=score, reverse=True)
+    return ranked[:limit]
+
+
+def _summarize_town_biosphere(town: dict[str, Any]) -> str:
+    bio = town.get("biosphere") or {}
+    orgs = bio.get("organism") or []
+    loads = bio.get("pathogen_load") or []
+    crops = sum(1 for o in orgs if o == 1)
+    reeds = sum(1 for o in orgs if o == 2)
+    lichen = sum(1 for o in orgs if o == 3)
+    mycelia = sum(1 for o in orgs if o == 4)
+    spores = sum(1 for o in orgs if o == 5)
+    path_cells = sum(1 for ld in loads if (ld or 0) > 0)
+    summ = town.get("summary") or {}
+    fest = "festival-ready" if summ.get("festivals_ready") else "workaday"
+    return (
+        f"pop={summ.get('population', len(town.get('people') or []))}, "
+        f"sick={summ.get('sick_count', 0)}, avg_mood={summ.get('avg_mood', 0):+.1f}, "
+        f"buildings={summ.get('building_count', 0)} ({fest}) | "
+        f"cells: crops={crops}, reeds={reeds}, lichen={lichen}, mycelia={mycelia}, "
+        f"spore_caps={spores}, pathogen_cells={path_cells}"
+    )
+
+
 def fetch_window_dossier(
     server: str,
     gm_token: str,
@@ -218,10 +382,38 @@ def fetch_window_dossier(
     except Exception:
         couriers = world.get("couriers") or []
 
+    prev_dispatches = world.get("chronicle_dispatches") or []
+    if not prev_dispatches:
+        try:
+            disp_resp = api_request(f"{base}/v1/spectator/chronicles?limit=5", token=gm_token)
+            if isinstance(disp_resp, dict):
+                prev_dispatches = disp_resp.get("dispatches") or []
+        except Exception:
+            prev_dispatches = []
+
     actors = world.get("actors") or []
     regions = world.get("regions") or []
     actor_names = {a["id"]: a.get("name", f"e{a['id']}") for a in actors if "id" in a}
-    valid_region_ids = {int(r["id"]) for r in regions if "id" in r}
+    region_names = {int(r["id"]): r.get("name", f"e{r['id']}") for r in regions if "id" in r}
+    valid_region_ids = set(region_names.keys())
+
+    window_events = [
+        ev
+        for ev in (chronicle if isinstance(chronicle, list) else [])
+        if from_tick <= int(ev.get("tick", -1)) <= to_tick
+    ]
+
+    # Fetch /v1/spectator/town for the 2 most interesting regions
+    spotlight_regions = _select_spotlight_regions(regions, window_events, to_tick, max_count=2)
+    town_details: list[dict[str, Any]] = []
+    for r in spotlight_regions:
+        rid = int(r["id"])
+        try:
+            td = api_request(f"{base}/v1/spectator/town?region=e{rid}", token=gm_token)
+            if isinstance(td, dict):
+                town_details.append(td)
+        except Exception:
+            pass
 
     season = str(world.get("season", "unknown")).replace("_", " ")
     lines: list[str] = [
@@ -232,8 +424,147 @@ def fetch_window_dossier(
     reg_pairs = [f"e{r['id']}={r.get('name', '?')}" for r in regions]
     lines.append(", ".join(reg_pairs) if reg_pairs else "(none)")
 
+    # Previous 2 dispatch headlines so the Chronicler avoids repetition
+    if prev_dispatches:
+        sorted_prev = sorted(
+            [d for d in prev_dispatches if isinstance(d, dict)],
+            key=lambda d: (int(d.get("to_tick") or 0), int(d.get("id") or 0)),
+            reverse=True,
+        )[:2]
+        if sorted_prev:
+            lines.append("")
+            lines.append("PREVIOUS DISPATCH HEADLINES (DO NOT REPEAT OR PARAPHRASE THESE ANGLES):")
+            for d in sorted_prev:
+                lines.append(
+                    f"- [t{d.get('from_tick', '?')}..t{d.get('to_tick', '?')}] \"{d.get('headline', '')}\""
+                )
+
+    # Valley-wide living summary & biosphere totals
+    total_pop = 0
+    total_sick = 0
+    weighted_mood = 0.0
+    total_healers = 0
+    total_builders = 0
+    total_crops = 0
+    total_reeds = 0
+    total_mycelia = 0
+    total_pathogen_cells = 0
+    for r in regions:
+        ls = r.get("living_summary") or {}
+        pop = int(ls.get("population") or 0)
+        total_pop += pop
+        total_sick += int(ls.get("sick_count") or 0)
+        weighted_mood += float(ls.get("avg_mood") or 0.0) * pop
+        total_healers += int(ls.get("healers") or 0)
+        total_builders += int(ls.get("builders") or 0)
+        meas = r.get("measured") or {}
+        total_crops += int(_fv_num(meas, "bio.crops_ripe"))
+        total_reeds += int(_fv_num(meas, "bio.reed_cells"))
+        total_mycelia += int(_fv_num(meas, "bio.mycelia_cells"))
+        total_pathogen_cells += int(_fv_num(meas, "bio.pathogen_cells"))
+    avg_valley_mood = (weighted_mood / total_pop) if total_pop > 0 else 0.0
+
     lines.append("")
-    lines.append("FACTIONS & TREASURIES:")
+    lines.append("LIVING VALLEY & BIOSPHERE SUMMARY:")
+    lines.append(
+        f"- Valley citizens: {total_pop} living ({total_sick} sick, avg mood {avg_valley_mood:+.1f}, "
+        f"{total_healers} healers, {total_builders} builders) | "
+        f"Biosphere cells: {total_crops} ripe crops, {total_reeds} salt reeds, "
+        f"{total_mycelia} amber mycelia, {total_pathogen_cells} pathogen cells."
+    )
+
+    # Active pathogen strains
+    strains = world.get("pathogen_strains") or []
+    strain_names: dict[int, str] = {}
+    for st in strains:
+        if isinstance(st, dict) and "id" in st:
+            strain_names[int(st["id"])] = str(st.get("name") or f"Strain #{st['id']}")
+    for td in town_details:
+        for st in (td.get("pathogen_strains") or []):
+            if isinstance(st, dict) and "id" in st:
+                strain_names[int(st["id"])] = str(st.get("name") or f"Strain #{st['id']}")
+
+    if strains:
+        lines.append("")
+        lines.append("PATHOGEN STRAINS & LINEAGE:")
+        for st in strains[:8]:
+            if not isinstance(st, dict):
+                continue
+            origin_rid = st.get("origin_region")
+            if st.get("origin_region_name"):
+                origin_rname = str(st["origin_region_name"])
+            elif origin_rid is not None:
+                orid_int = parse_spotlight_region(origin_rid, valid_region_ids)
+                origin_rname = region_names.get(orid_int, f"e{origin_rid}") if orid_int is not None else f"e{origin_rid}"
+            else:
+                origin_rname = "unknown"
+            parent = st.get("parent_strain")
+            lineage = f" (mutated from {strain_names.get(int(parent), f'#{parent}')})" if parent else " (ancestral)"
+            born = st.get("origin_tick", st.get("born_tick", 0))
+            lines.append(
+                f"- {st.get('name', '?')}{lineage}: active={st.get('active_cases', 0)}, "
+                f"total={st.get('total_cases', 0)}, severity={st.get('severity', 0)}, "
+                f"water={st.get('waterborne', 0)}/air={st.get('airborne', 0)}, "
+                f"origin={origin_rname} (t{born})"
+            )
+
+    # Spotlight towns & named individual citizens from /v1/spectator/town
+    if town_details:
+        lines.append("")
+        lines.append("SPOTLIGHT TOWNS & NAMED CITIZENS (WEAVE 1-2 INTO PROSE):")
+        for td in town_details:
+            tname = td.get("region_name") or region_names.get(int(td.get("region_id") or 0), "?")
+            lines.append(f"### {tname} ({_summarize_town_biosphere(td)})")
+            people = td.get("people") or []
+            picked = _select_notable_citizens(people, limit=6)
+            for p in picked:
+                pname = p.get("name", "?")
+                voc = _human_vocation(p.get("role"))
+                age_y = max(1, int(p.get("age_seasons") or 0) // 4)
+                hh = p.get("household_id", "?")
+                fsm = str(p.get("fsm_state") or "idle").replace("_", " ")
+                mood = int(p.get("mood") or 0)
+                hp_pct = round(int(p.get("health") or 0) / 2.55)
+                stage = str(p.get("infection_stage") or "healthy").lower()
+                sid = int(p.get("infection_strain") or 0)
+                if stage != "healthy":
+                    ill = f"{stage} ({strain_names.get(sid, f'strain #{sid}')})"
+                else:
+                    ill = "healthy"
+                diary = p.get("journal") or p.get("diary") or []
+                diary_str = " | diary: " + " ; ".join(str(x)[:110] for x in diary[-2:]) if diary else ""
+                lines.append(
+                    f"- {pname} ({voc}, age {age_y}, house #{hh}, {fsm}, mood {mood:+d}, "
+                    f"health {hp_pct}%, {ill}){diary_str}"
+                )
+
+    # World Scars & Emergent Sects
+    scars_list: list[str] = []
+    for r in regions:
+        rname = r.get("name", "?")
+        for sc in (r.get("scars") or []):
+            if isinstance(sc, dict):
+                kind = str(sc.get("kind", "scar")).replace("_", " ")
+                scars_list.append(
+                    f"- [scar t{sc.get('formed_tick', '?')}] {rname} ({kind}): {sc.get('summary', '')}"
+                )
+    sects = world.get("sects") or []
+    if scars_list or sects:
+        lines.append("")
+        lines.append("PERMANENT WORLD SCARS & EMERGENT SECTS:")
+        for s_line in scars_list[:8]:
+            lines.append(s_line)
+        for s in sects[:6]:
+            if isinstance(s, dict):
+                orid = s.get("origin_region")
+                orname = region_names.get(int(orid), f"e{orid}") if orid is not None else "?"
+                tenets = ", ".join(str(t).replace("_", " ") for t in (s.get("tenets") or []))
+                lines.append(
+                    f"- [sect t{s.get('formed_tick', '?')}] {s.get('name', '?')} in {orname} (tenets: {tenets or 'none'})"
+                )
+
+    lines.append("")
+    lines.append("FACTIONS, TREASURIES & AUTOMATA (FSMs):")
     for a in actors:
         status = a.get("realm_status") or ("active" if a.get("active", True) else "fallen")
         rcnt = a.get("region_count", 0)
@@ -249,9 +580,36 @@ def fetch_window_dossier(
             cur_str = f" | {code}: FX {fx:.2f}, purity {purity:.0f}%, debt {debt:.0f}{frozen_note}"
         act = a.get("activity") or {}
         act_st = act.get("state", "idle")
+        fsms = a.get("fsms") or []
+        fsm_str = ""
+        if fsms:
+            fsm_names = [
+                f"{f.get('name', '?')}(fired={f.get('trigger_count', 0)})"
+                for f in fsms[:4]
+                if isinstance(f, dict)
+            ]
+            if fsm_names:
+                fsm_str = f" | FSMs: {', '.join(fsm_names)}"
         lines.append(
-            f"- {a.get('name', '?')} ({a.get('actor_kind', '?')}, status={status}, regions={rcnt}, agent={act_st}){cur_str}"
+            f"- {a.get('name', '?')} ({a.get('actor_kind', '?')}, status={status}, regions={rcnt}, agent={act_st}){cur_str}{fsm_str}"
         )
+
+    # Physical Codex-Chips in archives
+    codex_lines: list[str] = []
+    for arc in (world.get("archives") or []):
+        if not isinstance(arc, dict):
+            continue
+        ar_rname = region_names.get(int(arc.get("region_id") or 0), "?")
+        for entry in (arc.get("entries") or []):
+            if isinstance(entry, dict) and str(entry.get("kind", "")).lower() == "codex_chip":
+                cl = float(entry.get("clarity") or 0.0) * 100.0
+                codex_lines.append(
+                    f"- '{entry.get('title') or entry.get('entry_id', '?')}' at {ar_rname} (clarity {cl:.0f}%)"
+                )
+    if codex_lines:
+        lines.append("")
+        lines.append("CODEX-CHIPS IN ARCHIVES:")
+        lines.extend(codex_lines[:6])
 
     crises = world.get("crises") or []
     digest = world.get("situation_digest") or []
@@ -267,11 +625,6 @@ def fetch_window_dossier(
     if not digest and not crises:
         lines.append("- Basins calm; no active crises.")
 
-    window_events = [
-        ev
-        for ev in (chronicle if isinstance(chronicle, list) else [])
-        if from_tick <= int(ev.get("tick", -1)) <= to_tick
-    ]
     lines.append("")
     lines.append(f"NARRATED EVENTS IN TICKS {from_tick}..{to_tick} ({len(window_events)} total):")
     for ev in window_events[-35:]:

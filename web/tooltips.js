@@ -600,6 +600,12 @@ export const GLOSSARY = {
     what: "Anyone with the link can freely pan the living basin, zoom into 16×16 towns, toggle [B] Cellular Biosphere and [U] Underground X-Ray, read citizen life diaries, and scrub history — without altering simulation state.",
     counterplay: "Click [🔑 GM] in the top-right bar and enter a GM Bearer Token at any time to unlock clock controls, the Click-on-Map GM Toolbelt, and crisis injectors.",
   },
+  "valley_tale": {
+    title: "📖 Valley Chronicle Storybook",
+    subtitle: "Living History, Biographies, Pathogen Tree & Standalone HTML Export",
+    what: "Opens the illustrated Valley Chronicle Storybook gathering Chronicler prose dispatches, notable living citizens (with 1-click town visits), the mutating Pathogen & Cellular Ecology lineage tree, permanent World Scars, Mutating Sects, and wax-sealed diplomatic letters.",
+    counterplay: "Click [⬇ EXPORT STANDALONE HTML] inside the Storybook to download a 100% self-contained, offline-readable HTML chronicle of the valley at this exact tick.",
+  },
 };
 
 const ALIASES = {
@@ -799,6 +805,11 @@ const ALIASES = {
   observatory: "observatory_mode",
   spectator: "observatory_mode",
   spectator_mode: "observatory_mode",
+  tale: "valley_tale",
+  storybook: "valley_tale",
+  chronicle_export: "valley_tale",
+  chronicle_storybook: "valley_tale",
+  pathogen_lineage: "valley_tale",
 };
 
 function resolveKey(rawKey) {
@@ -1214,7 +1225,7 @@ export function explainContext(key, regionOrWorld) {
     }
   }
 
-  // Basin-wide fallback for Wave A4 Biosphere, Pathogens, Citizens & Observatory
+  // Basin-wide fallback for Wave A4 Biosphere, Pathogens, Citizens, Observatory & Storybook
   if (
     !whyHere &&
     world &&
@@ -1222,7 +1233,8 @@ export function explainContext(key, regionOrWorld) {
       canonical === "pathogen_strain" ||
       canonical === "human_fsm" ||
       canonical === "town_festival" ||
-      canonical === "observatory_mode")
+      canonical === "observatory_mode" ||
+      canonical === "valley_tale")
   ) {
     if (canonical === "pathogen_strain") {
       const strains = world.pathogen_strains || [];
@@ -1242,6 +1254,12 @@ export function explainContext(key, regionOrWorld) {
       whyHere = world.access_mode === "spectator"
         ? "Connected in Public Live Observatory mode (read-only). Click [🔑 GM] to authenticate with a GM token."
         : "Connected with full Game Master access.";
+    } else if (canonical === "valley_tale") {
+      const totalPop = (world.regions || []).reduce((acc, r) => acc + (r.living_summary?.population ?? 0), 0);
+      const activeStrains = (world.pathogen_strains || []).filter((s) => (s.active_cases || 0) > 0).length;
+      const scars = (world.regions || []).reduce((acc, r) => acc + ((r.scars || []).length), 0);
+      const dispatches = (world.chronicle_dispatches || []).length;
+      whyHere = `T${world.tick ?? 0}: ${dispatches} dispatch(es), ${totalPop.toLocaleString("en-US")} living citizens, ${activeStrains} active strain(s), and ${scars} permanent scar(s) ready to read or export.`;
     }
   }
 

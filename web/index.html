@@ -42,6 +42,7 @@
     </div>
 
     <div class="top-right">
+      <button id="btn-open-tale" class="tbtn tale-topbtn" data-tip="valley_tale" title="Open Illustrated Valley Chronicle Storybook &amp; HTML Export">[📖 TALE]</button>
       <button id="btn-open-tour" class="tbtn" title="Start 5-step interactive guided tour">[? TOUR]</button>
       <button id="btn-open-guide" class="tbtn" title="Open Illustrated Pixel Field Guide &amp; shortcuts">[? GUIDE]</button>
       <span class="top-sep">│</span>
@@ -223,6 +224,36 @@
     </aside>
   </main>
 
+  <div id="tale-modal" class="modal-backdrop tale-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tale-modal-title">
+    <div class="tale-modal-sheet">
+      <div class="tale-modal-head">
+        <div class="tale-head-left">
+          <span class="tale-seal-glyph">📖</span>
+          <h2 id="tale-modal-title" class="tale-modal-title">VALLEY CHRONICLE STORYBOOK</h2>
+          <span id="tale-source-pill" class="tale-source-pill">LIVE</span>
+        </div>
+        <div class="tale-head-actions">
+          <button type="button" id="btn-tale-refresh" class="tbtn" title="Refresh chronicle data">[↻ REFRESH]</button>
+          <button type="button" id="btn-tale-export" class="tbtn accent" title="Download a 100% self-contained offline HTML chronicle">[⬇ EXPORT STANDALONE HTML]</button>
+          <button type="button" id="btn-tale-close" class="tbtn" title="Close Storybook [Esc]">[✕ CLOSE]</button>
+        </div>
+      </div>
+      <div id="tale-banner" class="tale-banner"></div>
+      <nav class="tale-nav" id="tale-nav" aria-label="Chronicle Chapters">
+        <button type="button" class="tale-tab active" data-tale-section="all">[ALL CHAPTERS]</button>
+        <button type="button" class="tale-tab" data-tale-section="dispatches">[📜 DISPATCHES]</button>
+        <button type="button" class="tale-tab" data-tale-section="citizens">[👤 BIOGRAPHIES]</button>
+        <button type="button" class="tale-tab" data-tale-section="pathogens">[☣ PATHOGENS]</button>
+        <button type="button" class="tale-tab" data-tale-section="scars">[☈ SCARS &amp; SECTS]</button>
+        <button type="button" class="tale-tab" data-tale-section="letters">[✉ LETTERS]</button>
+      </nav>
+      <div id="tale-body" class="tale-body">
+        <div class="empty-hint">Unrolling the valley chronicle…</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/tale.js"></script>
   <script type="module" src="/app.js"></script>
 </body>
 </html>

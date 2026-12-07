@@ -72,7 +72,8 @@ TOOLS_SILTLANG = [
             "description": (
                 "Execute a batched SiltLang program (semicolon-separated queries, APL reductions, "
                 "orders, standing policies, and Royal Agenda updates) in a single call. "
-                "Example: '@r[own]{id,food_d,unr,sym,ep}; @o{id,name,region,loy}; "
+                "Example: '@r[own]{id,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; "
+                "@o{id,name,region,loy}; ! plant_reeds(e1); ! healers(e1); ! quarantine(e1); ! festival(e1); "
                 "p:drought prio=20 cd=10 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought; "
                 "ag: doing=stabilize south | why=salinity | next=audit e5'"
             ),
@@ -362,7 +363,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.token,
                 [
                     "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}",
                 ],
             )
             boot_brief = (
@@ -383,7 +384,16 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
             )
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
-    system_prompt = primer + persona_block
+    steward_hint = (
+        "\nSTEWARD CIVIC ORDERS (Living Valley & Biosphere):\n"
+        "Inspect `@bio[own]` each wake-up (crops, reeds, mycelia, pathogens, pop, sick, mood). "
+        "Grounded civic orders: `! plant_reeds(eN)` (filter canal salt/pathogens), "
+        "`! healers(eN)` (treat sick during outbreaks), `! quarantine(eN)` (contain contagion), "
+        "`! festival(eN)` (lift citizen mood in prosperous towns).\n"
+        if use_siltlang and not is_exile
+        else ""
+    )
+    system_prompt = primer + steward_hint + persona_block
 
     if args.dry_run:
         print("=== DRY-RUN CONTEXT BRIEF ===")

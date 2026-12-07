@@ -3607,6 +3607,806 @@ body.observatory-mode #auth-wrap:not(.open) {
   border-top: 1px solid var(--border);
 }
 
+/* ======================== PILLAR 4: VALLEY CHRONICLE STORYBOOK & PATHOGEN TRACKER ======================== */
+.tale-topbtn {
+  color: #ffe299;
+  border-color: #5e4420;
+  background: #21180b;
+  font-weight: 700;
+  padding: 2px 5px;
+}
+.tale-topbtn:hover {
+  background: #36250f;
+  border-color: var(--ochre);
+  color: #fff6dc;
+}
+
+/* [INSPECT] Governor/Official -> Living Citizen Jump Pill */
+.official-resident-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  font-size: 9.2px;
+  font-weight: 700;
+  color: #a6f2d8;
+  background: #102620;
+  border: 1px solid #347a66;
+  cursor: pointer;
+  white-space: nowrap;
+  line-height: 1.45;
+}
+.official-resident-pill:hover {
+  background: #193d33;
+  border-color: #5ee6be;
+  color: #e6fff7;
+}
+
+/* [INSPECT] Compact Pathogen & Ecology Tracker Card */
+.pathogen-ecology-card {
+  border-left: 3px solid #4fa86a;
+}
+.pathogen-ecology-card.has-active-strains {
+  border-left-color: #e04f62;
+  background: #191112;
+}
+.pec-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 5px;
+}
+.pec-row {
+  padding: 5px 7px;
+  background: #14100d;
+  border: 1px solid #3c282b;
+  border-left: 2px solid #b53f4e;
+  font-size: 10px;
+}
+.pec-row.pec-local {
+  background: #211214;
+  border-color: #7d2c36;
+  border-left-color: #ff5266;
+}
+.pec-row-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.pec-name-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  color: #ffd6db;
+}
+.pec-cases {
+  font-size: 9.6px;
+  color: #ffb8c0;
+  white-space: nowrap;
+}
+.pec-row-sub {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 2px;
+  font-size: 9.2px;
+  color: var(--muted);
+}
+.pec-lineage {
+  color: #e3b868;
+  font-weight: 600;
+}
+.pec-mode {
+  font-size: 10px;
+  line-height: 1;
+}
+.pec-calm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 5px 7px;
+  background: #0f1b13;
+  border: 1px solid #2b5438;
+  color: #a8e4b6;
+  font-size: 9.8px;
+}
+.pec-calm-dot {
+  width: 7px;
+  height: 7px;
+  background: #6ad184;
+  flex-shrink: 0;
+  box-shadow: 0 0 6px rgba(106, 209, 132, 0.55);
+}
+
+/* ======================== VALLEY CHRONICLE STORYBOOK MODAL ======================== */
+.modal-backdrop.tale-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 960;
+  background: rgba(6, 5, 4, 0.82);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+.tale-modal-sheet {
+  width: min(1020px, 96vw);
+  max-height: 90vh;
+  background: var(--panel);
+  border: 1px solid var(--ochre);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.94), 0 0 0 1px #2e2315 inset;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.tale-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: linear-gradient(90deg, #21190e 0%, #17120c 100%);
+  border-bottom: 1px solid var(--ochre);
+  flex-shrink: 0;
+}
+.tale-head-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.tale-seal-glyph {
+  font-size: 15px;
+  line-height: 1;
+}
+.tale-modal-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+  color: #ffe6a3;
+  white-space: nowrap;
+}
+.tale-source-pill {
+  font-size: 9.2px;
+  font-weight: 700;
+  padding: 1px 6px;
+  color: #9bf5df;
+  background: #102624;
+  border: 1px solid #35756c;
+  letter-spacing: 0.05em;
+  white-space: nowrap;
+}
+.tale-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.tale-banner {
+  padding: 11px 16px;
+  background: linear-gradient(135deg, #1d160e 0%, #12100c 100%);
+  border-bottom: 1px solid var(--border-hi);
+  flex-shrink: 0;
+}
+.tale-banner-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.tale-era-kicker {
+  font-size: 9.2px;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: var(--ochre);
+}
+.tale-era-name {
+  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  font-size: 17px;
+  font-weight: 700;
+  color: #fff3d6;
+  margin: 2px 0;
+}
+.tale-era-sub {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+.tale-kpi-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.tale-kpi {
+  min-width: 84px;
+  padding: 5px 8px;
+  background: #0d0b09;
+  border: 1px solid var(--border);
+  text-align: center;
+}
+.tale-kpi.kpi-alert {
+  border-color: var(--cinnabar);
+  background: #281112;
+}
+.tale-kpi.kpi-calm {
+  border-color: #355e39;
+  background: #0f1c12;
+}
+.tale-kpi.kpi-warn {
+  border-color: var(--ochre);
+  background: #21180c;
+}
+.tale-kpi-val {
+  display: block;
+  font-size: 14px;
+  font-weight: 700;
+  color: #fff3d6;
+}
+.tale-kpi-lbl {
+  display: block;
+  font-size: 9px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.tale-nav {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 6px 14px;
+  background: var(--panel-alt);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+.tale-tab {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  padding: 3px 7px;
+  font-size: 10.2px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.tale-tab:hover {
+  color: var(--ink);
+  background: var(--panel-elev);
+  border-color: var(--border-hi);
+}
+.tale-tab.active {
+  color: #ffe8ad;
+  background: #2b1f0f;
+  border-color: var(--ochre);
+  font-weight: 700;
+}
+
+.tale-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.tale-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  border-bottom: 1px solid var(--border-hi);
+  padding-bottom: 5px;
+  margin-bottom: 10px;
+}
+.tale-section-head h3 {
+  margin: 0;
+  font-size: 12px;
+  color: var(--amber);
+  letter-spacing: 0.05em;
+}
+.tale-sec-count {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.tale-dispatch-list,
+.tale-tree,
+.tale-letter-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.tale-dispatch-card {
+  background: linear-gradient(180deg, #1d1811 0%, #15120d 100%);
+  border: 1px solid var(--border-hi);
+  border-left: 3px solid var(--ochre);
+  padding: 11px 14px;
+}
+.tale-dispatch-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+}
+.tale-dispatch-headline {
+  margin: 0 0 6px 0;
+  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  font-size: 15px;
+  color: #fff3d6;
+}
+.tale-dispatch-prose p {
+  margin: 0 0 7px 0;
+  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  font-size: 13px;
+  line-height: 1.58;
+  color: #e6dbc4;
+}
+.tale-dispatch-prose p:last-child {
+  margin-bottom: 0;
+}
+.tale-bullets {
+  margin: 6px 0 0 18px;
+  padding: 0;
+  color: #d4c8b0;
+  font-size: 11px;
+}
+.tale-tags-row,
+.tale-tenet-row,
+.tale-strain-modes,
+.tale-bio-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.tale-tick-pill,
+.tale-region-chip,
+.tale-wire-tag,
+.tale-tag,
+.tale-tenet-pill,
+.tale-mode-badge,
+.tale-seal-pill,
+.tale-mood-pill,
+.tale-fsm-pill,
+.tale-sick-pill,
+.tale-healthy-pill,
+.tale-strain-status {
+  display: inline-block;
+  font-size: 9.6px;
+  padding: 1px 6px;
+  border: 1px solid var(--border);
+  background: #100e0b;
+  color: var(--ink);
+}
+.tale-tick-pill {
+  color: var(--amber);
+  border-color: #6b5225;
+  background: #231a0d;
+  font-weight: 700;
+}
+.tale-region-chip {
+  color: #9de8dc;
+  border-color: #2e635b;
+  background: #0e1e1c;
+}
+.tale-tag.tag-gold {
+  color: #ffe399;
+  border-color: #785b22;
+  background: #291e0c;
+  font-weight: 700;
+}
+
+.tale-bio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+.tale-bio-card {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-top: 2px solid var(--copper);
+  padding: 10px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tale-bio-card.bio-sick {
+  border-top-color: var(--cinnabar);
+  background: #1c1112;
+}
+.tale-bio-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+}
+.tale-bio-name-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.tale-bio-name {
+  font-size: 12.5px;
+  color: #fff3d6;
+}
+.tale-bio-sub {
+  font-size: 10px;
+  color: var(--muted);
+  margin-top: 2px;
+}
+.tale-visit-btn {
+  padding: 2px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #ffe8a6;
+  background: #281d0d;
+  border: 1px solid #8a6226;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.tale-visit-btn:hover {
+  background: #3d2a11;
+  border-color: var(--ochre);
+  color: #fff8e0;
+}
+.mood-ok,
+.tale-healthy-pill {
+  color: #96ed9e;
+  border-color: #34683b;
+  background: #102415;
+}
+.mood-warn {
+  color: var(--amber);
+  border-color: #6b5220;
+  background: #241b0c;
+}
+.mood-crit,
+.tale-sick-pill {
+  color: #ffb8bd;
+  border-color: var(--cinnabar);
+  background: #361215;
+  font-weight: 700;
+}
+.tale-fsm-pill {
+  color: #d6cbb4;
+  background: #1a1712;
+}
+
+.tale-bar-row {
+  display: grid;
+  grid-template-columns: 60px 1fr 34px;
+  align-items: center;
+  gap: 7px;
+  font-size: 10px;
+}
+.tale-bar-lbl {
+  color: var(--muted);
+}
+.tale-bar-track {
+  height: 6px;
+  background: #0b0907;
+  border: 1px solid #352c20;
+  overflow: hidden;
+}
+.tale-bar-fill {
+  height: 100%;
+}
+.tale-bar-fill.bar-ok { background: linear-gradient(90deg, #4b8f48, #8ec06c); }
+.tale-bar-fill.bar-warn { background: linear-gradient(90deg, #b87c24, #f0c451); }
+.tale-bar-fill.bar-crit { background: linear-gradient(90deg, #a82a2a, #ff5954); }
+.tale-bar-fill.bar-water { background: linear-gradient(90deg, #2b8ca3, #5de0f5); }
+.tale-bar-fill.bar-air { background: linear-gradient(90deg, #7e44a8, #cf8df7); }
+.tale-bar-val {
+  text-align: right;
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.tale-bio-diary {
+  border-top: 1px dotted #382e22;
+  padding-top: 5px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 10px;
+  color: #d8ccb4;
+}
+.tale-diary-quiet {
+  color: var(--dim);
+  font-style: italic;
+}
+.tale-mini-head,
+.tale-subcol-head {
+  font-size: 9.2px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--ochre);
+  margin-bottom: 4px;
+}
+.tale-diary-line {
+  display: flex;
+  gap: 6px;
+  background: #100e0a;
+  border-left: 2px solid #4a3d2b;
+  padding: 2px 6px;
+}
+.tale-diary-tick {
+  color: var(--ochre);
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+/* Pathogen Lineage Tree & Calm Emerald Ecology Card */
+.tale-ecology-calm {
+  background: linear-gradient(135deg, #102116 0%, #101712 100%);
+  border: 1px solid #356e47;
+  border-left: 4px solid #6ad184;
+  padding: 13px 15px;
+}
+.tale-eco-calm-head {
+  color: #9ff7b3;
+  font-weight: 700;
+  font-size: 12.5px;
+  margin-bottom: 5px;
+}
+.tale-eco-calm-prose {
+  margin: 0 0 10px 0;
+  color: #c8e3cf;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.tale-eco-species-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 7px;
+}
+.tale-species-pill {
+  background: #0c1610;
+  border: 1px solid #2b4e36;
+  padding: 5px 8px;
+  font-size: 10px;
+  color: #d7ebd9;
+}
+.sp-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 6px;
+  vertical-align: middle;
+}
+.sp-grain .sp-dot { background: #6ad184; }
+.sp-reed .sp-dot { background: #52b2a5; }
+.sp-lichen .sp-dot { background: #d6d0be; }
+.sp-mycelia .sp-dot { background: #e8b048; }
+
+.tale-strain-node {
+  background: #1a1112;
+  border: 1px solid #5c2a30;
+  border-left: 3px solid var(--cinnabar);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tale-strain-node.strain-dormant {
+  background: #151310;
+  border-color: var(--border);
+  border-left-color: var(--muted);
+}
+.tale-strain-branch {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: var(--ochre);
+  letter-spacing: 0.05em;
+}
+.tale-strain-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.tale-strain-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: #ffe3e6;
+}
+.tale-strain-id {
+  color: var(--muted);
+  font-size: 10px;
+}
+.tale-strain-cases {
+  font-size: 10.5px;
+  color: #ffd0d5;
+}
+.tale-strain-origin {
+  font-size: 10px;
+  color: var(--muted);
+}
+.tale-strain-bars {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 6px 14px;
+  margin-top: 4px;
+}
+.tale-mode-badge.mode-water {
+  color: #8be8f8;
+  border-color: #2b6f80;
+  background: #0e2229;
+}
+.tale-mode-badge.mode-air {
+  color: #e2b8ff;
+  border-color: #6b3d8a;
+  background: #21122b;
+}
+.tale-mode-badge.mode-salt {
+  color: #f5dfb0;
+  border-color: #7a6640;
+  background: #241d11;
+}
+.tale-strain-status.st-active {
+  color: #ffb8bd;
+  border-color: var(--cinnabar);
+  background: #361216;
+  font-weight: 700;
+}
+.tale-strain-status.st-dormant {
+  color: var(--muted);
+}
+
+/* World Scars & Mutating Sects */
+.tale-two-col {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.tale-scar-card,
+.tale-sect-card {
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--cinnabar);
+  padding: 9px 11px;
+  margin-bottom: 7px;
+}
+.tale-scar-head,
+.tale-sect-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 3px;
+}
+.tale-scar-effect {
+  font-size: 10px;
+  color: #f0b29e;
+}
+.tale-scar-summary {
+  font-size: 10.5px;
+  color: var(--ink);
+  margin-top: 3px;
+}
+
+/* Wax-Sealed Letters */
+.tale-letter-card {
+  background: linear-gradient(180deg, #1c1711 0%, #14110c 100%);
+  border: 1px solid var(--border-hi);
+  padding: 10px 12px;
+}
+.tale-letter-card.letter-forged {
+  border-color: var(--cinnabar);
+  background: #1f1212;
+}
+.tale-letter-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 7px;
+}
+.tale-letter-route {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.tale-wax-seal {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  flex-shrink: 0;
+  border: 1px solid var(--ochre);
+}
+.seal-intact {
+  background: #3b1915;
+  color: #ffd98a;
+  border-color: #c9483b;
+}
+.seal-intercepted {
+  background: #36270e;
+  color: #ffe08a;
+  border-color: var(--amber);
+}
+.seal-forged {
+  background: #4a1214;
+  color: #ffb5b5;
+  border-color: #ff4f4b;
+  font-weight: 700;
+}
+.tale-letter-parties {
+  font-size: 11px;
+  color: var(--ink);
+}
+.tale-letter-subject {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--amber);
+}
+.tale-letter-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+}
+.tale-letter-body {
+  font-family: Georgia, "Iowan Old Style", "Palatino Linotype", serif;
+  font-size: 12.5px;
+  color: #e6dbc4;
+  white-space: pre-wrap;
+  border-left: 2px solid var(--border-hi);
+  padding-left: 10px;
+  line-height: 1.55;
+}
+.tale-letter-orig {
+  margin-top: 7px;
+  padding: 5px 8px;
+  background: #14100d;
+  border: 1px dashed #6b3b36;
+  font-size: 10.5px;
+  color: #d6b8b0;
+}
+.tale-empty-card,
+.tale-quiet-note {
+  padding: 10px 12px;
+  background: #12100d;
+  border: 1px dashed var(--border);
+  color: var(--muted);
+  font-size: 11px;
+}
+.tale-event-fallback-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+}
+.tale-event-fallback-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 5px 8px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  font-size: 10.5px;
+}
+
 /* ======================== RESPONSIVE BREAKPOINTS ======================== */
 @media (max-width: 1240px) {
   .workspace {
@@ -3637,5 +4437,11 @@ body.observatory-mode #auth-wrap:not(.open) {
   }
   .right-rail {
     min-height: 50vh;
+  }
+  .tale-two-col {
+    grid-template-columns: 1fr;
+  }
+  .tale-modal-head {
+    flex-wrap: wrap;
   }
 }

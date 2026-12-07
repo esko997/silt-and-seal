@@ -883,6 +883,33 @@ function selectCitizenById(personId) {
   if (insp) insp.scrollTop = 0;
 }
 
+async function visitCitizen(regionId, personId) {
+  const rid = regionId ?? state.zoomedRegionId ?? state.selectedRegionId ?? state.world?.regions?.[0]?.id;
+  const pid = Number(personId);
+  if (rid == null || !Number.isFinite(pid)) return;
+  if (state.view !== "iso") {
+    state.view = "iso";
+    updateChips();
+  }
+  if (state.zoomedRegionId !== rid) {
+    await enterSiteZoom(rid);
+  }
+  let town = state.townDetail && state.townDetail.region_id === rid ? state.townDetail : null;
+  if (!town) {
+    town = await fetchTownDetail(rid);
+  }
+  let people = Array.isArray(town?.people) ? town.people : [];
+  if (!people.some((p) => p && p.id === pid)) {
+    const fresh = await fetchTownDetail(rid);
+    people = Array.isArray(fresh?.people) ? fresh.people : [];
+  }
+  if (people.some((p) => p && p.id === pid)) {
+    selectCitizenById(pid);
+  } else {
+    showGmToast(`Citizen #${pid} is no longer walking in ${regionName(rid)}.`, false);
+  }
+}
+
 async function meetCitizenInRegion(regionId) {
   const rid = regionId ?? state.zoomedRegionId ?? state.selectedRegionId ?? state.world?.regions?.[0]?.id;
   if (rid == null) return;
@@ -3346,6 +3373,81 @@ function renderLivingSummaryCardHtml(r, w) {
     </div>`;
 }
 
+function renderPathogenEcologyCardHtml(r, w) {
+  const dedup = new Map();
+  for (const s of [...(state.townDetail?.pathogen_strains || []), ...(w?.pathogen_strains || [])]) {
+    if (s && s.id != null) dedup.set(s.id, s);
+  }
+  const allStrains = [...dedup.values()];
+  const byId = new Map(allStrains.map((s) => [s.id, s]));
+  const localIds = new Set(Array.isArray(r?.living_summary?.active_strain_ids) ? r.living_summary.active_strain_ids : []);
+
+  const activeStrains = allStrains
+    .filter((s) => (s.active_cases || 0) > 0 || localIds.has(s.id))
+    .sort((a, b) => {
+      const aLocal = localIds.has(a.id) ? 1 : 0;
+      const bLocal = localIds.has(b.id) ? 1 : 0;
+      if (bLocal !== aLocal) return bLocal - aLocal;
+      return (b.active_cases || 0) - (a.active_cases || 0) || a.id - b.id;
+    });
+
+  let bodyHtml = "";
+  if (activeStrains.length > 0) {
+    bodyHtml = `<div class="pec-list">${activeStrains
+      .slice(0, 5)
+      .map((s) => {
+        const isLocal = localIds.has(s.id);
+        const parent = s.parent_strain != null && s.parent_strain > 0 ? byId.get(s.parent_strain) : null;
+        const parentTag = parent
+          ? `<span class="pec-lineage">↳ ${esc(parent.name)}</span>`
+          : s.parent_strain != null && s.parent_strain > 0
+          ? `<span class="pec-lineage">↳ Strain #${s.parent_strain}</span>`
+          : `<span class="pec-lineage">◈ root</span>`;
+        const icons = [
+          Number(s.waterborne ?? 0) > 0 ? `<span class="pec-mode pec-water" title="Waterborne ${s.waterborne}">💧</span>` : "",
+          Number(s.airborne ?? 0) > 0 ? `<span class="pec-mode pec-air" title="Airborne ${s.airborne}">🌬</span>` : "",
+          s.salt_hardy ? `<span class="pec-mode pec-salt" title="Salt-Hardy">❖</span>` : "",
+        ]
+          .filter(Boolean)
+          .join("");
+        return `
+          <div class="pec-row ${isLocal ? "pec-local" : ""}" data-tip="pathogen_strain">
+            <div class="pec-row-top">
+              <span class="pec-name-wrap">
+                <strong>☣ ${esc(s.name)}</strong>
+                ${isLocal ? `<span class="badge deceived">HERE</span>` : ""}
+                ${icons}
+              </span>
+              <span class="pec-cases"><strong>${fmtInt(s.active_cases ?? 0)}</strong> active${s.total_cases != null ? ` / ${fmtInt(s.total_cases)}` : ""}</span>
+            </div>
+            <div class="pec-row-sub">
+              ${parentTag}
+              <span class="pec-origin">origin ${esc(regionName(s.origin_region))} · T${s.born_tick ?? 0}</span>
+            </div>
+          </div>`;
+      })
+      .join("")}</div>`;
+  } else {
+    const histNote = allStrains.length > 0
+      ? ` (${allStrains.length} dormant historical strain${allStrains.length === 1 ? "" : "s"} archived)`
+      : "";
+    bodyHtml = `
+      <div class="pec-calm" data-tip="biosphere_ca">
+        <span class="pec-calm-dot"></span>
+        <span>🌿 Healthy cellular ecology — GrainCrop, SaltReed &amp; AmberMycelia balanced${esc(histNote)}.</span>
+      </div>`;
+  }
+
+  return `
+    <div class="card pathogen-ecology-card ${activeStrains.length > 0 ? "has-active-strains" : ""}" data-region="${r.id}">
+      <div class="card-head-row">
+        <h3><span class="tip-term" data-tip="pathogen_strain">☣ Pathogen &amp; Ecology Tracker</span></h3>
+        <button type="button" class="jump-link" id="btn-inspect-full-lineage" data-open-tale="pathogens" data-tip="valley_tale">[📖 Full Lineage]</button>
+      </div>
+      ${bodyHtml}
+    </div>`;
+}
+
 // === [INSPECT] TAB: HUMAN-FIRST STATUS + FULL TELEMETRY ===
 function renderInspectTab() {
   const el = $("tab-inspect");
@@ -3631,6 +3733,7 @@ function renderInspectTab() {
             <div class="official-name-row">
               <strong class="official-name">${esc(c.name)}</strong>
               <span class="badge official-role">${esc(officeLbl)}</span>
+              ${c.person_id != null ? `<button type="button" class="official-resident-pill" data-visit-region="${r.id}" data-visit-person="${c.person_id}" data-tip="human_fsm" title="Zoom into ${esc(r.name)} and open ${esc(c.name)}'s Citizen Life Card">[👤 Resident]</button>` : ""}
               <span class="official-id">e${c.id}</span>
             </div>
             <div class="official-badges">
@@ -3662,6 +3765,7 @@ function renderInspectTab() {
   });
   const citizenLifeCard = renderCitizenLifeCardHtml(r);
   const livingSummaryCard = renderLivingSummaryCardHtml(r, w);
+  const pathogenEcologyCard = renderPathogenEcologyCardHtml(r, w);
 
   el.innerHTML = `
     ${navBar}
@@ -3669,6 +3773,7 @@ function renderInspectTab() {
     ${courierCard}
     ${hotspotCard}
     ${livingSummaryCard}
+    ${pathogenEcologyCard}
     <div class="card" data-region="${r.id}">
       <div class="card-head-row">
         <h3>⌂ ${esc(r.name)} (e${r.id})</h3>
@@ -3790,6 +3895,22 @@ function bindInspectNav(r) {
       meetBtn.onclick = () => {
         const rid = Number(meetBtn.dataset.meetRegion);
         meetCitizenInRegion(Number.isFinite(rid) ? rid : r?.id);
+      };
+    }
+    for (const vBtn of inspectEl.querySelectorAll("[data-visit-person]")) {
+      vBtn.onclick = (ev) => {
+        ev.stopPropagation();
+        const rid = Number(vBtn.dataset.visitRegion);
+        const pid = Number(vBtn.dataset.visitPerson);
+        if (Number.isFinite(pid)) {
+          visitCitizen(Number.isFinite(rid) ? rid : r?.id, pid);
+        }
+      };
+    }
+    for (const tLink of inspectEl.querySelectorAll("[data-open-tale]")) {
+      tLink.onclick = (ev) => {
+        ev.stopPropagation();
+        window.SiltTale?.open(tLink.dataset.openTale || "pathogens");
       };
     }
   }
@@ -4988,6 +5109,10 @@ window.addEventListener("keydown", (ev) => {
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (ev.key === "Escape") {
+    if (window.SiltTale?.isOpen?.()) {
+      window.SiltTale.close();
+      return;
+    }
     if (closeOnboardingOverlays()) {
       return;
     }
@@ -5131,6 +5256,9 @@ $("btn-iso-underground").onclick = () => {
 };
 if ($("btn-cinema-follow")) {
   $("btn-cinema-follow").onclick = () => toggleCinemaFollow();
+}
+if ($("btn-open-tale")) {
+  $("btn-open-tale").onclick = () => window.SiltTale?.open();
 }
 if ($("btn-open-tour")) {
   $("btn-open-tour").onclick = () => openTour(0);
@@ -5279,6 +5407,28 @@ initOnboarding({
     if (state.zoomedRegionId != null) exitSiteZoom();
   },
 });
+
+// === Public Hook for Valley Chronicle Storybook (web/tale.js) ===
+window.__SILT_STATE__ = state;
+window.SiltApp = {
+  visitCitizen: (regionId, personId) => visitCitizen(regionId, personId),
+  jumpToRegion: (regionId, opts) => jumpToRegion(regionId, opts),
+  getApiHeaders: () => {
+    const headers = {};
+    if (state.token) {
+      headers.Authorization = `Bearer ${state.token}`;
+    }
+    return headers;
+  },
+  getSnapshotFallback: () => ({
+    world: state.world,
+    chronicle: state.chronicle,
+    dispatches: state.dispatches,
+    couriersAll: state.couriersAll,
+    townDetail: state.townDetail,
+    replayTick: state.replayTick,
+  }),
+};
 
 // === Boot ===
 ensureIsoViewport();

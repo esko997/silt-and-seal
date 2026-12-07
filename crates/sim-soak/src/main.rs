@@ -1,4 +1,6 @@
 use protocol::*;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use sim_core::*;
 use sim_modules::default_v1_modules;
 use std::collections::BTreeMap;
@@ -343,7 +345,313 @@ fn run_seed(seed: u64, ticks: u64) -> SeedReport {
     rep
 }
 
+fn seed_extra_households_to_target(world: &mut WorldState, target_people: usize, seed: u64) {
+    if world.people.len() >= target_people {
+        return;
+    }
+    let region_ids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+    if region_ids.is_empty() {
+        return;
+    }
+
+    let citizen_first: &[&str] = &[
+        "Maren", "Bram", "Tala", "Orrin", "Ilsa", "Pell", "Yara", "Daro", "Sable", "Kestrel",
+        "Vane", "Nox", "Riven", "Harrow", "Cora", "Linden", "Sora", "Fenn", "Orla", "Bex",
+        "Jora", "Thane", "Vela", "Garr", "Nira", "Dax", "Milo", "Asha", "Torin", "Edda",
+    ];
+    let citizen_last: &[&str] = &[
+        "Saltborn", "Chalkhand", "Marl", "Sluicewright", "Ashfield", "Cisterner", "Reedweaver",
+        "Kilnstone", "Sporewalker", "Dune", "Wadi", "Flint", "Silt", "Tally", "Ochre", "Lichen",
+    ];
+    let role_weights: &[(HumanRole, usize)] = &[
+        (HumanRole::Farmer, 34),
+        (HumanRole::WaterBearer, 14),
+        (HumanRole::Stonecutter, 10),
+        (HumanRole::Builder, 10),
+        (HumanRole::Baker, 6),
+        (HumanRole::SporeForager, 6),
+        (HumanRole::Scribe, 5),
+        (HumanRole::Healer, 5),
+        (HumanRole::Guard, 5),
+        (HumanRole::Trader, 3),
+        (HumanRole::Elder, 2),
+    ];
+    let mut role_wheel = Vec::with_capacity(100);
+    for &(r, w) in role_weights {
+        for _ in 0..w {
+            role_wheel.push(r);
+        }
+    }
+
+    let mut next_household_id: u32 = world
+        .people
+        .iter()
+        .map(|p| p.household_id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut rng = ChaCha8Rng::seed_from_u64(seed ^ 0xB3EC_1000_0001);
+    let mut region_cursor = 0usize;
+
+    while world.people.len() < target_people {
+        let rid = region_ids[region_cursor % region_ids.len()];
+        region_cursor += 1;
+
+        let rname = world
+            .graph
+            .regions
+            .get(&rid)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| rid.to_string());
+        let maj_creed = world
+            .graph
+            .region_primary_site(rid)
+            .and_then(|sid| world.pops.get(&sid))
+            .and_then(|v| v.first())
+            .map(|c| c.creed.clone())
+            .unwrap_or_else(|| "cistern_orthodox".into());
+        let min_creed = if maj_creed == "cistern_orthodox" {
+            "salt_ascetic".to_string()
+        } else {
+            "cistern_orthodox".to_string()
+        };
+
+        let hh_id = next_household_id;
+        next_household_id = next_household_id.saturating_add(1);
+        let remaining = target_people - world.people.len();
+        let hh_size = rng.gen_range(2usize..=5usize).min(remaining);
+        let surname = citizen_last[rng.gen_range(0..citizen_last.len())];
+        let hh_creed = if rng.gen_bool(0.78) {
+            maj_creed
+        } else {
+            min_creed
+        };
+
+        let home_x = rng.gen_range(8u8..=15u8);
+        let home_y = rng.gen_range(12u8..=15u8);
+        let hh_start_idx = world.people.len();
+        let mut used_firsts: Vec<usize> = Vec::with_capacity(hh_size);
+
+        for member_i in 0..hh_size {
+            let pid = world.next_person_id;
+            world.next_person_id = world.next_person_id.saturating_add(1);
+            let mut fidx =
+                (pid as usize + rng.gen_range(0..citizen_first.len())) % citizen_first.len();
+            for _ in 0..citizen_first.len() {
+                if !used_firsts.contains(&fidx) {
+                    break;
+                }
+                fidx = (fidx + 1) % citizen_first.len();
+            }
+            used_firsts.push(fidx);
+            let fname = citizen_first[fidx];
+            let role = role_wheel[rng.gen_range(0..role_wheel.len())];
+            let (work_x, work_y) = match role {
+                HumanRole::Farmer => (
+                    rng.gen_range(8u8..=21u8),
+                    if rng.gen_bool(0.5) { 18 } else { 22 },
+                ),
+                HumanRole::WaterBearer => (rng.gen_range(6u8..=24u8), 20),
+                HumanRole::Stonecutter => (22, 10),
+                HumanRole::Builder => (rng.gen_range(10u8..=22u8), 14),
+                HumanRole::Baker | HumanRole::Trader => (16, 16),
+                HumanRole::SporeForager => (
+                    rng.gen_range(4u8..=26u8),
+                    rng.gen_range(24u8..=28u8),
+                ),
+                HumanRole::Scribe => (12, 10),
+                HumanRole::Healer | HumanRole::Elder => (18, 12),
+                HumanRole::Guard => (14, 14),
+            };
+            let honesty: u8 = if rng.gen_bool(0.85) {
+                rng.gen_range(65..=96)
+            } else {
+                rng.gen_range(25..=64)
+            };
+            let age: u16 = if member_i == 0 {
+                rng.gen_range(90..220)
+            } else {
+                rng.gen_range(35..190)
+            };
+
+            world.people.push(Person {
+                id: pid,
+                name: format!("{fname} {surname}"),
+                age_seasons: age,
+                household_id: hh_id,
+                region_id: rid,
+                x: home_x,
+                y: home_y,
+                home_x,
+                home_y,
+                work_x,
+                work_y,
+                target_x: work_x,
+                target_y: work_y,
+                role,
+                creed: hh_creed.clone(),
+                fsm_state: HumanFsmState::RestingHome,
+                hunger: rng.gen_range(15..55),
+                thirst: rng.gen_range(15..55),
+                energy: rng.gen_range(170..235),
+                health: rng.gen_range(210..255),
+                mood: rng.gen_range(10..45),
+                stress: rng.gen_range(5..25),
+                honesty,
+                diligence: rng.gen_range(45..95),
+                sociability: rng.gen_range(35..92),
+                skill: rng.gen_range(20..70),
+                coin: rng.gen_range(18..65),
+                carrying: None,
+                infection_strain: 0,
+                infection_stage: InfectionStage::Healthy,
+                infection_timer: 0,
+                immune_strains: Vec::new(),
+                ties: Vec::new(),
+                journal: vec![format!(
+                    "t0: Settled with family in {rname} as {}",
+                    role.as_str()
+                )],
+                alive: true,
+            });
+        }
+
+        let hh_end_idx = world.people.len();
+        let member_ids: Vec<u32> = world.people[hh_start_idx..hh_end_idx]
+            .iter()
+            .map(|p| p.id)
+            .collect();
+        for idx in hh_start_idx..hh_end_idx {
+            let my_id = world.people[idx].id;
+            for &oid in &member_ids {
+                if oid != my_id {
+                    world.people[idx].add_or_strengthen_tie(oid, TieKind::Family, 85);
+                }
+            }
+        }
+    }
+}
+
+fn run_bench_10k(regions: usize, ticks: u64) {
+    let seed = 2026u64;
+    let cfg = LegendsConfig {
+        region_count: regions,
+        actor_count: 4,
+        prehistory_years: 250,
+    };
+    let (mut world, bus) = LegendsGenerator::generate("bench_10k", seed, &cfg);
+    seed_extra_households_to_target(&mut world, 10_000, seed);
+
+    let mut engine = SimEngine::new(world, bus, default_v1_modules());
+    install_bot_policies(&mut engine);
+
+    let t0 = Instant::now();
+    for _ in 0..ticks {
+        engine.tick();
+    }
+    let elapsed = t0.elapsed();
+    let total_ms = elapsed.as_secs_f64() * 1000.0;
+    let ms_per_tick = if ticks > 0 {
+        total_ms / (ticks as f64)
+    } else {
+        0.0
+    };
+    let ticks_per_sec = if elapsed.as_secs_f64() > 0.0 {
+        (ticks as f64) / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    let actual_regions = engine.world.graph.regions.len();
+    let living_people = engine.world.people.iter().filter(|p| p.alive).count();
+    let bio_cells: usize = engine.world.biospheres.values().map(|b| b.cells.len()).sum();
+
+    let mstates = engine.module_states();
+    let raw_bytes = serde_json::to_string(&engine.world)
+        .expect("serialize world")
+        .len()
+        + serde_json::to_string(&mstates)
+            .expect("serialize module states")
+            .len();
+
+    let store = SqliteStore::open_in_memory().expect("sqlite in-memory");
+    store.save_snapshot(&engine).expect("save gzipped snapshot");
+    let gzip_bytes = store
+        .snapshot_blob_bytes(engine.world.tick)
+        .expect("query snapshot blob bytes")
+        .expect("snapshot row must exist");
+
+    let reloaded = store
+        .load_world_snapshot(engine.world.tick)
+        .expect("reload gzipped snapshot")
+        .expect("reloaded world must exist");
+    assert_eq!(reloaded.people.len(), engine.world.people.len());
+
+    let raw_snapshot_kb = raw_bytes as f64 / 1024.0;
+    let gzip_snapshot_kb = gzip_bytes as f64 / 1024.0;
+    let compression_ratio_pct = if raw_bytes > 0 {
+        (gzip_bytes as f64 / raw_bytes as f64) * 100.0
+    } else {
+        0.0
+    };
+    let final_state_hash = engine.state_hash();
+
+    println!("=== 10K-CITIZEN STRESS BENCHMARK ===");
+    println!("regions:               {actual_regions}");
+    println!("living_people:         {living_people}");
+    println!("bio_cells:             {bio_cells}");
+    println!("ticks:                 {ticks}");
+    println!("total_ms:              {total_ms:.2}");
+    println!("ms_per_tick:           {ms_per_tick:.2}");
+    println!("ticks_per_sec:         {ticks_per_sec:.2}");
+    println!("raw_snapshot_kb:       {raw_snapshot_kb:.2}");
+    println!("gzip_snapshot_kb:      {gzip_snapshot_kb:.2}");
+    println!("compression_ratio_pct: {compression_ratio_pct:.2}%");
+    println!("final_state_hash:      {final_state_hash}");
+}
+
 fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut bench_10k = false;
+    let mut bench_regions: usize = 20;
+    let mut bench_ticks: u64 = 100;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bench-10k" => bench_10k = true,
+            "--regions" => {
+                if let Some(v) = args.get(i + 1) {
+                    bench_regions = v.parse::<usize>().expect("--regions expects an integer");
+                    i += 1;
+                }
+            }
+            "--ticks" => {
+                if let Some(v) = args.get(i + 1) {
+                    bench_ticks = v.parse::<u64>().expect("--ticks expects an integer");
+                    i += 1;
+                }
+            }
+            arg if arg.starts_with("--regions=") => {
+                bench_regions = arg["--regions=".len()..]
+                    .parse::<usize>()
+                    .expect("--regions expects an integer");
+            }
+            arg if arg.starts_with("--ticks=") => {
+                bench_ticks = arg["--ticks=".len()..]
+                    .parse::<u64>()
+                    .expect("--ticks expects an integer");
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if bench_10k {
+        run_bench_10k(bench_regions, bench_ticks);
+        return;
+    }
+
     println!("=== Silt & Seal — Phase 1 Headless Soak & Determinism Gate ===\n");
 
     // 1. Deterministic replay hash check (200 ticks run twice)

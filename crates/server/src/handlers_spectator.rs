@@ -3209,6 +3209,63 @@ fn organism_code(kind: OrganismKind) -> u8 {
     }
 }
 
+fn pathogen_strain_json(w: &sim_core::WorldState, s: &PathogenStrain) -> serde_json::Value {
+    let transmission = ((s.waterborne as u16 + s.airborne as u16) / 2) as u8;
+    serde_json::json!({
+        "id": s.id,
+        "name": s.name,
+        "parent_strain": s.parent_strain,
+        "transmission": transmission,
+        "severity": s.severity,
+        "waterborne": s.waterborne,
+        "airborne": s.airborne,
+        "born_tick": s.born_tick,
+        "origin_tick": s.born_tick,
+        "origin_region": s.origin_region,
+        "origin_region_name": resolve_region_name(w, s.origin_region),
+        "incubation_ticks": s.incubation_ticks,
+        "shedding_ticks": s.shedding_ticks,
+        "salt_hardy": s.salt_hardy,
+        "active_cases": s.active_cases,
+        "total_cases": s.total_cases,
+    })
+}
+
+fn is_storybook_event(ev: &WorldEvent) -> bool {
+    if ev.chronicle_tier >= ChronicleTier::Historic {
+        return true;
+    }
+    matches!(
+        ev.kind,
+        EventKind::TownFestivalHeld
+            | EventKind::OutbreakDeclared
+            | EventKind::PathogenEmerged
+            | EventKind::HealerTreatedOutbreak
+            | EventKind::CitizenMilestone
+            | EventKind::WorldScarFormed
+            | EventKind::ArmyMutinied
+            | EventKind::MercenaryDefected
+            | EventKind::CoupLaunched
+            | EventKind::SovereignExiled
+            | EventKind::ActorAbdicated
+            | EventKind::CodexAdopted
+            | EventKind::CodexInscribed
+            | EventKind::SectFounded
+            | EventKind::CreedSchism
+            | EventKind::RegionCaptured
+            | EventKind::BattleResolved
+            | EventKind::DebtDefaulted
+            | EventKind::CustomsSeized
+            | EventKind::VendettaFormed
+            | EventKind::ArchiveBurned
+            | EventKind::ArchiveStolen
+            | EventKind::LegendsMilestone
+            | EventKind::GmInjection
+            | EventKind::CourierDelivered
+            | EventKind::CourierAltered
+    )
+}
+
 /// Live individual human & 32x32 cellular biosphere detail for a single settlement (`GET /v1/spectator/town?region=eN`).
 pub async fn get_town_detail(
     State(state): State<AppState>,
@@ -3366,7 +3423,11 @@ pub async fn get_town_detail(
         .unwrap_or(0);
 
     let festivals_ready = population > 0 && sick_count == 0 && avg_mood >= 20.0;
-    let pathogen_strains: Vec<&PathogenStrain> = w.pathogen_strains.values().collect();
+    let pathogen_strains: Vec<serde_json::Value> = w
+        .pathogen_strains
+        .values()
+        .map(|s| pathogen_strain_json(w, s))
+        .collect();
 
     Ok(Json(serde_json::json!({
         "access_mode": mode.as_str(),
@@ -3470,6 +3531,7 @@ pub async fn get_world_snapshot(
                         "secret_coin_stash": c.secret_coin_stash,
                         "memories": latest_memories_json(c),
                         "has_vendetta": char_has_vendetta(w, c.id),
+                        "person_id": c.person_id,
                     })
                 });
             let region_officials: Vec<&sim_core::Character> = w
@@ -3509,6 +3571,7 @@ pub async fn get_world_snapshot(
                         "secret_coin_stash": c.secret_coin_stash,
                         "memories": latest_memories_json(c),
                         "has_vendetta": char_has_vendetta(w, c.id),
+                        "person_id": c.person_id,
                     })
                 })
                 .collect();
@@ -4242,6 +4305,7 @@ pub async fn get_world_snapshot(
                 "plotting_coup": c.plotting_coup,
                 "secret_food_stash": c.secret_food_stash,
                 "has_vendetta": char_has_vendetta(w, c.id),
+                "person_id": c.person_id,
                 "memories": latest_memories_json(c),
             })
         })
@@ -4328,7 +4392,11 @@ pub async fn get_world_snapshot(
     timeline_milestones.reverse();
 
     let sects: Vec<&SectDefinition> = w.sects.values().collect();
-    let pathogen_strains: Vec<&PathogenStrain> = w.pathogen_strains.values().collect();
+    let pathogen_strains: Vec<serde_json::Value> = w
+        .pathogen_strains
+        .values()
+        .map(|s| pathogen_strain_json(w, s))
+        .collect();
     let trace_start = w.policy_traces.len().saturating_sub(40);
     let policy_traces: Vec<serde_json::Value> = w.policy_traces[trace_start..]
         .iter()
@@ -4391,6 +4459,567 @@ pub async fn get_world_snapshot(
         "chronicle_dispatches": chronicle_dispatches,
         "crises": crises,
         "situation_digest": situation_digest,
+    })))
+}
+
+/// Complete Valley Chronicle Storybook & 1-click offline HTML export bundle (`GET /v1/spectator/chronicle-export`).
+pub async fn get_chronicle_export(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<TokenQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    let _mode = auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+
+    // 1. Valley-wide living citizens & cellular biosphere summary
+    let mut total_people: usize = 0;
+    let mut total_sick: usize = 0;
+    let mut mood_sum: i64 = 0;
+    let mut total_healers: usize = 0;
+    let mut total_builders: usize = 0;
+    for p in w.people.iter().filter(|p| p.alive) {
+        total_people += 1;
+        mood_sum += p.mood as i64;
+        if p.infection_stage != InfectionStage::Healthy {
+            total_sick += 1;
+        }
+        if p.role == HumanRole::Healer {
+            total_healers += 1;
+        }
+        if p.role == HumanRole::Builder {
+            total_builders += 1;
+        }
+    }
+    let avg_mood = if total_people > 0 {
+        ((mood_sum as f64 / total_people as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+
+    let mut crop_cells: usize = 0;
+    let mut reed_cells: usize = 0;
+    let mut lichen_cells: usize = 0;
+    let mut mycelia_cells: usize = 0;
+    let mut pathogen_cells: usize = 0;
+    for grid in w.biospheres.values() {
+        for cell in &grid.cells {
+            match cell.organism {
+                OrganismKind::GrainCrop => crop_cells += 1,
+                OrganismKind::SaltReed => reed_cells += 1,
+                OrganismKind::AlkaliLichen => lichen_cells += 1,
+                OrganismKind::AmberMycelia => mycelia_cells += 1,
+                OrganismKind::None | OrganismKind::SporeCap => {}
+            }
+            if cell.pathogen_load > 0 {
+                pathogen_cells += 1;
+            }
+        }
+    }
+    let active_strains_count = w
+        .pathogen_strains
+        .values()
+        .filter(|s| s.active_cases > 0)
+        .count();
+
+    let living_summary = serde_json::json!({
+        "total_citizens": total_people,
+        "sick_count": total_sick,
+        "avg_mood": avg_mood,
+        "healers": total_healers,
+        "builders": total_builders,
+        "crop_cells": crop_cells,
+        "reed_cells": reed_cells,
+        "lichen_cells": lichen_cells,
+        "mycelia_cells": mycelia_cells,
+        "pathogen_cells": pathogen_cells,
+        "active_strains": active_strains_count,
+    });
+
+    let total_scars: usize = w.graph.regions.values().map(|r| r.scars.len()).sum();
+    let total_fsms: usize = w.actor_fsms.values().map(|v| v.len()).sum();
+    let year = (w.tick / 120) + 1;
+    let era = if total_scars >= 2 {
+        "Age of Scars"
+    } else if total_sick >= 12 || active_strains_count >= 2 {
+        "Age of Contagion"
+    } else if w.sects.len() >= 2 {
+        "Age of Schisms"
+    } else if total_fsms >= 2 {
+        "Age of Automata"
+    } else {
+        "Age of the Salt Basins"
+    };
+
+    // 2. Sovereign & Non-State Actors with FSMs and Codex-Chips
+    let actors: Vec<serde_json::Value> = w
+        .graph
+        .actors
+        .values()
+        .map(|a| {
+            let owned_regions = w.graph.actor_regions(a.id);
+            let owned_sites: std::collections::BTreeSet<SiteId> =
+                w.graph.actor_sites(a.id).into_iter().collect();
+            let treasury = w
+                .currencies
+                .get(&a.id)
+                .map(|c| (c.treasury_coin * 10.0).round() / 10.0)
+                .unwrap_or(0.0);
+            let (est_sum, est_cnt) = w
+                .graph
+                .estates
+                .values()
+                .filter(|e| owned_regions.contains(&e.region_id))
+                .fold((0.0_f64, 0usize), |(s, c), e| (s + e.loyalty, c + 1));
+            let reputation = if est_cnt > 0 {
+                ((est_sum / est_cnt as f64) * 100.0).round() / 100.0
+            } else if let Some(cur) = w.currencies.get(&a.id) {
+                (cur.fx_vs_salvage.clamp(0.0, 1.0) * 100.0).round() / 100.0
+            } else {
+                0.5
+            };
+            let avg_unrest = if owned_regions.is_empty() {
+                0.0
+            } else {
+                let sum: f64 = owned_regions
+                    .iter()
+                    .map(|rid| {
+                        w.truth
+                            .get_measured(*rid, "unrest")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.0)
+                    })
+                    .sum();
+                sum / owned_regions.len() as f64
+            };
+            let status = if !a.active {
+                "fallen"
+            } else if a.actor_kind == ActorKind::Exile {
+                "exiled"
+            } else if w
+                .currencies
+                .get(&a.id)
+                .map(|c| c.credit_frozen_until > w.tick)
+                .unwrap_or(false)
+            {
+                "bankrupt"
+            } else if avg_unrest > 0.65 {
+                "distressed"
+            } else {
+                "stable"
+            };
+            let regions_held: Vec<String> = owned_regions
+                .iter()
+                .map(|rid| resolve_region_name(w, *rid))
+                .collect();
+            let fsms: Vec<serde_json::Value> = w
+                .actor_fsms
+                .get(&a.id)
+                .map(|list| {
+                    list.iter()
+                        .map(|f| {
+                            serde_json::json!({
+                                "name": f.name,
+                                "init_state": f.init_state,
+                                "trigger_count": f.trigger_count,
+                                "last_fired_tick": f.last_fired_tick,
+                                "transition_count": f.transitions.len(),
+                                "source": f.source,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let codex_chips: Vec<serde_json::Value> = w
+                .graph
+                .archives
+                .values()
+                .filter(|arc| owned_sites.contains(&arc.site_id))
+                .flat_map(|arc| arc.entries.values())
+                .filter(|e| e.kind == EntryKind::CodexChip)
+                .map(|e| {
+                    serde_json::json!({
+                        "entry_id": e.entry_id,
+                        "title": e.title,
+                        "clarity": e.clarity,
+                        "authored_tick": e.authored_tick,
+                        "provenance": e.provenance,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": a.id,
+                "name": a.name,
+                "kind": a.actor_kind,
+                "treasury": treasury,
+                "reputation": reputation,
+                "status": status,
+                "region_count": owned_regions.len(),
+                "regions_held": regions_held,
+                "fsms": fsms,
+                "codex_chips": codex_chips,
+            })
+        })
+        .collect();
+
+    // 3. All ChronicleDispatches persisted in SQLite (chronological order)
+    let mut raw_dispatches = rt.store.list_chronicle_dispatches(1000).unwrap_or_default();
+    raw_dispatches.reverse();
+    let dispatches: Vec<serde_json::Value> = raw_dispatches
+        .into_iter()
+        .map(|d| {
+            let spot_name = d.spotlight_region.map(|rid| resolve_region_name(w, rid));
+            serde_json::json!({
+                "id": d.id,
+                "from_tick": d.from_tick,
+                "to_tick": d.to_tick,
+                "headline": d.headline,
+                "summary": d.body,
+                "body": d.body,
+                "bullets": d.bullets,
+                "spotlight_region": d.spotlight_region,
+                "spotlight_region_name": spot_name,
+                "tags": d.tags,
+                "model": d.model,
+                "created_at_unix": d.created_at_epoch,
+                "created_at_epoch": d.created_at_epoch,
+            })
+        })
+        .collect();
+
+    // 4. Top ~18 Notable Living Citizens across the valley
+    let mut governor_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut official_pids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    for c in w.graph.characters.values().filter(|c| c.alive) {
+        if let Some(pid) = c.person_id {
+            official_pids.insert(pid);
+            if c.office == OfficeKind::Governor {
+                governor_pids.insert(pid);
+            }
+        }
+    }
+    let mut scored_people: Vec<(i64, &Person)> = w
+        .people
+        .iter()
+        .filter(|p| p.alive)
+        .map(|p| {
+            let mut score: i64 = 0;
+            if governor_pids.contains(&p.id) {
+                score += 500;
+            } else if official_pids.contains(&p.id) {
+                score += 350;
+            }
+            score += (p.journal.len().min(4) as i64) * 60;
+            if matches!(
+                p.role,
+                HumanRole::Healer | HumanRole::Builder | HumanRole::Scribe | HumanRole::Elder
+            ) {
+                score += 75;
+            }
+            if matches!(
+                p.fsm_state,
+                HumanFsmState::HealingNeighbor
+                    | HumanFsmState::BuildingTile
+                    | HumanFsmState::SickAtHome
+                    | HumanFsmState::Migrating
+            ) {
+                score += 55;
+            }
+            if p.infection_stage != InfectionStage::Healthy {
+                score += 45;
+            }
+            score += (p.skill as i64) / 2;
+            score += (p.age_seasons / 4) as i64;
+            (score, p)
+        })
+        .collect();
+    scored_people.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.id.cmp(&b.1.id)));
+
+    let mut selected_people: Vec<&Person> = Vec::with_capacity(18);
+    let mut selected_ids: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    let mut per_region: std::collections::BTreeMap<RegionId, usize> =
+        std::collections::BTreeMap::new();
+    for &(_, p) in &scored_people {
+        if selected_people.len() >= 18 {
+            break;
+        }
+        let cnt = per_region.entry(p.region_id).or_insert(0);
+        if *cnt < 3 {
+            *cnt += 1;
+            selected_ids.insert(p.id);
+            selected_people.push(p);
+        }
+    }
+    for &(_, p) in &scored_people {
+        if selected_people.len() >= 18 {
+            break;
+        }
+        if selected_ids.insert(p.id) {
+            selected_people.push(p);
+        }
+    }
+    let notable_citizens: Vec<serde_json::Value> = selected_people
+        .into_iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "person_id": p.id,
+                "name": p.name,
+                "region_id": p.region_id,
+                "region_name": resolve_region_name(w, p.region_id),
+                "vocation": p.role.as_str(),
+                "creed": p.creed,
+                "age": (p.age_seasons / 4).max(1),
+                "age_seasons": p.age_seasons,
+                "health": p.health,
+                "mood": p.mood,
+                "skill": p.skill,
+                "is_governor": governor_pids.contains(&p.id),
+                "state": p.fsm_state.as_str(),
+                "fsm_state": p.fsm_state.as_str(),
+                "infection_stage": p.infection_stage,
+                "infection_strain": p.infection_strain,
+                "recent_diary": p.journal,
+            })
+        })
+        .collect();
+
+    // 5. Pathogen lineage with resolved origin_region_name
+    let pathogen_lineage: Vec<serde_json::Value> = w
+        .pathogen_strains
+        .values()
+        .map(|s| pathogen_strain_json(w, s))
+        .collect();
+
+    // 6. Permanent World Scars across regions
+    let mut scars_raw: Vec<(u64, RegionId, &str, &sim_core::WorldScar)> = Vec::new();
+    for r in w.graph.regions.values() {
+        for sc in &r.scars {
+            scars_raw.push((sc.formed_tick, r.id, r.name.as_str(), sc));
+        }
+    }
+    scars_raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let world_scars: Vec<serde_json::Value> = scars_raw
+        .into_iter()
+        .map(|(_, rid, rname, sc)| {
+            serde_json::json!({
+                "region_id": rid,
+                "region_name": rname,
+                "kind": sc.kind,
+                "kind_label": scar_kind_display(sc.kind),
+                "tick": sc.formed_tick,
+                "formed_tick": sc.formed_tick,
+                "cause": sc.summary,
+                "summary": sc.summary,
+            })
+        })
+        .collect();
+
+    // 7. Emergent Sects
+    let sects: Vec<serde_json::Value> = w
+        .sects
+        .values()
+        .map(|sect| {
+            let pop_adherents: i64 = w
+                .pops
+                .values()
+                .flat_map(|list| list.iter())
+                .filter(|c| c.size > 0 && (c.creed == sect.id || c.creed == sect.name))
+                .map(|c| c.size)
+                .sum();
+            let adherents: i64 = if pop_adherents > 0 {
+                pop_adherents
+            } else {
+                w.people
+                    .iter()
+                    .filter(|p| p.alive && (p.creed == sect.id || p.creed == sect.name))
+                    .count() as i64
+            };
+            let mut creed_counts: std::collections::BTreeMap<&str, i64> =
+                std::collections::BTreeMap::new();
+            if let Some(reg) = w.graph.regions.get(&sect.origin_region) {
+                for &sid in &reg.site_ids {
+                    if let Some(list) = w.pops.get(&sid) {
+                        for c in list {
+                            if c.size > 0 && c.creed != sect.id && c.creed != sect.name {
+                                *creed_counts.entry(c.creed.as_str()).or_insert(0) += c.size;
+                            }
+                        }
+                    }
+                }
+            }
+            let parent_creed = creed_counts
+                .into_iter()
+                .max_by_key(|&(_, sz)| sz)
+                .map(|(cr, _)| cr.to_string())
+                .or_else(|| {
+                    w.truth
+                        .get_measured(sect.origin_region, "pop.dominant_creed")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty() && *s != sect.id && *s != sect.name)
+                        .map(|s| s.to_string())
+                })
+                .unwrap_or_else(|| "basin_orthodoxy".to_string());
+            let tenets: Vec<&'static str> = sect.tenets.iter().map(|t| t.as_str()).collect();
+            serde_json::json!({
+                "id": sect.id,
+                "name": sect.name,
+                "parent_creed": parent_creed,
+                "tenets": tenets,
+                "adherents": adherents,
+                "origin_region": sect.origin_region,
+                "origin_region_name": resolve_region_name(w, sect.origin_region),
+                "origin_tick": sect.formed_tick,
+                "formed_tick": sect.formed_tick,
+                "color_hex": sect.color_hex,
+            })
+        })
+        .collect();
+
+    // 8. Top 12 most recent diplomatic/courier letters (in-flight + delivered)
+    struct LetterEntry {
+        tick: u64,
+        payload_id: EntityId,
+        from_name: String,
+        to_name: String,
+        subject: String,
+        body: String,
+        sealed: bool,
+        tampered: bool,
+        intercepted: bool,
+    }
+    let mut letter_map: std::collections::BTreeMap<EntityId, LetterEntry> =
+        std::collections::BTreeMap::new();
+    for c in w.graph.couriers.values().filter(|c| !c.is_bureaucratic) {
+        let p = &c.payload;
+        letter_map.insert(
+            p.payload_id,
+            LetterEntry {
+                tick: p.dispatched_tick,
+                payload_id: p.payload_id,
+                from_name: resolve_actor_name(w, p.claimed_sender),
+                to_name: resolve_actor_name(w, p.intended_recipient),
+                subject: p.subject.clone(),
+                body: p.body.clone(),
+                sealed: p.seal_integrity == SealState::Intact,
+                tampered: p.tampered,
+                intercepted: p.tampered || p.seal_integrity != SealState::Intact,
+            },
+        );
+    }
+    for ledger in w.ledgers.values() {
+        for dc in &ledger.courier_inbox {
+            let p = &dc.payload;
+            let intercepted =
+                dc.intercepted_copy || p.tampered || p.seal_integrity != SealState::Intact;
+            letter_map
+                .entry(p.payload_id)
+                .and_modify(|existing| {
+                    existing.tampered = existing.tampered || p.tampered;
+                    existing.intercepted = existing.intercepted || intercepted;
+                    if p.seal_integrity != SealState::Intact {
+                        existing.sealed = false;
+                    }
+                })
+                .or_insert_with(|| LetterEntry {
+                    tick: p.dispatched_tick,
+                    payload_id: p.payload_id,
+                    from_name: resolve_actor_name(w, p.claimed_sender),
+                    to_name: resolve_actor_name(w, p.intended_recipient),
+                    subject: p.subject.clone(),
+                    body: p.body.clone(),
+                    sealed: p.seal_integrity == SealState::Intact,
+                    tampered: p.tampered,
+                    intercepted,
+                });
+        }
+    }
+    let mut letters: Vec<LetterEntry> = letter_map.into_values().collect();
+    letters.sort_by(|a, b| {
+        b.tick
+            .cmp(&a.tick)
+            .then_with(|| b.payload_id.0.cmp(&a.payload_id.0))
+    });
+    letters.truncate(12);
+    let top_letters: Vec<serde_json::Value> = letters
+        .into_iter()
+        .map(|l| {
+            serde_json::json!({
+                "tick": l.tick,
+                "from_name": l.from_name,
+                "to_name": l.to_name,
+                "sender_name": l.from_name,
+                "recipient_name": l.to_name,
+                "subject": l.subject,
+                "body": l.body,
+                "sealed": l.sealed,
+                "tampered": l.tampered,
+                "intercepted": l.intercepted,
+            })
+        })
+        .collect();
+
+    // 9. Up to 24 recent dramatic/historic chronicle events
+    let mut chosen_events: Vec<&WorldEvent> = Vec::with_capacity(24);
+    let mut chosen_seqs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    for ev in rt.engine.bus.history.iter().rev() {
+        if chosen_events.len() >= 24 {
+            break;
+        }
+        if is_storybook_event(ev) && chosen_seqs.insert(ev.seq) {
+            chosen_events.push(ev);
+        }
+    }
+    if chosen_events.len() < 12 {
+        for ev in rt.engine.bus.history.iter().rev() {
+            if chosen_events.len() >= 24 {
+                break;
+            }
+            if ev.chronicle_tier >= ChronicleTier::Notable && chosen_seqs.insert(ev.seq) {
+                chosen_events.push(ev);
+            }
+        }
+    }
+    chosen_events.sort_by_key(|ev| (ev.tick, ev.seq));
+    let notable_events: Vec<serde_json::Value> = chosen_events
+        .into_iter()
+        .map(|ev| {
+            serde_json::json!({
+                "seq": ev.seq,
+                "tick": ev.tick,
+                "kind": ev.kind,
+                "tier": ev.chronicle_tier,
+                "narration": narrate_event(w, ev),
+                "primary_entity": ev.primary_entity,
+                "region_name": resolve_region_name(w, ev.primary_entity),
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "generated_tick": w.tick,
+        "tick": w.tick,
+        "world_id": w.world_id,
+        "era": era,
+        "year": year,
+        "season": w.season(),
+        "seed": w.seed,
+        "regions_count": w.graph.regions.len(),
+        "towns_count": w.graph.regions.len(),
+        "total_people": total_people,
+        "living_citizens_count": total_people,
+        "living_summary": living_summary,
+        "actors": actors,
+        "dispatches": dispatches,
+        "notable_citizens": notable_citizens,
+        "pathogen_lineage": &pathogen_lineage,
+        "pathogen_strains": &pathogen_lineage,
+        "world_scars": world_scars,
+        "sects": sects,
+        "top_letters": &top_letters,
+        "sealed_letters": &top_letters,
+        "notable_events": &notable_events,
+        "historic_events": &notable_events,
     })))
 }
 
@@ -4698,5 +5327,137 @@ async fn handle_spectator_ws(
         if socket.send(Message::Text(msg.into())).await.is_err() {
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build_router;
+
+    #[tokio::test]
+    async fn chronicle_export_returns_bundle_under_public_spectator_mode() {
+        let (state, _bundle) =
+            AppState::bootstrap("chronicle_export_unit", 42, None, 1000, true).unwrap();
+        state.set_public_spectator(true).await;
+
+        {
+            let mut rt = state.inner.write().await;
+            let first_rid = rt.engine.world.graph.regions.keys().next().copied();
+            rt.store
+                .record_chronicle_dispatch(&ChronicleDispatchRequest {
+                    from_tick: 0,
+                    to_tick: 15,
+                    model: "test-model".into(),
+                    headline: "Salt Reeds Rise Along the Canals".into(),
+                    body: "Healers and reed-cutters steadied the valley.".into(),
+                    bullets: vec!["Reeds filtered the northern sluice.".into()],
+                    spotlight_region: first_rid,
+                    tags: vec!["ecology".into(), "civic".into()],
+                })
+                .unwrap();
+            rt.step_one_tick_locked();
+        }
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+
+            // 1. Chronicle export bundle returns 200 under public spectator mode with all expected keys
+            let mut resp = client
+                .get(&format!("{base}/v1/spectator/chronicle-export"))
+                .call()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let export: serde_json::Value = resp.body_mut().read_json().unwrap();
+            for key in [
+                "generated_tick",
+                "era",
+                "year",
+                "season",
+                "seed",
+                "regions_count",
+                "total_people",
+                "living_summary",
+                "actors",
+                "dispatches",
+                "notable_citizens",
+                "pathogen_lineage",
+                "world_scars",
+                "sects",
+                "top_letters",
+                "notable_events",
+            ] {
+                assert!(
+                    export.get(key).is_some(),
+                    "missing key '{key}' in /v1/spectator/chronicle-export"
+                );
+            }
+            assert_eq!(export["generated_tick"].as_u64(), Some(1));
+            assert_eq!(export["seed"].as_u64(), Some(42));
+            let dispatches = export["dispatches"].as_array().unwrap();
+            assert_eq!(dispatches.len(), 1);
+            assert_eq!(
+                dispatches[0]["headline"].as_str(),
+                Some("Salt Reeds Rise Along the Canals")
+            );
+            assert!(dispatches[0].get("summary").is_some());
+            assert!(dispatches[0].get("created_at_unix").is_some());
+            assert!(!export["actors"].as_array().unwrap().is_empty());
+
+            // 2. World snapshot exposes person_id on governors/officials and rich pathogen_strains
+            let mut wresp = client
+                .get(&format!("{base}/v1/spectator/world"))
+                .call()
+                .unwrap();
+            assert_eq!(wresp.status().as_u16(), 200);
+            let world: serde_json::Value = wresp.body_mut().read_json().unwrap();
+            let regions = world["regions"].as_array().unwrap();
+            assert!(!regions.is_empty());
+            if let Some(gov) = regions.iter().find_map(|r| r.get("governor").filter(|v| v.is_object())) {
+                assert!(
+                    gov.as_object().unwrap().contains_key("person_id"),
+                    "governor object should expose person_id"
+                );
+            }
+            if let Some(strain) = world["pathogen_strains"]
+                .as_array()
+                .and_then(|arr| arr.first())
+            {
+                for skey in [
+                    "id",
+                    "name",
+                    "parent_strain",
+                    "transmission",
+                    "severity",
+                    "waterborne",
+                    "airborne",
+                    "origin_tick",
+                    "origin_region",
+                    "origin_region_name",
+                    "active_cases",
+                    "total_cases",
+                ] {
+                    assert!(
+                        strain.as_object().unwrap().contains_key(skey),
+                        "pathogen_strains entry missing key '{skey}'"
+                    );
+                }
+            }
+        });
+
+        handle.await.unwrap();
+        server_task.abort();
     }
 }
