@@ -412,6 +412,7 @@ impl LegendsGenerator {
                         plotting_coup: false,
                         secret_food_stash: 0,
                         secret_coin_stash: 0.0,
+                        memories: Vec::new(),
                     },
                 );
                 world
@@ -447,6 +448,7 @@ impl LegendsGenerator {
                     plotting_coup: false,
                     secret_food_stash: 0,
                     secret_coin_stash: 0.0,
+                    memories: Vec::new(),
                 },
             );
             let army_id = world.graph.alloc_id();
@@ -473,6 +475,40 @@ impl LegendsGenerator {
                 .graph
                 .office_assignment
                 .insert((army_id, OfficeKind::General), gen_id);
+
+            // Seed dynastic Kin & Protege ties within the actor's starting court
+            let actor_govs: Vec<CharacterId> = world
+                .graph
+                .characters
+                .values()
+                .filter(|c| c.home_actor_id == aid && c.office == OfficeKind::Governor)
+                .map(|c| c.id)
+                .collect();
+            if let Some(&border_gov) = actor_govs.last() {
+                world.graph.relationships.push(RelationshipEdge {
+                    from: gen_id,
+                    to: border_gov,
+                    kind: RelationKind::Kin,
+                    intensity: 0.85,
+                    since_tick: 0,
+                });
+                world.graph.relationships.push(RelationshipEdge {
+                    from: border_gov,
+                    to: gen_id,
+                    kind: RelationKind::Kin,
+                    intensity: 0.85,
+                    since_tick: 0,
+                });
+            }
+            if actor_govs.len() >= 2 {
+                world.graph.relationships.push(RelationshipEdge {
+                    from: actor_govs[1],
+                    to: actor_govs[0],
+                    kind: RelationKind::Protege,
+                    intensity: 0.65,
+                    since_tick: 0,
+                });
+            }
         }
 
         // 6. Seed SiteMarkets and Multi-Creed x Multi-Profession POP cohorts at every region's primary settlement

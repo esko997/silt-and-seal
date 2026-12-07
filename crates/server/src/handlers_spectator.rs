@@ -385,6 +385,51 @@ fn payload_entity(p: &serde_json::Value, key: &str) -> Option<EntityId> {
     }
 }
 
+fn payload_str_or_entity<F>(
+    p: &serde_json::Value,
+    keys: &[&str],
+    resolve_id: F,
+) -> Option<String>
+where
+    F: Fn(EntityId) -> String,
+{
+    for key in keys {
+        if let Some(id) = payload_entity(p, key) {
+            return Some(resolve_id(id));
+        }
+        if let Some(s) = p
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+fn latest_memories_json(c: &sim_core::Character) -> Vec<serde_json::Value> {
+    let start = c.memories.len().saturating_sub(5);
+    c.memories[start..]
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "tick": m.tick,
+                "kind": m.kind,
+                "summary": m.summary,
+            })
+        })
+        .collect()
+}
+
+fn char_has_vendetta(w: &sim_core::WorldState, char_id: CharacterId) -> bool {
+    w.graph
+        .relationships
+        .iter()
+        .any(|edge| edge.from == char_id && edge.kind == sim_core::RelationKind::Vendetta)
+}
+
 fn resolve_entity_name(w: &sim_core::WorldState, id: EntityId) -> String {
     if let Some(r) = w.graph.regions.get(&id) {
         return r.name.clone();
@@ -1136,6 +1181,172 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
                 .unwrap_or_else(|| resolve_region_name(w, prim));
             format!("Mutinying {army} looted {amt} food from {rname}'s granaries!")
         }
+        EventKind::VendettaFormed => {
+            let avenger_id = payload_entity(p, "avenger")
+                .or_else(|| payload_entity(p, "from"))
+                .or_else(|| payload_entity(p, "character"))
+                .or_else(|| {
+                    if w.graph.characters.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.characters.contains_key(id))
+                    }
+                });
+            let avenger = payload_str_or_entity(
+                p,
+                &["avenger_name", "avenger", "from", "character"],
+                |id| resolve_char_name(w, id),
+            )
+            .or_else(|| avenger_id.map(|id| resolve_char_name(w, id)))
+            .unwrap_or_else(|| "A kinsman".into());
+            let target = payload_str_or_entity(
+                p,
+                &["target_name", "target", "target_actor", "to", "sovereign", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| {
+                if w.graph.actors.contains_key(&prim) {
+                    Some(resolve_actor_name(w, prim))
+                } else {
+                    ev.secondary_entities
+                        .iter()
+                        .copied()
+                        .find(|id| w.graph.actors.contains_key(id))
+                        .map(|id| resolve_actor_name(w, id))
+                }
+            })
+            .or_else(|| sec0.map(|id| resolve_actor_name(w, id)))
+            .unwrap_or_else(|| "the crown".into());
+            let victim = payload_str_or_entity(
+                p,
+                &["victim_name", "victim", "purged", "kin"],
+                |id| resolve_char_name(w, id),
+            )
+            .or_else(|| {
+                ev.secondary_entities
+                    .iter()
+                    .copied()
+                    .find(|id| Some(*id) != avenger_id && w.graph.characters.contains_key(id))
+                    .map(|id| resolve_char_name(w, id))
+            })
+            .unwrap_or_else(|| "their kin".into());
+            format!(
+                "BLOOD VENDETTA: {avenger} swore vengeance against {target} after the purge of {victim}!"
+            )
+        }
+        EventKind::IntelLeaked => {
+            let leaker_id = payload_entity(p, "leaker")
+                .or_else(|| payload_entity(p, "character"))
+                .or_else(|| payload_entity(p, "official"))
+                .or_else(|| {
+                    if w.graph.characters.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.characters.contains_key(id))
+                    }
+                });
+            let leaker = payload_str_or_entity(
+                p,
+                &["leaker_name", "leaker", "character_name", "character", "official"],
+                |id| resolve_char_name(w, id),
+            )
+            .or_else(|| leaker_id.map(|id| resolve_char_name(w, id)))
+            .unwrap_or_else(|| "A disloyal official".into());
+            let region = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .or_else(|| {
+                if w.graph.regions.contains_key(&prim) {
+                    Some(resolve_region_name(w, prim))
+                } else {
+                    ev.secondary_entities
+                        .iter()
+                        .copied()
+                        .find(|id| w.graph.regions.contains_key(id))
+                        .map(|id| resolve_region_name(w, id))
+                }
+            })
+            .or_else(|| {
+                leaker_id
+                    .and_then(|cid| w.graph.characters.get(&cid))
+                    .map(|c| resolve_region_name(w, c.location_region_id))
+            })
+            .unwrap_or_else(|| "the province".into());
+            let to_actor = payload_str_or_entity(
+                p,
+                &["to_actor_name", "to_actor", "recipient_name", "recipient", "rival", "to", "actor"],
+                |id| resolve_actor_name(w, id),
+            )
+            .or_else(|| {
+                ev.secondary_entities
+                    .iter()
+                    .copied()
+                    .find(|id| w.graph.actors.contains_key(id))
+                    .map(|id| resolve_actor_name(w, id))
+            })
+            .or_else(|| {
+                if w.graph.actors.contains_key(&prim) {
+                    Some(resolve_actor_name(w, prim))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| "a rival court".into());
+            format!("TREASON: {leaker} leaked ground-truth intel on {region} to {to_actor}!")
+        }
+        EventKind::SuccessionAppointed => {
+            let char_id = payload_entity(p, "character")
+                .or_else(|| payload_entity(p, "official"))
+                .or_else(|| payload_entity(p, "replacement"))
+                .or_else(|| {
+                    if w.graph.characters.contains_key(&prim) {
+                        Some(prim)
+                    } else {
+                        ev.secondary_entities
+                            .iter()
+                            .copied()
+                            .find(|id| w.graph.characters.contains_key(id))
+                    }
+                });
+            let name = payload_str_or_entity(
+                p,
+                &["name", "character_name", "official_name", "character", "official", "replacement"],
+                |id| resolve_char_name(w, id),
+            )
+            .or_else(|| char_id.map(|id| resolve_char_name(w, id)))
+            .unwrap_or_else(|| "A new official".into());
+            let region = payload_str_or_entity(
+                p,
+                &["region_name", "region", "region_id"],
+                |id| resolve_region_name(w, id),
+            )
+            .or_else(|| {
+                if w.graph.regions.contains_key(&prim) {
+                    Some(resolve_region_name(w, prim))
+                } else {
+                    ev.secondary_entities
+                        .iter()
+                        .copied()
+                        .find(|id| w.graph.regions.contains_key(id))
+                        .map(|id| resolve_region_name(w, id))
+                }
+            })
+            .or_else(|| {
+                char_id
+                    .and_then(|cid| w.graph.characters.get(&cid))
+                    .map(|c| resolve_region_name(w, c.location_region_id))
+            })
+            .unwrap_or_else(|| "the province".into());
+            format!("{name} was appointed to office in {region} with estate patronage.")
+        }
         EventKind::PolicyFired => {
             let aname = resolve_actor_name(w, prim);
             let pol = p.get("policy").and_then(|v| v.as_str()).unwrap_or("policy");
@@ -1212,6 +1423,8 @@ fn compute_crises_and_digest(
     let mut offline_alerts: Vec<String> = Vec::new();
     let mut contagion_alerts: Vec<(u32, String)> = Vec::new();
     let mut hoard_alerts: Vec<(i64, String)> = Vec::new();
+    let mut vendetta_alerts: Vec<String> = Vec::new();
+    let mut leak_alerts: Vec<String> = Vec::new();
     let fallback_rid = w.graph.regions.keys().next().copied().unwrap_or(EntityId(0));
 
     for r in w.graph.regions.values() {
@@ -1732,6 +1945,88 @@ fn compute_crises_and_digest(
         });
     }
 
+    // 7. Slice 2 (D2): Blood vendettas against sovereigns & recent intel leaks
+    for edge in &w.graph.relationships {
+        if edge.kind != sim_core::RelationKind::Vendetta {
+            continue;
+        }
+        let Some(c) = w.graph.characters.get(&edge.from) else {
+            continue;
+        };
+        if !c.alive || !w.graph.actors.contains_key(&edge.to) {
+            continue;
+        }
+        let target_name = resolve_actor_name(w, edge.to);
+        let rname = resolve_region_name(w, c.location_region_id);
+        let detail = format!(
+            "BLOOD VENDETTA: {} in {} swore vengeance against {} (intensity {:.2}, since t{})",
+            c.name, rname, target_name, edge.intensity, edge.since_tick
+        );
+        vendetta_alerts.push(detail.clone());
+        entries.push(CrisisEntry {
+            sev_rank: 0,
+            region_id: c.location_region_id,
+            json: serde_json::json!({
+                "kind": "blood_vendetta",
+                "severity": "crit",
+                "label": format!("{} vendetta vs {}", c.name, target_name),
+                "region_id": c.location_region_id,
+                "detail": detail,
+            }),
+        });
+    }
+
+    for ev in history
+        .iter()
+        .rev()
+        .filter(|e| {
+            e.kind == EventKind::IntelLeaked
+                && e.tick <= w.tick
+                && w.tick.saturating_sub(e.tick) <= 25
+        })
+        .take(4)
+    {
+        let narr = narrate_event(w, ev);
+        let reg_id = payload_entity(&ev.payload, "region")
+            .or_else(|| payload_entity(&ev.payload, "region_id"))
+            .or_else(|| {
+                if w.graph.regions.contains_key(&ev.primary_entity) {
+                    Some(ev.primary_entity)
+                } else {
+                    ev.secondary_entities
+                        .iter()
+                        .copied()
+                        .find(|id| w.graph.regions.contains_key(id))
+                }
+            })
+            .or_else(|| {
+                payload_entity(&ev.payload, "leaker")
+                    .or_else(|| {
+                        if w.graph.characters.contains_key(&ev.primary_entity) {
+                            Some(ev.primary_entity)
+                        } else {
+                            None
+                        }
+                    })
+                    .and_then(|cid| w.graph.characters.get(&cid))
+                    .map(|c| c.location_region_id)
+            })
+            .unwrap_or(fallback_rid);
+        let rname = resolve_region_name(w, reg_id);
+        leak_alerts.push(narr.clone());
+        entries.push(CrisisEntry {
+            sev_rank: 1,
+            region_id: reg_id,
+            json: serde_json::json!({
+                "kind": "intel_leak",
+                "severity": "fog",
+                "label": format!("Intel leak ({rname})"),
+                "region_id": reg_id,
+                "detail": narr,
+            }),
+        });
+    }
+
     entries.sort_by_key(|e| (e.sev_rank, e.region_id.0));
     let crises: Vec<serde_json::Value> = entries.into_iter().map(|e| e.json).collect();
 
@@ -1793,6 +2088,12 @@ fn compute_crises_and_digest(
     // Bullet C: Active coup plot / recent army mutiny / exiled or fallen realms / offline agents
     if let Some(m) = mutiny_alerts.first() {
         digest.push(m.clone());
+    }
+    if let Some(v) = vendetta_alerts.first() {
+        digest.push(v.clone());
+    }
+    if let Some(l) = leak_alerts.first() {
+        digest.push(l.clone());
     }
     if let Some((gov_name, reg_name, loy)) = coup_alerts.first() {
         let extra = if coup_alerts.len() > 1 {
@@ -2066,6 +2367,8 @@ pub async fn get_world_snapshot(
                     serde_json::json!({
                         "id": c.id,
                         "name": c.name,
+                        "office": c.office,
+                        "alive": c.alive,
                         "loyalty": c.loyalty,
                         "greed": c.greed,
                         "ambition": c.ambition,
@@ -2073,6 +2376,8 @@ pub async fn get_world_snapshot(
                         "plotting_coup": c.plotting_coup,
                         "secret_food_stash": c.secret_food_stash,
                         "secret_coin_stash": c.secret_coin_stash,
+                        "memories": latest_memories_json(c),
+                        "has_vendetta": char_has_vendetta(w, c.id),
                     })
                 });
             let region_officials: Vec<&sim_core::Character> = w
@@ -2102,6 +2407,7 @@ pub async fn get_world_snapshot(
                         "id": c.id,
                         "name": c.name,
                         "office": c.office,
+                        "alive": c.alive,
                         "loyalty": c.loyalty,
                         "greed": c.greed,
                         "ambition": c.ambition,
@@ -2109,6 +2415,8 @@ pub async fn get_world_snapshot(
                         "plotting_coup": c.plotting_coup,
                         "secret_food_stash": c.secret_food_stash,
                         "secret_coin_stash": c.secret_coin_stash,
+                        "memories": latest_memories_json(c),
+                        "has_vendetta": char_has_vendetta(w, c.id),
                     })
                 })
                 .collect();
@@ -2676,6 +2984,51 @@ pub async fn get_world_snapshot(
 
     let chronicle_dispatches = rt.store.list_chronicle_dispatches(12).unwrap_or_default();
 
+    let relationships: Vec<serde_json::Value> = w
+        .graph
+        .relationships
+        .iter()
+        .map(|edge| {
+            let from_char = w.graph.characters.get(&edge.from);
+            serde_json::json!({
+                "from": edge.from,
+                "from_name": resolve_char_name(w, edge.from),
+                "from_office": from_char.map(|c| c.office),
+                "from_region": from_char.map(|c| c.location_region_id),
+                "from_alive": from_char.map(|c| c.alive).unwrap_or(false),
+                "to": edge.to,
+                "to_name": resolve_entity_name(w, edge.to),
+                "kind": edge.kind,
+                "intensity": edge.intensity,
+                "since_tick": edge.since_tick,
+            })
+        })
+        .collect();
+
+    let characters: Vec<serde_json::Value> = w
+        .graph
+        .characters
+        .values()
+        .filter(|c| c.alive && matches!(c.office, OfficeKind::Governor | OfficeKind::General))
+        .map(|c| {
+            serde_json::json!({
+                "id": c.id,
+                "name": c.name,
+                "office": c.office,
+                "home_actor_id": c.home_actor_id,
+                "location_region_id": c.location_region_id,
+                "loyalty": c.loyalty,
+                "greed": c.greed,
+                "ambition": c.ambition,
+                "audit_fear": c.audit_fear,
+                "plotting_coup": c.plotting_coup,
+                "secret_food_stash": c.secret_food_stash,
+                "has_vendetta": char_has_vendetta(w, c.id),
+                "memories": latest_memories_json(c),
+            })
+        })
+        .collect();
+
     let (crises, situation_digest) =
         compute_crises_and_digest(w, &rt.engine.bus.history, &activity_alerts);
 
@@ -2704,6 +3057,8 @@ pub async fn get_world_snapshot(
         "currencies": currencies,
         "debts": debts,
         "refugees": refugees,
+        "relationships": relationships,
+        "characters": characters,
         "recent_events": recent_events,
         "chronicle_dispatches": chronicle_dispatches,
         "crises": crises,

@@ -654,4 +654,100 @@ mod tests {
             "expected sym:spore_cough symptom published on destination region"
         );
     }
+
+    #[test]
+    fn purge_creates_kin_vendetta_and_intel_leak() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("vendetta_test", 8080, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let (owner, gov_id, kin_id) = engine
+            .world
+            .graph
+            .relationships
+            .iter()
+            .find_map(|e| {
+                if e.kind != RelationKind::Kin {
+                    return None;
+                }
+                let from_ch = engine.world.graph.characters.get(&e.from)?;
+                let to_ch = engine.world.graph.characters.get(&e.to)?;
+                if from_ch.alive && to_ch.alive && from_ch.office == OfficeKind::Governor {
+                    Some((from_ch.home_actor_id, from_ch.id, to_ch.id))
+                } else if from_ch.alive && to_ch.alive && to_ch.office == OfficeKind::Governor {
+                    Some((to_ch.home_actor_id, to_ch.id, from_ch.id))
+                } else {
+                    None
+                }
+            })
+            .expect("expected Legends to seed an alive Governor with an alive Kin");
+
+        // Purge the Governor with Kin ties and step 1 tick
+        let mut purge_params = BTreeMap::new();
+        purge_params.insert("character".into(), FieldValue::Entity(gov_id));
+        engine.submit_order(owner, "purge", purge_params);
+        engine.step_n(1);
+
+        assert!(!engine.world.graph.characters[&gov_id].alive);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::SuccessionAppointed
+                    && e.secondary_entities.first().copied() == Some(owner)
+            }),
+            "expected SuccessionAppointed event for replacement official"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::VendettaFormed
+                    && e.primary_entity == kin_id
+                    && e.secondary_entities == vec![owner, gov_id]
+                    && e.chronicle_tier == ChronicleTier::Notable
+            }),
+            "expected Notable VendettaFormed event for grieving kin"
+        );
+        assert!(
+            engine.world.graph.relationships.iter().any(|e| {
+                e.from == kin_id && e.to == owner && e.kind == RelationKind::Vendetta
+            }),
+            "expected Vendetta relationship edge against sovereign"
+        );
+        assert!(
+            engine.world.graph.characters[&kin_id]
+                .memories
+                .iter()
+                .any(|m| m.kind == MemoryKind::LostKin && m.subject == Some(gov_id)),
+            "expected LostKin memory recorded on grieving kin"
+        );
+
+        // Step to the next % 20 == 0 tick and verify Vendetta intel leak into a rival ledger
+        let rem = 20 - (engine.world.tick % 20);
+        engine.step_n(rem);
+
+        let leak_ev = engine
+            .bus
+            .history
+            .iter()
+            .find(|e| e.kind == EventKind::IntelLeaked && e.primary_entity == kin_id)
+            .expect("expected IntelLeaked event from vendetta-bearing kin");
+        assert_eq!(leak_ev.chronicle_tier, ChronicleTier::Notable);
+        let leaked_region = leak_ev.secondary_entities[0];
+        let rival_id = leak_ev.secondary_entities[1];
+        assert_ne!(rival_id, owner);
+
+        let rival_ledger = engine
+            .world
+            .ledgers
+            .get(&rival_id)
+            .expect("expected rival EpistemicLedger to exist");
+        for field in ["stocks.food", "unrest", "garrison_strength"] {
+            let rec = rival_ledger
+                .get_field(leaked_region, field)
+                .unwrap_or_else(|| panic!("expected leaked field {field} in rival ledger"));
+            assert_eq!(
+                rec.source,
+                InfoSource::SpyReport(kin_id),
+                "expected {field} to arrive as SpyReport from leaker"
+            );
+        }
+    }
 }

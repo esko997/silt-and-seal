@@ -3,7 +3,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PoliticsV1 {
@@ -86,65 +86,161 @@ impl SimModule for PoliticsV1 {
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
         match order.verb.as_str() {
             "purge" => {
-                let Some(cid) = order.params.get("character").and_then(|v| v.as_entity()) else {
+                let Some(victim_id) = order.params.get("character").and_then(|v| v.as_entity()) else {
                     return Some(OrderOutcome::Rejected { reason: "missing character id".into() });
                 };
-                let Some(ch) = ctx.world.graph.characters.get_mut(&cid) else {
+                let Some(ch) = ctx.world.graph.characters.get_mut(&victim_id) else {
                     return Some(OrderOutcome::Rejected { reason: "unknown character".into() });
                 };
                 if ch.home_actor_id != order.actor_id || !ch.alive {
                     return Some(OrderOutcome::Rejected { reason: "character not alive in actor court".into() });
                 }
+                let victim_name = ch.name.clone();
                 let rid = ch.location_region_id;
                 let office = ch.office;
                 let estate_id = ch.estate_id;
                 ch.alive = false;
                 ch.plotting_coup = false;
 
+                let actor_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&order.actor_id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| order.actor_id.to_string());
+
+                // Find alive Kin/Protege tied to the purged victim (deduplicated & deterministic)
+                let mut grieving_kin = BTreeSet::new();
+                for e in &ctx.world.graph.relationships {
+                    if matches!(e.kind, RelationKind::Kin | RelationKind::Protege) {
+                        if e.to == victim_id && e.from != victim_id {
+                            if ctx.world.graph.characters.get(&e.from).map(|c| c.alive).unwrap_or(false) {
+                                grieving_kin.insert(e.from);
+                            }
+                        } else if e.from == victim_id && e.to != victim_id {
+                            if ctx.world.graph.characters.get(&e.to).map(|c| c.alive).unwrap_or(false) {
+                                grieving_kin.insert(e.to);
+                            }
+                        }
+                    }
+                }
+
                 // Tyrant's Dilemma: purging officials scares surviving officials into hiding failures!
                 *ctx.world.actor_purge_count.entry(order.actor_id).or_insert(0) += 1;
                 for other in ctx.world.graph.characters.values_mut() {
                     if other.home_actor_id == order.actor_id && other.alive {
-                        other.audit_fear = (other.audit_fear + 0.15).min(0.95);
                         other.self_preservation = (other.self_preservation + 0.10).min(0.98);
+                        if !grieving_kin.contains(&other.id) {
+                            other.audit_fear = (other.audit_fear + 0.12).min(0.98);
+                            other.push_memory(
+                                ctx.tick,
+                                MemoryKind::WitnessedPurge,
+                                Some(victim_id),
+                                format!("Witnessed purge of {}", victim_name),
+                            );
+                        } else {
+                            other.audit_fear = (other.audit_fear + 0.15).min(0.95);
+                        }
                     }
                 }
 
                 // Appoint replacement official
-                let new_id = ctx.world.graph.alloc_id();
-                ctx.world.graph.characters.insert(
-                    new_id,
-                    Character {
-                        id: new_id,
-                        name: format!("Warden #{}", new_id.0),
-                        home_actor_id: order.actor_id,
-                        estate_id,
-                        office,
-                        location_region_id: rid,
-                        alive: true,
-                        loyalty: ctx.rng.gen_range(0.55..0.85),
-                        greed: ctx.rng.gen_range(0.15..0.55),
-                        ambition: ctx.rng.gen_range(0.20..0.60),
-                        self_preservation: ctx.rng.gen_range(0.55..0.90),
-                        honor: ctx.rng.gen_range(0.30..0.75),
-                        audit_fear: 0.35,
-                        plotting_coup: false,
-                        secret_food_stash: 0,
-                        secret_coin_stash: 0.0,
-                    },
+                let rep_id = ctx.world.graph.alloc_id();
+                let rep_name = format!("Warden #{}", rep_id.0);
+                let mut replacement = Character {
+                    id: rep_id,
+                    name: rep_name.clone(),
+                    home_actor_id: order.actor_id,
+                    estate_id,
+                    office,
+                    location_region_id: rid,
+                    alive: true,
+                    loyalty: ctx.rng.gen_range(0.55..0.85),
+                    greed: ctx.rng.gen_range(0.15..0.55),
+                    ambition: ctx.rng.gen_range(0.20..0.60),
+                    self_preservation: ctx.rng.gen_range(0.55..0.90),
+                    honor: ctx.rng.gen_range(0.30..0.75),
+                    audit_fear: 0.35,
+                    plotting_coup: false,
+                    secret_food_stash: 0,
+                    secret_coin_stash: 0.0,
+                    memories: Vec::new(),
+                };
+                replacement.push_memory(
+                    ctx.tick,
+                    MemoryKind::ReceivedPatronage,
+                    estate_id,
+                    format!("Appointed {:?} of {} by {}", office, rid, actor_name),
                 );
-                ctx.world.graph.office_assignment.insert((rid, office), new_id);
+                ctx.world.graph.characters.insert(rep_id, replacement);
+                ctx.world.graph.office_assignment.insert((rid, office), rep_id);
 
                 ctx.bus.emit(
                     ctx.tick,
                     "politics.v1",
                     EventKind::OfficialPurged,
-                    cid,
+                    victim_id,
                     vec![order.actor_id, rid],
-                    serde_json::json!({ "replacement": new_id }),
+                    serde_json::json!({ "replacement": rep_id }),
                     ChronicleTier::Notable,
                 );
-                Some(OrderOutcome::Accepted { note: format!("purged {cid}, appointed {new_id}") })
+
+                // Grieving kin/proteges remember the purge, lose loyalty, and swear vendetta
+                for cid in grieving_kin {
+                    let ch_name = if let Some(kin) = ctx.world.graph.characters.get_mut(&cid) {
+                        kin.push_memory(
+                            ctx.tick,
+                            MemoryKind::LostKin,
+                            Some(victim_id),
+                            format!("Lost kin/patron {} to purge by {}", victim_name, actor_name),
+                        );
+                        kin.loyalty = (kin.loyalty - 0.30).max(0.05);
+                        kin.name.clone()
+                    } else {
+                        continue;
+                    };
+                    let already_vendetta = ctx.world.graph.relationships.iter().any(|e| {
+                        e.from == cid && e.to == order.actor_id && e.kind == RelationKind::Vendetta
+                    });
+                    if !already_vendetta {
+                        ctx.world.graph.relationships.push(RelationshipEdge {
+                            from: cid,
+                            to: order.actor_id,
+                            kind: RelationKind::Vendetta,
+                            intensity: 0.85,
+                            since_tick: ctx.tick,
+                        });
+                    }
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "politics.v1",
+                        EventKind::VendettaFormed,
+                        cid,
+                        vec![order.actor_id, victim_id],
+                        serde_json::json!({
+                            "avenger": ch_name,
+                            "target_actor": order.actor_id,
+                            "victim": victim_name,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                }
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::SuccessionAppointed,
+                    rep_id,
+                    vec![order.actor_id, rid],
+                    serde_json::json!({
+                        "name": rep_name,
+                        "region": rid,
+                        "estate": estate_id,
+                    }),
+                    ChronicleTier::Minor,
+                );
+                Some(OrderOutcome::Accepted { note: format!("purged {victim_id}, appointed {rep_id}") })
             }
             "incite_revolt" => {
                 let Some(actor) = ctx.world.graph.actors.get(&order.actor_id) else {
@@ -414,6 +510,26 @@ impl SimModule for PoliticsV1 {
             let failed_harvest = harvest_failed_regions.contains(&rid);
             let foraged = foraged_regions.contains(&rid);
 
+            if failed_harvest && food_days < 12 && ctx.tick % 20 == 0 {
+                let rname = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                for ch in ctx.world.graph.characters.values_mut() {
+                    if ch.alive && ch.location_region_id == rid {
+                        ch.push_memory(
+                            ctx.tick,
+                            MemoryKind::SurvivedFamine,
+                            Some(rid),
+                            format!("Survived famine in {}", rname),
+                        );
+                    }
+                }
+            }
+
             let mut stress = 0.0f64;
             if food_days < 15 {
                 stress += 0.045;
@@ -647,6 +763,13 @@ impl SimModule for PoliticsV1 {
                 continue;
             }
             let cname = ctx.world.graph.characters[&conspirator_id].name.clone();
+            let rname = ctx
+                .world
+                .graph
+                .regions
+                .get(&rid)
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| rid.to_string());
             let new_actor_id = ctx.world.graph.alloc_id();
             let cap_site = ctx.world.graph.region_primary_site(rid);
             ctx.world.graph.actors.insert(
@@ -670,6 +793,12 @@ impl SimModule for PoliticsV1 {
                 ch.home_actor_id = new_actor_id;
                 ch.loyalty = 0.90;
                 ch.plotting_coup = false;
+                ch.push_memory(
+                    ctx.tick,
+                    MemoryKind::LedCoup,
+                    Some(rid),
+                    format!("Led coup in {}", rname),
+                );
                 if ch.secret_food_stash > 0 {
                     stash = ch.secret_food_stash;
                     ch.secret_food_stash = 0;
@@ -781,6 +910,91 @@ impl SimModule for PoliticsV1 {
                         "epitaph": "Exile court dissolved after six seasons without a hold",
                     }),
                     ChronicleTier::Historic,
+                );
+            }
+        }
+
+        // 5. Vendetta & Disloyal Official Intel Leaks (every 20 ticks)
+        if ctx.tick % 20 == 0 {
+            let active_sovereigns: Vec<ActorId> = ctx
+                .world
+                .graph
+                .actors
+                .values()
+                .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+                .map(|a| a.id)
+                .collect();
+
+            let leakers: Vec<(CharacterId, String, ActorId, RegionId)> = ctx
+                .world
+                .graph
+                .characters
+                .values()
+                .filter(|ch| {
+                    if !ch.alive {
+                        return false;
+                    }
+                    let has_vendetta = ctx.world.graph.relationships.iter().any(|e| {
+                        e.from == ch.id
+                            && e.to == ch.home_actor_id
+                            && e.kind == RelationKind::Vendetta
+                    });
+                    has_vendetta || (ch.loyalty < 0.25 && ch.greed > 0.62)
+                })
+                .map(|ch| (ch.id, ch.name.clone(), ch.home_actor_id, ch.location_region_id))
+                .collect();
+
+            for (leaker_id, leaker_name, from_actor, rid) in leakers {
+                let Some(&rival_id) = active_sovereigns.iter().find(|&&aid| aid != from_actor) else {
+                    continue;
+                };
+                let leaked_fields: Vec<(&'static str, FieldValue)> =
+                    ["stocks.food", "unrest", "garrison_strength"]
+                        .iter()
+                        .filter_map(|&key| {
+                            ctx.world
+                                .truth
+                                .get_measured(rid, key)
+                                .cloned()
+                                .map(|val| (key, val))
+                        })
+                        .collect();
+                if leaked_fields.is_empty() {
+                    continue;
+                }
+                let ledger = ctx
+                    .world
+                    .ledgers
+                    .entry(rival_id)
+                    .or_insert_with(|| EpistemicLedger::new(rival_id));
+                for (key, val) in leaked_fields {
+                    ledger.upsert_field(
+                        rid,
+                        EntityKind::Region,
+                        key,
+                        BeliefRecord {
+                            value: val,
+                            observed_tick: ctx.tick,
+                            received_tick: ctx.tick,
+                            source: InfoSource::SpyReport(leaker_id),
+                            audit_status: AuditStatus::Unverified,
+                            deception_trace: None,
+                        },
+                    );
+                }
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::IntelLeaked,
+                    leaker_id,
+                    vec![rid, rival_id, from_actor],
+                    serde_json::json!({
+                        "leaker": leaker_name,
+                        "region": rid,
+                        "to_actor": rival_id,
+                        "from_actor": from_actor,
+                    }),
+                    ChronicleTier::Notable,
                 );
             }
         }

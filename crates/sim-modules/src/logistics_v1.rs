@@ -176,6 +176,7 @@ impl SimModule for LogisticsV1 {
                         plotting_coup: false,
                         secret_food_stash: 0,
                         secret_coin_stash: 0.0,
+                        memories: Vec::new(),
                     },
                 );
 

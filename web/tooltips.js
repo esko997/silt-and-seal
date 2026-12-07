@@ -434,6 +434,32 @@ export const GLOSSARY = {
     what: "Peels back the dying-earth crust in both Basin World Atlas and 16×16 Local District modes to expose glowing verdigris aquifer depth (water_table), creeping crystalline white alkali veins (salinity), pre-collapse stone conduits linking Sluices to Granaries, and pulsing crimson Secret Skimming Vaults.",
     counterplay: "Press [U] or click [U: UNDERGROUND] at any zoom level to inspect subterranean hydrology and hidden embezzlement hoards directly; press [U] again to return to the surface.",
   },
+
+  // === SLICE 2: EPISODIC MEMORY, VENDETTAS, KIN BONDS & INTEL LEAKS ===
+  "blood_vendetta": {
+    title: "⚔ Blood Vendetta (VendettaFormed)",
+    subtitle: "Dynastic Feud · High-Risk Treason & Coup Driver",
+    what: "When a sovereign purges an official, surviving kin and protégés remember the execution (LostKin) and swear an enduring Blood Vendetta against the crown. Vengeful officials bleed loyalty, leak ground-truth intelligence to rival courts, and accelerate coup plots.",
+    counterplay: "Check an official's Kin & Protégé ties on the [PLOTS] Conspiracy Corkboard before purging them; prefer audits, transfers, or measured clemency over indiscriminate purges.",
+  },
+  "intel_leak": {
+    title: "◈ Treasonous Intel Leak (IntelLeaked)",
+    subtitle: "Espionage Fog Breach · Disgruntled Insider",
+    what: "An official harboring a Blood Vendetta or collapsed loyalty has secretly passed ground-truth regional telemetry (real granary stocks, unrest, or ecology) straight into a rival sovereign's EpistemicLedger.",
+    counterplay: "Identify officials with crimson eye-glints or Vendetta links in the [PLOTS] Conspiracy Corkboard, audit the compromised province, and anticipate rival military or diplomatic pressure.",
+  },
+  "kin_bond": {
+    title: "◈ Kin & Protégé Web (RelationshipEdge)",
+    subtitle: "House Patronage · Dynastic Dominoes",
+    what: "Named governors and generals are woven into living patronage and kinship webs (Kin, Protege, BribedBy, Rival). Purging one house member ripples across every linked relative and protégé across the basin.",
+    counterplay: "Inspect officials' relationship tags in [INSPECT] and trace cyan dotted threads on the [PLOTS] Corkboard to foresee who will retaliate if you strike a house.",
+  },
+  "character_memory": {
+    title: "◈ Episodic Character Memory",
+    subtitle: "Persistent Personal History (LostKin · WasAudited · WitnessedPurge)",
+    what: "Every named official carries a rolling chronicle of lived shocks — surviving famines, enduring sovereign audits, receiving estate patronage, witnessing purges, or losing kin — that continuously shapes their loyalty, fear, and treason risk.",
+    counterplay: "Read each official's Memory Timeline in [INSPECT] to understand *why* their loyalty or audit fear shifted before issuing appointments or purges.",
+  },
 };
 
 const ALIASES = {
@@ -540,6 +566,29 @@ const ALIASES = {
   looted: "granary_looted",
   strata: "underground_cutaway",
   underground: "underground_cutaway",
+  // Slice 2: Episodic Memory, Vendettas, Kin Webs & Intel Leaks
+  vendetta: "blood_vendetta",
+  vendetta_formed: "blood_vendetta",
+  has_vendetta: "blood_vendetta",
+  intel_leaked: "intel_leak",
+  treason: "intel_leak",
+  leak: "intel_leak",
+  kin: "kin_bond",
+  protege: "kin_bond",
+  relationship: "kin_bond",
+  dynasty: "kin_bond",
+  bribed_by: "kin_bond",
+  rival: "kin_bond",
+  memories: "character_memory",
+  memory: "character_memory",
+  episodic_memory: "character_memory",
+  lost_kin: "character_memory",
+  witnessed_purge: "character_memory",
+  was_audited: "character_memory",
+  survived_famine: "character_memory",
+  betrayed_by: "character_memory",
+  received_patronage: "character_memory",
+  led_coup: "character_memory",
 };
 
 function resolveKey(rawKey) {
@@ -784,6 +833,92 @@ export function explainContext(key, regionOrWorld) {
       const salPct = sal != null ? `${Math.round(sal * 100)}%` : "?";
       const stash = region.secret_stash_food || 0;
       whyHere = `Under ${region.name}: aquifer ${wtPct}, alkali veins ${salPct}${stash > 0 ? `, crimson hoard vault ${stash}f` : ", no hidden hoard"}.`;
+    } else if (canonical === "blood_vendetta") {
+      const rels = (world?.relationships || []).filter(
+        (e) => String(e.kind || "").toLowerCase() === "vendetta" && e.from_alive !== false
+      );
+      const local = rels.filter((e) => e.from_region === region.id);
+      if (local.length) {
+        whyHere = local
+          .slice(0, 2)
+          .map((e) => `${e.from_name} holds a blood vendetta against ${e.to_name} (intensity ${Number(e.intensity ?? 1).toFixed(2)}, since t${e.since_tick ?? "?"})`)
+          .join("; ") + ".";
+      } else if (rels.length) {
+        whyHere = `${rels.length} active blood vendetta(s) across the basin; none currently stationed in ${region.name}.`;
+      } else {
+        whyHere = `No active blood vendettas in ${region.name}.`;
+      }
+    } else if (canonical === "intel_leak") {
+      const leakEv = (world?.recent_events || []).find((ev) => {
+        const k = String(ev?.kind || "").toLowerCase();
+        if (k !== "intel_leaked" && k !== "intelleaked") return false;
+        const p = ev.payload || {};
+        return ev.primary_entity === region.id || p.region_id === region.id || p.region === region.id;
+      });
+      if (leakEv) {
+        whyHere = `Recent leak in ${region.name} (t${leakEv.tick ?? "?"}): ${leakEv.narration || "ground-truth intel leaked to a rival court"}.`;
+      } else {
+        whyHere = `No recent treasonous intel leaks detected in ${region.name}.`;
+      }
+    } else if (canonical === "kin_bond") {
+      const offIds = new Set([
+        ...(region.governor ? [region.governor.id] : []),
+        ...(region.officials || []).map((c) => c.id),
+      ]);
+      const links = (world?.relationships || []).filter(
+        (e) => offIds.has(e.from) || offIds.has(e.to)
+      );
+      if (links.length) {
+        whyHere = `${links.length} relationship tie(s) touch ${region.name}: ${links
+          .slice(0, 3)
+          .map((e) => `${e.from_name} [${String(e.kind || "").toUpperCase()}] ${e.to_name}`)
+          .join("; ")}.`;
+      } else {
+        whyHere = `Officials in ${region.name} currently hold no recorded kin or patronage edges.`;
+      }
+    } else if (canonical === "character_memory") {
+      const offs = [
+        ...(region.governor ? [region.governor] : []),
+        ...(region.officials || []).filter((c) => !region.governor || c.id !== region.governor.id),
+      ];
+      const withMem = offs.find((c) => Array.isArray(c.memories) && c.memories.length > 0);
+      if (withMem) {
+        const latest = withMem.memories[withMem.memories.length - 1];
+        whyHere = `${withMem.name} remembers (t${latest.tick}): ${latest.summary || latest.kind}.`;
+      } else {
+        whyHere = `Officials in ${region.name} have no recorded traumatic or notable memories yet.`;
+      }
+    }
+  }
+
+  // Basin-wide fallback for Slice 2 glossary terms when hovered outside a region
+  if (
+    !whyHere &&
+    world &&
+    (canonical === "blood_vendetta" || canonical === "intel_leak" || canonical === "kin_bond" || canonical === "character_memory")
+  ) {
+    if (canonical === "blood_vendetta") {
+      const vends = (world.relationships || []).filter(
+        (e) => String(e.kind || "").toLowerCase() === "vendetta" && e.from_alive !== false
+      );
+      whyHere = vends.length
+        ? `${vends.length} active blood vendetta(s): ${vends.slice(0, 2).map((e) => `${e.from_name} → ${e.to_name}`).join(", ")}.`
+        : "No active blood vendettas across the basin.";
+    } else if (canonical === "intel_leak") {
+      const leaks = (world.recent_events || []).filter((ev) => {
+        const k = String(ev?.kind || "").toLowerCase();
+        return k === "intel_leaked" || k === "intelleaked";
+      });
+      whyHere = leaks.length
+        ? `${leaks.length} recent intel leak(s) recorded — latest: ${leaks[0].narration || `t${leaks[0].tick}`}.`
+        : "No recent treasonous intel leaks recorded across the basin.";
+    } else if (canonical === "kin_bond") {
+      const rels = world.relationships || [];
+      const kinCount = rels.filter((e) => ["kin", "protege"].includes(String(e.kind || "").toLowerCase())).length;
+      whyHere = `${rels.length} total relationship edge(s) tracked across the basin (${kinCount} Kin/Protégé ties).`;
+    } else if (canonical === "character_memory") {
+      const charsWithMem = (world.characters || []).filter((c) => (c.memories || []).length > 0);
+      whyHere = `${charsWithMem.length} active official(s) hold episodic memories shaping their loyalty and fear.`;
     }
   }
 

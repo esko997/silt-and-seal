@@ -65,6 +65,45 @@ pub struct Estate {
     pub unrest: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    WitnessedPurge,
+    WasAudited,
+    SurvivedFamine,
+    LostKin,
+    BetrayedBy,
+    ReceivedPatronage,
+    LedCoup,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterMemory {
+    pub tick: u64,
+    pub kind: MemoryKind,
+    pub subject: Option<EntityId>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelationKind {
+    Kin,
+    Vendetta,
+    Protege,
+    BribedBy,
+    Rival,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RelationshipEdge {
+    pub from: CharacterId,
+    pub to: EntityId,
+    pub kind: RelationKind,
+    pub intensity: f64,
+    pub since_tick: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Character {
     pub id: CharacterId,
@@ -85,6 +124,23 @@ pub struct Character {
     pub secret_food_stash: i64,
     #[serde(default)]
     pub secret_coin_stash: f64,
+    #[serde(default)]
+    pub memories: Vec<CharacterMemory>,
+}
+
+impl Character {
+    pub fn push_memory(&mut self, tick: u64, kind: MemoryKind, subject: Option<EntityId>, summary: impl Into<String>) {
+        self.memories.push(CharacterMemory {
+            tick,
+            kind,
+            subject,
+            summary: summary.into(),
+        });
+        if self.memories.len() > 12 {
+            let excess = self.memories.len() - 12;
+            self.memories.drain(0..excess);
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -221,6 +277,8 @@ pub struct EntityGraph {
     pub anomalies: BTreeMap<AnomalyId, Anomaly>,
     #[serde(default)]
     pub refugees: BTreeMap<EntityId, RefugeeWave>,
+    #[serde(default)]
+    pub relationships: Vec<RelationshipEdge>,
 
     // Mutable kernel-owned relations (territory is optional for any Actor)
     pub region_controller: BTreeMap<RegionId, Option<ActorId>>,

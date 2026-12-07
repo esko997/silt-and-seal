@@ -9,7 +9,7 @@ use policy_dsl::{
 };
 use protocol::*;
 use serde::Deserialize;
-use sim_core::{EntityLocation, WorldState};
+use sim_core::{EntityLocation, MemoryKind, RelationKind, WorldState};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -999,7 +999,8 @@ fn get_field_value(
             if c.home_actor_id != aid || !c.alive {
                 return None;
             }
-            // Never leak plotting_coup, greed, ambition, audit_fear, or true loyalty!
+            // Never leak plotting_coup, greed, ambition, audit_fear, secret stashes,
+            // secret Vendetta edges, or true loyalty!
             let perceived_loy = if c.plotting_coup {
                 (c.loyalty + 0.25).min(0.85)
             } else {
@@ -1014,6 +1015,47 @@ fn get_field_value(
                     Some(FieldValue::Float(perceived_loy))
                 }
                 "alive" => Some(FieldValue::Bool(c.alive)),
+                "mem" | "memory" => {
+                    let latest = c
+                        .memories
+                        .iter()
+                        .rev()
+                        .find(|m| {
+                            matches!(
+                                m.kind,
+                                MemoryKind::WitnessedPurge
+                                    | MemoryKind::WasAudited
+                                    | MemoryKind::ReceivedPatronage
+                                    | MemoryKind::SurvivedFamine
+                                    | MemoryKind::LostKin
+                            )
+                        })
+                        .map(|m| m.summary.clone())
+                        .unwrap_or_else(|| "-".to_string());
+                    Some(FieldValue::Text(latest))
+                }
+                "kin" => {
+                    let mut kin_ids = BTreeSet::new();
+                    for e in &w.graph.relationships {
+                        if matches!(e.kind, RelationKind::Kin | RelationKind::Protege) {
+                            if e.from == c.id && e.to != c.id {
+                                kin_ids.insert(e.to);
+                            } else if e.to == c.id && e.from != c.id {
+                                kin_ids.insert(e.from);
+                            }
+                        }
+                    }
+                    let names: Vec<String> = kin_ids
+                        .into_iter()
+                        .filter_map(|oid| w.graph.characters.get(&oid).map(|ch| ch.name.clone()))
+                        .collect();
+                    let rendered = if names.is_empty() {
+                        "-".to_string()
+                    } else {
+                        names.join(",")
+                    };
+                    Some(FieldValue::Text(rendered))
+                }
                 _ => None,
             }
         }
@@ -1183,7 +1225,8 @@ fn format_field_cell(
     match get_field_value(w, aid, col, row, raw_field) {
         None => match f.as_str() {
             "ep" => "ep:blind".into(),
-            "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" => "-".into(),
+            "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
+            | "kin" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {

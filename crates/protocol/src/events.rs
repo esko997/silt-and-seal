@@ -121,6 +121,10 @@ pub enum EventKind {
     StashSeized,
     ContagionSpread,
     GranaryLooted,
+    // Slice 2 (D2): Character Episodic Memory, Kin/Vendetta Webs & Dynasties
+    VendettaFormed,
+    IntelLeaked,
+    SuccessionAppointed,
     // Policies & Orders
     PolicyFired,
     OrderExecuted,

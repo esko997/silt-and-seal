@@ -6,6 +6,7 @@ import {
   hideTooltip,
 } from "./tooltips.js";
 import { IsoViewport } from "./iso/renderer.js";
+import { getPortraitDataUrl } from "/iso/portraits.js";
 
 const FACTION_PALETTE = [
   "#e09a3e",
@@ -409,6 +410,105 @@ function priceBadge(fp, offFp) {
     ? ` <span class="badge deceived" data-tip="price_fog">FOG</span>`
     : "";
   return `<span class="sem-tag sem-${cls}">$${fp.toFixed(2)}</span>${fog}`;
+}
+
+// === Slice 2: Portraits, Episodic Memory & Relationship Helpers ===
+function formatMemoryKind(kind) {
+  const s = String(kind || "memory").trim();
+  if (!s) return "Memory";
+  return s
+    .split(/[_\s-]+/)
+    .filter(Boolean)
+    .map((part) => part[0].toUpperCase() + part.slice(1))
+    .join("");
+}
+
+function memoryKindClass(kind) {
+  const k = String(kind || "").toLowerCase();
+  if (k === "lost_kin" || k === "betrayed_by" || k === "led_coup") return "mem-crit";
+  if (k === "witnessed_purge" || k === "survived_famine") return "mem-warn";
+  if (k === "was_audited") return "mem-info";
+  if (k === "received_patronage") return "mem-ok";
+  return "mem-mid";
+}
+
+function relationMeta(kind) {
+  const k = String(kind || "").toLowerCase();
+  switch (k) {
+    case "vendetta":
+      return { tag: "VENDETTA", glyph: "⚔", cls: "rel-vendetta", tip: "blood_vendetta" };
+    case "kin":
+      return { tag: "KIN", glyph: "◈", cls: "rel-kin", tip: "kin_bond" };
+    case "protege":
+      return { tag: "PROTEGE", glyph: "★", cls: "rel-protege", tip: "kin_bond" };
+    case "bribed_by":
+      return { tag: "BRIBED", glyph: "$", cls: "rel-bribed", tip: "CoverEmbezzlement" };
+    case "rival":
+      return { tag: "RIVAL", glyph: "⚡", cls: "rel-rival", tip: "kin_bond" };
+    default:
+      return { tag: k.toUpperCase() || "LINK", glyph: "·", cls: "rel-kin", tip: "kin_bond" };
+  }
+}
+
+function getCharacterRelations(charId, world) {
+  if (!world || charId == null) return [];
+  const out = [];
+  for (const e of world.relationships || []) {
+    if (e.from === charId) {
+      const m = relationMeta(e.kind);
+      out.push({
+        ...m,
+        kind: String(e.kind || "").toLowerCase(),
+        otherId: e.to,
+        otherName: e.to_name || `e${e.to}`,
+        direction: "out",
+        intensity: e.intensity ?? 1,
+        sinceTick: e.since_tick ?? 0,
+      });
+    } else if (e.to === charId) {
+      const m = relationMeta(e.kind);
+      out.push({
+        ...m,
+        kind: String(e.kind || "").toLowerCase(),
+        otherId: e.from,
+        otherName: e.from_name || `e${e.from}`,
+        direction: "in",
+        intensity: e.intensity ?? 1,
+        sinceTick: e.since_tick ?? 0,
+      });
+    }
+  }
+  return out;
+}
+
+function officialPortraitUrl(c, factionColor) {
+  if (!c) return "";
+  return getPortraitDataUrl({
+    id: c.id ?? 0,
+    name: c.name || "",
+    role: c.office || "governor",
+    factionColor: factionColor || "#e09a3e",
+    plotting: Boolean(c.plotting_coup),
+    vendetta: Boolean(c.has_vendetta),
+    stashing: (c.secret_food_stash || 0) > 0,
+    fearful: (c.audit_fear || 0) > 0.55,
+    fallen: c.alive === false,
+  });
+}
+
+function sovereignPortraitUrl(actor, rStatus) {
+  if (!actor) return "";
+  return getPortraitDataUrl({
+    id: actor.id ?? 0,
+    name: actor.name || "",
+    role: "sovereign",
+    factionColor: actorColor(actor.id),
+    plotting: false,
+    vendetta: false,
+    stashing: false,
+    fearful: rStatus === "bankrupt",
+    fallen: rStatus === "fallen" || actor.active === false,
+  });
 }
 
 // === API Helpers ===
@@ -935,18 +1035,25 @@ function renderFactionRail() {
         </div>`;
     }
 
+    const portraitUrl = sovereignPortraitUrl(a, rStatus);
+
     return `
       <div class="faction-card ${isSel ? "selected" : ""} realm-${esc(rStatus)}" data-actor-id="${a.id}" style="border-left-color:${color}">
-        <div class="fc-top">
-          <span class="fc-name-wrap">
-            <span class="swatch" style="background:${color}"></span>
-            <span class="fc-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
-          </span>
-          <span class="realm-badge st-${esc(rStatus)}" data-actor-id="${a.id}" data-tip="realm_status">${esc(rLabel)}</span>
-        </div>
-        <div class="fc-mind">
-          <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${esc(mind.badgeText)}</span>
-          <span class="mind-detail" title="${esc(mind.plainText)}${mind.model ? ` (${mind.model})` : ""}">${esc(mind.plainText)}</span>
+        <div class="fc-head-row">
+          <img class="portrait-img portrait-34 ${rStatus === "fallen" ? "portrait-fallen" : ""}" src="${portraitUrl}" width="34" height="34" alt="${esc(a.name)}" title="${esc(a.name)} (e${a.id})" />
+          <div class="fc-head-main">
+            <div class="fc-top">
+              <span class="fc-name-wrap">
+                <span class="swatch" style="background:${color}"></span>
+                <span class="fc-name" title="${esc(a.name)} (e${a.id})">${esc(a.name)}</span>
+              </span>
+              <span class="realm-badge st-${esc(rStatus)}" data-actor-id="${a.id}" data-tip="realm_status">${esc(rLabel)}</span>
+            </div>
+            <div class="fc-mind">
+              <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${esc(mind.badgeText)}</span>
+              <span class="mind-detail" title="${esc(mind.plainText)}${mind.model ? ` (${mind.model})` : ""}">${esc(mind.plainText)}</span>
+            </div>
+          </div>
         </div>
         <div class="fc-stats">
           <span>${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtInt(totalPops)} pop</span>
@@ -973,20 +1080,22 @@ function renderFactionRail() {
 // === LEFT RAIL: ACTIVE CRISES ===
 const CRISIS_META = {
   coup_plot: { tag: "[CRIT]", sevCls: "critical", tip: "✦", rank: 0 },
-  army_mutiny: { tag: "[MUTINY]", sevCls: "critical", tip: "mutiny", rank: 1 },
-  scarce_food: { tag: "[CRIT]", sevCls: "critical", tip: "Food Days", rank: 2 },
-  sovereign_default: { tag: "[CRIT]", sevCls: "critical", tip: "sovereign_debt", rank: 3 },
-  actor_exiled: { tag: "[EXILE]", sevCls: "critical", tip: "exile", rank: 4 },
-  agent_offline: { tag: "[OFFLINE]", sevCls: "high", tip: "agent_offline", rank: 5 },
-  contagion_outbreak: { tag: "[☣ BIO]", sevCls: "high", tip: "contagion_outbreak", rank: 6 },
-  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 7 },
-  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 8 },
-  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 9 },
-  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 10 },
-  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 11 },
-  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 12 },
-  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 13 },
-  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 14 },
+  blood_vendetta: { tag: "[VENDETTA]", sevCls: "critical", tip: "blood_vendetta", rank: 1 },
+  army_mutiny: { tag: "[MUTINY]", sevCls: "critical", tip: "mutiny", rank: 2 },
+  scarce_food: { tag: "[CRIT]", sevCls: "critical", tip: "Food Days", rank: 3 },
+  sovereign_default: { tag: "[CRIT]", sevCls: "critical", tip: "sovereign_debt", rank: 4 },
+  actor_exiled: { tag: "[EXILE]", sevCls: "critical", tip: "exile", rank: 5 },
+  agent_offline: { tag: "[OFFLINE]", sevCls: "high", tip: "agent_offline", rank: 6 },
+  contagion_outbreak: { tag: "[☣ BIO]", sevCls: "high", tip: "contagion_outbreak", rank: 7 },
+  actor_retired: { tag: "[RETIRED]", sevCls: "medium", tip: "abdicate", rank: 8 },
+  price_spike: { tag: "[WARN]", sevCls: "high", tip: "market_price", rank: 9 },
+  refugee_flight: { tag: "[WARN]", sevCls: "high", tip: "refugees", rank: 10 },
+  intel_leak: { tag: "[LEAK]", sevCls: "fog", tip: "intel_leak", rank: 11 },
+  hidden_hoard: { tag: "[HOARD]", sevCls: "fog", tip: "hidden_hoard", rank: 12 },
+  price_fog: { tag: "[FOG]", sevCls: "fog", tip: "price_fog", rank: 13 },
+  active_deception: { tag: "[FOG]", sevCls: "fog", tip: "Belief Diff", rank: 14 },
+  failing_sluice: { tag: "[WARN]", sevCls: "high", tip: "≡", rank: 15 },
+  glass_storm: { tag: "[WARN]", sevCls: "medium", tip: "⚡", rank: 16 },
 };
 
 function renderCrisisRail() {
@@ -1497,7 +1606,7 @@ function renderDramaSpotlight() {
 
   // 2. Fallback: Top dramatic turning point or live Situation Digest
   const events = getMergedEvents();
-  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism|stash|contagion|loot/i;
+  const dramaticKinds = /coup|exile|mutiny|default|forged|intercept|revolt|famine|abdicate|seize|schism|stash|contagion|loot|vendetta|leak|treason/i;
   const topEv = events
     .slice()
     .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0))
@@ -1899,32 +2008,85 @@ function renderInspectTab() {
       ${refHtml}
     </div>`;
 
-  // Governor / Officials
-  const govStash = r.governor?.secret_food_stash ?? 0;
-  const govHoardPill = state.lens === "god" && govStash > 0
-    ? ` <span class="badge coup" data-tip="secret_stash">HOARD: ${fmtInt(govStash)}f</span>`
-    : "";
-  const otherOfficials = (r.officials || []).filter((c) => !r.governor || c.id !== r.governor.id);
-  const otherOfficialsHtml = otherOfficials.length
-    ? `<div style="margin-top:6px">${otherOfficials.map((c) => {
-        const st = c.secret_food_stash ?? 0;
-        const hPill = state.lens === "god" && st > 0
-          ? ` <span class="badge coup" data-tip="secret_stash">HOARD: ${fmtInt(st)}f</span>`
-          : "";
-        const officeLbl = String(c.office || "official").replaceAll("_", " ");
-        return `<div class="kv-row"><span class="kv-k">${esc(officeLbl)}</span><span>${esc(c.name)} (e${c.id}) · L:${loyaltyBar(c.loyalty, true)}${hPill}</span></div>`;
-      }).join("")}</div>`
-    : "";
-  const govHtml = r.governor
-    ? `<div class="kv-grid">
-        <div class="kv-row"><span class="kv-k">Name</span><span>${esc(r.governor.name)} (e${r.governor.id})${govHoardPill}</span></div>
-        <div class="kv-row"><span class="kv-k">Status</span><span>${r.governor.plotting_coup ? '<span class="badge coup" data-tip="✦">✦ PLOTTING COUP</span>' : "Serving"}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Loyalty">Loyalty</span><span>${loyaltyBar(r.governor.loyalty)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Greed">Greed</span><span>${riskTraitBar(r.governor.greed, "GREEDY")}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Ambition">Ambition</span><span>${riskTraitBar(r.governor.ambition, "AMBITIOUS")}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="Audit Fear">Audit Fear</span><span>${riskTraitBar(r.governor.audit_fear, "TERRIFIED")}</span></div>
-      </div>${otherOfficialsHtml}`
-    : otherOfficialsHtml || `<div class="empty-hint">No governor appointed.</div>`;
+  // Governor & Region Officials with Layered 24×24 Portraits, Relationships & Episodic Memory Timeline
+  const regionColor = actorColor(r.controller);
+  const allOfficials = [];
+  if (r.governor) {
+    allOfficials.push({ ...r.governor, office: r.governor.office || "governor", isPrimaryGov: true });
+  }
+  for (const c of r.officials || []) {
+    if (!r.governor || c.id !== r.governor.id) {
+      allOfficials.push(c);
+    }
+  }
+
+  const renderOfficialCard = (c) => {
+    const pUrl = officialPortraitUrl(c, regionColor);
+    const officeLbl = String(c.office || "official").replaceAll("_", " ").toUpperCase();
+    const stash = c.secret_food_stash ?? 0;
+    const hoardPill = state.lens === "god" && stash > 0
+      ? `<span class="badge coup" data-tip="secret_stash">HOARD: ${fmtInt(stash)}f</span>`
+      : "";
+    const coupPill = c.plotting_coup
+      ? `<span class="badge coup" data-tip="✦">✦ COUP PLOT</span>`
+      : "";
+    const vendPill = c.has_vendetta
+      ? `<span class="badge rel-vendetta" data-tip="blood_vendetta">⚔ VENDETTA</span>`
+      : "";
+
+    const rels = getCharacterRelations(c.id, w);
+    const relsHtml = rels.length
+      ? `<div class="official-rels">${rels.map((rel) => {
+          const arrow = rel.direction === "out" ? "→" : "←";
+          const detail = `${c.name} [${rel.tag}] ${arrow} ${rel.otherName} (intensity ${Number(rel.intensity).toFixed(2)}, since t${rel.sinceTick})`;
+          return `<span class="badge ${rel.cls}" data-tip="${esc(rel.tip)}" data-tip-detail="${esc(detail)}">${rel.glyph} ${esc(rel.tag)} ${arrow} ${esc(rel.otherName)}</span>`;
+        }).join("")}</div>`
+      : "";
+
+    const mems = Array.isArray(c.memories) ? c.memories.slice().reverse() : [];
+    const memHtml = mems.length
+      ? `<div class="memory-timeline" data-tip="character_memory">
+          <div class="mem-head">EPISODIC MEMORY (${mems.length})</div>
+          ${mems.map((m) => `
+            <div class="mem-row ${memoryKindClass(m.kind)}">
+              <span class="mem-tick">t${m.tick ?? "?"}</span>
+              <span class="mem-sep">·</span>
+              <span class="mem-kind">${esc(formatMemoryKind(m.kind))}:</span>
+              <span class="mem-text">${esc(m.summary || "")}</span>
+            </div>`).join("")}
+        </div>`
+      : "";
+
+    return `
+      <div class="official-card ${c.plotting_coup || c.has_vendetta ? "official-hostile" : ""}">
+        <div class="official-top">
+          <img class="portrait-img portrait-36" src="${pUrl}" width="36" height="36" alt="${esc(c.name)}" title="${esc(c.name)} (${esc(officeLbl)})" />
+          <div class="official-meta">
+            <div class="official-name-row">
+              <strong class="official-name">${esc(c.name)}</strong>
+              <span class="badge official-role">${esc(officeLbl)}</span>
+              <span class="official-id">e${c.id}</span>
+            </div>
+            <div class="official-badges">
+              ${coupPill}${vendPill}${hoardPill}
+              ${!coupPill && !vendPill ? `<span class="badge ok">${c.alive === false ? "DECEASED" : "SERVING"}</span>` : ""}
+            </div>
+          </div>
+        </div>
+        ${relsHtml}
+        <div class="kv-grid" style="margin-top:5px">
+          <div class="kv-row"><span class="kv-k" data-tip="Loyalty">Loyalty</span><span>${loyaltyBar(c.loyalty)}</span></div>
+          <div class="kv-row"><span class="kv-k" data-tip="Greed">Greed</span><span>${riskTraitBar(c.greed, "GREEDY")}</span></div>
+          ${c.ambition != null ? `<div class="kv-row"><span class="kv-k" data-tip="Ambition">Ambition</span><span>${riskTraitBar(c.ambition, "AMBITIOUS")}</span></div>` : ""}
+          <div class="kv-row"><span class="kv-k" data-tip="Audit Fear">Audit Fear</span><span>${riskTraitBar(c.audit_fear, "TERRIFIED")}</span></div>
+        </div>
+        ${memHtml}
+      </div>`;
+  };
+
+  const govHtml = allOfficials.length
+    ? allOfficials.map(renderOfficialCard).join("")
+    : `<div class="empty-hint">No governor or officials appointed.</div>`;
 
   el.innerHTML = `
     ${navBar}
@@ -1992,22 +2154,482 @@ function bindInspectNav(r) {
   }
 }
 
-// === [PLOTS] TAB ===
+// === [PLOTS] TAB: VISUAL CONSPIRACY CORKBOARD + VENDETTAS, LEAKS & COVER-UPS ===
+function collectConspiracyCharacters(w) {
+  const byId = new Map();
+  for (const c of w.characters || []) {
+    byId.set(c.id, { ...c });
+  }
+  for (const r of w.regions || []) {
+    const pushFromReg = (raw, officeFallback) => {
+      if (!raw || raw.id == null) return;
+      const prev = byId.get(raw.id) || {};
+      byId.set(raw.id, {
+        ...prev,
+        ...raw,
+        office: raw.office || prev.office || officeFallback,
+        home_actor_id: prev.home_actor_id ?? r.controller,
+        location_region_id: prev.location_region_id ?? r.id,
+      });
+    };
+    if (r.governor) pushFromReg(r.governor, "governor");
+    for (const o of r.officials || []) pushFromReg(o, "official");
+  }
+  return [...byId.values()];
+}
+
+function collectRecentLeaks(w) {
+  const curTick = w.tick ?? 0;
+  const evs = getMergedEvents()
+    .filter((ev) => {
+      const k = String(ev?.kind || "").toLowerCase();
+      return (k === "intel_leaked" || k === "intelleaked") && (curTick - (ev.tick ?? curTick)) <= 60;
+    })
+    .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0))
+    .slice(0, 8);
+
+  return evs.map((ev) => {
+    const p = (ev.payload && typeof ev.payload === "object") ? ev.payload : {};
+    const sec = Array.isArray(ev.secondary_entities) ? ev.secondary_entities : [];
+    const leakerId = typeof p.leaker === "number"
+      ? p.leaker
+      : typeof p.character === "number"
+      ? p.character
+      : typeof ev.primary_entity === "number" && !regionById(ev.primary_entity)
+      ? ev.primary_entity
+      : null;
+    const regionId = extractRegionIdFromEvent(ev)
+      ?? (sec.find((id) => regionById(id) != null) ?? null);
+    let toActorId = typeof p.to_actor === "number"
+      ? p.to_actor
+      : typeof p.recipient === "number"
+      ? p.recipient
+      : typeof p.to === "number"
+      ? p.to
+      : null;
+    if (toActorId == null) {
+      toActorId = sec.find((id) => (w.actors || []).some((a) => a.id === id)) ?? null;
+    }
+    return {
+      tick: ev.tick ?? curTick,
+      leakerId,
+      regionId,
+      toActorId,
+      narration: narrateEvent(ev),
+    };
+  });
+}
+
+function buildCorkboardSvg(w, allChars, activeRels, recentLeaks) {
+  const W = 380;
+  const H = 258;
+  const charById = new Map(allChars.map((c) => [c.id, c]));
+  const actorById = new Map((w.actors || []).map((a) => [a.id, a]));
+
+  // Score officials for corkboard visibility (most dramatic conspirators first)
+  const relCountByChar = new Map();
+  for (const e of activeRels) {
+    relCountByChar.set(e.from, (relCountByChar.get(e.from) || 0) + 1);
+    if (charById.has(e.to)) relCountByChar.set(e.to, (relCountByChar.get(e.to) || 0) + 1);
+  }
+  const leakCharIds = new Set(recentLeaks.map((l) => l.leakerId).filter((x) => x != null));
+
+  const scoredChars = allChars
+    .map((c) => {
+      let score = 0;
+      if (c.has_vendetta) score += 110;
+      if (c.plotting_coup) score += 95;
+      if (leakCharIds.has(c.id)) score += 80;
+      if ((c.secret_food_stash || 0) > 0) score += 60;
+      score += (relCountByChar.get(c.id) || 0) * 32;
+      if ((c.audit_fear || 0) > 0.55) score += 16;
+      if ((c.loyalty ?? 1) < 0.45) score += 14;
+      return { c, score };
+    })
+    .sort((a, b) => b.score - a.score || a.c.id - b.c.id);
+
+  let boardChars = scoredChars.filter((x) => x.score > 0).slice(0, 6).map((x) => x.c);
+  if (!boardChars.length) {
+    boardChars = scoredChars.slice(0, 4).map((x) => x.c);
+  }
+  const boardCharSet = new Set(boardChars.map((c) => c.id));
+
+  // Sovereigns implicated on the corkboard
+  const actorIds = new Set();
+  for (const c of boardChars) {
+    if (c.home_actor_id != null && actorById.has(c.home_actor_id)) actorIds.add(c.home_actor_id);
+  }
+  for (const e of activeRels) {
+    if (actorById.has(e.to) && boardCharSet.has(e.from)) actorIds.add(e.to);
+  }
+  for (const lk of recentLeaks) {
+    if (lk.toActorId != null && actorById.has(lk.toActorId)) actorIds.add(lk.toActorId);
+  }
+  for (const a of w.actors || []) {
+    if (actorIds.size >= 5) break;
+    if (a.active !== false) actorIds.add(a.id);
+  }
+  const boardActors = [...actorIds].slice(0, 5).map((id) => actorById.get(id)).filter(Boolean);
+
+  // Regions implicated on the corkboard
+  const regionIds = new Set();
+  for (const c of boardChars) {
+    if (c.location_region_id != null && regionById(c.location_region_id)) regionIds.add(c.location_region_id);
+  }
+  for (const lk of recentLeaks) {
+    if (lk.regionId != null && regionById(lk.regionId)) regionIds.add(lk.regionId);
+  }
+  for (const r of w.regions || []) {
+    if (regionIds.size >= 6) break;
+    if (r.governor?.plotting_coup || (r.secret_stash_food || 0) > 0) regionIds.add(r.id);
+  }
+  const boardRegions = [...regionIds].slice(0, 6).map((id) => regionById(id)).filter(Boolean);
+
+  // Coordinate placement across 3 clean horizontal tiers
+  const spreadX = (count, pad = 44) => {
+    if (count <= 0) return [];
+    if (count === 1) return [W / 2];
+    const span = W - pad * 2;
+    return Array.from({ length: count }, (_, i) => Math.round(pad + (span * i) / (count - 1)));
+  };
+
+  const posActor = new Map();
+  const axList = spreadX(boardActors.length, 50);
+  boardActors.forEach((a, i) => posActor.set(a.id, { x: axList[i], y: 38 }));
+
+  const posChar = new Map();
+  const cxList = spreadX(boardChars.length, 42);
+  boardChars.forEach((c, i) => posChar.set(c.id, { x: cxList[i], y: 128 }));
+
+  const posReg = new Map();
+  const rxList = spreadX(boardRegions.length, 44);
+  boardRegions.forEach((r, i) => posReg.set(r.id, { x: rxList[i], y: 218 }));
+
+  const edges = [];
+  const edgeDedup = new Set();
+  const pushEdge = (key, html) => {
+    if (edgeDedup.has(key)) return;
+    edgeDedup.add(key);
+    edges.push(html);
+  };
+
+  const shortLbl = (s, n = 11) => {
+    const str = String(s || "");
+    return str.length > n ? `${str.slice(0, n - 1)}…` : str;
+  };
+
+  // 1. Relationship Edges: VENDETTA (crimson dashed) & KIN / PROTEGE (cyan dotted)
+  for (const e of activeRels) {
+    const p1 = posChar.get(e.from);
+    if (!p1) continue;
+    const p2 = posActor.get(e.to) || posChar.get(e.to) || posReg.get(e.to);
+    if (!p2) continue;
+    const kind = String(e.kind || "").toLowerCase();
+    const sameTier = Math.abs(p1.y - p2.y) < 5;
+
+    if (kind === "vendetta") {
+      const mx = (p1.x + p2.x) / 2;
+      const my = sameTier ? p1.y - 32 : (p1.y + p2.y) / 2;
+      const d = sameTier
+        ? `M ${p1.x} ${p1.y - 14} Q ${mx} ${my} ${p2.x} ${p2.y - 14}`
+        : `M ${p1.x} ${p1.y} Q ${mx + 14} ${my} ${p2.x} ${p2.y}`;
+      const detail = `VENDETTA: ${e.from_name} swore vengeance against ${e.to_name} (intensity ${Number(e.intensity ?? 1).toFixed(2)}, since t${e.since_tick ?? "?"})`;
+      pushEdge(
+        `vend:${e.from}:${e.to}`,
+        `<path class="cb-edge cb-vendetta" d="${d}" fill="none" stroke="#ff4b45" stroke-width="1.9" stroke-dasharray="5,3" data-tip="blood_vendetta" data-tip-detail="${esc(detail)}" />`
+      );
+    } else if (kind === "kin" || kind === "protege") {
+      const mx = (p1.x + p2.x) / 2;
+      const my = sameTier ? p1.y - 34 : (p1.y + p2.y) / 2;
+      const d = sameTier
+        ? `M ${p1.x} ${p1.y - 14} Q ${mx} ${my} ${p2.x} ${p2.y - 14}`
+        : `M ${p1.x} ${p1.y} Q ${mx - 12} ${my} ${p2.x} ${p2.y}`;
+      const detail = `${kind.toUpperCase()}: ${e.from_name} ↔ ${e.to_name} (since t${e.since_tick ?? "?"})`;
+      pushEdge(
+        `kin:${Math.min(e.from, e.to)}:${Math.max(e.from, e.to)}:${kind}`,
+        `<path class="cb-edge cb-kin" d="${d}" fill="none" stroke="#5ce1e6" stroke-width="1.6" stroke-dasharray="2,3" data-tip="kin_bond" data-tip-detail="${esc(detail)}" />`
+      );
+    }
+  }
+
+  // 2. COUP PLOT strings (purple solid) & SKIMMING HOARD strings (amber solid)
+  for (const c of boardChars) {
+    const pc = posChar.get(c.id);
+    if (!pc) continue;
+    const pa = posActor.get(c.home_actor_id);
+    const pr = posReg.get(c.location_region_id);
+
+    if (c.plotting_coup) {
+      if (pa) {
+        const detail = `COUP PLOT: ${c.name} is plotting against ${actorShortName(c.home_actor_id)} (loyalty ${Number(c.loyalty ?? 0).toFixed(2)})`;
+        pushEdge(
+          `coup-a:${c.id}:${c.home_actor_id}`,
+          `<line class="cb-edge cb-coup" x1="${pc.x}" y1="${pc.y}" x2="${pa.x}" y2="${pa.y}" stroke="#c078ff" stroke-width="2" data-tip="✦" data-tip-detail="${esc(detail)}" />`
+        );
+      }
+      if (pr) {
+        const detail = `COUP PLOT: ${c.name} preparing secession in ${regionName(c.location_region_id)}`;
+        pushEdge(
+          `coup-r:${c.id}:${c.location_region_id}`,
+          `<line class="cb-edge cb-coup" x1="${pc.x}" y1="${pc.y}" x2="${pr.x}" y2="${pr.y}" stroke="#c078ff" stroke-width="1.8" data-tip="✦" data-tip-detail="${esc(detail)}" />`
+        );
+      }
+    }
+
+    if ((c.secret_food_stash || 0) > 0 && pr) {
+      const mx = Math.round((pc.x + pr.x) / 2);
+      const my = Math.round((pc.y + pr.y) / 2);
+      const detail = `SKIMMING HOARD: ${c.name} holds ${fmtInt(c.secret_food_stash)}f hidden food in ${regionName(c.location_region_id)}`;
+      pushEdge(
+        `hoard:${c.id}:${c.location_region_id}`,
+        `<g data-tip="secret_stash" data-tip-detail="${esc(detail)}">
+          <line class="cb-edge cb-hoard" x1="${pc.x}" y1="${pc.y}" x2="${pr.x}" y2="${pr.y}" stroke="#f0c451" stroke-width="1.7" />
+          <rect x="${mx - 13}" y="${my - 6}" width="26" height="11" fill="#1b1409" stroke="#f0c451" stroke-width="0.8" />
+          <text x="${mx}" y="${my + 2.5}" text-anchor="middle" fill="#ffe08a" font-size="7.2" font-family="monospace">${fmtInt(c.secret_food_stash)}f</text>
+        </g>`
+      );
+    }
+
+    // Subtle fealty tether if official has no hotter edge to their sovereign
+    if (pa && !c.plotting_coup && !c.has_vendetta) {
+      pushEdge(
+        `fealty:${c.id}:${c.home_actor_id}`,
+        `<line x1="${pc.x}" y1="${pc.y}" x2="${pa.x}" y2="${pa.y}" stroke="#3b3125" stroke-width="0.9" stroke-opacity="0.7" />`
+      );
+    }
+    if (pr && !c.plotting_coup && (c.secret_food_stash || 0) <= 0) {
+      pushEdge(
+        `post:${c.id}:${c.location_region_id}`,
+        `<line x1="${pc.x}" y1="${pc.y}" x2="${pr.x}" y2="${pr.y}" stroke="#332b21" stroke-width="0.9" stroke-opacity="0.65" />`
+      );
+    }
+  }
+
+  // 3. INTEL LEAK strings (emerald dashed)
+  for (const lk of recentLeaks) {
+    const pSrc = (lk.leakerId != null ? posChar.get(lk.leakerId) : null) || (lk.regionId != null ? posReg.get(lk.regionId) : null);
+    const pDst = lk.toActorId != null ? posActor.get(lk.toActorId) : null;
+    if (!pSrc || !pDst) continue;
+    const mx = (pSrc.x + pDst.x) / 2 - 18;
+    const my = (pSrc.y + pDst.y) / 2;
+    pushEdge(
+      `leak:${lk.leakerId ?? lk.regionId}:${lk.toActorId}`,
+      `<path class="cb-edge cb-leak" d="M ${pSrc.x} ${pSrc.y} Q ${mx} ${my} ${pDst.x} ${pDst.y}" fill="none" stroke="#5ee89c" stroke-width="1.9" stroke-dasharray="4,2" data-tip="intel_leak" data-tip-detail="${esc(lk.narration)}" />`
+    );
+  }
+
+  // Render Nodes
+  const nodes = [];
+
+  // Tier 1: Sovereigns
+  for (const a of boardActors) {
+    const pt = posActor.get(a.id);
+    const col = actorColor(a.id);
+    const rSt = getRealmStatus(a, w);
+    const pUrl = sovereignPortraitUrl(a, rSt);
+    const firstReg = (w.regions || []).find((r) => r.controller === a.id);
+    nodes.push(`
+      <g class="cb-node cb-actor" data-cb-actor="${a.id}" ${firstReg ? `data-cb-region="${firstReg.id}"` : ""} data-actor-id="${a.id}" data-tip="realm_status">
+        <rect x="${pt.x - 15}" y="${pt.y - 15}" width="30" height="30" fill="#16120d" stroke="${col}" stroke-width="1.8" />
+        <image href="${pUrl}" x="${pt.x - 13}" y="${pt.y - 13}" width="26" height="26" style="image-rendering:pixelated" />
+        <circle cx="${pt.x}" cy="${pt.y - 15}" r="2.6" fill="#e09a3e" stroke="#0b0a08" stroke-width="0.9" />
+        <text x="${pt.x}" y="${pt.y + 24}" text-anchor="middle" fill="${col}" font-size="8" font-weight="700" font-family="monospace">${esc(shortLbl(a.name, 12))}</text>
+      </g>`);
+  }
+
+  // Tier 2: Officials / Conspirators
+  for (const c of boardChars) {
+    const pt = posChar.get(c.id);
+    const col = actorColor(c.home_actor_id);
+    const pUrl = officialPortraitUrl(c, col);
+    const frameCol = c.has_vendetta
+      ? "#ff4b45"
+      : c.plotting_coup
+      ? "#c078ff"
+      : (c.secret_food_stash || 0) > 0
+      ? "#f0c451"
+      : "#6b5d49";
+    const pinCol = c.has_vendetta ? "#ff4b45" : c.plotting_coup ? "#c078ff" : "#5ce1e6";
+    const tipKey = c.has_vendetta ? "blood_vendetta" : c.plotting_coup ? "✦" : (c.secret_food_stash || 0) > 0 ? "secret_stash" : "character_memory";
+    const detail = `${c.name} (${c.office || "official"}) in ${regionName(c.location_region_id)} · L:${Number(c.loyalty ?? 0).toFixed(2)} G:${Number(c.greed ?? 0).toFixed(2)} F:${Number(c.audit_fear ?? 0).toFixed(2)}${(c.secret_food_stash || 0) > 0 ? ` · Hoard ${fmtInt(c.secret_food_stash)}f` : ""}`;
+    nodes.push(`
+      <g class="cb-node cb-official" ${c.location_region_id != null ? `data-cb-region="${c.location_region_id}" data-region="${c.location_region_id}"` : ""} data-tip="${esc(tipKey)}" data-tip-detail="${esc(detail)}">
+        <rect x="${pt.x - 16}" y="${pt.y - 16}" width="32" height="32" fill="#14100b" stroke="${frameCol}" stroke-width="${c.has_vendetta || c.plotting_coup ? "2" : "1.4"}" />
+        <image href="${pUrl}" x="${pt.x - 14}" y="${pt.y - 14}" width="28" height="28" style="image-rendering:pixelated" />
+        <circle cx="${pt.x}" cy="${pt.y - 16}" r="2.6" fill="${pinCol}" stroke="#0b0a08" stroke-width="0.9" />
+        <text x="${pt.x}" y="${pt.y + 25}" text-anchor="middle" fill="#efe4ce" font-size="7.8" font-weight="700" font-family="monospace">${esc(shortLbl(c.name, 11))}</text>
+      </g>`);
+  }
+
+  // Tier 3: Implicated Regions
+  for (const r of boardRegions) {
+    const pt = posReg.get(r.id);
+    const col = actorColor(r.controller);
+    const hasHoard = (r.secret_stash_food || 0) > 0;
+    const hasCoup = Boolean(r.governor?.plotting_coup);
+    const strokeCol = hasCoup ? "#c078ff" : hasHoard ? "#f0c451" : col;
+    nodes.push(`
+      <g class="cb-node cb-region" data-cb-region="${r.id}" data-region="${r.id}" data-tip="⌂">
+        <rect x="${pt.x - 24}" y="${pt.y - 12}" width="48" height="22" fill="#18130d" stroke="${strokeCol}" stroke-width="1.3" />
+        <circle cx="${pt.x}" cy="${pt.y - 12}" r="2.2" fill="#9a8e79" stroke="#0b0a08" stroke-width="0.8" />
+        <text x="${pt.x}" y="${pt.y + 2}" text-anchor="middle" fill="#e8dec8" font-size="7.6" font-family="monospace">⌂ ${esc(shortLbl(r.name, 7))}</text>
+      </g>`);
+  }
+
+  const hotEdgeCount = activeRels.length + recentLeaks.length + boardChars.filter((c) => c.plotting_coup || (c.secret_food_stash || 0) > 0).length;
+  const statusLine = hotEdgeCount > 0
+    ? `${hotEdgeCount} ACTIVE THREAD${hotEdgeCount === 1 ? "" : "S"} · CLICK NODE TO INSPECT`
+    : "COURT QUIET · CLICK ANY NODE TO INSPECT";
+
+  return `
+    <div class="corkboard-card">
+      <div class="corkboard-head">
+        <span>┌─ CONSPIRACY CORKBOARD ─┐</span>
+        <span class="corkboard-meta">${esc(statusLine)}</span>
+      </div>
+      <div class="corkboard-svg-wrap">
+        <svg class="corkboard-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">
+          <defs>
+            <pattern id="cb-grid" width="14" height="14" patternUnits="userSpaceOnUse">
+              <circle cx="2" cy="2" r="0.7" fill="#32281c" />
+            </pattern>
+          </defs>
+          <rect x="0" y="0" width="${W}" height="${H}" fill="#120e0a" />
+          <rect x="0" y="0" width="${W}" height="${H}" fill="url(#cb-grid)" />
+          <rect x="3" y="3" width="${W - 6}" height="${H - 6}" fill="none" stroke="#3c3022" stroke-width="1" />
+          <text x="9" y="15" fill="#70624f" font-size="7" font-family="monospace">SOVEREIGNS</text>
+          <text x="9" y="103" fill="#70624f" font-size="7" font-family="monospace">OFFICIALS</text>
+          <text x="9" y="196" fill="#70624f" font-size="7" font-family="monospace">PROVINCES</text>
+          ${edges.join("")}
+          ${nodes.join("")}
+        </svg>
+      </div>
+      <div class="corkboard-legend">
+        <span class="cbl-item" data-tip="blood_vendetta"><span class="cbl-line cbl-vendetta"></span>VENDETTA</span>
+        <span class="cbl-item" data-tip="✦"><span class="cbl-line cbl-coup"></span>COUP</span>
+        <span class="cbl-item" data-tip="secret_stash"><span class="cbl-line cbl-hoard"></span>HOARD</span>
+        <span class="cbl-item" data-tip="kin_bond"><span class="cbl-line cbl-kin"></span>KIN/PROT</span>
+        <span class="cbl-item" data-tip="intel_leak"><span class="cbl-line cbl-leak"></span>LEAK</span>
+      </div>
+    </div>`;
+}
+
 function renderConspiracyTab() {
   const el = $("tab-conspiracy");
   const w = state.world;
   if (!w) return;
 
+  const allChars = collectConspiracyCharacters(w);
+  const charById = new Map(allChars.map((c) => [c.id, c]));
+  const activeRels = (w.relationships || []).filter((e) => e.from_alive !== false);
+  const recentLeaks = collectRecentLeaks(w);
+
+  const corkboardHtml = buildCorkboardSvg(w, allChars, activeRels, recentLeaks);
+
+  // 1. Vendettas & Intel Leaks
+  const vendettas = activeRels
+    .filter((e) => String(e.kind || "").toLowerCase() === "vendetta")
+    .map((e) => {
+      const c = charById.get(e.from);
+      const rid = e.from_region ?? c?.location_region_id;
+      const pUrl = c ? officialPortraitUrl(c, actorColor(c.home_actor_id)) : "";
+      return `
+        <div class="entry-item deceived" ${rid != null ? `data-region="${rid}"` : ""}>
+          <div class="plot-row">
+            ${pUrl ? `<img class="portrait-img portrait-28" src="${pUrl}" width="28" height="28" alt="${esc(e.from_name)}" />` : ""}
+            <div class="plot-row-body">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span><strong class="tip-term" data-tip="blood_vendetta">⚔ ${esc(e.from_name)}</strong> → ${esc(e.to_name)}</span>
+                ${rid != null && regionById(rid) ? `<button class="jump-link" data-jump-region="${rid}">[→ ${esc(regionName(rid))}]</button>` : ""}
+              </div>
+              <div style="color:var(--muted);margin-top:2px">intensity=${Number(e.intensity ?? 1).toFixed(2)} · sworn t${e.since_tick ?? "?"}</div>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  const leaksHtml = recentLeaks
+    .map((lk) => `
+      <div class="entry-item plot-leak" ${lk.regionId != null ? `data-region="${lk.regionId}"` : ""}>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+          <span><strong class="tip-term" data-tip="intel_leak">◈ T${lk.tick}</strong> ${esc(lk.narration)}</span>
+          ${lk.regionId != null && regionById(lk.regionId) ? `<button class="jump-link" data-jump-region="${lk.regionId}">[→]</button>` : ""}
+        </div>
+      </div>`)
+    .join("");
+
+  // 2. Active Coup Plots, Cover-Ups & Hoards
   const plotters = (w.regions || [])
     .filter((r) => r.governor?.plotting_coup)
-    .map((r) => `
-      <div class="entry-item deceived" data-region="${r.id}">
+    .map((r) => {
+      const pUrl = officialPortraitUrl(r.governor, actorColor(r.controller));
+      return `
+        <div class="entry-item deceived" data-region="${r.id}">
+          <div class="plot-row">
+            <img class="portrait-img portrait-28" src="${pUrl}" width="28" height="28" alt="${esc(r.governor.name)}" />
+            <div class="plot-row-body">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span><strong class="tip-term" data-tip="✦">✦ ${esc(r.governor.name)}</strong> in ${esc(r.name)}</span>
+                <button class="jump-link" data-jump-region="${r.id}">[→ Inspect]</button>
+              </div>
+              <div style="color:var(--muted);margin-top:2px">loyalty=${r.governor.loyalty.toFixed(2)} · ambition=${r.governor.ambition.toFixed(2)} · fear=${r.governor.audit_fear.toFixed(2)}</div>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  const hoarders = allChars
+    .filter((c) => (c.secret_food_stash || 0) > 0)
+    .sort((a, b) => (b.secret_food_stash || 0) - (a.secret_food_stash || 0))
+    .map((c) => {
+      const pUrl = officialPortraitUrl(c, actorColor(c.home_actor_id));
+      const rid = c.location_region_id;
+      return `
+        <div class="entry-item historic" ${rid != null ? `data-region="${rid}"` : ""}>
+          <div class="plot-row">
+            <img class="portrait-img portrait-28" src="${pUrl}" width="28" height="28" alt="${esc(c.name)}" />
+            <div class="plot-row-body">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+                <span><strong class="tip-term" data-tip="secret_stash">${esc(c.name)}</strong> hiding <strong style="color:var(--amber)">${fmtInt(c.secret_food_stash)}f</strong></span>
+                ${rid != null && regionById(rid) ? `<button class="jump-link" data-jump-region="${rid}">[→ ${esc(regionName(rid))}]</button>` : ""}
+              </div>
+              <div style="color:var(--muted);margin-top:2px">greed=${Number(c.greed ?? 0).toFixed(2)} · fear=${Number(c.audit_fear ?? 0).toFixed(2)}</div>
+            </div>
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  const coverups = (w.crises || [])
+    .filter((cr) => cr.kind === "active_deception" || cr.kind === "price_fog")
+    .slice(0, 6)
+    .map((cr) => `
+      <div class="entry-item" ${cr.region_id != null ? `data-region="${cr.region_id}"` : ""}>
         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
-          <span><strong class="tip-term" data-tip="✦">✦ ${esc(r.governor.name)}</strong> in ${esc(r.name)}</span>
-          <button class="jump-link" data-jump-region="${r.id}">[→ Inspect]</button>
+          <span><strong class="tip-term" data-tip="${cr.kind === "price_fog" ? "price_fog" : "Belief Diff"}">${esc(cr.label || cr.kind)}</strong></span>
+          ${cr.region_id != null && regionById(cr.region_id) ? `<button class="jump-link" data-jump-region="${cr.region_id}">[→]</button>` : ""}
         </div>
-        <div style="color:var(--muted);margin-top:2px">loyalty=${r.governor.loyalty.toFixed(2)} · ambition=${r.governor.ambition.toFixed(2)} · fear=${r.governor.audit_fear.toFixed(2)}</div>
-      </div>`).join("");
+        ${cr.detail ? `<div style="color:var(--muted);margin-top:2px">${esc(cr.detail)}</div>` : ""}
+      </div>`)
+    .join("");
+
+  const contradictions = getMergedEvents()
+    .filter((ev) => String(ev?.kind || "").toLowerCase().includes("contradiction"))
+    .sort((a, b) => (b.tick ?? 0) - (a.tick ?? 0))
+    .slice(0, 4)
+    .map((ev) => {
+      const rid = extractRegionIdFromEvent(ev);
+      return `
+        <div class="entry-item" ${rid != null ? `data-region="${rid}"` : ""}>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px">
+            <span><strong>T${ev.tick ?? "?"}</strong> ${esc(narrateEvent(ev))}</span>
+            ${rid != null && regionById(rid) ? `<button class="jump-link" data-jump-region="${rid}">[→]</button>` : ""}
+          </div>
+        </div>`;
+    })
+    .join("");
 
   const ops = (w.operatives || [])
     .map((o) => `
@@ -2028,12 +2650,37 @@ function renderConspiracyTab() {
     .join("");
 
   el.innerHTML = `
-    <div class="card"><h3>Active Coup Plots (✦)</h3>${plotters || '<div class="empty-hint">No governors actively plotting coups.</div>'}</div>
+    ${corkboardHtml}
+    <div class="card">
+      <h3>Vendettas &amp; Intel Leaks (⚔)</h3>
+      ${vendettas}${leaksHtml}
+      ${!vendettas && !leaksHtml ? '<div class="empty-hint">No active blood vendettas or treasonous leaks.</div>' : ""}
+    </div>
+    <div class="card">
+      <h3>Active Cover-Ups, Coups &amp; Hoards (✦)</h3>
+      ${plotters}${hoarders}${coverups}${contradictions}
+      ${!plotters && !hoarders && !coverups && !contradictions ? '<div class="empty-hint">No active coup plots, hoards, or ledger cover-ups.</div>' : ""}
+    </div>
     <div class="card"><h3>Active Spies &amp; Auditors (?)</h3>${ops || '<div class="empty-hint">No active field operatives.</div>'}</div>
     <div class="card"><h3>Diplomatic Channels (✉)</h3>${channels || '<div class="empty-hint">No inter-faction letters yet.</div>'}</div>
   `;
+
   for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
     jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+  }
+  for (const node of el.querySelectorAll(".cb-node")) {
+    node.onclick = () => {
+      const aid = node.dataset.cbActor != null ? Number(node.dataset.cbActor) : null;
+      const rid = node.dataset.cbRegion != null ? Number(node.dataset.cbRegion) : null;
+      if (aid != null) {
+        state.selectedActorId = aid;
+        renderFactionRail();
+        renderStage();
+      }
+      if (rid != null && regionById(rid)) {
+        jumpToRegion(rid, { openInspect: true });
+      }
+    };
   }
 }
 

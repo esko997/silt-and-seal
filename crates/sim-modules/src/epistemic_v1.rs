@@ -3,7 +3,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Active incentive-driven cover-up carried by an official until audited or purged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,6 +633,28 @@ impl SimModule for EpistemicV1 {
                             serde_json::json!({ "caught": details }),
                             ChronicleTier::Historic,
                         );
+
+                        let rname = ctx
+                            .world
+                            .graph
+                            .regions
+                            .get(&rid)
+                            .map(|r| r.name.clone())
+                            .unwrap_or_else(|| rid.to_string());
+                        let mut caught_officials = BTreeSet::new();
+                        for (_, cu) in &caught {
+                            caught_officials.insert(cu.perpetrator);
+                        }
+                        for off_id in caught_officials {
+                            if let Some(ch) = ctx.world.graph.characters.get_mut(&off_id) {
+                                ch.push_memory(
+                                    ctx.tick,
+                                    MemoryKind::WasAudited,
+                                    Some(rid),
+                                    format!("Caught by capital audit in {}", rname),
+                                );
+                            }
+                        }
 
                         if let Some(&gov_id) = ctx
                             .world
