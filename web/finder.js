@@ -8,6 +8,7 @@
     workplace:  { glyph: "⚒", label: "WORK",       cls: "fc-workplace",  defaultZoom: 1.75 },
     skill:      { glyph: "✦", label: "SKILL",      cls: "fc-skill",      defaultZoom: 1.75 },
     tech:       { glyph: "⚡", label: "TECH",       cls: "fc-tech",       defaultZoom: 1.45 },
+    levy:       { glyph: "⚔", label: "LEVY",       cls: "fc-levy",       defaultZoom: 1.40 },
     citizen:    { glyph: "👤", label: "CITIZEN",    cls: "fc-citizen",    defaultZoom: 2.15 },
     seam:       { glyph: "◆", label: "SEAM",       cls: "fc-seam",       defaultZoom: 1.25 },
     herd:       { glyph: "🐂", label: "HERD",       cls: "fc-herd",       defaultZoom: 1.35 },
@@ -21,6 +22,7 @@
     if (s.startsWith("work") || s === "building" || s === "shop" || s === "foundry" || s === "bakery" || s === "apothecary" || s === "scribe_hall") return "workplace";
     if (s.startsWith("skill") || s.startsWith("craft") || s.startsWith("trade")) return "skill";
     if (s.startsWith("tech") || s.startsWith("blue") || s.startsWith("invent") || s.startsWith("grid") || s.startsWith("power") || s.startsWith("boiler") || s.startsWith("dynamo") || s.startsWith("cart")) return "tech";
+    if (s.startsWith("lev") || s.startsWith("army") || s.startsWith("militia") || s.startsWith("regiment") || s.startsWith("convoy") || s.startsWith("war")) return "levy";
     if (s.startsWith("citiz") || s.startsWith("person") || s === "people") return "citizen";
     if (s.startsWith("seam") || s.startsWith("deposit") || s.startsWith("mineral") || s.startsWith("ore")) return "seam";
     if (s.startsWith("herd") || s.startsWith("livestock") || s.startsWith("wildlife")) return "herd";
@@ -127,6 +129,40 @@
             y: bp.origin_y ?? 128,
             zoom: 1.45,
             region_id: bp.origin_region_id ?? null,
+            person_id: null,
+            workplace_id: null,
+          });
+        }
+      }
+    }
+
+    if (category === "all" || category === "levy") {
+      const levies = Array.isArray(s.conflictOverview?.levies)
+        ? s.conflictOverview.levies
+        : Array.isArray(ov?.levies)
+        ? ov.levies
+        : [];
+      for (const lv of levies) {
+        const statusTxt = String(lv.status_label || lv.status || "Marching").replaceAll("_", " ");
+        const gearTxt = lv.gear_label || (lv.gear_tier != null ? `Gear T${lv.gear_tier}` : "");
+        const sub = `${lv.actor_name || "Levy"} · ${statusTxt} · ${lv.member_count ?? 0} drafted${gearTxt ? ` · ${gearTxt}` : ""}${lv.supply_rations != null ? ` · ${lv.supply_rations} rations` : ""}`;
+        const memberNames = Array.isArray(lv.members) ? lv.members.map((m) => m?.name || "").join(" ") : "";
+        if (
+          matchText(lv.name) ||
+          matchText(sub) ||
+          matchText(lv.home_region_name) ||
+          matchText(lv.target_region_name) ||
+          matchText(memberNames)
+        ) {
+          out.push({
+            category: "levy",
+            id: lv.id,
+            title: lv.name || `Citizen Levy #${lv.id}`,
+            subtitle: sub,
+            x: lv.x ?? 128,
+            y: lv.y ?? 128,
+            zoom: 1.4,
+            region_id: null,
             person_id: null,
             workplace_id: null,
           });
@@ -308,8 +344,8 @@
     if (!state.results.length) {
       listEl.innerHTML = `<div class="finder-empty">${
         state.query
-          ? `No world features matched "${esc(state.query)}". Try another settlement, workplace, skill, tech blueprint, citizen, seam, herd, or switch category.`
-          : "Type a settlement, workplace, skill, tech blueprint, citizen, mineral seam, herd, or faction name to fly straight there."
+          ? `No world features matched "${esc(state.query)}". Try another settlement, workplace, skill, tech blueprint, levy, citizen, seam, herd, or switch category.`
+          : "Type a settlement, workplace, skill, tech blueprint, levy, citizen, mineral seam, herd, or faction name to fly straight there."
       }</div>`;
       return;
     }
@@ -392,10 +428,13 @@
         y,
         zoom,
         r.title || "",
-        r.region_id ?? null,
+        cat === "levy" ? null : (r.region_id ?? null),
         r.person_id ?? null,
         r.workplace_id ?? null
       );
+      if (cat === "levy" && typeof window.SiltApp.openWarTab === "function") {
+        window.SiltApp.openWarTab();
+      }
     } else if (r.workplace_id != null && window.SiltApp?.openWorkplace) {
       window.SiltApp.openWorkplace(r.workplace_id);
     } else if (r.person_id != null && window.SiltApp?.visitCitizen) {

@@ -108,6 +108,7 @@ const DEFAULT_STRUCTURE_CODES = [
   "boiler_house",
   "dynamo",
   "power_pole",
+  "barracks",
 ];
 
 const DEFAULT_VEGETATION_CODES = [
@@ -237,6 +238,7 @@ function normalizeStructureName(raw) {
   if (s.includes("cartwright") || s.includes("wheelwright") || s.includes("wainwright")) return "cartwright";
   if (s.includes("boiler") || s.includes("steamhouse") || s.includes("steamengine")) return "boiler_house";
   if (s.includes("dynamo") || s.includes("generator") || s.includes("turbine")) return "dynamo";
+  if (s.includes("barrack") || s.includes("muster") || s.includes("garrison") || s.includes("armory") || s.includes("fort")) return "barracks";
   if (s.includes("settlementhall") || s.includes("citadel") || s.includes("keep") || s === "hall") return "settlement_hall";
   if (s.includes("house") || s.includes("home") || s.includes("dwelling") || s.includes("hut")) return "house";
   if (s.includes("granary") || s.includes("silo") || s.includes("storehouse")) return "granary";
@@ -430,6 +432,17 @@ export class ContiguousWorldViewport {
     this.cartRegions = new Set();
     this._overviewCartRegions = new Set();
     this._chunkCartRegions = new Set();
+    this.worldLevies = [];
+    this.worldSupplyTrains = [];
+    this.worldSkirmishes = [];
+    this._overviewLevies = [];
+    this._overviewSupplyTrains = [];
+    this._overviewSkirmishes = [];
+    this._chunkLevies = [];
+    this._chunkSupplyTrains = [];
+    this._chunkSkirmishes = [];
+    this._overviewConflictTick = -1;
+    this._chunkConflictTick = -1;
     this._personInterp = new Map(); // personId -> { x, y, dx, dy }
 
     // Fly-to golden reticle
@@ -443,6 +456,9 @@ export class ContiguousWorldViewport {
     this._hitSettlements = [];
     this._hitSeams = [];
     this._hitHerds = [];
+    this._hitLevies = [];
+    this._hitSupplyTrains = [];
+    this._hitSkirmishes = [];
 
     // Pointer / drag / touch pinch state
     this._dragging = false;
@@ -539,6 +555,24 @@ export class ContiguousWorldViewport {
     this._syncTechWorldData();
 
     const newTick = Number(overview.tick ?? 0);
+    let conflictUpdated = false;
+    if (Array.isArray(overview.levies)) {
+      this._overviewLevies = overview.levies;
+      conflictUpdated = true;
+    }
+    if (Array.isArray(overview.supply_trains)) {
+      this._overviewSupplyTrains = overview.supply_trains;
+      conflictUpdated = true;
+    }
+    if (Array.isArray(overview.skirmishes)) {
+      this._overviewSkirmishes = overview.skirmishes;
+      conflictUpdated = true;
+    }
+    if (conflictUpdated) {
+      this._overviewConflictTick = newTick;
+      this._syncConflictWorldData();
+    }
+
     if (newTick !== prevTick || !this._continentCanvas) {
       this._lastOverviewTick = newTick;
       this._continentDirty = true;
@@ -624,6 +658,42 @@ export class ContiguousWorldViewport {
     for (const id of this._overviewCartRegions || []) mergedCarts.add(id);
     for (const id of this._chunkCartRegions || []) mergedCarts.add(id);
     this.cartRegions = mergedCarts;
+  }
+
+  setConflictData(conflict) {
+    if (!conflict || typeof conflict !== "object") return;
+    const tick = Number(conflict.tick ?? this._lastOverviewTick ?? 0);
+    if (tick >= this._overviewConflictTick) {
+      if (Array.isArray(conflict.levies)) this._overviewLevies = conflict.levies;
+      if (Array.isArray(conflict.supply_trains)) this._overviewSupplyTrains = conflict.supply_trains;
+      if (Array.isArray(conflict.skirmishes)) this._overviewSkirmishes = conflict.skirmishes;
+      this._overviewConflictTick = tick;
+      this._syncConflictWorldData();
+    }
+  }
+
+  _syncConflictWorldData() {
+    const mergeById = (ovList, chList) => {
+      const map = new Map();
+      for (const item of ovList || []) {
+        if (!item) continue;
+        const key = item.id != null ? String(item.id) : `${item.x},${item.y},${item.tick ?? ""}`;
+        map.set(key, item);
+      }
+      if (this._chunkConflictTick >= this._overviewConflictTick || !map.size) {
+        for (const item of chList || []) {
+          if (!item) continue;
+          const key = item.id != null ? String(item.id) : `${item.x},${item.y},${item.tick ?? ""}`;
+          const prev = map.get(key);
+          map.set(key, prev ? { ...prev, ...item } : item);
+        }
+      }
+      return [...map.values()];
+    };
+
+    this.worldLevies = mergeById(this._overviewLevies, this._chunkLevies);
+    this.worldSupplyTrains = mergeById(this._overviewSupplyTrains, this._chunkSupplyTrains);
+    this.worldSkirmishes = mergeById(this._overviewSkirmishes, this._chunkSkirmishes);
   }
 
   toggleOverlay(mode) {
@@ -1100,6 +1170,11 @@ export class ContiguousWorldViewport {
             ctx.fillRect(ox - (pwr ? 3.2 : 2.5), oy + HALF_H - (pwr ? 2.5 : 2), pwr ? 6.4 : 5, pwr ? 4.2 : 3.5);
             ctx.fillStyle = "#fff2c2";
             ctx.fillRect(ox - 1.0, oy + HALF_H - 1.4, 2.0, 1.5);
+          } else if (structKey === "barracks") {
+            ctx.fillStyle = "#b8443a";
+            ctx.fillRect(ox - 2.8, oy + HALF_H - 2.2, 5.6, 3.8);
+            ctx.fillStyle = "#f2cf78";
+            ctx.fillRect(ox - 1.0, oy + HALF_H - 1.4, 2.0, 1.6);
           } else {
             ctx.fillStyle = this.overlay === "power" ? "rgba(210, 184, 130, 0.55)" : "#ffe08a";
             ctx.fillRect(ox - 2.5, oy + HALF_H - 2, 5, 3.5);
@@ -1240,6 +1315,24 @@ export class ContiguousWorldViewport {
         );
       }
       this._syncTechWorldData();
+
+      let chunkConflictUpdated = false;
+      if (Array.isArray(payload.levies)) {
+        this._chunkLevies = payload.levies;
+        chunkConflictUpdated = true;
+      }
+      if (Array.isArray(payload.supply_trains)) {
+        this._chunkSupplyTrains = payload.supply_trains;
+        chunkConflictUpdated = true;
+      }
+      if (Array.isArray(payload.skirmishes)) {
+        this._chunkSkirmishes = payload.skirmishes;
+        chunkConflictUpdated = true;
+      }
+      if (chunkConflictUpdated) {
+        this._chunkConflictTick = respTick;
+        this._syncConflictWorldData();
+      }
 
       for (const ch of payload.chunks) {
         if (ch == null || ch.cx == null || ch.cy == null) continue;
@@ -2444,6 +2537,99 @@ export class ContiguousWorldViewport {
         break;
       }
 
+      case "barracks": {
+        // Stout stone-and-timber muster hall with courtyard drill tiles, shield rack & peaked banner pole
+        // Flagstone courtyard drill pad
+        ctx.fillStyle = "#8a8376";
+        ctx.beginPath();
+        ctx.moveTo(ox, oy + 1.0);
+        ctx.lineTo(ox + 9.4, cy);
+        ctx.lineTo(ox, oy + TILE_H - 1.0);
+        ctx.lineTo(ox - 9.4, cy);
+        ctx.closePath();
+        ctx.fill();
+        // Drill yard paving grid lines
+        ctx.strokeStyle = "rgba(44, 38, 30, 0.52)";
+        ctx.lineWidth = 0.7;
+        ctx.beginPath();
+        ctx.moveTo(ox - 4.4, cy - 1.8);
+        ctx.lineTo(ox + 4.4, cy + 2.2);
+        ctx.moveTo(ox + 4.4, cy - 1.8);
+        ctx.lineTo(ox - 4.4, cy + 2.2);
+        ctx.stroke();
+
+        // Stout fortified stone-and-timber muster hall block (set slightly back on the drill yard)
+        this._drawIsoBox(ctx, ox - 0.6, cy - 0.2, 6.8, 3.4, 6.8, "#9c9488", "#756e64", "#544e46");
+        // Timber cross-beams & corner pilasters
+        ctx.fillStyle = "#5c3b20";
+        ctx.fillRect(ox - 6.8, cy - 6.8, 1.2, 6.4);
+        ctx.fillRect(ox - 1.2, cy - 3.8, 1.2, 6.8);
+        ctx.fillRect(ox + 4.8, cy - 6.6, 1.2, 6.2);
+        ctx.fillRect(ox - 6.8, cy - 4.4, 6.2, 1.0);
+        // Dark timber-and-slate peaked roof with battlement ridge
+        ctx.fillStyle = "#4d453f";
+        ctx.beginPath();
+        ctx.moveTo(ox - 0.6, cy - 12.2);
+        ctx.lineTo(ox + 6.6, cy - 6.8);
+        ctx.lineTo(ox - 0.6, cy - 3.4);
+        ctx.lineTo(ox - 7.8, cy - 6.8);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#6e645b";
+        ctx.beginPath();
+        ctx.moveTo(ox - 0.6, cy - 12.2);
+        ctx.lineTo(ox - 0.6, cy - 3.4);
+        ctx.lineTo(ox - 7.8, cy - 6.8);
+        ctx.closePath();
+        ctx.fill();
+        // Timber ridge beam
+        ctx.fillStyle = "#a87642";
+        ctx.fillRect(ox - 3.6, cy - 11.4, 6.0, 1.1);
+
+        // Reinforced iron-bound muster gate
+        ctx.fillStyle = "#2b1d12";
+        ctx.fillRect(ox - 4.6, cy - 2.6, 2.4, 3.2);
+        ctx.fillStyle = "#d9a24c";
+        ctx.fillRect(ox - 4.2, cy - 1.2, 1.6, 0.7);
+
+        // Shield rack in front-right drill courtyard (timber stand + 3 faction-colored shields)
+        ctx.fillStyle = "#694524";
+        ctx.fillRect(ox + 1.8, cy + 0.4, 5.2, 1.1);
+        ctx.fillRect(ox + 2.2, cy + 1.2, 0.9, 1.4);
+        ctx.fillRect(ox + 5.7, cy + 1.2, 0.9, 1.4);
+        for (let i = 0; i < 3; i++) {
+          const sx = ox + 2.1 + i * 1.6;
+          ctx.fillStyle = "#cfd6df";
+          ctx.fillRect(sx, cy - 1.4, 1.3, 1.8);
+          ctx.fillStyle = factionCol;
+          ctx.fillRect(sx + 0.2, cy - 1.1, 0.9, 1.2);
+        }
+
+        // Tall peaked banner pole with fluttering faction pennant
+        ctx.strokeStyle = "#e6d8bc";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(ox - 0.6, cy - 11.8);
+        ctx.lineTo(ox - 0.6, cy - 22.0);
+        ctx.stroke();
+        // Gold spear finial
+        ctx.fillStyle = "#ffe078";
+        ctx.fillRect(ox - 1.1, cy - 22.8, 1.1, 1.2);
+        // Peaked faction swallowtail banner
+        ctx.fillStyle = factionCol;
+        ctx.beginPath();
+        ctx.moveTo(ox - 0.1, cy - 21.8);
+        ctx.lineTo(ox + 6.4, cy - 20.6);
+        ctx.lineTo(ox + 4.8, cy - 19.2);
+        ctx.lineTo(ox + 6.4, cy - 17.8);
+        ctx.lineTo(ox - 0.1, cy - 17.8);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#fff1c2";
+        ctx.fillRect(ox + 0.8, cy - 20.4, 1.6, 1.2);
+        break;
+      }
+
       default: {
         // Generic fallback structure block
         this._drawIsoBox(ctx, ox, cy, 5.5, 2.8, 5, "#c4ab82", "#9c8560", "#736044");
@@ -2505,6 +2691,9 @@ export class ContiguousWorldViewport {
     this._hitSettlements = [];
     this._hitSeams = [];
     this._hitHerds = [];
+    this._hitLevies = [];
+    this._hitSupplyTrains = [];
+    this._hitSkirmishes = [];
 
     // Smoothly interpolate living citizen commute positions & track facing vector
     if (Array.isArray(this.visiblePeople) && this.visiblePeople.length) {
@@ -2577,6 +2766,9 @@ export class ContiguousWorldViewport {
     if (z >= TIER2_ZOOM) {
       this._drawCommuteArcs(ctx, now);
     }
+
+    // 7b) Milestone 4 Conflict Layer: Marching Citizen Levies, Physical Supply Trains & Chokepoint Skirmishes (ALL 3 zoom tiers!)
+    this._drawConflictLayer(ctx, now, tier);
 
     // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
@@ -2958,6 +3150,572 @@ export class ContiguousWorldViewport {
     }
 
     ctx.restore();
+  }
+
+  _extractTileXY(tile) {
+    if (!tile) return null;
+    if (Array.isArray(tile) && tile.length >= 2) {
+      const x = Number(tile[0]);
+      const y = Number(tile[1]);
+      if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+      return null;
+    }
+    if (typeof tile === "object") {
+      const x = Number(tile.x);
+      const y = Number(tile.y);
+      if (Number.isFinite(x) && Number.isFinite(y)) return { x, y };
+    }
+    return null;
+  }
+
+  _drawConflictLayer(ctx, now, tier) {
+    const levies = Array.isArray(this.worldLevies) ? this.worldLevies : [];
+    const trains = Array.isArray(this.worldSupplyTrains) ? this.worldSupplyTrains : [];
+    const skirmishes = Array.isArray(this.worldSkirmishes) ? this.worldSkirmishes : [];
+    if (!levies.length && !trains.length && !skirmishes.length) return;
+
+    const z = this.cam.zoom;
+    const t = now * 0.001;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.0065);
+    const dashOff = -(now * 0.028) % 18;
+
+    // Pass 1: Marching routes & Bridge Chokepoint diamonds (under unit tokens)
+    const drawnChokepoints = new Set();
+    for (const lv of levies) {
+      if (!lv) continue;
+      const factionCol = lv.actor_id != null ? this.getActorColor(lv.actor_id) : "#e2584f";
+
+      // Dashed crimson/faction march route along route_tiles
+      if (Array.isArray(lv.route_tiles) && lv.route_tiles.length >= 2) {
+        ctx.save();
+        ctx.lineCap = "round";
+        ctx.lineJoin = "round";
+        ctx.beginPath();
+        let validCount = 0;
+        let lastPt = null;
+        for (const rawPt of lv.route_tiles) {
+          const pt = this._extractTileXY(rawPt);
+          if (!pt) continue;
+          const s = this.worldToScreen(pt.x + 0.5, pt.y + 0.5, this._sampleElevation(pt.x, pt.y));
+          if (validCount === 0) ctx.moveTo(s.x, s.y);
+          else ctx.lineTo(s.x, s.y);
+          lastPt = s;
+          validCount++;
+        }
+        if (validCount >= 2) {
+          // Dark obsidian backing track for legibility over bright terrain
+          ctx.strokeStyle = "rgba(18, 8, 8, 0.72)";
+          ctx.lineWidth = tier === 1 ? 3.4 : Math.max(3.2, 3.6 * z);
+          ctx.stroke();
+
+          // Crimson outer marching dash
+          ctx.strokeStyle = "rgba(232, 74, 62, 0.88)";
+          ctx.lineWidth = tier === 1 ? 2.1 : Math.max(2.0, 2.2 * z);
+          ctx.setLineDash([7, 5]);
+          ctx.lineDashOffset = dashOff;
+          ctx.stroke();
+
+          // Inner faction-color dash accent
+          ctx.strokeStyle = factionCol;
+          ctx.lineWidth = tier === 1 ? 1.1 : Math.max(1.1, 1.15 * z);
+          ctx.setLineDash([3, 9]);
+          ctx.lineDashOffset = dashOff;
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          // Endpoint target pip
+          if (lastPt && lastPt.x > -30 && lastPt.x < this.viewW + 30 && lastPt.y > -30 && lastPt.y < this.viewH + 30) {
+            ctx.fillStyle = "#ff5b4d";
+            ctx.beginPath();
+            ctx.arc(lastPt.x, lastPt.y, tier === 1 ? 2.8 : Math.max(3.0, 2.6 * z), 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      }
+
+      // Pulsing amber/crimson diamond at chokepoint_tile (BRIDGE CHOKEPOINT)
+      const choke = this._extractTileXY(lv.chokepoint_tile);
+      if (choke) {
+        const cKey = `${Math.round(choke.x)},${Math.round(choke.y)}`;
+        if (!drawnChokepoints.has(cKey)) {
+          drawnChokepoints.add(cKey);
+          const cs = this.worldToScreen(choke.x + 0.5, choke.y + 0.5, this._sampleElevation(choke.x, choke.y));
+          if (cs.x > -90 && cs.x < this.viewW + 90 && cs.y > -60 && cs.y < this.viewH + 60) {
+            const rad = (tier === 1 ? 8.5 : Math.max(10, 9.5 * z)) + pulse * 3.8;
+            ctx.save();
+            // Outer pulsing amber-crimson diamond halo
+            ctx.strokeStyle = `rgba(255, 168, 56, ${(0.55 + pulse * 0.42).toFixed(3)})`;
+            ctx.fillStyle = `rgba(224, 62, 48, ${(0.14 + pulse * 0.14).toFixed(3)})`;
+            ctx.lineWidth = 1.8;
+            ctx.beginPath();
+            ctx.moveTo(cs.x, cs.y - rad * 0.58);
+            ctx.lineTo(cs.x + rad, cs.y);
+            ctx.lineTo(cs.x, cs.y + rad * 0.58);
+            ctx.lineTo(cs.x - rad, cs.y);
+            ctx.closePath();
+            ctx.fill();
+            ctx.stroke();
+
+            // Inner crisp crimson diamond
+            const ir = rad * 0.52;
+            ctx.strokeStyle = "#ff574a";
+            ctx.lineWidth = 1.3;
+            ctx.beginPath();
+            ctx.moveTo(cs.x, cs.y - ir * 0.58);
+            ctx.lineTo(cs.x + ir, cs.y);
+            ctx.lineTo(cs.x, cs.y + ir * 0.58);
+            ctx.lineTo(cs.x - ir, cs.y);
+            ctx.closePath();
+            ctx.stroke();
+
+            // Compact BRIDGE CHOKEPOINT badge
+            const lbl = "BRIDGE CHOKEPOINT";
+            ctx.font = '800 8px "JetBrains Mono", ui-monospace, monospace';
+            const tw = ctx.measureText(lbl).width;
+            const bw = tw + 8;
+            const bh = 12;
+            const bx = Math.round(cs.x - bw * 0.5);
+            const by = Math.round(cs.y + rad * 0.58 + 3);
+            ctx.fillStyle = "rgba(28, 12, 10, 0.90)";
+            ctx.fillRect(bx, by, bw, bh);
+            ctx.strokeStyle = "#f29b38";
+            ctx.lineWidth = 0.9;
+            ctx.strokeRect(bx, by, bw, bh);
+            ctx.fillStyle = "#ffd68a";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(lbl, cs.x, by + bh * 0.5 + 0.5);
+            ctx.restore();
+          }
+        }
+      }
+    }
+
+    // Pass 2: Physical Supply Trains (pack_bearers, freight_carts, steam_convoy, combustion_truck)
+    for (const tr of trains) {
+      if (!tr || tr.x == null || tr.y == null) continue;
+      const elev = this._sampleElevation(tr.x, tr.y);
+      const s = this.worldToScreen(tr.x + 0.5, tr.y + 0.5, elev);
+      if (s.x < -60 || s.y < -60 || s.x > this.viewW + 60 || s.y > this.viewH + 60) continue;
+
+      const factionCol = tr.actor_id != null ? this.getActorColor(tr.actor_id) : "#e0a848";
+      const mode = String(tr.mode || "pack_bearers").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const sc = tier === 1 ? 0.92 : clamp(z * 0.88, 0.92, 1.85);
+      const bob = tr.intercepted ? 0 : Math.abs(Math.sin(t * 6.0 + Number(tr.id ?? 0) * 1.3)) * 1.4 * sc;
+      const sx = s.x;
+      const sy = s.y - bob;
+
+      ctx.save();
+      // Ground shadow
+      ctx.fillStyle = "rgba(8, 6, 4, 0.52)";
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 1.8 * sc, 6.2 * sc, 2.5 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Intercepted pulsing crimson warning ring
+      if (tr.intercepted) {
+        ctx.strokeStyle = `rgba(255, 68, 68, ${(0.6 + pulse * 0.4).toFixed(3)})`;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 0.8 * sc, (8.5 + pulse * 3) * sc, (4.4 + pulse * 1.5) * sc, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (mode.includes("combustion") || mode.includes("truck") || mode.includes("lorry")) {
+        // Armored oil-rig combustion lorry
+        // Chassis dark outline
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 6.8 * sc, sy - 6.4 * sc, 13.6 * sc, 6.8 * sc);
+        // Armored steel cargo bed
+        ctx.fillStyle = "#535b66";
+        ctx.fillRect(sx - 6.2 * sc, sy - 5.8 * sc, 8.0 * sc, 4.6 * sc);
+        ctx.fillStyle = "#7a8594";
+        ctx.fillRect(sx - 5.8 * sc, sy - 5.5 * sc, 7.2 * sc, 1.3 * sc);
+        // Faction stripe on armored bed
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx - 5.8 * sc, sy - 3.6 * sc, 7.2 * sc, 1.1 * sc);
+        // Cab & glowing amber windshield
+        ctx.fillStyle = "#3e454f";
+        ctx.fillRect(sx + 1.8 * sc, sy - 6.0 * sc, 4.4 * sc, 4.8 * sc);
+        ctx.fillStyle = "#ffe084";
+        ctx.fillRect(sx + 3.4 * sc, sy - 5.2 * sc, 2.2 * sc, 1.7 * sc);
+        // Twin chunky tires
+        ctx.fillStyle = "#161414";
+        ctx.beginPath();
+        ctx.arc(sx - 3.6 * sc, sy + 0.4 * sc, 2.0 * sc, 0, Math.PI * 2);
+        ctx.arc(sx + 3.4 * sc, sy + 0.4 * sc, 2.0 * sc, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#a8b0bc";
+        ctx.fillRect(sx - 4.1 * sc, sy - 0.1 * sc, 1.0 * sc, 1.0 * sc);
+        ctx.fillRect(sx + 2.9 * sc, sy - 0.1 * sc, 1.0 * sc, 1.0 * sc);
+        // Subtle dark oil exhaust puff
+        if (!tr.intercepted) {
+          const exCycle = (t * 1.4 + Number(tr.id ?? 0) * 0.3) % 1;
+          ctx.fillStyle = `rgba(116, 108, 128, ${((1 - exCycle) * 0.65).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(sx - 6.4 * sc - exCycle * 4 * sc, sy - 6.5 * sc - exCycle * 6 * sc, (1.2 + exCycle * 1.8) * sc, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (mode.includes("steam")) {
+        // Puffing iron steam traction engine
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 6.6 * sc, sy - 7.0 * sc, 13.2 * sc, 7.2 * sc);
+        // Riveted dark-iron horizontal boiler barrel
+        ctx.fillStyle = "#333942";
+        ctx.fillRect(sx - 5.8 * sc, sy - 5.8 * sc, 8.8 * sc, 4.4 * sc);
+        ctx.fillStyle = "#626d7d";
+        ctx.fillRect(sx - 5.4 * sc, sy - 5.4 * sc, 8.0 * sc, 1.2 * sc);
+        // Brass dome & faction cab trim
+        ctx.fillStyle = "#e0ad42";
+        ctx.fillRect(sx - 2.4 * sc, sy - 7.4 * sc, 2.4 * sc, 1.8 * sc);
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx + 2.4 * sc, sy - 6.4 * sc, 3.6 * sc, 5.0 * sc);
+        // Tall smokestack
+        ctx.fillStyle = "#1f2228";
+        ctx.fillRect(sx - 5.2 * sc, sy - 9.4 * sc, 1.8 * sc, 3.8 * sc);
+        // Heavy spoked traction wheels
+        ctx.fillStyle = "#c98b38";
+        ctx.beginPath();
+        ctx.arc(sx - 3.4 * sc, sy + 0.2 * sc, 1.8 * sc, 0, Math.PI * 2);
+        ctx.arc(sx + 3.2 * sc, sy + 0.0 * sc, 2.3 * sc, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#2b1d10";
+        ctx.fillRect(sx + 2.6 * sc, sy - 0.6 * sc, 1.2 * sc, 1.2 * sc);
+        // Animated billowing white steam puffs
+        if (!tr.intercepted) {
+          for (let p = 0; p < 2; p++) {
+            const pCyc = (t * 1.15 + p * 0.5 + Number(tr.id ?? 0) * 0.23) % 1;
+            ctx.fillStyle = `rgba(244, 250, 255, ${((1 - pCyc) * 0.72).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(
+              sx - 4.3 * sc - pCyc * 4.5 * sc,
+              sy - 10.2 * sc - pCyc * 9.5 * sc,
+              (1.3 + pCyc * 2.4) * sc,
+              0,
+              Math.PI * 2
+            );
+            ctx.fill();
+          }
+        }
+      } else if (mode.includes("cart") || mode.includes("wagon") || mode.includes("freight")) {
+        // Covered freight wagon with spoked wooden wheels
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 6.2 * sc, sy - 6.8 * sc, 12.4 * sc, 6.8 * sc);
+        // Timber wagon box
+        ctx.fillStyle = "#8c5b2e";
+        ctx.fillRect(sx - 5.6 * sc, sy - 3.6 * sc, 11.2 * sc, 3.0 * sc);
+        // Arched canvas hoop cover
+        ctx.fillStyle = "#ebe0c6";
+        ctx.beginPath();
+        ctx.arc(sx, sy - 3.6 * sc, 5.2 * sc, Math.PI, 0);
+        ctx.closePath();
+        ctx.fill();
+        // Faction heraldry stripe on wagon cover
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx - 4.8 * sc, sy - 5.2 * sc, 9.6 * sc, 1.3 * sc);
+        // Spoked wooden wheels
+        for (const wx0 of [-3.4 * sc, 3.4 * sc]) {
+          ctx.fillStyle = "#120e0a";
+          ctx.beginPath();
+          ctx.arc(sx + wx0, sy + 0.2 * sc, 1.9 * sc, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#d9a256";
+          ctx.lineWidth = Math.max(0.9, 1.0 * sc);
+          ctx.beginPath();
+          ctx.arc(sx + wx0, sy + 0.2 * sc, 1.5 * sc, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else {
+        // pack_bearers: sturdy pixel pack mule with strapped ration saddlebags
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 5.0 * sc, sy - 5.4 * sc, 10.0 * sc, 5.8 * sc);
+        // Mule body & legs
+        ctx.fillStyle = "#825b3b";
+        ctx.fillRect(sx - 4.0 * sc, sy - 4.0 * sc, 6.6 * sc, 2.8 * sc);
+        ctx.fillStyle = "#4d331f";
+        ctx.fillRect(sx - 3.6 * sc, sy - 1.2 * sc, 1.1 * sc, 1.8 * sc);
+        ctx.fillRect(sx + 1.0 * sc, sy - 1.2 * sc, 1.1 * sc, 1.8 * sc);
+        // Head & perked mule ears
+        ctx.fillStyle = "#6e4b2e";
+        ctx.fillRect(sx + 2.4 * sc, sy - 5.2 * sc, 2.1 * sc, 2.4 * sc);
+        ctx.fillStyle = "#a37b58";
+        ctx.fillRect(sx + 2.6 * sc, sy - 6.6 * sc, 0.8 * sc, 1.6 * sc);
+        ctx.fillRect(sx + 3.6 * sc, sy - 6.4 * sc, 0.8 * sc, 1.4 * sc);
+        // Strapped saddlebag bundle
+        ctx.fillStyle = "#d9a64c";
+        ctx.fillRect(sx - 2.6 * sc, sy - 5.0 * sc, 3.8 * sc, 2.4 * sc);
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx - 2.4 * sc, sy - 4.0 * sc, 3.4 * sc, 0.9 * sc);
+      }
+
+      // Ration pips OR intercepted broken-crate crimson pip
+      if (tr.intercepted) {
+        // Crisp broken-crate crimson pip above convoy
+        const cx0 = sx + 5.6 * sc;
+        const cy0 = sy - 8.2 * sc;
+        ctx.fillStyle = "#1c0808";
+        ctx.fillRect(cx0 - 3.4, cy0 - 3.4, 6.8, 6.8);
+        ctx.fillStyle = "#e83b3b";
+        ctx.fillRect(cx0 - 2.6, cy0 - 2.6, 5.2, 5.2);
+        // Crack / splinter slash
+        ctx.strokeStyle = "#fff0c2";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(cx0 - 2.2, cy0 - 2.0);
+        ctx.lineTo(cx0 + 2.2, cy0 + 2.0);
+        ctx.moveTo(cx0 + 2.0, cy0 - 2.0);
+        ctx.lineTo(cx0 - 2.0, cy0 + 2.0);
+        ctx.stroke();
+      } else {
+        const rations = Math.max(0, Number(tr.cargo_rations ?? 0));
+        const pipCount = rations > 0 ? clamp(Math.ceil(rations / 25), 1, 4) : 0;
+        const startX = sx - ((pipCount - 1) * 3.6) * 0.5;
+        const py0 = sy - (mode.includes("steam") ? 11.2 : 8.6) * sc;
+        for (let i = 0; i < pipCount; i++) {
+          const px0 = startX + i * 3.6;
+          ctx.fillStyle = "#100d09";
+          ctx.fillRect(px0 - 1.6, py0 - 1.6, 3.2, 3.2);
+          ctx.fillStyle = tr.returning ? "#7db4eb" : "#5be391";
+          ctx.fillRect(px0 - 1.1, py0 - 1.1, 2.2, 2.2);
+        }
+      }
+
+      ctx.restore();
+
+      this._hitSupplyTrains.push({
+        kind: "supply_train",
+        train: tr,
+        sx: s.x,
+        sy: s.y - 3 * sc,
+        r: Math.max(11, 9.5 * sc),
+      });
+    }
+
+    // Pass 3: Marching Citizen Levies (pennant, troop formation pips, compact header badge & supply micro-bar)
+    for (const lv of levies) {
+      if (!lv || lv.x == null || lv.y == null) continue;
+      const elev = this._sampleElevation(lv.x, lv.y);
+      const s = this.worldToScreen(lv.x + 0.5, lv.y + 0.5, elev);
+      if (s.x < -120 || s.y < -80 || s.x > this.viewW + 120 || s.y > this.viewH + 80) continue;
+
+      const factionCol = lv.actor_id != null ? this.getActorColor(lv.actor_id) : "#e2584f";
+      const statusLow = String(lv.status || "").toLowerCase();
+      const isEngaged = statusLow.includes("engag") || statusLow.includes("fight") || statusLow.includes("combat") || statusLow.includes("skirmish");
+      const isHovered = this.hoverHit?.kind === "levy" && this.hoverHit.levy?.id === lv.id;
+      const sc = tier === 1 ? 0.95 : clamp(z * 0.9, 0.95, 1.9);
+      const members = Math.max(1, Number(lv.member_count ?? 1));
+      const gearTier = Number(lv.gear_tier ?? 1);
+      const rations = Math.max(0, Number(lv.supply_rations ?? 0));
+
+      ctx.save();
+      // Ground formation pad shadow
+      ctx.fillStyle = "rgba(10, 6, 4, 0.52)";
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 1.5 * sc, 9.5 * sc, 4.4 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Engaged / hovered pulsing tactical ring
+      if (isEngaged || isHovered) {
+        const ringR = (10.5 + pulse * 3.5) * sc;
+        ctx.strokeStyle = isEngaged ? "#ff4a42" : "#ffe078";
+        ctx.lineWidth = isEngaged ? 2.0 : 1.5;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 0.5 * sc, ringR, ringR * 0.52, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Crisp troop formation pips (tight isometric muster cluster)
+      const pipCount = clamp(Math.ceil(members / 2), 2, 6);
+      const offsets = [
+        [-4.8, 0.6], [0.0, 2.0], [4.8, 0.6],
+        [-3.2, -2.0], [2.8, -2.0], [0.0, -3.6],
+      ];
+      for (let i = 0; i < pipCount; i++) {
+        const [ox0, oy0] = offsets[i];
+        const marchBob = statusLow.includes("hold")
+          ? 0
+          : Math.abs(Math.sin(t * 7.2 + i * 1.4 + Number(lv.id ?? 0))) * 1.3 * sc;
+        const tx = s.x + ox0 * sc;
+        const ty = s.y + oy0 * sc - marchBob;
+
+        // Soldier silhouette outline + faction coat + metallic spear/gear glint
+        ctx.fillStyle = "#120c08";
+        ctx.fillRect(tx - 1.7 * sc, ty - 5.4 * sc, 3.4 * sc, 5.8 * sc);
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(tx - 1.2 * sc, ty - 3.6 * sc, 2.4 * sc, 2.6 * sc);
+        ctx.fillStyle = "#e6c39a";
+        ctx.fillRect(tx - 1.0 * sc, ty - 5.0 * sc, 2.0 * sc, 1.4 * sc);
+        // Pike / gear-tier glint
+        ctx.strokeStyle = gearTier >= 3 ? "#7dfaff" : gearTier >= 2 ? "#ffe078" : "#cfd6df";
+        ctx.lineWidth = Math.max(0.8, 0.85 * sc);
+        ctx.beginPath();
+        ctx.moveTo(tx + 1.4 * sc, ty - 1.0 * sc);
+        ctx.lineTo(tx + 1.8 * sc, ty - 7.0 * sc);
+        ctx.stroke();
+      }
+
+      // Tall crisp isometric faction pennant
+      const poleX = s.x;
+      const poleBotY = s.y - 2.0 * sc;
+      const poleTopY = s.y - 18.5 * sc;
+      ctx.strokeStyle = "#f4e6c4";
+      ctx.lineWidth = Math.max(1.2, 1.25 * sc);
+      ctx.beginPath();
+      ctx.moveTo(poleX, poleBotY);
+      ctx.lineTo(poleX, poleTopY);
+      ctx.stroke();
+
+      const wave = Math.sin(now * 0.008 + Number(lv.id ?? 0)) * 1.5 * sc;
+      ctx.fillStyle = "#120c08";
+      ctx.beginPath();
+      ctx.moveTo(poleX, poleTopY - 0.5);
+      ctx.lineTo(poleX + 10.6 * sc, poleTopY + 1.6 * sc + wave);
+      ctx.lineTo(poleX + 7.8 * sc, poleTopY + 3.4 * sc + wave * 0.7);
+      ctx.lineTo(poleX + 10.6 * sc, poleTopY + 5.2 * sc + wave);
+      ctx.lineTo(poleX, poleTopY + 5.6 * sc);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = factionCol;
+      ctx.beginPath();
+      ctx.moveTo(poleX + 0.6, poleTopY + 0.3);
+      ctx.lineTo(poleX + 9.6 * sc, poleTopY + 1.8 * sc + wave);
+      ctx.lineTo(poleX + 7.0 * sc, poleTopY + 3.4 * sc + wave * 0.7);
+      ctx.lineTo(poleX + 9.6 * sc, poleTopY + 4.9 * sc + wave);
+      ctx.lineTo(poleX + 0.6, poleTopY + 5.0 * sc);
+      ctx.closePath();
+      ctx.fill();
+
+      // Compact header badge (`⚔ Levy Name · 8`) + tiny emerald/amber/crimson supply-ration micro-bar
+      const rawName = String(lv.name || `Levy #${lv.id}`);
+      const shortName = rawName.length > 20 ? `${rawName.slice(0, 19)}…` : rawName;
+      const badgeText = `⚔ ${shortName} · ${members}`;
+      ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(badgeText).width;
+      const boxW = Math.max(66, tw + 14);
+      const boxH = 18;
+      const bx = Math.round(s.x - boxW * 0.5);
+      const by = Math.round(poleTopY - boxH - 4);
+
+      ctx.fillStyle = isHovered ? "rgba(38, 16, 14, 0.96)" : "rgba(18, 11, 10, 0.92)";
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeStyle = isEngaged ? "#ff5247" : isHovered ? "#ffe078" : "#c75548";
+      ctx.lineWidth = isEngaged || isHovered ? 1.3 : 1.0;
+      ctx.strokeRect(bx, by, boxW, boxH);
+
+      // Faction left bar
+      ctx.fillStyle = factionCol;
+      ctx.fillRect(bx + 1, by + 1, 3.5, boxH - 2);
+
+      // Badge label
+      ctx.fillStyle = "#fff1db";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(badgeText, bx + 7, by + 7.5);
+
+      // Supply-ration micro-bar along bottom edge of badge
+      const maxCap = Math.max(40, members * 12);
+      const ratio = clamp(rations / maxCap, 0, 1);
+      const barCol = ratio >= 0.5 ? "#4ce388" : ratio >= 0.2 ? "#f0b248" : "#ff4d45";
+      const barX = bx + 6;
+      const barY = by + boxH - 4;
+      const barW = boxW - 10;
+      ctx.fillStyle = "#0b0908";
+      ctx.fillRect(barX, barY, barW, 2.5);
+      ctx.fillStyle = barCol;
+      ctx.fillRect(barX, barY, Math.max(ratio > 0 ? 2 : 0, barW * ratio), 2.5);
+
+      ctx.restore();
+
+      this._hitLevies.push({
+        kind: "levy",
+        levy: lv,
+        bx,
+        by,
+        bw: boxW,
+        bh: boxH,
+        sx: s.x,
+        sy: s.y - 6 * sc,
+        r: Math.max(15, 13 * sc),
+      });
+    }
+
+    // Pass 4: Chokepoint Skirmishes (pulsing crossed-swords beacons with hoverable/readable labels)
+    for (const sk of skirmishes) {
+      if (!sk || sk.x == null || sk.y == null) continue;
+      const elev = this._sampleElevation(sk.x, sk.y);
+      const s = this.worldToScreen(sk.x + 0.5, sk.y + 0.5, elev);
+      if (s.x < -100 || s.y < -60 || s.x > this.viewW + 100 || s.y > this.viewH + 60) continue;
+
+      const isHovered = this.hoverHit?.kind === "skirmish" && this.hoverHit.skirmish?.id === sk.id;
+      const waveA = (t * 0.85 + Number(sk.id ?? 0) * 0.37) % 1;
+      const rOuter = (10 + waveA * 18) * (tier === 1 ? 0.9 : clamp(z * 0.75, 0.9, 1.5));
+
+      ctx.save();
+      // Expanding crimson shockwave diamond
+      ctx.strokeStyle = `rgba(255, 76, 62, ${((1 - waveA) * 0.72).toFixed(3)})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - rOuter * 0.56);
+      ctx.lineTo(s.x + rOuter, s.y);
+      ctx.lineTo(s.x, s.y + rOuter * 0.56);
+      ctx.lineTo(s.x - rOuter, s.y);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Glowing crimson-and-gold beacon diamond
+      const br = isHovered ? 11.5 : 9.5 + pulse * 1.4;
+      ctx.fillStyle = "rgba(38, 10, 10, 0.94)";
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - br);
+      ctx.lineTo(s.x + br, s.y);
+      ctx.lineTo(s.x, s.y + br);
+      ctx.lineTo(s.x - br, s.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = isHovered ? "#ffe27a" : "#ff5a4c";
+      ctx.lineWidth = isHovered ? 1.8 : 1.4;
+      ctx.stroke();
+
+      // Crossed swords glyph inside diamond
+      ctx.font = '700 11px "JetBrains Mono", ui-monospace, sans-serif';
+      ctx.fillStyle = "#ffe596";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("⚔", s.x, s.y + 0.5);
+
+      // Compact readable skirmish label below/above beacon
+      const rawNote = String(sk.terrain_note || sk.summary || "Skirmish").trim();
+      const shortNote = rawNote.length > 26 ? `${rawNote.slice(0, 25)}…` : rawNote;
+      const lbl = `⚔ T${sk.tick ?? "?"} · ${shortNote}`;
+      if (isHovered || tier >= 2 || skirmishes.length <= 6) {
+        ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(lbl).width;
+        const bw = tw + 10;
+        const bh = 14;
+        const bx = Math.round(s.x - bw * 0.5);
+        const by = Math.round(s.y - br - bh - 4);
+        ctx.fillStyle = isHovered ? "rgba(48, 14, 12, 0.96)" : "rgba(24, 10, 10, 0.90)";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = isHovered ? "#ffe078" : "#e85448";
+        ctx.lineWidth = 1.0;
+        ctx.strokeRect(bx, by, bw, bh);
+        ctx.fillStyle = "#ffd9c4";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(lbl, s.x, by + bh * 0.5 + 0.5);
+      }
+      ctx.restore();
+
+      this._hitSkirmishes.push({
+        kind: "skirmish",
+        skirmish: sk,
+        sx: s.x,
+        sy: s.y,
+        r: Math.max(13, br + 4),
+      });
+    }
   }
 
   _drawWorkplacesLayer(ctx, now, tier) {
@@ -3802,6 +4560,29 @@ export class ContiguousWorldViewport {
       }
     }
 
+    // 2b. Conflict layer: Citizen Levies (badge or formation), Chokepoint Skirmishes & Supply Trains
+    for (let i = this._hitLevies.length - 1; i >= 0; i--) {
+      const h = this._hitLevies[i];
+      if (
+        (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) ||
+        (mx - h.sx) * (mx - h.sx) + (my - h.sy) * (my - h.sy) <= h.r * h.r
+      ) {
+        return h;
+      }
+    }
+    for (let i = this._hitSkirmishes.length - 1; i >= 0; i--) {
+      const h = this._hitSkirmishes[i];
+      const dx = mx - h.sx;
+      const dy = my - h.sy;
+      if (dx * dx + dy * dy <= h.r * h.r) return h;
+    }
+    for (let i = this._hitSupplyTrains.length - 1; i >= 0; i--) {
+      const h = this._hitSupplyTrains[i];
+      const dx = mx - h.sx;
+      const dy = my - h.sy;
+      if (dx * dx + dy * dy <= h.r * h.r) return h;
+    }
+
     // 3. Clickable Workplaces (Tier 2 & Tier 3)
     if (this.cam.zoom >= TIER2_ZOOM && this._hitWorkplaces.length) {
       let bestWp = null;
@@ -4121,6 +4902,48 @@ export class ContiguousWorldViewport {
         y: hit.herd.y,
         count: hit.herd.count,
         domesticatedBy: hit.herd.domesticated_by,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "levy" && hit.levy) {
+      const lv = hit.levy;
+      this.selectedFeature = {
+        kind: "levy",
+        levy: lv,
+        title: lv.name || `Levy #${lv.id}`,
+        color: lv.actor_id != null ? this.getActorColor(lv.actor_id) : "#e2584f",
+        x: lv.x,
+        y: lv.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "supply_train" && hit.train) {
+      const tr = hit.train;
+      this.selectedFeature = {
+        kind: "supply_train",
+        train: tr,
+        title: `Supply Convoy #${tr.id ?? ""}`.trim(),
+        color: tr.intercepted ? "#ff4d45" : tr.actor_id != null ? this.getActorColor(tr.actor_id) : "#e0a848",
+        x: tr.x,
+        y: tr.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "skirmish" && hit.skirmish) {
+      const sk = hit.skirmish;
+      this.selectedFeature = {
+        kind: "skirmish",
+        skirmish: sk,
+        title: sk.terrain_note || `Skirmish T${sk.tick ?? "?"}`,
+        color: "#ff5a4c",
+        x: sk.x,
+        y: sk.y,
       };
       this.onSelectFeature(this.selectedFeature);
     }

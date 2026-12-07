@@ -1041,23 +1041,27 @@ input:focus, select:focus, textarea:focus {
 /* Right-rail Tabs */
 .tabs {
   display: flex;
+  flex-wrap: nowrap;
   background: var(--panel-alt);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  overflow: hidden;
 }
 .tab {
   flex: 1 1 auto;
+  min-width: 0;
   background: transparent;
   color: var(--muted);
   border: none;
   border-bottom: 2px solid transparent;
   border-right: 1px solid #262019;
   padding: 6px 1px;
-  font-size: 9.3px;
+  font-size: 8.6px;
   font-weight: 700;
   cursor: pointer;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.02em;
   white-space: nowrap;
+  text-align: center;
 }
 .tab:last-child {
   border-right: none;
@@ -1070,6 +1074,10 @@ input:focus, select:focus, textarea:focus {
   color: var(--ochre);
   border-bottom-color: var(--ochre);
   background: var(--panel);
+}
+#tab-btn-war.active {
+  color: #ff9885;
+  border-bottom-color: #e2584f;
 }
 
 .tab-body {
@@ -4868,6 +4876,12 @@ body.observatory-mode #auth-wrap:not(.open) {
   background: linear-gradient(90deg, #0d2329 0%, #241b0b 100%);
   box-shadow: 0 0 6px rgba(76, 245, 255, 0.16);
 }
+.finder-cat-badge.fc-levy {
+  color: #ffbd9b;
+  border-color: #b8483c;
+  background: linear-gradient(90deg, #2e1210 0%, #261b0b 100%);
+  box-shadow: 0 0 6px rgba(232, 74, 62, 0.22);
+}
 .finder-cat-badge.fc-citizen {
   color: #a6f2cf;
   border-color: #2f7a58;
@@ -5712,10 +5726,549 @@ body.observatory-mode #auth-wrap:not(.open) {
   font-weight: 700;
 }
 
+/* ======================== M4 [WAR] TAB: LEVIES, SUPPLY CONVOYS, SKIRMISHES & IDEOLOGIES ======================== */
+#tab-war {
+  display: none;
+  flex-direction: column;
+  gap: 8px;
+}
+#tab-war.active {
+  display: flex;
+}
+.war-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.war-levies-list,
+.war-skirmishes-list,
+.war-ideologies-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.war-levy-card {
+  background: linear-gradient(180deg, #1d1412 0%, #130f0d 100%);
+  border: 1px solid #4a312c;
+  border-left: 3px solid #e2584f;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.war-levy-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.war-levy-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.war-crest-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 1px;
+  border: 1px solid rgba(255, 242, 212, 0.45);
+  flex-shrink: 0;
+}
+.war-levy-name {
+  font-size: 11.2px;
+  color: #fff1db;
+}
+.war-status-pill {
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 1px 6px;
+  border: 1px solid #75403a;
+  background: #281412;
+  color: #ffc5b5;
+  white-space: nowrap;
+}
+.war-status-pill.wst-marching {
+  color: #ffe094;
+  border-color: #9e6c28;
+  background: #2b1d0c;
+}
+.war-status-pill.wst-holding {
+  color: #9ceef0;
+  border-color: #348a92;
+  background: #0f2528;
+}
+.war-status-pill.wst-engaged {
+  color: #ffd4cc;
+  border-color: #e64c42;
+  background: #3d1210;
+  box-shadow: 0 0 6px rgba(230, 76, 66, 0.28);
+}
+.war-status-pill.wst-returning {
+  color: #b7d3f5;
+  border-color: #4b709c;
+  background: #142030;
+}
+
+.war-levy-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 9.6px;
+  color: var(--muted);
+}
+.war-actor-lbl {
+  font-weight: 700;
+}
+
+.war-badges-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.war-gear-badge {
+  font-size: 9.2px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border: 1px solid #7a5c2c;
+  background: #241b0e;
+  color: #ffe39a;
+}
+.war-gear-badge.wt-tier-1 {
+  color: #e2e8f0;
+  border-color: #6b7685;
+  background: #1b1f26;
+}
+.war-gear-badge.wt-tier-2 {
+  color: #7dfaff;
+  border-color: #2f8b96;
+  background: #0c2226;
+}
+.war-gear-badge.wt-tier-3 {
+  color: #ffb884;
+  border-color: #b85c2c;
+  background: #2e170c;
+}
+.war-stat-chip {
+  font-size: 9.1px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  background: #0f0d0a;
+  color: var(--ink);
+}
+
+.war-meters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.war-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9.2px;
+}
+.wm-lbl {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.wm-track {
+  flex: 1;
+  height: 5px;
+  background: #0a0907;
+  border: 1px solid #30281e;
+  overflow: hidden;
+  min-width: 28px;
+}
+.wm-fill {
+  height: 100%;
+}
+.wm-fill.wm-ok {
+  background: linear-gradient(90deg, #2d8a52, #5be391);
+}
+.wm-fill.wm-warn {
+  background: linear-gradient(90deg, #b87822, #f2be4c);
+}
+.wm-fill.wm-crit {
+  background: linear-gradient(90deg, #a82b24, #ff544a);
+}
+.wm-val {
+  color: #efe4ce;
+  font-weight: 700;
+  min-width: 26px;
+  text-align: right;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
+.war-sublabel {
+  font-size: 8.8px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.war-members-wrap {
+  padding: 5px 6px;
+  background: #0f0c0a;
+  border: 1px solid #322820;
+}
+.war-members-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.war-citizen-pill {
+  font-size: 9.2px;
+  font-weight: 700;
+  padding: 1px 5px;
+  color: #b7f5d4;
+  background: #10241b;
+  border: 1px solid #2e7052;
+  cursor: pointer;
+  font-family: inherit;
+  transition: background 90ms ease, border-color 90ms ease;
+}
+.war-citizen-pill:hover {
+  background: #1a3a2b;
+  border-color: #74e8b0;
+  color: #e6fff2;
+}
+.war-members-empty {
+  font-size: 9.5px;
+  color: var(--muted);
+}
+
+.war-supply-list,
+.war-orphan-trains {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.war-orphan-trains {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dotted #3a2d22;
+}
+.war-supply-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 6px;
+  background: #13110c;
+  border: 1px solid #3c3224;
+  border-left: 2px solid #d9a446;
+  font-size: 9.4px;
+}
+.war-supply-strip.war-supply-intercepted {
+  background: #241010;
+  border-color: #8f322c;
+  border-left-color: #ff4d45;
+}
+.war-supply-info {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.war-supply-mode {
+  font-weight: 700;
+  color: #ffe3a3;
+}
+.war-supply-mode.wsm-steam {
+  color: #f0f6ff;
+}
+.war-supply-mode.wsm-truck {
+  color: #ffb88c;
+}
+.war-supply-rations {
+  color: var(--muted);
+}
+.war-supply-rations b {
+  color: #efe4ce;
+}
+.war-supply-flag {
+  font-size: 8.3px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 0 4px;
+  border: 1px solid #443828;
+}
+.war-supply-flag.wsf-active {
+  color: #7df0a4;
+  border-color: #2f7a48;
+  background: #0f2416;
+}
+.war-supply-flag.wsf-returning {
+  color: #9ec8f5;
+  border-color: #3d648f;
+  background: #101c2a;
+}
+.war-supply-flag.wsf-intercepted {
+  color: #ffd0cc;
+  border-color: #d93f38;
+  background: #3b100e;
+}
+.war-supply-none {
+  font-size: 9.2px;
+  color: var(--dim);
+  font-style: italic;
+}
+
+.war-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dotted #3b2c25;
+}
+.war-pos-txt {
+  font-size: 9.2px;
+  color: var(--dim);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Chokepoint Skirmishes Log */
+.war-skirmish-card {
+  background: linear-gradient(180deg, #1b1211 0%, #120e0d 100%);
+  border: 1px solid #4a2d29;
+  border-left: 3px solid #e85448;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.war-skirmish-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.war-skirmish-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.war-sk-tick {
+  font-size: 9.2px;
+  font-weight: 800;
+  color: #ff9c8a;
+  font-variant-numeric: tabular-nums;
+}
+.war-terrain-pill {
+  font-size: 9.1px;
+  font-weight: 700;
+  padding: 1px 6px;
+  color: #ffe09e;
+  background: #2b1810;
+  border: 1px solid #8c4c28;
+}
+.war-skirmish-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.war-sk-pill {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  background: #100c0b;
+}
+.war-sk-pill.wsp-win {
+  color: #ffe48f;
+  border-color: #7d6228;
+  background: #21190c;
+}
+.war-sk-pill.wsp-cas {
+  color: #ff9b94;
+  border-color: #8a352f;
+  background: #291210;
+}
+.war-skirmish-summary {
+  font-size: 9.8px;
+  color: #dfd2be;
+  line-height: 1.35;
+}
+
+/* Regional Ideologies & Downstream Tension */
+.ideol-card {
+  background: linear-gradient(180deg, #191510 0%, #12100c 100%);
+  border: 1px solid var(--border-hi);
+  border-left: 3px solid var(--ochre);
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.ideol-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ideol-title-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.ideol-region {
+  font-size: 11px;
+  color: #fff2d6;
+}
+.ideol-actor {
+  font-size: 9.4px;
+  font-weight: 700;
+}
+.ideol-pills-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+.ideol-ethos-pill {
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  padding: 1px 6px;
+  color: #f7deb0;
+  background: #261c0f;
+  border: 1px solid #826230;
+}
+.ideol-metric-pill {
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  background: #100e0b;
+  font-variant-numeric: tabular-nums;
+}
+.ideol-metric-pill.ip-calm {
+  color: #a8deb8;
+  border-color: #356948;
+  background: #101f15;
+}
+.ideol-metric-pill.ip-warn {
+  color: #ffd584;
+  border-color: #8f6224;
+  background: #261a0b;
+}
+.ideol-metric-pill.ip-crit {
+  color: #ffaba4;
+  border-color: #a83830;
+  background: #2e1210;
+}
+
+.ideol-axes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 5px 6px;
+  background: #0d0b08;
+  border: 1px solid #30271d;
+}
+.ideol-axis-row {
+  display: grid;
+  grid-template-columns: 56px 1fr 56px;
+  align-items: center;
+  gap: 6px;
+}
+.ideol-pole {
+  font-size: 8.8px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ideol-pole.ip-left {
+  text-align: right;
+}
+.ideol-pole.ip-right {
+  text-align: left;
+}
+.ideol-pole.is-dom {
+  color: #ffe8b0;
+  font-weight: 700;
+}
+.ideol-track {
+  position: relative;
+  height: 7px;
+  background: #16130f;
+  border: 1px solid #382f24;
+  border-radius: 1px;
+}
+.ideol-center-tick {
+  position: absolute;
+  left: 50%;
+  top: -1px;
+  bottom: -1px;
+  width: 1px;
+  background: #6e5f4b;
+  transform: translateX(-0.5px);
+}
+.ideol-fill {
+  position: absolute;
+  top: 1px;
+  bottom: 1px;
+  opacity: 0.72;
+}
+.ideol-fill.ia-left {
+  background: linear-gradient(90deg, #48c9b8, #2c7a72);
+}
+.ideol-fill.ia-right {
+  background: linear-gradient(90deg, #b85b2c, #f09e48);
+}
+.ideol-fill.ia-mid {
+  background: #8a7c66;
+}
+.ideol-thumb {
+  position: absolute;
+  top: 50%;
+  width: 7px;
+  height: 7px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  border: 1px solid #120e0a;
+  background: #f0d799;
+  box-shadow: 0 0 4px rgba(0, 0, 0, 0.7);
+}
+.ideol-thumb.ia-left {
+  background: #6cf0df;
+}
+.ideol-thumb.ia-right {
+  background: #ffaa54;
+}
+.ideol-drift {
+  font-size: 9.4px;
+  color: #cbbba2;
+  line-height: 1.35;
+  padding-top: 3px;
+  border-top: 1px dotted #332a1f;
+}
+
 /* ======================== RESPONSIVE BREAKPOINTS ======================== */
 @media (max-width: 1240px) {
   .workspace {
     grid-template-columns: 235px 1fr 355px;
+  }
+  .tab {
+    font-size: 7.9px;
+    padding: 6px 0;
   }
 }
 

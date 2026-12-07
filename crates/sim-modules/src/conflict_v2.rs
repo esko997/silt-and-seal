@@ -1,0 +1,2466 @@
+use protocol::*;
+use serde::{Deserialize, Serialize};
+use sim_core::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+const FORMATION_OFFSETS: [(f32, f32); 16] = [
+    (0.0, 0.0),
+    (0.5, 0.0),
+    (-0.5, 0.0),
+    (0.0, 0.5),
+    (0.0, -0.5),
+    (0.5, 0.5),
+    (-0.5, 0.5),
+    (0.5, -0.5),
+    (-0.5, -0.5),
+    (1.0, 0.0),
+    (-1.0, 0.0),
+    (0.0, 1.0),
+    (0.0, -1.0),
+    (1.0, 0.5),
+    (-1.0, 0.5),
+    (1.0, -0.5),
+];
+
+#[inline]
+fn quantize_coord(v: f32, max_v: f32) -> f32 {
+    let q = (v * 16.0).round() / 16.0;
+    let c = q.clamp(0.0, max_v);
+    if c == 0.0 { 0.0 } else { c }
+}
+
+#[inline]
+fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let dx = x1 - x2;
+    let dy = y1 - y2;
+    dx * dx + dy * dy
+}
+
+fn push_workplace_log(wp: &mut Workplace, entry: String) {
+    wp.recent_log.push(entry);
+    if wp.recent_log.len() > 4 {
+        let excess = wp.recent_log.len() - 4;
+        wp.recent_log.drain(0..excess);
+    }
+}
+
+fn refresh_person_civilian_title(
+    p: &mut Person,
+    active_skill_id: Option<u32>,
+    registry: &SkillRegistry,
+) {
+    if let Some(sid) = active_skill_id {
+        if let Some(def) = registry.get(sid) {
+            let lvl = p.skill_level(sid);
+            p.emergent_title = emergent_rank_title(lvl, &def.title_noun);
+            return;
+        }
+    }
+    if let Some((top_sid, top_lvl)) = p.top_skill() {
+        if let Some(def) = registry.get(top_sid) {
+            p.emergent_title = emergent_rank_title(top_lvl, &def.title_noun);
+            return;
+        }
+    }
+    p.emergent_title = "Citizen".to_string();
+}
+
+fn soldier_title_for_tier(tier: GearTier) -> &'static str {
+    match tier {
+        GearTier::Improvised => "Levy Militia",
+        GearTier::IronPikes => "Levy Pikeman",
+        GearTier::PoweredKit => "Steam-Trooper",
+        GearTier::MotorizedEngine => "Engine-Dragoon",
+    }
+}
+
+fn levy_unit_label(tier: GearTier) -> &'static str {
+    match tier {
+        GearTier::Improvised => "Militia Levy",
+        GearTier::IronPikes => "Pike Levy",
+        GearTier::PoweredKit => "Steam Levy",
+        GearTier::MotorizedEngine => "Engine Dragoons",
+    }
+}
+
+/// Deterministic integer Bresenham line between two tile coordinates (inclusive).
+fn bresenham_line(start: (u16, u16), end: (u16, u16)) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut x0 = start.0 as i32;
+    let mut y0 = start.1 as i32;
+    let x1 = end.0 as i32;
+    let y1 = end.1 as i32;
+
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+
+    loop {
+        out.push((x0.max(0) as u16, y0.max(0) as u16));
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = 2 * err;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+    out
+}
+
+fn append_segment(out: &mut Vec<(u16, u16)>, start: (u16, u16), end: (u16, u16)) {
+    for pt in bresenham_line(start, end) {
+        if out.last().copied() != Some(pt) {
+            out.push(pt);
+        }
+    }
+}
+
+fn settlement_coords(world: &WorldState, rid: RegionId) -> (u16, u16) {
+    world
+        .worldmap
+        .settlement_anchor(rid)
+        .map(|a| (a.x, a.y))
+        .unwrap_or((128, 128))
+}
+
+fn append_region_hop_route(
+    world: &WorldState,
+    from_rid: RegionId,
+    to_rid: RegionId,
+    out: &mut Vec<(u16, u16)>,
+) {
+    let start_pos = settlement_coords(world, from_rid);
+    let end_pos = settlement_coords(world, to_rid);
+
+    if let Some(corr) = world.worldmap.corridors.iter().find(|c| {
+        (c.from_region == from_rid && c.to_region == to_rid)
+            || (c.from_region == to_rid && c.to_region == from_rid)
+    }) {
+        let mut pts: Vec<(u16, u16)> = corr.tiles.clone();
+        if corr.from_region == to_rid {
+            pts.reverse();
+        }
+        if pts.is_empty() {
+            append_segment(out, start_pos, end_pos);
+            return;
+        }
+        let mut cursor = out.last().copied().unwrap_or(start_pos);
+        if cursor != pts[0] {
+            append_segment(out, cursor, pts[0]);
+            cursor = pts[0];
+        } else if out.is_empty() {
+            out.push(cursor);
+        }
+        for &wp in pts.iter().skip(1) {
+            append_segment(out, cursor, wp);
+            cursor = wp;
+        }
+        if cursor != end_pos {
+            append_segment(out, cursor, end_pos);
+        }
+        return;
+    }
+
+    let cursor = out.last().copied().unwrap_or(start_pos);
+    append_segment(out, cursor, end_pos);
+}
+
+fn build_contiguous_route(
+    world: &WorldState,
+    from_rid: RegionId,
+    to_rid: RegionId,
+) -> Vec<(u16, u16)> {
+    let start_pos = settlement_coords(world, from_rid);
+    if from_rid == to_rid {
+        return vec![start_pos];
+    }
+
+    let mut route = Vec::new();
+    if let Some(hops) = world.graph.shortest_path(from_rid, to_rid) {
+        if !hops.is_empty() {
+            let mut prev = from_rid;
+            for next in hops {
+                append_region_hop_route(world, prev, next, &mut route);
+                prev = next;
+            }
+            if !route.is_empty() {
+                return route;
+            }
+        }
+    }
+
+    append_region_hop_route(world, from_rid, to_rid, &mut route);
+    if route.is_empty() {
+        route.push(start_pos);
+    }
+    route
+}
+
+fn build_route_from_pos_to_region(
+    world: &WorldState,
+    start: (u16, u16),
+    target_rid: RegionId,
+) -> Vec<(u16, u16)> {
+    let target_pos = settlement_coords(world, target_rid);
+    let near_anchor = world
+        .worldmap
+        .settlements
+        .iter()
+        .find(|s| {
+            let dx = s.x as i32 - start.0 as i32;
+            let dy = s.y as i32 - start.1 as i32;
+            dx * dx + dy * dy <= 16
+        })
+        .map(|s| s.region_id);
+
+    if let Some(near_rid) = near_anchor {
+        if near_rid != target_rid {
+            let base = build_contiguous_route(world, near_rid, target_rid);
+            if !base.is_empty() {
+                let mut route = Vec::with_capacity(base.len() + 4);
+                append_segment(&mut route, start, base[0]);
+                for &pt in base.iter().skip(1) {
+                    if route.last().copied() != Some(pt) {
+                        route.push(pt);
+                    }
+                }
+                return route;
+            }
+        }
+    }
+
+    bresenham_line(start, target_pos)
+}
+
+fn detect_chokepoint(map: &ContiguousWorldMap, route: &[(u16, u16)]) -> Option<(u16, u16)> {
+    if !map.is_initialized() || route.is_empty() {
+        return None;
+    }
+    let mut bridges = Vec::new();
+    let mut rivers = Vec::new();
+    for &(tx, ty) in route {
+        if map.get_structure(tx, ty) == STRUCT_BRIDGE {
+            bridges.push((tx, ty));
+        } else if map.get_biome(tx, ty) == BIOME_RIVER_WATER {
+            rivers.push((tx, ty));
+        }
+    }
+    if !bridges.is_empty() {
+        return Some(bridges[bridges.len() / 2]);
+    }
+    if !rivers.is_empty() {
+        return Some(rivers[rivers.len() / 2]);
+    }
+    None
+}
+
+fn skirmish_terrain_info(
+    map: &ContiguousWorldMap,
+    x: u16,
+    y: u16,
+    att_pos: (u16, u16),
+    def_pos: (u16, u16),
+    cp_a: Option<(u16, u16)>,
+    cp_b: Option<(u16, u16)>,
+) -> (&'static str, bool) {
+    if !map.is_initialized() {
+        return ("Open Corridor", false);
+    }
+    let mut has_bridge = false;
+    let mut has_river = false;
+    let mut has_highland = false;
+
+    for dy in -3i32..=3 {
+        for dx in -3i32..=3 {
+            let nx = x as i32 + dx;
+            let ny = y as i32 + dy;
+            if nx >= 0 && ny >= 0 && (nx as u16) < map.width && (ny as u16) < map.height {
+                let ux = nx as u16;
+                let uy = ny as u16;
+                if map.get_structure(ux, uy) == STRUCT_BRIDGE {
+                    has_bridge = true;
+                }
+                match map.get_biome(ux, uy) {
+                    BIOME_RIVER_WATER => has_river = true,
+                    BIOME_HIGHLAND_STONE => has_highland = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    for &(px, py) in &[att_pos, def_pos] {
+        if px < map.width && py < map.height {
+            if map.get_structure(px, py) == STRUCT_BRIDGE {
+                has_bridge = true;
+            }
+            match map.get_biome(px, py) {
+                BIOME_RIVER_WATER => has_river = true,
+                BIOME_HIGHLAND_STONE => has_highland = true,
+                _ => {}
+            }
+        }
+    }
+
+    for cp in [cp_a, cp_b].into_iter().flatten() {
+        let d2 = (cp.0 as i32 - x as i32).pow(2) + (cp.1 as i32 - y as i32).pow(2);
+        if d2 <= 25 {
+            if map.get_structure(cp.0, cp.1) == STRUCT_BRIDGE {
+                has_bridge = true;
+            } else if map.get_biome(cp.0, cp.1) == BIOME_RIVER_WATER {
+                has_river = true;
+            }
+        }
+    }
+
+    if has_bridge {
+        ("River Bridge Chokepoint", true)
+    } else if has_river {
+        ("River Ford Chokepoint", true)
+    } else if has_highland {
+        ("Highland Pass Chokepoint", true)
+    } else {
+        ("Open Corridor", false)
+    }
+}
+
+fn stamp_barracks_near(world: &mut WorldState, rid: RegionId, actor_id: ActorId) {
+    if !world.worldmap.is_initialized() {
+        return;
+    }
+    let (ax, ay) = settlement_coords(world, rid);
+    let max_x = world.worldmap.width.saturating_sub(1) as i32;
+    let max_y = world.worldmap.height.saturating_sub(1) as i32;
+
+    // Skip if a barracks already stands near the settlement
+    let x0 = (ax as i32 - 12).clamp(0, max_x);
+    let x1 = (ax as i32 + 12).clamp(0, max_x);
+    let y0 = (ay as i32 - 12).clamp(0, max_y);
+    let y1 = (ay as i32 + 12).clamp(0, max_y);
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            if world.worldmap.get_structure(tx as u16, ty as u16) == STRUCT_BARRACKS {
+                return;
+            }
+        }
+    }
+
+    for radius in 2..=12i32 {
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                if dx.abs() != radius && dy.abs() != radius {
+                    continue;
+                }
+                let tx = ax as i32 + dx;
+                let ty = ay as i32 + dy;
+                if tx >= 2
+                    && ty >= 2
+                    && (tx as u16) + 2 < world.worldmap.width
+                    && (ty as u16) + 2 < world.worldmap.height
+                {
+                    let ux = tx as u16;
+                    let uy = ty as u16;
+                    if world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER
+                        && matches!(
+                            world.worldmap.get_structure(ux, uy),
+                            STRUCT_NONE | STRUCT_DIRT_PATH
+                        )
+                    {
+                        world.worldmap.set_structure(ux, uy, STRUCT_BARRACKS);
+                        world.worldmap.set_controller_region(ux, uy, rid.0 as u16);
+                        world.worldmap.set_owner_actor(ux, uy, actor_id.0 as u16);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn region_tech_domains(
+    world: &WorldState,
+    rid: RegionId,
+    actor_id: Option<ActorId>,
+) -> BTreeSet<TechDomain> {
+    let active_names: BTreeSet<&str> = world
+        .workplaces
+        .iter()
+        .filter(|wp| wp.region_id == rid)
+        .filter_map(|wp| wp.active_tech_name.as_deref())
+        .collect();
+
+    let mut domains = BTreeSet::new();
+    for bp in &world.tech_blueprints {
+        let local = bp.origin_region_id == rid || active_names.contains(bp.name.as_str());
+        let known = actor_id
+            .map(|aid| bp.origin_actor_id == Some(aid) || bp.known_by_actors.contains(&aid))
+            .unwrap_or(false);
+        if local || known {
+            domains.insert(bp.domain);
+        }
+    }
+    domains
+}
+
+fn supply_mode_for_region(
+    world: &WorldState,
+    rid: RegionId,
+    actor_id: Option<ActorId>,
+) -> SupplyMode {
+    let domains = region_tech_domains(world, rid, actor_id);
+    if domains.contains(&TechDomain::InternalCombustion) {
+        SupplyMode::CombustionTruck
+    } else if domains.contains(&TechDomain::SteamPower) {
+        SupplyMode::SteamConvoy
+    } else if domains.contains(&TechDomain::Hauling) {
+        SupplyMode::FreightCarts
+    } else {
+        SupplyMode::PackBearers
+    }
+}
+
+fn draw_local_rations(
+    world: &mut WorldState,
+    rid: RegionId,
+    max_units: u32,
+    tick: u64,
+    note: &str,
+) -> u32 {
+    let mut remaining = max_units;
+    let mut drawn = 0u32;
+
+    for pass in [WorkplaceKind::Bakery, WorkplaceKind::FarmPlot] {
+        for wp in &mut world.workplaces {
+            if remaining == 0 {
+                break;
+            }
+            if wp.region_id == rid && wp.kind == pass && wp.output_stock > 0 {
+                let take = wp.output_stock.min(remaining);
+                wp.output_stock -= take;
+                drawn += take;
+                remaining -= take;
+                push_workplace_log(wp, format!("t{tick}: Issued {take} {} ({note})", wp.output_item));
+            }
+        }
+    }
+
+    drawn
+}
+
+fn draw_crafted_gear(
+    world: &mut WorldState,
+    rid: RegionId,
+    actor_id: ActorId,
+    needed_units: u32,
+    tick: u64,
+    levy_name: &str,
+) -> (u32, GearTier) {
+    let domains = region_tech_domains(world, rid, Some(actor_id));
+    let mut remaining = needed_units;
+    let mut drawn = 0u32;
+
+    for pass in [WorkplaceKind::Foundry, WorkplaceKind::Workshop] {
+        for wp in &mut world.workplaces {
+            if remaining == 0 {
+                break;
+            }
+            if wp.region_id == rid && wp.kind == pass && wp.output_stock > 0 {
+                let take = wp.output_stock.min(remaining);
+                wp.output_stock -= take;
+                drawn += take;
+                remaining -= take;
+                push_workplace_log(
+                    wp,
+                    format!("t{tick}: Issued {take} {} to {levy_name}", wp.output_item),
+                );
+            }
+        }
+    }
+
+    let has_ic = domains.contains(&TechDomain::InternalCombustion);
+    let has_powered = domains.contains(&TechDomain::SteamPower)
+        || domains.contains(&TechDomain::ElectricalGrid);
+
+    let tier = if has_ic && drawn >= 4 {
+        GearTier::MotorizedEngine
+    } else if has_powered && drawn >= 4 {
+        GearTier::PoweredKit
+    } else if drawn >= 4 {
+        GearTier::IronPikes
+    } else {
+        GearTier::Improvised
+    };
+
+    (drawn, tier)
+}
+
+fn compute_levy_strength(
+    world: &WorldState,
+    member_ids: &[u32],
+    gear_tier: GearTier,
+    supply_rations: u16,
+    morale: u8,
+) -> u32 {
+    let mut living = 0u32;
+    let mut str_sum = 0u32;
+    for &pid in member_ids {
+        if let Some(p) = world.people.iter().find(|p| p.id == pid && p.alive) {
+            living += 1;
+            str_sum += p.aptitudes.strength as u32;
+        }
+    }
+    if living == 0 {
+        return 0;
+    }
+    let avg_str = str_sum / living;
+    let base = living * (40 + avg_str);
+    let geared = (base * gear_tier.power_bonus_pct()) / 100;
+    let supply_factor: u32 = if supply_rations >= 25 {
+        100
+    } else if supply_rations > 0 {
+        65 + supply_rations as u32
+    } else {
+        45
+    };
+    let morale_factor: u32 = (50 + (morale as u32) / 2).clamp(40, 110);
+    (((geared * supply_factor) / 100) * morale_factor) / 100
+}
+
+fn pick_default_target_region(
+    world: &WorldState,
+    home_rid: RegionId,
+    actor_id: ActorId,
+) -> Option<RegionId> {
+    let (hx, hy) = settlement_coords(world, home_rid);
+
+    // Prefer nearest rival-controlled settlement
+    let mut best_rival: Option<(i64, RegionId)> = None;
+    let mut best_any: Option<(i64, RegionId)> = None;
+
+    for &rid in world.graph.regions.keys() {
+        if rid == home_rid {
+            continue;
+        }
+        let (tx, ty) = settlement_coords(world, rid);
+        let d2 = ((tx as i64 - hx as i64).pow(2)) + ((ty as i64 - hy as i64).pow(2));
+        let owner = world.graph.region_controller.get(&rid).copied().flatten();
+        let is_rival = owner.map(|o| o != actor_id).unwrap_or(true);
+        if is_rival {
+            match best_rival {
+                None => best_rival = Some((d2, rid)),
+                Some((bd, brid)) if d2 < bd || (d2 == bd && rid < brid) => {
+                    best_rival = Some((d2, rid));
+                }
+                _ => {}
+            }
+        }
+        match best_any {
+            None => best_any = Some((d2, rid)),
+            Some((bd, brid)) if d2 < bd || (d2 == bd && rid < brid) => {
+                best_any = Some((d2, rid));
+            }
+            _ => {}
+        }
+    }
+
+    best_rival.or(best_any).map(|(_, rid)| rid)
+}
+
+fn strategic_seams_near(world: &WorldState, rid: RegionId) -> (bool, bool, bool) {
+    let (ax, ay) = settlement_coords(world, rid);
+    let mut has_iron = false;
+    let mut has_coal = false;
+    let mut has_oil = false;
+
+    for sm in &world.worldmap.seams {
+        let dx = sm.x as i32 - ax as i32;
+        let dy = sm.y as i32 - ay as i32;
+        if sm.nearest_region == Some(rid) || dx * dx + dy * dy <= 48 * 48 {
+            match sm.kind {
+                DEPOSIT_IRON_ORE => has_iron = true,
+                DEPOSIT_COAL_SEAM => has_coal = true,
+                DEPOSIT_CRUDE_OIL_SEEP => has_oil = true,
+                _ => {}
+            }
+        }
+    }
+    (has_iron, has_coal, has_oil)
+}
+
+fn step_axis(cur: i8, target: i32, is_seed: bool) -> i8 {
+    let clamped_target = target.clamp(-95, 95);
+    if is_seed {
+        return clamped_target.clamp(-80, 80) as i8;
+    }
+    let cur_i = cur as i32;
+    let diff = clamped_target - cur_i;
+    if diff == 0 {
+        return cur;
+    }
+    let delta = if diff.abs() <= 2 {
+        diff
+    } else {
+        (diff / 2).clamp(-16, 16)
+    };
+    (cur_i + delta).clamp(-100, 100) as i8
+}
+
+/// Recompute downstream regional ideologies, ethos labels, war weariness, and tension scores
+/// strictly from real lived workplaces, tech blueprints, geology/ecology, and active levies.
+pub fn update_ideologies(world: &mut WorldState, tick: u64) {
+    let region_ids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+    if region_ids.is_empty() {
+        return;
+    }
+
+    // Pass 1: compute per-region profile, ethos, drift_summary, and war_weariness
+    for &rid in &region_ids {
+        let owner = world.graph.region_controller.get(&rid).copied().flatten();
+        let existing = world.region_ideologies.get(&rid).cloned();
+        let is_seed = tick <= 1 || existing.is_none();
+
+        let active_levies_from_home = world
+            .levies
+            .iter()
+            .filter(|l| l.home_region_id == rid && l.status != LevyStatus::Demobilized)
+            .count() as i32;
+
+        let mut war_weariness = existing.as_ref().map(|e| e.war_weariness).unwrap_or(0);
+        if tick > 1 {
+            if active_levies_from_home > 0 {
+                war_weariness = war_weariness
+                    .saturating_add((active_levies_from_home as u8).saturating_mul(3))
+                    .min(100);
+            } else {
+                war_weariness = war_weariness.saturating_sub(2);
+            }
+        }
+
+        // Workplaces in this region
+        let mut foundry_cnt = 0i32;
+        let mut mine_cnt = 0i32;
+        let mut oil_cnt = 0i32;
+        let mut kiln_cnt = 0i32;
+        let mut farm_cnt = 0i32;
+        let mut pasture_cnt = 0i32;
+        let mut apoth_cnt = 0i32;
+        let mut well_cnt = 0i32;
+        let mut scribe_cnt = 0i32;
+        let mut workshop_cnt = 0i32;
+        let mut bazaar_cnt = 0i32;
+        let mut wage_sum = 0i32;
+        let mut wp_cnt = 0i32;
+        let mut food_stock = 0u32;
+        let mut farm_workers = 0usize;
+        let mut total_workers = 0usize;
+        let mut local_active_tech_names: BTreeSet<String> = BTreeSet::new();
+
+        for wp in &world.workplaces {
+            if wp.region_id != rid {
+                continue;
+            }
+            wp_cnt += 1;
+            wage_sum += wp.wage_offer as i32;
+            total_workers += wp.worker_ids.len();
+            if let Some(tn) = &wp.active_tech_name {
+                local_active_tech_names.insert(tn.clone());
+            }
+            match wp.kind {
+                WorkplaceKind::Foundry => foundry_cnt += 1,
+                WorkplaceKind::MineShaft => mine_cnt += 1,
+                WorkplaceKind::OilDerrick => oil_cnt += 1,
+                WorkplaceKind::Kiln => kiln_cnt += 1,
+                WorkplaceKind::FarmPlot => {
+                    farm_cnt += 1;
+                    food_stock += wp.output_stock;
+                    farm_workers += wp.worker_ids.len();
+                }
+                WorkplaceKind::PasturePen => {
+                    pasture_cnt += 1;
+                    farm_workers += wp.worker_ids.len();
+                }
+                WorkplaceKind::Bakery => {
+                    food_stock += wp.output_stock;
+                }
+                WorkplaceKind::Apothecary => apoth_cnt += 1,
+                WorkplaceKind::WellPump => well_cnt += 1,
+                WorkplaceKind::ScribeHall => scribe_cnt += 1,
+                WorkplaceKind::Workshop => workshop_cnt += 1,
+                WorkplaceKind::Bazaar => bazaar_cnt += 1,
+                WorkplaceKind::QuarryPit | WorkplaceKind::Sawmill => {}
+            }
+        }
+        let avg_wage = if wp_cnt > 0 { wage_sum / wp_cnt } else { 14 };
+
+        // Tech blueprints local to this region or owned by its actor
+        let mut industrial_tech_push = 0i32;
+        let mut exclusive_bp_cnt = 0i32;
+        let mut shared_bp_cnt = 0i32;
+        for bp in &world.tech_blueprints {
+            let is_local = bp.origin_region_id == rid
+                || local_active_tech_names.contains(&bp.name)
+                || owner.map(|a| bp.origin_actor_id == Some(a)).unwrap_or(false);
+            if !is_local {
+                continue;
+            }
+            industrial_tech_push += match bp.domain {
+                TechDomain::InternalCombustion => 24,
+                TechDomain::SteamPower => 20,
+                TechDomain::ElectricalGrid => 14,
+                TechDomain::Refining => 14,
+                TechDomain::ThermalSmelting => 12,
+                TechDomain::Hauling => 6,
+                _ => 2,
+            };
+            if bp.known_by_actors.len() <= 1 {
+                exclusive_bp_cnt += 1;
+            } else {
+                shared_bp_cnt += 1;
+            }
+        }
+
+        // Worldmap biome, salinity, fertility, seams, corridors
+        let (ax, ay) = settlement_coords(world, rid);
+        let anchor_biome = world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| a.biome)
+            .unwrap_or(BIOME_ALLUVIAL_PLAIN);
+        let (mut avg_salinity, mut avg_fertility) = (50i32, 140i32);
+        if world.worldmap.is_initialized() {
+            let max_x = world.worldmap.width.saturating_sub(1) as i32;
+            let max_y = world.worldmap.height.saturating_sub(1) as i32;
+            let x0 = (ax as i32 - 10).clamp(0, max_x);
+            let x1 = (ax as i32 + 10).clamp(0, max_x);
+            let y0 = (ay as i32 - 10).clamp(0, max_y);
+            let y1 = (ay as i32 + 10).clamp(0, max_y);
+            let mut sal_sum = 0i32;
+            let mut fert_sum = 0i32;
+            let mut samples = 0i32;
+            let mut ty = y0;
+            while ty <= y1 {
+                let mut tx = x0;
+                while tx <= x1 {
+                    let ux = tx as u16;
+                    let uy = ty as u16;
+                    if world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER {
+                        sal_sum += world.worldmap.get_salinity(ux, uy) as i32;
+                        fert_sum += world.worldmap.get_fertility(ux, uy) as i32;
+                        samples += 1;
+                    }
+                    tx += 2;
+                }
+                ty += 2;
+            }
+            if samples > 0 {
+                avg_salinity = sal_sum / samples;
+                avg_fertility = fert_sum / samples;
+            }
+        }
+
+        let (has_iron, has_coal, has_oil) = strategic_seams_near(world, rid);
+        let seam_ind_bonus =
+            (if has_iron { 8 } else { 0 }) + (if has_coal { 8 } else { 0 }) + (if has_oil { 10 } else { 0 });
+        let corridor_cnt = world
+            .worldmap
+            .corridors
+            .iter()
+            .filter(|c| c.from_region == rid || c.to_region == rid)
+            .count() as i32;
+
+        // Living citizens hunger stress
+        let mut hunger_sum = 0i32;
+        let mut pop_cnt = 0i32;
+        for p in &world.people {
+            if p.alive && p.region_id == rid {
+                hunger_sum += p.hunger as i32;
+                pop_cnt += 1;
+            }
+        }
+        let avg_hunger = if pop_cnt > 0 { hunger_sum / pop_cnt } else { 20 };
+
+        // Unrest, capital status, treasury
+        let mut unrest_sum = 0.0f64;
+        let mut est_cnt = 0usize;
+        for est in world.graph.estates.values() {
+            if est.region_id == rid {
+                unrest_sum += est.unrest;
+                est_cnt += 1;
+            }
+        }
+        let avg_unrest = if est_cnt > 0 {
+            unrest_sum / est_cnt as f64
+        } else {
+            0.20
+        };
+        let is_capital = owner
+            .and_then(|aid| world.graph.actor_capital_region(aid))
+            .map(|cap| cap == rid)
+            .unwrap_or(false);
+        let treasury = owner
+            .and_then(|aid| world.currencies.get(&aid))
+            .map(|c| c.treasury_coin)
+            .unwrap_or(100.0);
+
+        // Compute target axis values (-95..=95)
+        // 1. ecology_vs_industry (- Ecology, + Industry)
+        let biome_ei = match anchor_biome {
+            BIOME_HIGHLAND_STONE => 10,
+            BIOME_ARID_OIL_BASIN => 12,
+            BIOME_ANCIENT_RUIN_FIELD => 10,
+            BIOME_ALLUVIAL_PLAIN => -10,
+            BIOME_COASTAL_MARSH => -12,
+            BIOME_HARDWOOD_FOREST => -8,
+            BIOME_GRASSLAND_PASTURE => -8,
+            _ => 0,
+        };
+        let ind_push =
+            foundry_cnt * 18 + mine_cnt * 14 + oil_cnt * 16 + kiln_cnt * 6 + industrial_tech_push + seam_ind_bonus;
+        let eco_push = farm_cnt * 12
+            + pasture_cnt * 8
+            + apoth_cnt * 14
+            + well_cnt * 6
+            + if avg_salinity > 90 {
+                ((avg_salinity - 80) / 2).min(38)
+            } else {
+                0
+            }
+            + if avg_fertility < 105 {
+                ((110 - avg_fertility) / 3).min(28)
+            } else {
+                0
+            };
+        let target_ei = biome_ei + ind_push - eco_push;
+
+        // 2. commons_vs_guild (- Commons, + Guild)
+        let guild_push = ((avg_wage - 14).max(0) * 5).min(32)
+            + scribe_cnt * 14
+            + workshop_cnt * 12
+            + foundry_cnt * 8
+            + bazaar_cnt * 6
+            + if !has_iron { 8 } else { 0 };
+        let food_stress_push = if avg_hunger > 40 {
+            ((avg_hunger - 35) / 2).min(28)
+        } else {
+            0
+        } + if food_stock < 12 { 14 } else { 0 };
+        let broad_farm_push = farm_cnt * 10
+            + pasture_cnt * 6
+            + if total_workers > 0 && farm_workers * 3 >= total_workers {
+                10
+            } else {
+                0
+            };
+        let target_cg = guild_push - food_stress_push - broad_farm_push;
+
+        // 3. open_vs_secret (- Open, + Secret)
+        let secret_push = (exclusive_bp_cnt * 18).min(54) + scribe_cnt * 6;
+        let open_push = (shared_bp_cnt * 16).min(48) + bazaar_cnt * 12 + (corridor_cnt * 4).min(16);
+        let target_os = secret_push - open_push;
+
+        // 4. autonomy_vs_state (- Autonomy, + State)
+        let state_push = (if is_capital { 20 } else { 0 })
+            + if treasury >= 250.0 {
+                18
+            } else if treasury >= 140.0 {
+                8
+            } else {
+                0
+            }
+            + if avg_unrest < 0.25 { 10 } else { 0 };
+        let autonomy_push = (war_weariness as i32 * 2) / 3
+            + active_levies_from_home * 16
+            + if avg_unrest > 0.35 {
+                (((avg_unrest - 0.30) * 65.0) as i32).min(35)
+            } else {
+                0
+            }
+            + if !is_capital { 10 } else { 0 };
+        let target_as = state_push - autonomy_push;
+
+        let cur_prof = existing.as_ref().map(|e| e.profile).unwrap_or_default();
+        let next_profile = IdeologyProfile {
+            commons_vs_guild: step_axis(cur_prof.commons_vs_guild, target_cg, is_seed),
+            ecology_vs_industry: step_axis(cur_prof.ecology_vs_industry, target_ei, is_seed),
+            open_vs_secret: step_axis(cur_prof.open_vs_secret, target_os, is_seed),
+            autonomy_vs_state: step_axis(cur_prof.autonomy_vs_state, target_as, is_seed),
+        };
+
+        // Human-readable drift_summary highlighting top real drivers
+        let mut drivers: Vec<(i32, &'static str)> = Vec::new();
+        if target_ei >= 14 {
+            if industrial_tech_push >= 14 {
+                drivers.push((target_ei, "Foundry & steam boom (+Industry)"));
+            } else {
+                drivers.push((target_ei, "Mines & fuel seams (+Industry)"));
+            }
+        } else if target_ei <= -14 {
+            if avg_salinity > 90 || avg_fertility < 105 {
+                drivers.push((-target_ei, "Salinity & soil stewardship (+Ecology)"));
+            } else {
+                drivers.push((-target_ei, "Farms & apothecaries (+Ecology)"));
+            }
+        }
+        if target_cg >= 14 {
+            if !has_iron {
+                drivers.push((target_cg, "Guild halls & scarce iron (+Guild)"));
+            } else {
+                drivers.push((target_cg, "High guild wages & workshops (+Guild)"));
+            }
+        } else if target_cg <= -14 {
+            if food_stress_push >= 14 {
+                drivers.push((-target_cg, "Food stress & mutual aid (+Commons)"));
+            } else {
+                drivers.push((-target_cg, "Broad farming commons (+Commons)"));
+            }
+        }
+        if target_os >= 12 {
+            drivers.push((target_os, "Exclusive blueprints (+Secret)"));
+        } else if target_os <= -12 {
+            drivers.push((-target_os, "Shared tech & trade bazaars (+Open)"));
+        }
+        if target_as >= 14 {
+            drivers.push((target_as, "Capital treasury & order (+State)"));
+        } else if target_as <= -14 {
+            if active_levies_from_home > 0 || war_weariness >= 15 {
+                drivers.push((-target_as, "Conscription & war weariness (+Autonomy)"));
+            } else {
+                drivers.push((-target_as, "Frontier self-rule (+Autonomy)"));
+            }
+        }
+
+        drivers.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let drift_summary = if drivers.is_empty() {
+            "Steady civic balance".to_string()
+        } else {
+            drivers
+                .into_iter()
+                .take(2)
+                .map(|(_, s)| s)
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+
+        let dominant_ethos = next_profile.dominant_ethos();
+        world.region_ideologies.insert(
+            rid,
+            RegionIdeologyState {
+                region_id: rid,
+                profile: next_profile,
+                dominant_ethos,
+                drift_summary,
+                war_weariness,
+                tension_score: existing.as_ref().map(|e| e.tension_score).unwrap_or(0),
+            },
+        );
+    }
+
+    // Pass 2: compute per-region tension_score (0..=100) from rival ideological distance,
+    // strategic resource asymmetry, recent skirmishes, and war weariness.
+    let profiles_snap: BTreeMap<RegionId, IdeologyProfile> = world
+        .region_ideologies
+        .iter()
+        .map(|(&rid, st)| (rid, st.profile))
+        .collect();
+    let seams_snap: BTreeMap<RegionId, (bool, bool, bool)> = region_ids
+        .iter()
+        .map(|&rid| (rid, strategic_seams_near(world, rid)))
+        .collect();
+
+    for &rid in &region_ids {
+        let my_owner = world.graph.region_controller.get(&rid).copied().flatten();
+        let my_prof = profiles_snap.get(&rid).copied().unwrap_or_default();
+        let my_seams = seams_snap.get(&rid).copied().unwrap_or((false, false, false));
+        let (ax, ay) = settlement_coords(world, rid);
+
+        // Gather rival neighbor regions (or fall back to nearest rival region)
+        let mut rival_rids: Vec<RegionId> = world
+            .graph
+            .neighbor_regions(rid)
+            .into_iter()
+            .filter(|nb| {
+                let nb_owner = world.graph.region_controller.get(nb).copied().flatten();
+                nb_owner != my_owner
+            })
+            .collect();
+
+        if rival_rids.is_empty() {
+            if let Some(other) = region_ids.iter().copied().find(|&o| {
+                o != rid && world.graph.region_controller.get(&o).copied().flatten() != my_owner
+            }) {
+                rival_rids.push(other);
+            }
+        }
+
+        let mut max_ideo_dist: u8 = 0;
+        let mut max_asym: u32 = 0;
+        for &rrid in &rival_rids {
+            if let Some(rprof) = profiles_snap.get(&rrid) {
+                max_ideo_dist = max_ideo_dist.max(my_prof.tension_with(rprof));
+            }
+            if let Some(rseams) = seams_snap.get(&rrid) {
+                let mut asym = 0u32;
+                if my_seams.0 != rseams.0 {
+                    asym += 8;
+                }
+                if my_seams.1 != rseams.1 {
+                    asym += 8;
+                }
+                if my_seams.2 != rseams.2 {
+                    asym += 8;
+                }
+                max_asym = max_asym.max(asym);
+            }
+        }
+
+        let recent_skirmishes: u32 = world
+            .skirmishes
+            .iter()
+            .filter(|sk| {
+                tick.saturating_sub(sk.tick) <= 80
+                    && (my_owner
+                        .map(|a| sk.attacker_actor_id == a || sk.defender_actor_id == a)
+                        .unwrap_or(false)
+                        || dist_sq(sk.x as f32, sk.y as f32, ax as f32, ay as f32) <= 40.0 * 40.0)
+            })
+            .count() as u32;
+        let skirmish_term = (recent_skirmishes * 10).min(25);
+
+        if let Some(st) = world.region_ideologies.get_mut(&rid) {
+            let weariness_term = (st.war_weariness as u32) / 4;
+            let raw = ((max_ideo_dist as u32) * 55) / 100 + max_asym + skirmish_term + weariness_term;
+            st.tension_score = raw.min(100) as u8;
+        }
+    }
+}
+
+fn demobilize_levy(world: &mut WorldState, bus: &mut EventBus, tick: u64, levy_idx: usize) -> usize {
+    if levy_idx >= world.levies.len() {
+        return 0;
+    }
+    if world.levies[levy_idx].status == LevyStatus::Demobilized {
+        return 0;
+    }
+
+    let levy_id = world.levies[levy_idx].id;
+    let levy_name = world.levies[levy_idx].name.clone();
+    let actor_id = world.levies[levy_idx].actor_id;
+    let home_rid = world.levies[levy_idx].home_region_id;
+    let member_ids = world.levies[levy_idx].member_person_ids.clone();
+    let former_map: BTreeMap<u32, u32> = world.levies[levy_idx]
+        .former_workplaces
+        .iter()
+        .copied()
+        .collect();
+
+    let mut restored_workers = 0usize;
+    for pid in member_ids {
+        let Some(pi) = world.people.iter().position(|p| p.id == pid) else {
+            continue;
+        };
+        if !world.people[pi].alive {
+            continue;
+        }
+
+        let mut returned_to_wp: Option<(u32, u32, String)> = None;
+        if let Some(&former_wp_id) = former_map.get(&pid) {
+            if let Some(wp) = world.workplaces.iter_mut().find(|w| w.id == former_wp_id) {
+                let cap = (wp.max_workers as usize).saturating_add(2);
+                if wp.worker_ids.contains(&pid) || wp.worker_ids.len() < cap {
+                    if !wp.worker_ids.contains(&pid) {
+                        wp.worker_ids.push(pid);
+                    }
+                    let pname = world.people[pi].name.clone();
+                    push_workplace_log(wp, format!("t{tick}: {pname} returned from {levy_name}"));
+                    returned_to_wp = Some((
+                        wp.id,
+                        wp.primary_skill_id,
+                        format!("{} at {}", wp.kind.work_verb(), wp.name),
+                    ));
+                    restored_workers += 1;
+                }
+            }
+        }
+
+        let p = &mut world.people[pi];
+        if let Some((wp_id, skill_id, label)) = returned_to_wp {
+            p.workplace_id = Some(wp_id);
+            refresh_person_civilian_title(p, Some(skill_id), &world.skill_registry);
+            p.activity_label = label;
+        } else {
+            p.workplace_id = None;
+            refresh_person_civilian_title(p, None, &world.skill_registry);
+            p.activity_label = "Resting at household".to_string();
+        }
+        p.world_x = p.home_wx as f32;
+        p.world_y = p.home_wy as f32;
+        p.log_event(
+            tick,
+            format!("Demobilized from {levy_name}; returned to workplace"),
+        );
+    }
+
+    world.levies[levy_idx].status = LevyStatus::Demobilized;
+    world.levies[levy_idx].strength_score = 0;
+
+    if let Some(ideo) = world.region_ideologies.get_mut(&home_rid) {
+        ideo.war_weariness = ideo.war_weariness.saturating_sub(5);
+    }
+
+    for tr in &mut world.supply_trains {
+        if tr.levy_id == levy_id && !tr.intercepted {
+            tr.returning = true;
+        }
+    }
+
+    let summary = format!(
+        "Demobilized {levy_name}; {restored_workers} surviving citizens returned to their former workplaces"
+    );
+    bus.emit(
+        tick,
+        "conflict_v2",
+        EventKind::CitizenMilestone,
+        home_rid,
+        vec![actor_id],
+        serde_json::json!({
+            "kind": "levy_demobilized",
+            "levy_id": levy_id,
+            "levy_name": levy_name,
+            "restored_workers": restored_workers,
+            "summary": summary,
+        }),
+        ChronicleTier::Minor,
+    );
+
+    restored_workers
+}
+
+fn apply_skirmish_casualties(
+    world: &mut WorldState,
+    tick: u64,
+    levy_i: usize,
+    count: usize,
+    note: &str,
+) -> u32 {
+    let mut applied = 0u32;
+    for _ in 0..count {
+        if let Some(pid) = world.levies[levy_i].member_person_ids.pop() {
+            if let Some(p) = world.people.iter_mut().find(|p| p.id == pid && p.alive) {
+                let fatal = p.health <= 35 && (tick ^ (pid as u64)) % 5 == 0;
+                if fatal {
+                    p.alive = false;
+                    p.health = 0;
+                    p.activity_label = "Fallen in battle".to_string();
+                    p.log_event(tick, format!("Fell at {note} skirmish"));
+                } else {
+                    p.health = p.health.saturating_sub(25).max(20);
+                    p.world_x = p.home_wx as f32;
+                    p.world_y = p.home_wy as f32;
+                    p.workplace_id = None;
+                    p.activity_label = "Recovering from battle wounds".to_string();
+                    p.log_event(
+                        tick,
+                        format!("Wounded at {note} skirmish; sent home to recover"),
+                    );
+                }
+                applied += 1;
+            }
+        }
+    }
+    applied
+}
+
+fn ensure_route_starts_at_home(world: &WorldState, levy: &mut CitizenLevy) {
+    let home_pos = settlement_coords(world, levy.home_region_id);
+    let cur_pos = (levy.x.round().max(0.0) as u16, levy.y.round().max(0.0) as u16);
+    let starts_near_home = levy
+        .route_tiles
+        .first()
+        .map(|&(rx, ry)| {
+            let dx = rx as i32 - home_pos.0 as i32;
+            let dy = ry as i32 - home_pos.1 as i32;
+            dx * dx + dy * dy <= 9
+        })
+        .unwrap_or(false);
+
+    if !starts_near_home || levy.route_tiles.is_empty() {
+        let mut path = bresenham_line(home_pos, cur_pos);
+        if path.is_empty() {
+            path.push(home_pos);
+        }
+        levy.route_idx = path.len().saturating_sub(1);
+        levy.route_tiles = path;
+    } else if levy.route_idx >= levy.route_tiles.len() {
+        levy.route_idx = levy.route_tiles.len().saturating_sub(1);
+    }
+}
+
+/// Milestone 4 module: downstream regional ideologies, real citizen conscription from workplaces,
+/// crafted gear tiers, physical supply trains with interception, and contiguous chokepoint skirmishes.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ConflictV2Module {
+    #[serde(default)]
+    pub next_levy_id: u32,
+    #[serde(default)]
+    pub next_train_id: u32,
+    #[serde(default)]
+    pub next_skirmish_id: u32,
+    #[serde(default, with = "protocol::vec_map")]
+    pub pair_skirmish_tick: BTreeMap<(u32, u32), u64>,
+}
+
+impl ConflictV2Module {
+    pub fn new() -> Self {
+        Self {
+            next_levy_id: 1,
+            next_train_id: 1,
+            next_skirmish_id: 1,
+            pair_skirmish_tick: BTreeMap::new(),
+        }
+    }
+
+    fn alloc_levy_id(&mut self, world: &WorldState) -> u32 {
+        let max_existing = world.levies.iter().map(|l| l.id).max().unwrap_or(0);
+        let id = self.next_levy_id.max(max_existing.saturating_add(1)).max(1);
+        self.next_levy_id = id.saturating_add(1);
+        id
+    }
+
+    fn alloc_train_id(&mut self, world: &WorldState) -> u32 {
+        let max_existing = world.supply_trains.iter().map(|t| t.id).max().unwrap_or(0);
+        let id = self.next_train_id.max(max_existing.saturating_add(1)).max(1);
+        self.next_train_id = id.saturating_add(1);
+        id
+    }
+
+    fn alloc_skirmish_id(&mut self, world: &WorldState) -> u32 {
+        let max_existing = world.skirmishes.iter().map(|s| s.id).max().unwrap_or(0);
+        let id = self
+            .next_skirmish_id
+            .max(max_existing.saturating_add(1))
+            .max(1);
+        self.next_skirmish_id = id.saturating_add(1);
+        id
+    }
+
+    fn spawn_supply_train_for_levy(
+        &mut self,
+        world: &mut WorldState,
+        levy_idx: usize,
+        tick: u64,
+    ) -> SupplyTrain {
+        let levy_id = world.levies[levy_idx].id;
+        let actor_id = world.levies[levy_idx].actor_id;
+        let home_rid = world.levies[levy_idx].home_region_id;
+        let lx = world.levies[levy_idx].x;
+        let ly = world.levies[levy_idx].y;
+        let mode = supply_mode_for_region(world, home_rid, Some(actor_id));
+        let cap = mode.ration_capacity();
+
+        // Draw real bread/grain from local Bakery / FarmPlot (1 food unit = 4 rations)
+        let food_need = ((cap as u32) / 4).max(4);
+        let _drawn = draw_local_rations(
+            world,
+            home_rid,
+            food_need,
+            tick,
+            &format!("supply train for levy #{levy_id}"),
+        );
+
+        let home_pos = settlement_coords(world, home_rid);
+        let levy_pos = (lx.round().max(0.0) as u16, ly.round().max(0.0) as u16);
+
+        let route_tiles = {
+            let lv = &world.levies[levy_idx];
+            let starts_home = lv
+                .route_tiles
+                .first()
+                .map(|&p| p == home_pos)
+                .unwrap_or(false);
+            let end_matches_levy = !lv.route_tiles.is_empty() && {
+                let ei = lv.route_idx.min(lv.route_tiles.len().saturating_sub(1));
+                let (ex, ey) = lv.route_tiles[ei];
+                dist_sq(ex as f32, ey as f32, lx, ly) <= 4.0
+            };
+            if starts_home && end_matches_levy {
+                let end_i = lv.route_idx.min(lv.route_tiles.len().saturating_sub(1));
+                let mut rt = lv.route_tiles[..=end_i].to_vec();
+                if rt.len() < 2 && lv.route_tiles.len() >= 2 {
+                    rt = lv.route_tiles.clone();
+                }
+                rt
+            } else {
+                bresenham_line(home_pos, levy_pos)
+            }
+        };
+
+        let start = route_tiles.first().copied().unwrap_or(home_pos);
+        let train_id = self.alloc_train_id(world);
+        let train = SupplyTrain {
+            id: train_id,
+            levy_id,
+            actor_id,
+            origin_region_id: home_rid,
+            x: start.0 as f32,
+            y: start.1 as f32,
+            route_tiles,
+            route_idx: 0,
+            returning: false,
+            mode,
+            cargo_rations: cap,
+            intercepted: false,
+        };
+        world.supply_trains.push(train.clone());
+        train
+    }
+}
+
+impl SimModule for ConflictV2Module {
+    fn schema(&self) -> ModuleSchema {
+        ModuleSchema {
+            id: "conflict_v2".to_string(),
+            slot: Some("conflict_v2".to_string()),
+            phase: TickPhase::SocietyAndPolitics,
+            depends_on: vec!["workplaces_v2".into(), "tech_v2".into()],
+            metrics: vec![
+                MetricDescriptor {
+                    key: "ideology.tension".into(),
+                    entity_kind: EntityKind::Region,
+                    visibility: MetricVisibility::Measured,
+                    unit: "score".into(),
+                    policy_readable: true,
+                },
+                MetricDescriptor {
+                    key: "levies.active".into(),
+                    entity_kind: EntityKind::Region,
+                    visibility: MetricVisibility::Measured,
+                    unit: "levies".into(),
+                    policy_readable: true,
+                },
+            ],
+            symptoms: vec![],
+            order_verbs: vec![
+                OrderVerbSpec {
+                    verb: "raise_levy".into(),
+                    summary: "Conscript real workers from a region's workplaces into a geared citizen levy with a supply train (region, count?, target?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "march_levy".into(),
+                    summary: "Retarget an active citizen levy along contiguous terrain toward a destination region (levy_id, target)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "demobilize".into(),
+                    summary: "Stand down an active citizen levy and return surviving citizens to their former workplaces (levy_id)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "dispatch_supply".into(),
+                    summary: "Dispatch a fresh physical supply train from home food stores to replenish an active levy (levy_id)".into(),
+                },
+            ],
+            policy_predicates: vec![],
+            policy_actions: vec![],
+        }
+    }
+
+    fn init_legends(&mut self, _ctx: &mut LegendsCtx) {}
+
+    fn tick(&mut self, ctx: &mut TickCtx) {
+        let tick = ctx.tick;
+
+        // 1. Downstream Ideological Drift (initial seed on tick 1, then every 24 ticks)
+        if tick == 1 || (tick > 0 && tick % 24 == 0) {
+            update_ideologies(ctx.world, tick);
+        }
+
+        if ctx.world.levies.is_empty() && ctx.world.supply_trains.is_empty() {
+            return;
+        }
+
+        let max_x = ctx.world.worldmap.width.saturating_sub(1).max(1) as f32;
+        let max_y = ctx.world.worldmap.height.saturating_sub(1).max(1) as f32;
+
+        // 2. Enforce conscription integrity (prevent WorkplacesV2 24-tick wage allocator from
+        //    pulling active deployed soldiers back into workplaces mid-campaign)
+        let mut active_conscripts: BTreeSet<u32> = BTreeSet::new();
+        for lv in &ctx.world.levies {
+            if lv.status != LevyStatus::Demobilized {
+                for &pid in &lv.member_person_ids {
+                    active_conscripts.insert(pid);
+                }
+            }
+        }
+        if !active_conscripts.is_empty() {
+            for p in &mut ctx.world.people {
+                if active_conscripts.contains(&p.id) && p.workplace_id.is_some() {
+                    if let Some(wid) = p.workplace_id.take() {
+                        if let Some(wp) = ctx.world.workplaces.iter_mut().find(|w| w.id == wid) {
+                            wp.worker_ids.retain(|&id| id != p.id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Advance active CitizenLevies, drain rations, move members in formation
+        let levy_count = ctx.world.levies.len();
+        for li in 0..levy_count {
+            if ctx.world.levies[li].status == LevyStatus::Demobilized {
+                continue;
+            }
+
+            // Prune dead citizens
+            let alive_members: Vec<u32> = ctx.world.levies[li]
+                .member_person_ids
+                .iter()
+                .copied()
+                .filter(|&pid| {
+                    ctx.world
+                        .people
+                        .iter()
+                        .any(|p| p.id == pid && p.alive)
+                })
+                .collect();
+            ctx.world.levies[li].member_person_ids = alive_members;
+
+            if ctx.world.levies[li].member_person_ids.is_empty() {
+                ctx.world.levies[li].status = LevyStatus::Demobilized;
+                ctx.world.levies[li].strength_score = 0;
+                continue;
+            }
+
+            // Transition Mustering -> Marching, Engaged -> HoldingChokepoint/Marching
+            match ctx.world.levies[li].status {
+                LevyStatus::Mustering => {
+                    ctx.world.levies[li].status = LevyStatus::Marching;
+                }
+                LevyStatus::Engaged => {
+                    let at_end = ctx.world.levies[li].route_idx + 1
+                        >= ctx.world.levies[li].route_tiles.len();
+                    ctx.world.levies[li].status = if at_end {
+                        LevyStatus::HoldingChokepoint
+                    } else {
+                        LevyStatus::Marching
+                    };
+                }
+                _ => {}
+            }
+
+            // Drain 2 rations every 4 ticks
+            if tick > 0 && tick % 4 == 0 {
+                let lv = &mut ctx.world.levies[li];
+                lv.supply_rations = lv.supply_rations.saturating_sub(2);
+                if lv.supply_rations == 0 {
+                    lv.morale = lv.morale.saturating_sub(3).max(20);
+                } else if lv.supply_rations >= 40 {
+                    lv.morale = lv.morale.saturating_add(1).min(95);
+                }
+            }
+
+            // Compute movement steps (1-2 tiles/tick depending on gear & supply)
+            let steps: usize = {
+                let lv = &ctx.world.levies[li];
+                if lv.supply_rations < 20 {
+                    if tick % 2 == 0 { 1 } else { 0 }
+                } else {
+                    match lv.gear_tier {
+                        GearTier::MotorizedEngine => 2,
+                        GearTier::PoweredKit => {
+                            if tick % 2 == 0 { 2 } else { 1 }
+                        }
+                        GearTier::IronPikes | GearTier::Improvised => 1,
+                    }
+                }
+            };
+
+            let mut auto_demobilize = false;
+            {
+                let lv = &mut ctx.world.levies[li];
+                if !lv.route_tiles.is_empty() {
+                    match lv.status {
+                        LevyStatus::Returning => {
+                            let step_back = steps.max(1);
+                            lv.route_idx = lv.route_idx.saturating_sub(step_back);
+                            let (tx, ty) = lv.route_tiles[lv.route_idx];
+                            lv.x = quantize_coord(tx as f32, max_x);
+                            lv.y = quantize_coord(ty as f32, max_y);
+                            if lv.route_idx == 0 {
+                                auto_demobilize = true;
+                            }
+                        }
+                        LevyStatus::Marching => {
+                            if steps > 0 {
+                                let last_idx = lv.route_tiles.len().saturating_sub(1);
+                                let cp_idx = lv
+                                    .chokepoint_tile
+                                    .and_then(|cp| lv.route_tiles.iter().position(|&t| t == cp));
+                                let next_idx = (lv.route_idx + steps).min(last_idx);
+                                if let Some(ci) = cp_idx {
+                                    if lv.route_idx < ci && next_idx >= ci {
+                                        lv.route_idx = ci;
+                                        lv.status = LevyStatus::HoldingChokepoint;
+                                    } else {
+                                        lv.route_idx = next_idx;
+                                        if lv.route_idx >= last_idx {
+                                            lv.status = LevyStatus::HoldingChokepoint;
+                                        }
+                                    }
+                                } else {
+                                    lv.route_idx = next_idx;
+                                    if lv.route_idx >= last_idx {
+                                        lv.status = LevyStatus::HoldingChokepoint;
+                                    }
+                                }
+                                let (tx, ty) = lv.route_tiles[lv.route_idx];
+                                lv.x = quantize_coord(tx as f32, max_x);
+                                lv.y = quantize_coord(ty as f32, max_y);
+                            }
+                        }
+                        LevyStatus::HoldingChokepoint
+                        | LevyStatus::Mustering
+                        | LevyStatus::Engaged
+                        | LevyStatus::Demobilized => {}
+                    }
+                }
+            }
+
+            if auto_demobilize {
+                demobilize_levy(ctx.world, ctx.bus, tick, li);
+                continue;
+            }
+
+            // Move living members in formation around (levy.x, levy.y)
+            let (lx, ly, status, lname, members, gear_tier, rations, morale) = {
+                let lv = &ctx.world.levies[li];
+                (
+                    lv.x,
+                    lv.y,
+                    lv.status,
+                    lv.name.clone(),
+                    lv.member_person_ids.clone(),
+                    lv.gear_tier,
+                    lv.supply_rations,
+                    lv.morale,
+                )
+            };
+            let act_label = match status {
+                LevyStatus::HoldingChokepoint => format!("Holding chokepoint with {lname}"),
+                LevyStatus::Returning => format!("Returning home with {lname}"),
+                LevyStatus::Engaged => format!("Engaged in battle with {lname}"),
+                _ => format!("Marching in {lname}"),
+            };
+            for (k, pid) in members.iter().enumerate() {
+                if let Some(p) = ctx.world.people.iter_mut().find(|p| p.id == *pid && p.alive) {
+                    let (ox, oy) = FORMATION_OFFSETS[k % FORMATION_OFFSETS.len()];
+                    p.world_x = quantize_coord(lx + ox, max_x);
+                    p.world_y = quantize_coord(ly + oy, max_y);
+                    p.activity_label = act_label.clone();
+                }
+            }
+
+            let strength = compute_levy_strength(ctx.world, &members, gear_tier, rations, morale);
+            ctx.world.levies[li].strength_score = strength;
+        }
+
+        // 4. Advance physical SupplyTrains, check enemy interception (<= 4.5 tiles), deliver & reload
+        let train_count = ctx.world.supply_trains.len();
+        for ti in 0..train_count {
+            if ctx.world.supply_trains[ti].intercepted {
+                continue;
+            }
+
+            let levy_id = ctx.world.supply_trains[ti].levy_id;
+            let train_actor = ctx.world.supply_trains[ti].actor_id;
+            let origin_rid = ctx.world.supply_trains[ti].origin_region_id;
+            let mode = ctx.world.supply_trains[ti].mode;
+            let home_pos = settlement_coords(ctx.world, origin_rid);
+
+            let target_levy_idx = ctx
+                .world
+                .levies
+                .iter()
+                .position(|l| l.id == levy_id && l.status != LevyStatus::Demobilized);
+
+            if target_levy_idx.is_none() {
+                ctx.world.supply_trains[ti].returning = true;
+            } else if !ctx.world.supply_trains[ti].returning {
+                // Keep route endpoint aligned with moving levy
+                let li = target_levy_idx.unwrap();
+                let lx = ctx.world.levies[li].x;
+                let ly = ctx.world.levies[li].y;
+                let needs_repath = ctx.world.supply_trains[ti]
+                    .route_tiles
+                    .last()
+                    .map(|&(ex, ey)| dist_sq(ex as f32, ey as f32, lx, ly) > 9.0)
+                    .unwrap_or(true);
+                if needs_repath {
+                    let cur_tile = (
+                        ctx.world.supply_trains[ti].x.round().max(0.0) as u16,
+                        ctx.world.supply_trains[ti].y.round().max(0.0) as u16,
+                    );
+                    let dest_tile = (lx.round().max(0.0) as u16, ly.round().max(0.0) as u16);
+                    let mut seg = bresenham_line(home_pos, cur_tile);
+                    let cur_idx = seg.len().saturating_sub(1);
+                    append_segment(&mut seg, cur_tile, dest_tile);
+                    ctx.world.supply_trains[ti].route_tiles = seg;
+                    ctx.world.supply_trains[ti].route_idx = cur_idx;
+                }
+            }
+
+            // Snapshot active enemy levies for interception checks
+            let enemy_levies: Vec<(u32, ActorId, f32, f32, String)> = ctx
+                .world
+                .levies
+                .iter()
+                .filter(|l| l.status != LevyStatus::Demobilized && l.actor_id != train_actor)
+                .map(|l| (l.id, l.actor_id, l.x, l.y, l.name.clone()))
+                .collect();
+
+            let steps = mode.tiles_per_tick().max(1);
+            for _ in 0..steps {
+                if ctx.world.supply_trains[ti].intercepted {
+                    break;
+                }
+
+                // Advance one tile along route_tiles
+                {
+                    let tr = &mut ctx.world.supply_trains[ti];
+                    if !tr.route_tiles.is_empty() {
+                        if tr.returning {
+                            tr.route_idx = tr.route_idx.saturating_sub(1);
+                        } else if tr.route_idx + 1 < tr.route_tiles.len() {
+                            tr.route_idx += 1;
+                        }
+                        let (tx, ty) = tr.route_tiles[tr.route_idx];
+                        tr.x = quantize_coord(tx as f32, max_x);
+                        tr.y = quantize_coord(ty as f32, max_y);
+                    }
+                }
+
+                let tx = ctx.world.supply_trains[ti].x;
+                let ty = ctx.world.supply_trains[ti].y;
+                let away_from_home = dist_sq(tx, ty, home_pos.0 as f32, home_pos.1 as f32) > 4.0;
+
+                // Enemy interception check within 4.5 tiles while away from home
+                if away_from_home {
+                    if let Some((raider_id, raider_actor, _, _, raider_name)) = enemy_levies
+                        .iter()
+                        .find(|&&(_, _, ex, ey, _)| dist_sq(tx, ty, ex, ey) <= 4.5 * 4.5)
+                        .cloned()
+                    {
+                        let lost_rations = ctx.world.supply_trains[ti].cargo_rations;
+                        let train_id = ctx.world.supply_trains[ti].id;
+                        ctx.world.supply_trains[ti].intercepted = true;
+                        ctx.world.supply_trains[ti].cargo_rations = 0;
+
+                        let summary = format!(
+                            "{raider_name} intercepted {} #{train_id} near ({:.0},{:.0}), destroying {lost_rations} rations",
+                            mode.label(),
+                            tx,
+                            ty
+                        );
+                        ctx.bus.emit(
+                            tick,
+                            "conflict_v2",
+                            EventKind::CitizenMilestone,
+                            origin_rid,
+                            vec![raider_actor, train_actor],
+                            serde_json::json!({
+                                "kind": "supply_intercepted",
+                                "train_id": train_id,
+                                "levy_id": levy_id,
+                                "raider_levy_id": raider_id,
+                                "lost_rations": lost_rations,
+                                "x": tx.round() as u16,
+                                "y": ty.round() as u16,
+                                "summary": summary,
+                            }),
+                            ChronicleTier::Notable,
+                        );
+                        break;
+                    }
+                }
+
+                // Delivery to own active levy
+                if !ctx.world.supply_trains[ti].returning {
+                    if let Some(li) = target_levy_idx {
+                        let lx = ctx.world.levies[li].x;
+                        let ly = ctx.world.levies[li].y;
+                        let at_route_end = ctx.world.supply_trains[ti].route_idx + 1
+                            >= ctx.world.supply_trains[ti].route_tiles.len();
+                        let d2 = dist_sq(tx, ty, lx, ly);
+                        if d2 <= 2.5 * 2.5 || (at_route_end && d2 <= 4.5 * 4.5) {
+                            let cargo = ctx.world.supply_trains[ti].cargo_rations;
+                            if cargo > 0 {
+                                let lv = &mut ctx.world.levies[li];
+                                lv.supply_rations = lv.supply_rations.saturating_add(cargo).min(100);
+                                let members = lv.member_person_ids.clone();
+                                let gt = lv.gear_tier;
+                                let sr = lv.supply_rations;
+                                let mo = lv.morale;
+                                ctx.world.levies[li].strength_score =
+                                    compute_levy_strength(ctx.world, &members, gt, sr, mo);
+                            }
+                            ctx.world.supply_trains[ti].cargo_rations = 0;
+                            ctx.world.supply_trains[ti].returning = true;
+                            break;
+                        }
+                    }
+                } else {
+                    // Returned to home region: reload if levy is still deployed
+                    let at_home = ctx.world.supply_trains[ti].route_idx == 0
+                        || dist_sq(tx, ty, home_pos.0 as f32, home_pos.1 as f32) <= 2.0 * 2.0;
+                    if at_home {
+                        if let Some(li) = target_levy_idx {
+                            if !matches!(
+                                ctx.world.levies[li].status,
+                                LevyStatus::Returning | LevyStatus::Demobilized
+                            ) {
+                                let new_mode =
+                                    supply_mode_for_region(ctx.world, origin_rid, Some(train_actor));
+                                let cap = new_mode.ration_capacity();
+                                let food_need = ((cap as u32) / 4).max(4);
+                                let _ = draw_local_rations(
+                                    ctx.world,
+                                    origin_rid,
+                                    food_need,
+                                    tick,
+                                    &format!("reload supply train for levy #{levy_id}"),
+                                );
+                                let lx = ctx.world.levies[li].x;
+                                let ly = ctx.world.levies[li].y;
+                                let dest_tile =
+                                    (lx.round().max(0.0) as u16, ly.round().max(0.0) as u16);
+                                let tr = &mut ctx.world.supply_trains[ti];
+                                tr.mode = new_mode;
+                                tr.cargo_rations = cap;
+                                tr.returning = false;
+                                tr.route_tiles = bresenham_line(home_pos, dest_tile);
+                                tr.route_idx = 0;
+                                tr.x = home_pos.0 as f32;
+                                tr.y = home_pos.1 as f32;
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 5. Resolve Chokepoint Skirmishes between rival active levies within 5.5 tiles (8-tick pair cooldown)
+        let mut skirmish_pairs: Vec<(usize, usize)> = Vec::new();
+        for i in 0..ctx.world.levies.len() {
+            if ctx.world.levies[i].status == LevyStatus::Demobilized
+                || ctx.world.levies[i].member_person_ids.is_empty()
+            {
+                continue;
+            }
+            for j in (i + 1)..ctx.world.levies.len() {
+                if ctx.world.levies[j].status == LevyStatus::Demobilized
+                    || ctx.world.levies[j].member_person_ids.is_empty()
+                {
+                    continue;
+                }
+                if ctx.world.levies[i].actor_id == ctx.world.levies[j].actor_id {
+                    continue;
+                }
+                let d2 = dist_sq(
+                    ctx.world.levies[i].x,
+                    ctx.world.levies[i].y,
+                    ctx.world.levies[j].x,
+                    ctx.world.levies[j].y,
+                );
+                if d2 <= 5.5 * 5.5 {
+                    let ida = ctx.world.levies[i].id;
+                    let idb = ctx.world.levies[j].id;
+                    let key = (ida.min(idb), ida.max(idb));
+                    let on_cooldown = self
+                        .pair_skirmish_tick
+                        .get(&key)
+                        .map(|&last| tick.saturating_sub(last) < 8)
+                        .unwrap_or(false);
+                    if !on_cooldown {
+                        skirmish_pairs.push((i, j));
+                    }
+                }
+            }
+        }
+
+        for (i, j) in skirmish_pairs {
+            if ctx.world.levies[i].status == LevyStatus::Demobilized
+                || ctx.world.levies[j].status == LevyStatus::Demobilized
+                || ctx.world.levies[i].member_person_ids.is_empty()
+                || ctx.world.levies[j].member_person_ids.is_empty()
+            {
+                continue;
+            }
+
+            // Determine defender (HoldingChokepoint takes defender role) vs attacker
+            let (att_idx, def_idx) = if ctx.world.levies[i].status == LevyStatus::HoldingChokepoint
+                && ctx.world.levies[j].status != LevyStatus::HoldingChokepoint
+            {
+                (j, i)
+            } else if ctx.world.levies[j].status == LevyStatus::HoldingChokepoint
+                && ctx.world.levies[i].status != LevyStatus::HoldingChokepoint
+            {
+                (i, j)
+            } else {
+                (i, j)
+            };
+
+            let mx = (((ctx.world.levies[att_idx].x + ctx.world.levies[def_idx].x) * 0.5)
+                .round()
+                .max(0.0) as u16)
+                .min(ctx.world.worldmap.width.saturating_sub(1).max(1));
+            let my = (((ctx.world.levies[att_idx].y + ctx.world.levies[def_idx].y) * 0.5)
+                .round()
+                .max(0.0) as u16)
+                .min(ctx.world.worldmap.height.saturating_sub(1).max(1));
+
+            let att_pos = (
+                ctx.world.levies[att_idx].x.round().max(0.0) as u16,
+                ctx.world.levies[att_idx].y.round().max(0.0) as u16,
+            );
+            let def_pos = (
+                ctx.world.levies[def_idx].x.round().max(0.0) as u16,
+                ctx.world.levies[def_idx].y.round().max(0.0) as u16,
+            );
+            let (terrain_note, is_chokepoint) = skirmish_terrain_info(
+                &ctx.world.worldmap,
+                mx,
+                my,
+                att_pos,
+                def_pos,
+                ctx.world.levies[att_idx].chokepoint_tile,
+                ctx.world.levies[def_idx].chokepoint_tile,
+            );
+
+            let att_power = compute_levy_strength(
+                ctx.world,
+                &ctx.world.levies[att_idx].member_person_ids,
+                ctx.world.levies[att_idx].gear_tier,
+                ctx.world.levies[att_idx].supply_rations,
+                ctx.world.levies[att_idx].morale,
+            );
+            let def_base = compute_levy_strength(
+                ctx.world,
+                &ctx.world.levies[def_idx].member_person_ids,
+                ctx.world.levies[def_idx].gear_tier,
+                ctx.world.levies[def_idx].supply_rations,
+                ctx.world.levies[def_idx].morale,
+            );
+            let def_power = if is_chokepoint {
+                (def_base * 125) / 100
+            } else {
+                def_base
+            };
+
+            let att_wins = att_power > def_power;
+            let (win_idx, lose_idx, win_pow, lose_pow) = if att_wins {
+                (att_idx, def_idx, att_power, def_power)
+            } else {
+                (def_idx, att_idx, def_power, att_power)
+            };
+
+            let lose_members_len = ctx.world.levies[lose_idx].member_person_ids.len();
+            let win_members_len = ctx.world.levies[win_idx].member_person_ids.len();
+
+            let lose_cas_target: usize = if lose_members_len >= 3 && win_pow * 100 >= lose_pow * 125
+            {
+                2
+            } else if lose_members_len >= 1 {
+                1
+            } else {
+                0
+            };
+            let win_cas_target: usize = if win_members_len >= 3 && lose_pow * 100 >= win_pow * 70 {
+                1
+            } else {
+                0
+            };
+
+            // Name notable participating citizens for the chronicle summary before applying casualties
+            let att_champ = ctx.world.levies[att_idx]
+                .member_person_ids
+                .first()
+                .and_then(|&pid| ctx.world.people.iter().find(|p| p.id == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Vanguard".to_string());
+            let def_champ = ctx.world.levies[def_idx]
+                .member_person_ids
+                .first()
+                .and_then(|&pid| ctx.world.people.iter().find(|p| p.id == pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| "Defender".to_string());
+
+            let lose_cas = apply_skirmish_casualties(
+                ctx.world,
+                tick,
+                lose_idx,
+                lose_cas_target,
+                terrain_note,
+            );
+            let win_cas = apply_skirmish_casualties(
+                ctx.world,
+                tick,
+                win_idx,
+                win_cas_target,
+                terrain_note,
+            );
+            let (cas_att, cas_def) = if att_wins {
+                (win_cas, lose_cas)
+            } else {
+                (lose_cas, win_cas)
+            };
+
+            let att_id = ctx.world.levies[att_idx].id;
+            let def_id = ctx.world.levies[def_idx].id;
+            let att_actor = ctx.world.levies[att_idx].actor_id;
+            let def_actor = ctx.world.levies[def_idx].actor_id;
+            let att_name = ctx.world.levies[att_idx].name.clone();
+            let def_name = ctx.world.levies[def_idx].name.clone();
+            let att_home = ctx.world.levies[att_idx].home_region_id;
+            let def_home = ctx.world.levies[def_idx].home_region_id;
+            let winner_actor = ctx.world.levies[win_idx].actor_id;
+            let loser_actor = ctx.world.levies[lose_idx].actor_id;
+            let winner_name = ctx.world.levies[win_idx].name.clone();
+            let loser_name = ctx.world.levies[lose_idx].name.clone();
+
+            // Update winner & push loser to Returning
+            ctx.world.levies[win_idx].status = LevyStatus::HoldingChokepoint;
+            ctx.world.levies[win_idx].morale =
+                ctx.world.levies[win_idx].morale.saturating_add(6).min(98);
+            {
+                let members = ctx.world.levies[win_idx].member_person_ids.clone();
+                let gt = ctx.world.levies[win_idx].gear_tier;
+                let sr = ctx.world.levies[win_idx].supply_rations;
+                let mo = ctx.world.levies[win_idx].morale;
+                ctx.world.levies[win_idx].strength_score =
+                    compute_levy_strength(ctx.world, &members, gt, sr, mo);
+            }
+
+            if ctx.world.levies[lose_idx].member_person_ids.is_empty() {
+                ctx.world.levies[lose_idx].status = LevyStatus::Demobilized;
+                ctx.world.levies[lose_idx].strength_score = 0;
+            } else {
+                let mut lv_clone = ctx.world.levies[lose_idx].clone();
+                ensure_route_starts_at_home(ctx.world, &mut lv_clone);
+                lv_clone.status = LevyStatus::Returning;
+                lv_clone.morale = lv_clone.morale.saturating_sub(18).max(15);
+                lv_clone.strength_score = compute_levy_strength(
+                    ctx.world,
+                    &lv_clone.member_person_ids,
+                    lv_clone.gear_tier,
+                    lv_clone.supply_rations,
+                    lv_clone.morale,
+                );
+                ctx.world.levies[lose_idx] = lv_clone;
+            }
+
+            // Bump war weariness in both home regions
+            for hrid in [att_home, def_home] {
+                if let Some(ideo) = ctx.world.region_ideologies.get_mut(&hrid) {
+                    ideo.war_weariness = ideo.war_weariness.saturating_add(6).min(100);
+                }
+            }
+
+            let sk_id = self.alloc_skirmish_id(ctx.world);
+            let bonus_note = if is_chokepoint {
+                " (+25% chokepoint defense)"
+            } else {
+                ""
+            };
+            let summary = format!(
+                "{winner_name} ({att_champ} vs {def_champ}) defeated {loser_name} at {terrain_note} ({mx},{my}){bonus_note}; casualties {cas_att}/{cas_def}"
+            );
+
+            ctx.world.skirmishes.push(ChokepointSkirmish {
+                id: sk_id,
+                tick,
+                x: mx,
+                y: my,
+                terrain_note: terrain_note.to_string(),
+                attacker_levy_id: att_id,
+                attacker_actor_id: att_actor,
+                defender_levy_id: def_id,
+                defender_actor_id: def_actor,
+                winner_actor_id: winner_actor,
+                casualties_attacker: cas_att,
+                casualties_defender: cas_def,
+                summary: summary.clone(),
+            });
+            if ctx.world.skirmishes.len() > 40 {
+                let excess = ctx.world.skirmishes.len() - 40;
+                ctx.world.skirmishes.drain(0..excess);
+            }
+
+            let pair_key = (att_id.min(def_id), att_id.max(def_id));
+            self.pair_skirmish_tick.insert(pair_key, tick);
+
+            ctx.bus.emit(
+                tick,
+                "conflict_v2",
+                EventKind::CitizenMilestone,
+                winner_actor,
+                vec![loser_actor, att_home, def_home],
+                serde_json::json!({
+                    "kind": "chokepoint_skirmish",
+                    "skirmish_id": sk_id,
+                    "x": mx,
+                    "y": my,
+                    "terrain_note": terrain_note,
+                    "attacker_levy": att_name,
+                    "defender_levy": def_name,
+                    "winner_actor_id": winner_actor.0,
+                    "casualties_attacker": cas_att,
+                    "casualties_defender": cas_def,
+                    "summary": summary,
+                }),
+                ChronicleTier::Historic,
+            );
+        }
+    }
+
+    fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
+        match order.verb.as_str() {
+            "raise_levy" => {
+                let home_rid = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .filter(|rid| ctx.world.graph.regions.contains_key(rid))
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next());
+
+                let Some(home_rid) = home_rid else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "raise_levy requires a valid 'region'".into(),
+                    });
+                };
+
+                if let Some(Some(owner)) = ctx.world.graph.region_controller.get(&home_rid) {
+                    if *owner != order.actor_id {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "actor {} does not control region {}",
+                                order.actor_id, home_rid
+                            ),
+                        });
+                    }
+                }
+
+                let desired_count = order
+                    .params
+                    .get("count")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c.clamp(4, 24) as usize)
+                    .unwrap_or(8);
+
+                let target_rid = order
+                    .params
+                    .get("target")
+                    .and_then(|v| v.as_entity())
+                    .filter(|rid| *rid != home_rid && ctx.world.graph.regions.contains_key(rid))
+                    .or_else(|| pick_default_target_region(ctx.world, home_rid, order.actor_id))
+                    .unwrap_or(home_rid);
+
+                // Exclude citizens already deployed in active levies
+                let mut already_deployed: BTreeSet<u32> = BTreeSet::new();
+                for lv in &ctx.world.levies {
+                    if lv.status != LevyStatus::Demobilized {
+                        for &pid in &lv.member_person_ids {
+                            already_deployed.insert(pid);
+                        }
+                    }
+                }
+
+                // Track current worker counts per workplace so pass 1 keeps >= 1 worker per workplace
+                let mut wp_remaining_workers: BTreeMap<u32, usize> = ctx
+                    .world
+                    .workplaces
+                    .iter()
+                    .filter(|wp| wp.region_id == home_rid)
+                    .map(|wp| (wp.id, wp.worker_ids.len()))
+                    .collect();
+
+                // Rank alive eligible citizens by (strength + dexterity) desc, id asc
+                let mut employed: Vec<(u16, u32, u32)> = Vec::new();
+                let mut unemployed: Vec<(u16, u32)> = Vec::new();
+                for p in &ctx.world.people {
+                    if !p.alive || p.region_id != home_rid || already_deployed.contains(&p.id) {
+                        continue;
+                    }
+                    let score = p.aptitudes.strength as u16 + p.aptitudes.dexterity as u16;
+                    if let Some(wid) = p.workplace_id {
+                        employed.push((score, p.id, wid));
+                    } else {
+                        unemployed.push((score, p.id));
+                    }
+                }
+                employed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                unemployed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+                let mut chosen_ids: Vec<u32> = Vec::with_capacity(desired_count);
+                let mut deferred_last_workers: Vec<u32> = Vec::new();
+
+                // Pass 1: high-strength/dexterity workplace workers leaving >= 1 worker per workplace
+                for &(_, pid, wid) in &employed {
+                    if chosen_ids.len() >= desired_count {
+                        break;
+                    }
+                    let rem = wp_remaining_workers.get(&wid).copied().unwrap_or(0);
+                    if rem > 1 {
+                        chosen_ids.push(pid);
+                        wp_remaining_workers.insert(wid, rem - 1);
+                    } else {
+                        deferred_last_workers.push(pid);
+                    }
+                }
+                // Pass 2: unassigned citizens
+                for &(_, pid) in &unemployed {
+                    if chosen_ids.len() >= desired_count {
+                        break;
+                    }
+                    chosen_ids.push(pid);
+                }
+                // Pass 3: remaining workplace workers if still short
+                for pid in deferred_last_workers {
+                    if chosen_ids.len() >= desired_count {
+                        break;
+                    }
+                    chosen_ids.push(pid);
+                }
+
+                if chosen_ids.is_empty() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("no eligible alive citizens available in {home_rid}"),
+                    });
+                }
+
+                let levy_id = self.alloc_levy_id(ctx.world);
+                let region_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&home_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| format!("{home_rid}"));
+
+                let needed_gear = (chosen_ids.len() as u32).saturating_mul(2);
+                let preliminary_name = format!("{region_name} Levy #{levy_id}");
+                let (gear_units_crafted, gear_tier) = draw_crafted_gear(
+                    ctx.world,
+                    home_rid,
+                    order.actor_id,
+                    needed_gear,
+                    ctx.tick,
+                    &preliminary_name,
+                );
+                let levy_name = format!("{region_name} {} #{levy_id}", levy_unit_label(gear_tier));
+                let soldier_title = soldier_title_for_tier(gear_tier);
+
+                // Actually pull conscripts out of world.workplaces & log personal diary entries
+                let mut former_workplaces: Vec<(u32, u32)> = Vec::new();
+                for &pid in &chosen_ids {
+                    let Some(pi) = ctx.world.people.iter().position(|p| p.id == pid) else {
+                        continue;
+                    };
+                    let former_wp_id = ctx.world.people[pi].workplace_id;
+                    let wp_name = if let Some(wid) = former_wp_id {
+                        if let Some(wp) = ctx.world.workplaces.iter_mut().find(|w| w.id == wid) {
+                            wp.worker_ids.retain(|&id| id != pid);
+                            former_workplaces.push((pid, wid));
+                            let pname = ctx.world.people[pi].name.clone();
+                            push_workplace_log(
+                                wp,
+                                format!("t{}: {pname} conscripted into {levy_name}", ctx.tick),
+                            );
+                            Some(wp.name.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let p = &mut ctx.world.people[pi];
+                    p.workplace_id = None;
+                    p.emergent_title = soldier_title.to_string();
+                    p.activity_label = format!("Marching in {levy_name}");
+                    if let Some(wname) = wp_name {
+                        p.log_event(
+                            ctx.tick,
+                            format!("Conscripted from {wname} into {levy_name}"),
+                        );
+                    } else {
+                        p.log_event(
+                            ctx.tick,
+                            format!("Conscripted from {region_name} into {levy_name}"),
+                        );
+                    }
+                }
+
+                // Stamp STRUCT_BARRACKS near town center if none nearby
+                stamp_barracks_near(ctx.world, home_rid, order.actor_id);
+
+                // Build contiguous route & detect chokepoint
+                let route_tiles = build_contiguous_route(ctx.world, home_rid, target_rid);
+                let chokepoint_tile = detect_chokepoint(&ctx.world.worldmap, &route_tiles);
+                let start_tile = route_tiles
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| settlement_coords(ctx.world, home_rid));
+
+                // Draw initial campaign rations from local Bakery/FarmPlot
+                let food_drawn =
+                    draw_local_rations(ctx.world, home_rid, 10, ctx.tick, &levy_name);
+                let initial_rations = (60 + (food_drawn * 4).min(40)).min(100) as u16;
+                let initial_morale = 80u8;
+                let strength_score = compute_levy_strength(
+                    ctx.world,
+                    &chosen_ids,
+                    gear_tier,
+                    initial_rations,
+                    initial_morale,
+                );
+
+                let levy = CitizenLevy {
+                    id: levy_id,
+                    name: levy_name.clone(),
+                    actor_id: order.actor_id,
+                    home_region_id: home_rid,
+                    target_region_id: target_rid,
+                    x: start_tile.0 as f32,
+                    y: start_tile.1 as f32,
+                    route_tiles,
+                    route_idx: 0,
+                    member_person_ids: chosen_ids.clone(),
+                    former_workplaces,
+                    gear_tier,
+                    gear_label: gear_tier.label().to_string(),
+                    gear_units_crafted,
+                    supply_rations: initial_rations,
+                    morale: initial_morale,
+                    strength_score,
+                    status: LevyStatus::Mustering,
+                    chokepoint_tile,
+                    created_tick: ctx.tick,
+                };
+                ctx.world.levies.push(levy);
+                let levy_idx = ctx.world.levies.len() - 1;
+
+                // Spawn accompanying physical SupplyTrain
+                let train = self.spawn_supply_train_for_levy(ctx.world, levy_idx, ctx.tick);
+
+                // Bump war_weariness (+10) in home region
+                let ideo_entry = ctx
+                    .world
+                    .region_ideologies
+                    .entry(home_rid)
+                    .or_insert_with(|| RegionIdeologyState {
+                        region_id: home_rid,
+                        profile: IdeologyProfile::default(),
+                        dominant_ethos: "Balanced Civic".to_string(),
+                        drift_summary: "Initial muster".to_string(),
+                        war_weariness: 0,
+                        tension_score: 0,
+                    });
+                ideo_entry.war_weariness = ideo_entry.war_weariness.saturating_add(10).min(100);
+
+                let summary = format!(
+                    "Raised {levy_name} ({} citizens, {}, {} crafted gear, {} supply train #{})",
+                    chosen_ids.len(),
+                    gear_tier.label(),
+                    gear_units_crafted,
+                    train.mode.label(),
+                    train.id
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "conflict_v2",
+                    EventKind::CitizenMilestone,
+                    home_rid,
+                    vec![order.actor_id, target_rid],
+                    serde_json::json!({
+                        "kind": "levy_raised",
+                        "levy_id": levy_id,
+                        "levy_name": levy_name,
+                        "members": chosen_ids.len(),
+                        "gear_tier": gear_tier.code(),
+                        "gear_units_crafted": gear_units_crafted,
+                        "supply_train_id": train.id,
+                        "supply_mode": train.mode.code(),
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "march_levy" => {
+                let Some(levy_id) = order
+                    .params
+                    .get("levy_id")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "march_levy requires integer 'levy_id'".into(),
+                    });
+                };
+
+                let Some(target_rid) = order
+                    .params
+                    .get("target")
+                    .and_then(|v| v.as_entity())
+                    .filter(|rid| ctx.world.graph.regions.contains_key(rid))
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "march_levy requires valid 'target' region".into(),
+                    });
+                };
+
+                let Some(li) = ctx.world.levies.iter().position(|l| {
+                    l.id == levy_id
+                        && l.actor_id == order.actor_id
+                        && l.status != LevyStatus::Demobilized
+                }) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("active levy #{levy_id} not found for actor"),
+                    });
+                };
+
+                let cur_tile = (
+                    ctx.world.levies[li].x.round().max(0.0) as u16,
+                    ctx.world.levies[li].y.round().max(0.0) as u16,
+                );
+                let new_route = build_route_from_pos_to_region(ctx.world, cur_tile, target_rid);
+                let new_cp = detect_chokepoint(&ctx.world.worldmap, &new_route);
+                let levy_name = ctx.world.levies[li].name.clone();
+                let members = ctx.world.levies[li].member_person_ids.clone();
+
+                {
+                    let lv = &mut ctx.world.levies[li];
+                    lv.target_region_id = target_rid;
+                    lv.route_tiles = new_route;
+                    lv.route_idx = 0;
+                    lv.chokepoint_tile = new_cp;
+                    lv.status = LevyStatus::Marching;
+                }
+                for pid in members {
+                    if let Some(p) = ctx.world.people.iter_mut().find(|p| p.id == pid && p.alive) {
+                        p.activity_label = format!("Marching in {levy_name}");
+                    }
+                }
+
+                Some(OrderOutcome::Accepted {
+                    note: format!("Retargeted {levy_name} toward {target_rid}"),
+                })
+            }
+            "dispatch_supply" => {
+                let Some(levy_id) = order
+                    .params
+                    .get("levy_id")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "dispatch_supply requires integer 'levy_id'".into(),
+                    });
+                };
+
+                let Some(li) = ctx.world.levies.iter().position(|l| {
+                    l.id == levy_id
+                        && l.actor_id == order.actor_id
+                        && l.status != LevyStatus::Demobilized
+                }) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("active levy #{levy_id} not found for actor"),
+                    });
+                };
+
+                let train = self.spawn_supply_train_for_levy(ctx.world, li, ctx.tick);
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "Dispatched {} #{} ({} rations) to levy #{levy_id}",
+                        train.mode.label(),
+                        train.id,
+                        train.cargo_rations
+                    ),
+                })
+            }
+            "demobilize" => {
+                let Some(levy_id) = order
+                    .params
+                    .get("levy_id")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| u32::try_from(n).ok())
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "demobilize requires integer 'levy_id'".into(),
+                    });
+                };
+
+                let Some(li) = ctx.world.levies.iter().position(|l| {
+                    l.id == levy_id
+                        && l.actor_id == order.actor_id
+                        && l.status != LevyStatus::Demobilized
+                }) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("active levy #{levy_id} not found for actor"),
+                    });
+                };
+
+                let levy_name = ctx.world.levies[li].name.clone();
+                let restored = demobilize_levy(ctx.world, ctx.bus, ctx.tick, li);
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "Demobilized {levy_name}; restored {restored} citizens to former workplaces"
+                    ),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn publish_truth(&self, world: &mut WorldState) {
+        let region_ids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+        for rid in region_ids {
+            let tension = world
+                .region_ideologies
+                .get(&rid)
+                .map(|s| s.tension_score as i64)
+                .unwrap_or(0);
+            let active_levies = world
+                .levies
+                .iter()
+                .filter(|l| l.home_region_id == rid && l.status != LevyStatus::Demobilized)
+                .count() as i64;
+            world
+                .truth
+                .set_measured(rid, "ideology.tension", FieldValue::Int(tension));
+            world
+                .truth
+                .set_measured(rid, "levies.active", FieldValue::Int(active_levies));
+        }
+    }
+
+    fn save_state(&self) -> serde_json::Value {
+        serde_json::to_value(self).unwrap_or_else(|_| serde_json::json!({}))
+    }
+
+    fn load_state(&mut self, value: serde_json::Value) -> Result<(), String> {
+        if value.is_null() || value.as_object().map(|o| o.is_empty()).unwrap_or(false) {
+            return Ok(());
+        }
+        *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+}

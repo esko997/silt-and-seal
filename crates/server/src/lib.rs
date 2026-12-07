@@ -51,6 +51,7 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/spectator/town", get(handlers_spectator::get_town_detail))
         .route("/v1/spectator/workplace", get(handlers_spectator::get_workplace_detail))
         .route("/v1/spectator/tech", get(handlers_spectator::get_tech_overview))
+        .route("/v1/spectator/conflict", get(handlers_spectator::get_conflict_overview))
         .route("/v1/spectator/ascii-map", get(handlers_spectator::get_ascii_map))
         .route("/v1/spectator/ascii-site", get(handlers_spectator::get_ascii_site))
         .route("/v1/spectator/snapshots", get(handlers_spectator::get_snapshots))

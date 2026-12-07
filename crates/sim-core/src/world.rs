@@ -225,6 +225,18 @@ pub struct WorldState {
     /// Regional electrical power grids with conductive I^2R losses and pole links.
     #[serde(default)]
     pub power_grids: BTreeMap<RegionId, PowerGridState>,
+    /// Downstream per-region ideological drift, ethos, war weariness, and tension scores.
+    #[serde(default)]
+    pub region_ideologies: BTreeMap<RegionId, RegionIdeologyState>,
+    /// Active and historical citizen levies conscripted from real living workplaces.
+    #[serde(default)]
+    pub levies: Vec<CitizenLevy>,
+    /// Physical supply trains moving rations from home regions to deployed levies.
+    #[serde(default)]
+    pub supply_trains: Vec<SupplyTrain>,
+    /// Rolling log of contiguous chokepoint skirmishes.
+    #[serde(default)]
+    pub skirmishes: Vec<ChokepointSkirmish>,
 }
 
 impl WorldState {
@@ -275,6 +287,10 @@ impl WorldState {
             workplaces: Vec::new(),
             tech_blueprints: Vec::new(),
             power_grids: BTreeMap::new(),
+            region_ideologies: BTreeMap::new(),
+            levies: Vec::new(),
+            supply_trains: Vec::new(),
+            skirmishes: Vec::new(),
         }
     }
 
@@ -326,6 +342,27 @@ impl WorldState {
             .map(|g| g.generated_watts as u64)
             .sum();
         hasher.update(total_grid_watts.to_le_bytes());
+        hasher.update((self.region_ideologies.len() as u64).to_le_bytes());
+        hasher.update((self.levies.len() as u64).to_le_bytes());
+        for lv in &self.levies {
+            let qx = (lv.x * 16.0).round() as i64;
+            let qy = (lv.y * 16.0).round() as i64;
+            hasher.update((lv.id as u64).to_le_bytes());
+            hasher.update(qx.to_le_bytes());
+            hasher.update(qy.to_le_bytes());
+            hasher.update((lv.supply_rations as u64).to_le_bytes());
+            hasher.update((lv.member_person_ids.len() as u64).to_le_bytes());
+        }
+        hasher.update((self.supply_trains.len() as u64).to_le_bytes());
+        for st in &self.supply_trains {
+            let qx = (st.x * 16.0).round() as i64;
+            let qy = (st.y * 16.0).round() as i64;
+            hasher.update((st.id as u64).to_le_bytes());
+            hasher.update(qx.to_le_bytes());
+            hasher.update(qy.to_le_bytes());
+            hasher.update((st.cargo_rations as u64).to_le_bytes());
+        }
+        hasher.update((self.skirmishes.len() as u64).to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

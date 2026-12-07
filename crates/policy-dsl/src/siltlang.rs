@@ -35,6 +35,9 @@ pub enum Collection {
     Skills,     // @skill
     Techs,      // @tech
     Grids,      // @grid
+    Ideologies, // @ideol
+    Levies,     // @levy
+    Supplies,   // @supply
 }
 
 impl Collection {
@@ -61,6 +64,9 @@ impl Collection {
             "skill" | "skills" => Some(Self::Skills),
             "tech" | "techs" | "blueprint" | "blueprints" | "bp" => Some(Self::Techs),
             "grid" | "grids" | "power" | "power_grid" => Some(Self::Grids),
+            "ideol" | "ideology" | "ideologies" => Some(Self::Ideologies),
+            "levy" | "levies" => Some(Self::Levies),
+            "supply" | "supplies" => Some(Self::Supplies),
             _ => None,
         }
     }
@@ -88,6 +94,9 @@ impl Collection {
             Self::Skills => "@skill",
             Self::Techs => "@tech",
             Self::Grids => "@grid",
+            Self::Ideologies => "@ideol",
+            Self::Levies => "@levy",
+            Self::Supplies => "@supply",
         }
     }
 }
@@ -1424,6 +1433,13 @@ impl SiltParser {
                     | "prototype"
                     | "proto"
                     | "adopt_blueprint"
+                    | "raise_levy"
+                    | "levy"
+                    | "march_levy"
+                    | "demobilize"
+                    | "disband"
+                    | "dispatch_supply"
+                    | "resupply"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1559,13 +1575,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid, ideol, levy, supply)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid, @ideol, @levy, @supply)"
                 ),
             });
         };
@@ -1740,9 +1756,11 @@ impl SiltParser {
                     });
                 }
 
-                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`, `@cur[frozen]`)
-                if matches!(lower.as_str(), "unread" | "read" | "intercepted" | "alive" | "frozen")
-                {
+                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`, `@cur[frozen]`, `@supply[returning]`)
+                if matches!(
+                    lower.as_str(),
+                    "unread" | "read" | "intercepted" | "alive" | "frozen" | "returning"
+                ) {
                     return Ok(FilterExpr::BoolFlag(lower));
                 }
 
@@ -2038,7 +2056,10 @@ fn compile_selector_to_policy(
         | Collection::Workplaces
         | Collection::Skills
         | Collection::Techs
-        | Collection::Grids => {
+        | Collection::Grids
+        | Collection::Ideologies
+        | Collection::Levies
+        | Collection::Supplies => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -3121,6 +3142,238 @@ mod tests {
                 assert_eq!(actions[0].args[1].value, ValueLit::Ident("e3".into()));
             }
             other => panic!("expected bare adopt_blueprint Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_ideology_levy_supply_and_war_actions() {
+        let prog = concat!(
+            "@ideol{region,ethos,commons_guild,eco_ind,open_secret,auto_state,weariness,tension,drift}; ",
+            "@ideologies[own]{region,ethos,tension}; ",
+            "@ideology[id=e1]{region,weariness}; ",
+            "@levy{id,name,actor,home,target,status,members,gear,supply,morale,strength,x,y}; ",
+            "@levies[own]{id,name,status}; ",
+            "@supply{id,levy,actor,origin,mode,rations,returning,intercepted,x,y}; ",
+            "@supplies[own]{id,levy,mode,rations}; ",
+            "! raise_levy(e1, 8, e2); ",
+            "@r[id=e1] ! raise_levy(8, e2); ",
+            "levy(e1, 6); ",
+            "! march_levy(1, e3); ",
+            "march_levy(1, e3); ",
+            "@levy[id=1] ! march_levy(e3); ",
+            "! demobilize(1); ",
+            "disband(1); ",
+            "@levy[id=1] ! demobilize; ",
+            "! dispatch_supply(1); ",
+            "resupply(1); ",
+            "@levy[id=1] ! dispatch_supply"
+        );
+        let stmts = parse_siltlang(prog)
+            .expect("@ideol, @levy, @supply, and conflict war actions should parse");
+        assert_eq!(stmts.len(), 19);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Ideologies);
+                assert_eq!(selector.filter, None);
+                assert_eq!(
+                    fields,
+                    &[
+                        "region",
+                        "ethos",
+                        "commons_guild",
+                        "eco_ind",
+                        "open_secret",
+                        "auto_state",
+                        "weariness",
+                        "tension",
+                        "drift",
+                    ]
+                );
+            }
+            other => panic!("expected @ideol Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Ideologies);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["region", "ethos", "tension"]);
+            }
+            other => panic!("expected @ideologies[own] Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Ideologies);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(fields, &["region", "weariness"]);
+            }
+            other => panic!("expected @ideology[id=e1] Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Levies);
+                assert_eq!(selector.filter, None);
+                assert_eq!(
+                    fields,
+                    &[
+                        "id", "name", "actor", "home", "target", "status", "members", "gear",
+                        "supply", "morale", "strength", "x", "y",
+                    ]
+                );
+            }
+            other => panic!("expected @levy Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Levies);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["id", "name", "status"]);
+            }
+            other => panic!("expected @levies[own] Query, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Supplies);
+                assert_eq!(selector.filter, None);
+                assert_eq!(
+                    fields,
+                    &[
+                        "id",
+                        "levy",
+                        "actor",
+                        "origin",
+                        "mode",
+                        "rations",
+                        "returning",
+                        "intercepted",
+                        "x",
+                        "y",
+                    ]
+                );
+            }
+            other => panic!("expected @supply Query, got {other:?}"),
+        }
+        match &stmts[6] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Supplies);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["id", "levy", "mode", "rations"]);
+            }
+            other => panic!("expected @supplies[own] Query, got {other:?}"),
+        }
+        match &stmts[7] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "raise_levy");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Int(8));
+                assert_eq!(actions[0].args[2].value, ValueLit::Ident("e2".into()));
+            }
+            other => panic!("expected ! raise_levy Action, got {other:?}"),
+        }
+        match &stmts[8] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "raise_levy");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(8));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e2".into()));
+            }
+            other => panic!("expected targeted raise_levy Action, got {other:?}"),
+        }
+        match &stmts[9] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "levy");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Int(6));
+            }
+            other => panic!("expected bare levy alias Action, got {other:?}"),
+        }
+        match &stmts[10] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "march_levy");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e3".into()));
+            }
+            other => panic!("expected ! march_levy Action, got {other:?}"),
+        }
+        match &stmts[11] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "march_levy");
+                assert_eq!(actions[0].args.len(), 2);
+            }
+            other => panic!("expected bare march_levy Action, got {other:?}"),
+        }
+        match &stmts[12] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Levies);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "march_levy");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e3".into()));
+            }
+            other => panic!("expected targeted march_levy Action, got {other:?}"),
+        }
+        match &stmts[13] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "demobilize");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+            }
+            other => panic!("expected ! demobilize Action, got {other:?}"),
+        }
+        match &stmts[14] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "disband");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+            }
+            other => panic!("expected bare disband alias Action, got {other:?}"),
+        }
+        match &stmts[15] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Levies);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "demobilize");
+                assert!(actions[0].args.is_empty());
+            }
+            other => panic!("expected targeted demobilize Action, got {other:?}"),
+        }
+        match &stmts[16] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "dispatch_supply");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+            }
+            other => panic!("expected ! dispatch_supply Action, got {other:?}"),
+        }
+        match &stmts[17] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "resupply");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+            }
+            other => panic!("expected bare resupply alias Action, got {other:?}"),
+        }
+        match &stmts[18] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Levies);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "dispatch_supply");
+                assert!(actions[0].args.is_empty());
+            }
+            other => panic!("expected targeted dispatch_supply Action, got {other:?}"),
         }
     }
 }

@@ -46,6 +46,10 @@ const state = {
   techLastTick: -1,
   techInFlight: false,
   techMaterialsOpen: false,
+  conflictOverview: null, // latest /v1/spectator/conflict
+  conflictLastFetchMs: 0,
+  conflictLastTick: -1,
+  conflictInFlight: false,
   asciiMap: null,
   asciiSite: null,
   townDetail: null, // latest /v1/spectator/town response when zoomed into a living town
@@ -1027,6 +1031,49 @@ async function fetchTechOverview(force = false) {
   }
 }
 
+async function fetchConflictOverview(force = false) {
+  const now = performance.now();
+  const currentTick = Number(state.world?.tick ?? -1);
+  if (state.conflictInFlight) return state.conflictOverview;
+  if (
+    !force &&
+    state.conflictOverview &&
+    currentTick >= 0 &&
+    currentTick === state.conflictLastTick &&
+    now - state.conflictLastFetchMs < 4000
+  ) {
+    return state.conflictOverview;
+  }
+  if (!force && state.conflictOverview && now - state.conflictLastFetchMs < 2400) {
+    return state.conflictOverview;
+  }
+  state.conflictInFlight = true;
+  try {
+    const headers = {};
+    if (state.token) {
+      headers.Authorization = `Bearer ${state.token}`;
+    }
+    const qs = state.replayTick != null ? `?tick=${state.replayTick}` : "";
+    const res = await fetch(`/v1/spectator/conflict${qs}`, { headers });
+    if (res.status === 404 || !res.ok) {
+      return state.conflictOverview;
+    }
+    const data = await res.json();
+    if (data && typeof data === "object") {
+      state.conflictOverview = data;
+      state.conflictLastFetchMs = performance.now();
+      state.conflictLastTick = Number(data.tick ?? currentTick);
+      worldViewport?.setConflictData?.(data);
+      renderWarTab();
+    }
+    return data;
+  } catch {
+    return state.conflictOverview;
+  } finally {
+    state.conflictInFlight = false;
+  }
+}
+
 async function fetchWorkplaceDetail(workplaceId) {
   const wid = Number(workplaceId);
   if (!Number.isFinite(wid)) return null;
@@ -1457,12 +1504,23 @@ function switchTab(name) {
       fetchTechOverview(true);
     }
     renderTechTab();
+  } else if (name === "war") {
+    if (!state.conflictOverview) {
+      fetchConflictOverview(true);
+    }
+    renderWarTab();
   }
 }
 
 function openTechTab() {
   switchTab("tech");
   const el = $("tab-tech");
+  if (el) el.scrollTop = 0;
+}
+
+function openWarTab() {
+  switchTab("war");
+  const el = $("tab-war");
   if (el) el.scrollTop = 0;
 }
 
@@ -1781,6 +1839,7 @@ async function refreshAll() {
     renderStage();
     fetchWorldOverview(firstConnect || state.replayTick != null);
     fetchTechOverview(firstConnect || state.replayTick != null);
+    fetchConflictOverview(firstConnect || state.replayTick != null);
     if (state.selectedWorkplaceId != null) {
       const wid = state.selectedWorkplaceId;
       fetchWorkplaceDetail(wid).then((d) => {
@@ -2798,6 +2857,54 @@ function renderWorldHoverCard(feature, transient = false) {
         <div>Workers: <b>${esc(staff)}</b> · Wage: <b>${fmtInt(wp.wage_offer ?? 0)}c</b> · Skill: <b>${esc(wp.primary_skill_name || "Craft")}</b></div>
         <div>Output: <b>${esc(outStr)}</b> · Click for Building I/O &amp; Roster</div>
       </div>`;
+  } else if (feature.kind === "levy" && feature.levy) {
+    const lv = feature.levy;
+    const statusLbl = String(lv.status_label || lv.status || "Marching").replaceAll("_", " ").toUpperCase();
+    const gearLbl = lv.gear_label || warGearLabel(lv.gear_tier);
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:${esc(feature.color || "#e2584f")}"></span>
+        <span class="wm-fc-title">⚔ ${esc(lv.name || `Levy #${lv.id}`)}</span>
+        <span class="wm-fc-tag">${esc(statusLbl)}</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>Drafted: <b>${fmtInt(lv.member_count ?? 0)}</b> · Gear: <b>${esc(gearLbl)}</b> · Rations: <b>${fmtInt(lv.supply_rations ?? 0)}</b></div>
+        <div>Pos: <b>(${Math.round(lv.x ?? 0)}, ${Math.round(lv.y ?? 0)})</b>${!transient ? ` · <button type="button" class="jump-link" id="btn-wm-fc-war">[⚔ Open WAR Tab]</button>` : " · click to inspect in [WAR]"}</div>
+      </div>`;
+  } else if (feature.kind === "supply_train" && feature.train) {
+    const tr = feature.train;
+    const mInfo = warSupplyModeMeta(tr.mode);
+    const stTxt = tr.intercepted ? "INTERCEPTED" : tr.returning ? "RETURNING" : "EN ROUTE";
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:${esc(feature.color || "#e0a848")}"></span>
+        <span class="wm-fc-title">${mInfo.icon} ${esc(mInfo.label)}</span>
+        <span class="wm-fc-tag">${esc(stTxt)}</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>Cargo: <b>${fmtInt(tr.cargo_rations ?? 0)} rations</b> · Levy #${fmtInt(tr.levy_id ?? 0)} · <b>(${Math.round(tr.x ?? 0)}, ${Math.round(tr.y ?? 0)})</b></div>
+        ${!transient ? `<div><button type="button" class="jump-link" id="btn-wm-fc-war">[⚔ Open WAR Tab]</button></div>` : ""}
+      </div>`;
+  } else if (feature.kind === "skirmish" && feature.skirmish) {
+    const sk = feature.skirmish;
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:#ff5a4c"></span>
+        <span class="wm-fc-title">⚔ ${esc(sk.terrain_note || "Chokepoint Skirmish")}</span>
+        <span class="wm-fc-tag">T${esc(sk.tick ?? "?")}</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>${esc(sk.summary || "Battle at chokepoint.")}</div>
+        <div>Site: <b>(${Math.round(sk.x ?? 0)}, ${Math.round(sk.y ?? 0)})</b>${!transient ? ` · <button type="button" class="jump-link" id="btn-wm-fc-war">[⚔ Open WAR Tab]</button>` : ""}</div>
+      </div>`;
+  }
+
+  const warBtn = $("btn-wm-fc-war");
+  if (warBtn) {
+    warBtn.onclick = () => openWarTab();
   }
 
   const closeBtn = $("btn-wm-fc-close");
@@ -2892,6 +2999,46 @@ function ensureWorldViewport() {
             ` · ${esc(kindLbl)} · <b>${esc(staff)} workers</b> · Wage ${fmtInt(wp.wage_offer ?? 0)}c` +
             `${wp.output_item ? ` · ${esc(wp.output_item.replaceAll("_", " "))} (${fmtInt(wp.output_stock ?? 0)})` : ""}` +
             `<span style="color:var(--dim)"> · click for Building I/O</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "levy" && hit.levy) {
+        const lv = hit.levy;
+        const stLbl = String(lv.status_label || lv.status || "Marching").replaceAll("_", " ").toUpperCase();
+        const gearLbl = lv.gear_label || warGearLabel(lv.gear_tier);
+        if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "levy", levy: lv, color: actorColor(lv.actor_id) }, true);
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">⚔ ${esc(lv.name || `Levy #${lv.id}`)}</span>` +
+            ` · <b>${esc(stLbl)}</b> · ${fmtInt(lv.member_count ?? 0)} drafted · ${esc(gearLbl)} · Rations ${fmtInt(lv.supply_rations ?? 0)}` +
+            `<span style="color:var(--dim)"> · click to pin / [WAR] tab</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "supply_train" && hit.train) {
+        const tr = hit.train;
+        const mInfo = warSupplyModeMeta(tr.mode);
+        const flag = tr.intercepted ? " · <b style=\"color:#ff6b6b\">INTERCEPTED</b>" : tr.returning ? " · Returning" : "";
+        if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "supply_train", train: tr, color: tr.intercepted ? "#ff4d45" : actorColor(tr.actor_id) }, true);
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">${mInfo.icon} ${esc(mInfo.label)}</span>` +
+            ` · ${fmtInt(tr.cargo_rations ?? 0)} rations${flag}` +
+            `<span style="color:var(--dim)"> · click to pin</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "skirmish" && hit.skirmish) {
+        const sk = hit.skirmish;
+        if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "skirmish", skirmish: sk }, true);
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">⚔ Skirmish T${esc(sk.tick ?? "?")}</span>` +
+            `${sk.terrain_note ? ` · <b>${esc(sk.terrain_note)}</b>` : ""}` +
+            `${sk.summary ? ` · ${esc(sk.summary)}` : ""}`;
         }
         return;
       }
@@ -3321,6 +3468,7 @@ function renderActiveTabs() {
   renderConspiracyTab();
   renderArchivesTab();
   renderTechTab();
+  renderWarTab();
   renderGmTab();
 }
 
@@ -6284,6 +6432,386 @@ function renderTechTab() {
   if (prevScroll > 12) el.scrollTop = prevScroll;
 }
 
+// === [WAR] TAB: CITIZEN LEVIES, PHYSICAL SUPPLY CONVOYS, SKIRMISHES & IDEOLOGIES ===
+function warGearLabel(tier) {
+  const n = Number(tier ?? 0);
+  if (n >= 3) return "Motorized Engine";
+  if (n === 2) return "Powered Kit";
+  if (n === 1) return "Iron Pikes";
+  return "Militia Spears";
+}
+
+function warSupplyModeMeta(rawMode) {
+  const m = String(rawMode || "pack_bearers").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+  if (m.includes("combustion") || m.includes("truck") || m.includes("lorry")) {
+    return { icon: "🚛", label: "Combustion Truck", cls: "wsm-truck" };
+  }
+  if (m.includes("steam")) {
+    return { icon: "🚂", label: "Steam Convoy", cls: "wsm-steam" };
+  }
+  if (m.includes("cart") || m.includes("wagon") || m.includes("freight")) {
+    return { icon: "🛒", label: "Freight Carts", cls: "wsm-cart" };
+  }
+  return { icon: "🐴", label: "Pack Bearers", cls: "wsm-pack" };
+}
+
+function warStatusStyle(rawStatus, statusLabel) {
+  const s = String(rawStatus || statusLabel || "").toLowerCase();
+  const label = String(statusLabel || rawStatus || "MARCHING").replaceAll("_", " ").toUpperCase();
+  if (s.includes("engag") || s.includes("combat") || s.includes("fight") || s.includes("skirmish")) {
+    return { label, cls: "wst-engaged" };
+  }
+  if (s.includes("hold") || s.includes("choke") || s.includes("defend") || s.includes("garrison")) {
+    return { label, cls: "wst-holding" };
+  }
+  if (s.includes("return") || s.includes("retreat") || s.includes("withdraw") || s.includes("disband")) {
+    return { label, cls: "wst-returning" };
+  }
+  return { label, cls: "wst-marching" };
+}
+
+function parseTilePair(tile) {
+  if (!tile) return null;
+  if (Array.isArray(tile) && tile.length >= 2) {
+    const x = Number(tile[0]);
+    const y = Number(tile[1]);
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  }
+  if (typeof tile === "object") {
+    const x = Number(tile.x);
+    const y = Number(tile.y);
+    return Number.isFinite(x) && Number.isFinite(y) ? { x, y } : null;
+  }
+  return null;
+}
+
+function renderWarTab() {
+  const el = $("tab-war");
+  if (!el) return;
+  const prevScroll = el.scrollTop;
+
+  const conflict = state.conflictOverview;
+  const levies = Array.isArray(conflict?.levies) ? conflict.levies : [];
+  const trains = Array.isArray(conflict?.supply_trains) ? conflict.supply_trains : [];
+  const skirmishes = Array.isArray(conflict?.skirmishes)
+    ? conflict.skirmishes.slice().sort((a, b) => Number(b?.tick ?? 0) - Number(a?.tick ?? 0))
+    : [];
+  const ideologies = Array.isArray(conflict?.ideologies)
+    ? conflict.ideologies.slice().sort((a, b) => Number(b?.tension_score ?? 0) - Number(a?.tension_score ?? 0))
+    : [];
+
+  // Map supply trains by levy_id so each levy displays its linked physical supply convoys
+  const trainsByLevy = new Map();
+  const orphanTrains = [];
+  const levyIds = new Set(levies.map((l) => l?.id).filter((id) => id != null));
+  for (const tr of trains) {
+    if (!tr) continue;
+    if (tr.levy_id != null && levyIds.has(tr.levy_id)) {
+      if (!trainsByLevy.has(tr.levy_id)) trainsByLevy.set(tr.levy_id, []);
+      trainsByLevy.get(tr.levy_id).push(tr);
+    } else {
+      orphanTrains.push(tr);
+    }
+  }
+
+  // Detect ideology axis scale (-100..100 vs -1..1) across all entries so small values render accurately
+  let maxAxisAbs = 0;
+  for (const idl of ideologies) {
+    for (const k of ["commons_vs_guild", "ecology_vs_industry", "open_vs_secret", "autonomy_vs_state"]) {
+      const v = Math.abs(Number(idl?.[k] ?? 0));
+      if (Number.isFinite(v) && v > maxAxisAbs) maxAxisAbs = v;
+    }
+  }
+  const axisScale = maxAxisAbs > 1.5 ? 100 : 1;
+
+  // 1. Active Citizen Levies & Supply Trains
+  const renderTrainStrip = (tr) => {
+    const m = warSupplyModeMeta(tr.mode);
+    const flagHtml = tr.intercepted
+      ? `<span class="war-supply-flag wsf-intercepted">✕ INTERCEPTED</span>`
+      : tr.returning
+      ? `<span class="war-supply-flag wsf-returning">↩ RETURNING</span>`
+      : `<span class="war-supply-flag wsf-active">▶ EN ROUTE</span>`;
+    return `
+      <div class="war-supply-strip ${tr.intercepted ? "war-supply-intercepted" : ""}">
+        <span class="war-supply-info">
+          <span class="war-supply-mode ${m.cls}">${m.icon} ${esc(m.label)}</span>
+          <span class="war-supply-rations">· <b>${fmtInt(tr.cargo_rations ?? 0)}</b> rations</span>
+          ${flagHtml}
+        </span>
+        ${
+          tr.x != null && tr.y != null
+            ? `<button type="button" class="jump-link war-fly-btn"
+                data-war-x="${tr.x}" data-war-y="${tr.y}" data-war-zoom="1.5"
+                data-war-label="${esc(`${m.icon} ${m.label}`)}">[📍]</button>`
+            : ""
+        }
+      </div>`;
+  };
+
+  const leviesHtml = levies.length
+    ? levies.map((lv) => {
+        const crestCol = lv.actor_id != null
+          ? getFactionHeraldry(lv.actor_id, null, lv.actor_name).primary
+          : "#e2584f";
+        const st = warStatusStyle(lv.status, lv.status_label);
+        const gearLbl = lv.gear_label || warGearLabel(lv.gear_tier);
+        const membersCount = Number(lv.member_count ?? (Array.isArray(lv.members) ? lv.members.length : 0));
+        const rations = Math.max(0, Number(lv.supply_rations ?? 0));
+        const maxRations = Math.max(40, membersCount * 12);
+        const ratPct = Math.max(0, Math.min(100, Math.round((rations / maxRations) * 100)));
+        const ratCls = ratPct >= 50 ? "wm-ok" : ratPct >= 20 ? "wm-warn" : "wm-crit";
+
+        const rawMorale = Number(lv.morale ?? 0);
+        const moralePct = Math.max(0, Math.min(100, Math.round(rawMorale <= 1.05 && rawMorale > 0 ? rawMorale * 100 : rawMorale)));
+        const morCls = moralePct >= 60 ? "wm-ok" : moralePct >= 30 ? "wm-warn" : "wm-crit";
+
+        const homeName = lv.home_region_name || (lv.home_region_id != null ? regionName(lv.home_region_id) : "Home");
+        const targetName = lv.target_region_name || (lv.target_region_id != null ? regionName(lv.target_region_id) : "Frontier");
+        const choke = parseTilePair(lv.chokepoint_tile);
+
+        const membersList = Array.isArray(lv.members) ? lv.members : [];
+        const membersHtml = membersList.length
+          ? `<div class="war-members-wrap">
+              <div class="war-sublabel">Drafted Citizens (${fmtInt(membersCount)})</div>
+              <div class="war-members-pills">
+                ${membersList
+                  .map((m) => {
+                    const hp = m.health != null ? ` · HP ${Math.round(Number(m.health) <= 1.05 ? Number(m.health) * 100 : Number(m.health))}%` : "";
+                    const tip = `${m.emergent_title || "Levy Citizen"}${hp} — click to inspect citizen`;
+                    return `<button type="button" class="war-citizen-pill"
+                      data-war-person="${m.id}"
+                      data-war-region="${lv.home_region_id ?? ""}"
+                      data-war-x="${lv.x ?? ""}"
+                      data-war-y="${lv.y ?? ""}"
+                      data-war-label="${esc(m.name || `Citizen #${m.id}`)}"
+                      title="${esc(tip)}">[👤 ${esc(m.name || `Citizen #${m.id}`)}]</button>`;
+                  })
+                  .join("")}
+              </div>
+            </div>`
+          : `<div class="war-members-empty">Drafted Citizens: <b>${fmtInt(membersCount)}</b></div>`;
+
+        const linkedTrains = trainsByLevy.get(lv.id) || [];
+        const trainsHtml = linkedTrains.length
+          ? `<div class="war-supply-list">${linkedTrains.map(renderTrainStrip).join("")}</div>`
+          : `<div class="war-supply-none">No active physical supply convoy dispatched yet.</div>`;
+
+        return `
+          <article class="war-levy-card" style="border-left-color:${esc(crestCol)}">
+            <div class="war-levy-head">
+              <div class="war-levy-title-wrap">
+                <span class="war-crest-dot" style="background:${esc(crestCol)}"></span>
+                <strong class="war-levy-name">⚔ ${esc(lv.name || `Citizen Levy #${lv.id}`)}</strong>
+              </div>
+              <span class="war-status-pill ${st.cls}">${esc(st.label)}</span>
+            </div>
+            <div class="war-levy-meta">
+              <span class="war-actor-lbl" style="color:${esc(crestCol)}">${esc(lv.actor_name || actorShortName(lv.actor_id))}</span>
+              <span>· ${esc(homeName)} → ${esc(targetName)}</span>
+              ${lv.created_tick != null ? `<span>· T${fmtInt(lv.created_tick)}</span>` : ""}
+            </div>
+            <div class="war-badges-row">
+              <span class="war-gear-badge wt-tier-${Math.min(3, Math.max(0, Number(lv.gear_tier ?? 0)))}">⚙ ${esc(gearLbl)}${lv.gear_units_crafted != null ? ` (${fmtInt(lv.gear_units_crafted)})` : ""}</span>
+              <span class="war-stat-chip">👥 ${fmtInt(membersCount)} drafted</span>
+              ${lv.strength_score != null ? `<span class="war-stat-chip">⚡ Str ${fmtInt(lv.strength_score)}</span>` : ""}
+            </div>
+            <div class="war-meters">
+              <div class="war-meter-row">
+                <span class="wm-lbl">Rations</span>
+                <div class="wm-track"><div class="wm-fill ${ratCls}" style="width:${ratPct}%"></div></div>
+                <span class="wm-val">${fmtInt(rations)}</span>
+              </div>
+              <div class="war-meter-row">
+                <span class="wm-lbl">Morale</span>
+                <div class="wm-track"><div class="wm-fill ${morCls}" style="width:${moralePct}%"></div></div>
+                <span class="wm-val">${moralePct}%</span>
+              </div>
+            </div>
+            ${membersHtml}
+            ${trainsHtml}
+            <div class="war-card-foot">
+              <button type="button" class="jump-link war-fly-btn"
+                data-war-x="${lv.x ?? 128}"
+                data-war-y="${lv.y ?? 128}"
+                data-war-zoom="1.45"
+                data-war-label="${esc(`⚔ ${lv.name || `Levy #${lv.id}`}`)}">[📍 Follow Levy]</button>
+              ${
+                choke
+                  ? `<button type="button" class="jump-link war-fly-btn"
+                      data-war-x="${choke.x}"
+                      data-war-y="${choke.y}"
+                      data-war-zoom="1.45"
+                      data-war-label="Bridge Chokepoint">[⌖ Chokepoint (${Math.round(choke.x)},${Math.round(choke.y)})]</button>`
+                  : `<span class="war-pos-txt">(${Math.round(lv.x ?? 0)}, ${Math.round(lv.y ?? 0)})</span>`
+              }
+            </div>
+          </article>`;
+      }).join("")
+    : `<div class="empty-hint">${
+        conflict
+          ? "No citizen levies currently mobilized. Levies muster from Barracks when ideological or water tension crosses the flashpoint."
+          : "Awaiting /v1/spectator/conflict telemetry from the basin server…"
+      }</div>`;
+
+  const orphanTrainsHtml = orphanTrains.length
+    ? `<div class="war-orphan-trains">
+        <div class="war-sublabel">In-Transit Supply Convoys (${orphanTrains.length})</div>
+        ${orphanTrains.map(renderTrainStrip).join("")}
+      </div>`
+    : "";
+
+  // 2. Chokepoint Skirmishes Log
+  const skirmishesHtml = skirmishes.length
+    ? skirmishes.slice(0, 18).map((sk) => {
+        const winner = sk.winner_name || sk.winner || null;
+        const casualties = sk.casualties != null ? sk.casualties : sk.total_casualties != null ? sk.total_casualties : null;
+        return `
+          <article class="war-skirmish-card">
+            <div class="war-skirmish-head">
+              <div class="war-skirmish-title-wrap">
+                <span class="war-sk-tick">T${fmtInt(sk.tick ?? 0)}</span>
+                <span class="war-terrain-pill">⚔ ${esc(sk.terrain_note || "Chokepoint Clash")}</span>
+              </div>
+              <button type="button" class="jump-link war-fly-btn"
+                data-war-x="${sk.x ?? 128}"
+                data-war-y="${sk.y ?? 128}"
+                data-war-zoom="1.55"
+                data-war-label="${esc(`⚔ ${sk.terrain_note || "Chokepoint Skirmish"}`)}">[📍 Jump to Chokepoint]</button>
+            </div>
+            ${
+              winner || casualties != null
+                ? `<div class="war-skirmish-pills">
+                    ${winner ? `<span class="war-sk-pill wsp-win">⚑ Victor: ${esc(winner)}</span>` : ""}
+                    ${casualties != null ? `<span class="war-sk-pill wsp-cas">☠ Casualties: ${fmtInt(casualties)}</span>` : ""}
+                  </div>`
+                : ""
+            }
+            <div class="war-skirmish-summary">${esc(sk.summary || "Forces clashed along the chokepoint corridor.")}</div>
+          </article>`;
+      }).join("")
+    : `<div class="empty-hint">No chokepoint skirmishes recorded yet. Contested bridges and river crossings will log here.</div>`;
+
+  // 3. Regional Ideologies & Downstream Tension
+  const renderAxisBar = (leftLbl, rightLbl, rawVal) => {
+    const val = Number(rawVal ?? 0);
+    const norm = Math.max(-1, Math.min(1, Number.isFinite(val) ? val / axisScale : 0));
+    const thumbPct = 50 + norm * 46;
+    const fillLeft = norm >= 0 ? 50 : 50 + norm * 46;
+    const fillWidth = Math.abs(norm) * 46;
+    const sideCls = norm > 0.12 ? "ia-right" : norm < -0.12 ? "ia-left" : "ia-mid";
+    const numTxt = axisScale === 100 ? `${Math.round(val) > 0 ? "+" : ""}${Math.round(val)}` : `${val > 0 ? "+" : ""}${Math.round(val * 100)}`;
+    return `
+      <div class="ideol-axis-row" title="${esc(leftLbl)} ↔ ${esc(rightLbl)}: ${esc(numTxt)}">
+        <span class="ideol-pole ip-left ${norm < -0.15 ? "is-dom" : ""}">${esc(leftLbl)}</span>
+        <div class="ideol-track">
+          <div class="ideol-center-tick"></div>
+          <div class="ideol-fill ${sideCls}" style="left:${fillLeft.toFixed(1)}%;width:${fillWidth.toFixed(1)}%"></div>
+          <div class="ideol-thumb ${sideCls}" style="left:${thumbPct.toFixed(1)}%"></div>
+        </div>
+        <span class="ideol-pole ip-right ${norm > 0.15 ? "is-dom" : ""}">${esc(rightLbl)}</span>
+      </div>`;
+  };
+
+  const ideologiesHtml = ideologies.length
+    ? ideologies.map((idl) => {
+        const crestCol = idl.actor_id != null
+          ? getFactionHeraldry(idl.actor_id, null, idl.actor_name).primary
+          : "#c79a4b";
+        const tension = Math.max(0, Math.round(Number(idl.tension_score ?? 0)));
+        const weariness = Math.max(0, Math.round(Number(idl.war_weariness ?? 0)));
+        const tenCls = tension >= 70 ? "ip-crit" : tension >= 40 ? "ip-warn" : "ip-calm";
+        const wearCls = weariness >= 65 ? "ip-crit" : weariness >= 35 ? "ip-warn" : "ip-calm";
+        const rName = idl.region_name || (idl.region_id != null ? regionName(idl.region_id) : "Settlement");
+        return `
+          <article class="ideol-card" style="border-left-color:${esc(crestCol)}" ${idl.region_id != null ? `data-region="${idl.region_id}"` : ""}>
+            <div class="ideol-head">
+              <div class="ideol-title-wrap">
+                <strong class="ideol-region">${esc(rName)}</strong>
+                ${idl.actor_name ? `<span class="ideol-actor" style="color:${esc(crestCol)}">${esc(idl.actor_name)}</span>` : ""}
+              </div>
+              <button type="button" class="jump-link war-fly-btn"
+                data-war-x="${idl.x ?? 128}"
+                data-war-y="${idl.y ?? 128}"
+                data-war-zoom="1.15"
+                data-war-label="${esc(rName)}">[📍]</button>
+            </div>
+            <div class="ideol-pills-row">
+              ${idl.dominant_ethos ? `<span class="ideol-ethos-pill">◈ ${esc(idl.dominant_ethos)}</span>` : ""}
+              <span class="ideol-metric-pill ideol-pill-tension ${tenCls}">🔥 Tension ${tension}</span>
+              <span class="ideol-metric-pill ideol-pill-weariness ${wearCls}">⏳ Weariness ${weariness}</span>
+            </div>
+            <div class="ideol-axes">
+              ${renderAxisBar("Commons", "Guild", idl.commons_vs_guild)}
+              ${renderAxisBar("Ecology", "Industry", idl.ecology_vs_industry)}
+              ${renderAxisBar("Open", "Secret", idl.open_vs_secret)}
+              ${renderAxisBar("Autonomy", "State", idl.autonomy_vs_state)}
+            </div>
+            ${idl.drift_summary ? `<div class="ideol-drift">↳ ${esc(idl.drift_summary)}</div>` : ""}
+          </article>`;
+      }).join("")
+    : `<div class="empty-hint">No regional ideological profiles loaded yet.</div>`;
+
+  const warHint = renderTabHintHtml(
+    "war",
+    "Track mobilized citizen levies, physical supply convoys along basin roads, chokepoint skirmishes, and how trade, ecology & crises drift each settlement's ideology."
+  );
+
+  el.innerHTML = `
+    ${warHint}
+    <div class="card war-section">
+      <div class="card-head-row">
+        <h3>⚔ Active Citizen Levies &amp; Supply Trains</h3>
+        <span class="rail-count">${levies.length} lev${levies.length === 1 ? "y" : "ies"} · ${trains.length} convoy${trains.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="war-levies-list">${leviesHtml}</div>
+      ${orphanTrainsHtml}
+    </div>
+    <div class="card war-section">
+      <div class="card-head-row">
+        <h3>⌖ Chokepoint Skirmishes Log</h3>
+        <span class="rail-count">${skirmishes.length} battle${skirmishes.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="war-skirmishes-list">${skirmishesHtml}</div>
+    </div>
+    <div class="card war-section">
+      <div class="card-head-row">
+        <h3>◈ Regional Ideologies &amp; Tension</h3>
+        <span class="rail-count">${ideologies.length} town${ideologies.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="war-ideologies-list">${ideologiesHtml}</div>
+    </div>
+  `;
+
+  for (const btn of el.querySelectorAll(".war-fly-btn[data-war-x]")) {
+    btn.onclick = () => {
+      const wx = Number(btn.dataset.warX);
+      const wy = Number(btn.dataset.warY);
+      const wz = Number(btn.dataset.warZoom) || 1.45;
+      const lbl = btn.dataset.warLabel || "";
+      flyToWorld(Number.isFinite(wx) ? wx : 128, Number.isFinite(wy) ? wy : 128, wz, lbl, null, null, null);
+    };
+  }
+
+  for (const btn of el.querySelectorAll(".war-citizen-pill[data-war-person]")) {
+    btn.onclick = () => {
+      const pid = Number(btn.dataset.warPerson);
+      const rid = btn.dataset.warRegion !== "" ? Number(btn.dataset.warRegion) : null;
+      const wx = btn.dataset.warX !== "" ? Number(btn.dataset.warX) : null;
+      const wy = btn.dataset.warY !== "" ? Number(btn.dataset.warY) : null;
+      const lbl = btn.dataset.warLabel || "";
+      if (wx != null && wy != null && Number.isFinite(wx) && Number.isFinite(wy)) {
+        flyToWorld(wx, wy, 1.95, lbl, Number.isFinite(rid) ? rid : null, pid, null);
+      } else if (Number.isFinite(pid)) {
+        selectWorldCitizen(Number.isFinite(rid) ? rid : null, pid);
+      }
+    };
+  }
+
+  bindDismissableHints(el);
+  if (prevScroll > 12) el.scrollTop = prevScroll;
+}
+
 // === [GM] TAB ===
 function renderGmTab() {
   const el = $("tab-gm");
@@ -6821,6 +7349,7 @@ window.SiltApp = {
     flyToWorld(x, y, zoom, label, regionId, personId, workplaceId),
   openWorkplace: (workplaceId) => selectWorkplace(workplaceId, { fly: true }),
   openTechTab: () => openTechTab(),
+  openWarTab: () => openWarTab(),
   getChunkWorkplaces: () => worldViewport?.chunkWorkplaces || [],
   getApiHeaders: () => {
     const headers = {};

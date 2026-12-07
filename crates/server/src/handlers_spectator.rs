@@ -3815,6 +3815,165 @@ pub async fn get_tech_overview(
     })))
 }
 
+fn levy_is_active(levy: &CitizenLevy) -> bool {
+    levy.status != LevyStatus::Demobilized
+}
+
+/// Regional ideologies, citizen levies, supply trains, and chokepoint skirmishes (`GET /v1/spectator/conflict`).
+pub async fn get_conflict_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorldQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    let default_x = w.worldmap.width / 2;
+    let default_y = w.worldmap.height / 2;
+
+    let person_by_id: std::collections::HashMap<u32, &Person> =
+        w.people.iter().map(|p| (p.id, p)).collect();
+
+    let ideologies: Vec<serde_json::Value> = w
+        .region_ideologies
+        .values()
+        .map(|st| {
+            let actor_id = w.graph.region_controller.get(&st.region_id).copied().flatten();
+            let actor_name = actor_id.map(|aid| resolve_actor_name(w, aid));
+            let (ax, ay) = w
+                .worldmap
+                .settlement_anchor(st.region_id)
+                .map(|s| (s.x, s.y))
+                .unwrap_or((default_x, default_y));
+            serde_json::json!({
+                "region_id": st.region_id,
+                "region_name": resolve_region_name(w, st.region_id),
+                "actor_id": actor_id,
+                "actor_name": actor_name,
+                "x": ax,
+                "y": ay,
+                "commons_vs_guild": st.profile.commons_vs_guild,
+                "ecology_vs_industry": st.profile.ecology_vs_industry,
+                "open_vs_secret": st.profile.open_vs_secret,
+                "autonomy_vs_state": st.profile.autonomy_vs_state,
+                "dominant_ethos": st.dominant_ethos,
+                "drift_summary": st.drift_summary,
+                "war_weariness": st.war_weariness,
+                "tension_score": st.tension_score,
+            })
+        })
+        .collect();
+
+    let levies: Vec<serde_json::Value> = w
+        .levies
+        .iter()
+        .map(|levy| {
+            let route_tiles: Vec<[u16; 2]> =
+                levy.route_tiles.iter().map(|&(tx, ty)| [tx, ty]).collect();
+            let chokepoint_tile: Option<[u16; 2]> =
+                levy.chokepoint_tile.map(|(tx, ty)| [tx, ty]);
+            let members: Vec<serde_json::Value> = levy
+                .member_person_ids
+                .iter()
+                .filter_map(|pid| {
+                    person_by_id.get(pid).map(|p| {
+                        serde_json::json!({
+                            "id": p.id,
+                            "name": p.name,
+                            "emergent_title": p.emergent_title,
+                            "health": p.health,
+                        })
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": levy.id,
+                "name": levy.name,
+                "actor_id": levy.actor_id,
+                "actor_name": resolve_actor_name(w, levy.actor_id),
+                "home_region_id": levy.home_region_id,
+                "home_region_name": resolve_region_name(w, levy.home_region_id),
+                "target_region_id": levy.target_region_id,
+                "target_region_name": resolve_region_name(w, levy.target_region_id),
+                "x": levy.x,
+                "y": levy.y,
+                "route_tiles": route_tiles,
+                "chokepoint_tile": chokepoint_tile,
+                "member_count": levy.member_person_ids.len(),
+                "members": members,
+                "gear_tier": levy.gear_tier.code(),
+                "gear_label": levy.gear_label,
+                "gear_units_crafted": levy.gear_units_crafted,
+                "supply_rations": levy.supply_rations,
+                "morale": levy.morale,
+                "strength_score": levy.strength_score,
+                "status": levy.status.code(),
+                "status_label": levy.status.label(),
+                "created_tick": levy.created_tick,
+            })
+        })
+        .collect();
+
+    let supply_trains: Vec<serde_json::Value> = w
+        .supply_trains
+        .iter()
+        .map(|st| {
+            serde_json::json!({
+                "id": st.id,
+                "levy_id": st.levy_id,
+                "actor_id": st.actor_id,
+                "origin_region_id": st.origin_region_id,
+                "origin_region_name": resolve_region_name(w, st.origin_region_id),
+                "x": st.x,
+                "y": st.y,
+                "mode": st.mode.code(),
+                "mode_label": st.mode.label(),
+                "cargo_rations": st.cargo_rations,
+                "returning": st.returning,
+                "intercepted": st.intercepted,
+            })
+        })
+        .collect();
+
+    let skirmishes: Vec<serde_json::Value> = w
+        .skirmishes
+        .iter()
+        .map(|sk| {
+            serde_json::json!({
+                "id": sk.id,
+                "tick": sk.tick,
+                "x": sk.x,
+                "y": sk.y,
+                "terrain_note": sk.terrain_note,
+                "attacker_levy_id": sk.attacker_levy_id,
+                "attacker_actor_id": sk.attacker_actor_id,
+                "attacker_name": resolve_actor_name(w, sk.attacker_actor_id),
+                "defender_levy_id": sk.defender_levy_id,
+                "defender_actor_id": sk.defender_actor_id,
+                "defender_name": resolve_actor_name(w, sk.defender_actor_id),
+                "winner_actor_id": sk.winner_actor_id,
+                "winner_name": resolve_actor_name(w, sk.winner_actor_id),
+                "casualties_attacker": sk.casualties_attacker,
+                "casualties_defender": sk.casualties_defender,
+                "summary": sk.summary,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "ideologies": ideologies,
+        "levies": levies,
+        "supply_trains": supply_trains,
+        "skirmishes": skirmishes,
+    })))
+}
+
 /// Full ground-truth world snapshot for the Web Spectator & TUI clients (live or historical `?tick=T`).
 pub async fn get_world_snapshot(
     State(state): State<AppState>,
@@ -5530,6 +5689,62 @@ pub async fn get_worldmap_overview(
         .collect();
     let cart_regions = collect_cart_regions(w);
 
+    let levies: Vec<serde_json::Value> = w
+        .levies
+        .iter()
+        .filter(|l| levy_is_active(l))
+        .map(|l| {
+            serde_json::json!({
+                "id": l.id,
+                "name": l.name,
+                "actor_id": l.actor_id,
+                "x": l.x,
+                "y": l.y,
+                "member_count": l.member_person_ids.len(),
+                "gear_tier": l.gear_tier.code(),
+                "supply_rations": l.supply_rations,
+                "status": l.status.code(),
+                "route_tiles": l.route_tiles,
+                "chokepoint_tile": l.chokepoint_tile,
+            })
+        })
+        .collect();
+
+    let supply_trains: Vec<serde_json::Value> = w
+        .supply_trains
+        .iter()
+        .map(|st| {
+            serde_json::json!({
+                "id": st.id,
+                "levy_id": st.levy_id,
+                "actor_id": st.actor_id,
+                "x": st.x,
+                "y": st.y,
+                "mode": st.mode.code(),
+                "cargo_rations": st.cargo_rations,
+                "returning": st.returning,
+                "intercepted": st.intercepted,
+            })
+        })
+        .collect();
+
+    let skirmishes: Vec<serde_json::Value> = w
+        .skirmishes
+        .iter()
+        .rev()
+        .take(24)
+        .map(|sk| {
+            serde_json::json!({
+                "id": sk.id,
+                "tick": sk.tick,
+                "x": sk.x,
+                "y": sk.y,
+                "terrain_note": sk.terrain_note,
+                "summary": sk.summary,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -5554,6 +5769,9 @@ pub async fn get_worldmap_overview(
         "tech_count": w.tech_blueprints.len(),
         "power_links": power_links,
         "cart_regions": cart_regions,
+        "levies": levies,
+        "supply_trains": supply_trains,
+        "skirmishes": skirmishes,
         "stats": {
             "total_tiles": total_tiles,
             "developed_tiles": developed_tiles,
@@ -5599,6 +5817,9 @@ pub async fn get_worldmap_chunks(
             "workplaces": Vec::<serde_json::Value>::new(),
             "power_links": Vec::<[u16; 4]>::new(),
             "cart_regions": Vec::<RegionId>::new(),
+            "levies": Vec::<serde_json::Value>::new(),
+            "supply_trains": Vec::<serde_json::Value>::new(),
+            "skirmishes": Vec::<serde_json::Value>::new(),
         })));
     }
 
@@ -5756,6 +5977,79 @@ pub async fn get_worldmap_chunks(
     }
     let cart_regions = collect_cart_regions(w);
 
+    let levies: Vec<serde_json::Value> = w
+        .levies
+        .iter()
+        .filter(|l| {
+            levy_is_active(l)
+                && l.x >= pad_min_x
+                && l.x <= pad_max_x
+                && l.y >= pad_min_y
+                && l.y <= pad_max_y
+        })
+        .map(|l| {
+            let route_tiles: Vec<[u16; 2]> =
+                l.route_tiles.iter().map(|&(tx, ty)| [tx, ty]).collect();
+            let chokepoint_tile: Option<[u16; 2]> = l.chokepoint_tile.map(|(tx, ty)| [tx, ty]);
+            serde_json::json!({
+                "id": l.id,
+                "name": l.name,
+                "actor_id": l.actor_id,
+                "x": l.x,
+                "y": l.y,
+                "member_count": l.member_person_ids.len(),
+                "gear_tier": l.gear_tier.code(),
+                "supply_rations": l.supply_rations,
+                "status": l.status.code(),
+                "route_tiles": route_tiles,
+                "chokepoint_tile": chokepoint_tile,
+            })
+        })
+        .collect();
+
+    let supply_trains: Vec<serde_json::Value> = w
+        .supply_trains
+        .iter()
+        .filter(|st| {
+            st.x >= pad_min_x && st.x <= pad_max_x && st.y >= pad_min_y && st.y <= pad_max_y
+        })
+        .map(|st| {
+            serde_json::json!({
+                "id": st.id,
+                "levy_id": st.levy_id,
+                "actor_id": st.actor_id,
+                "x": st.x,
+                "y": st.y,
+                "mode": st.mode.code(),
+                "cargo_rations": st.cargo_rations,
+                "returning": st.returning,
+                "intercepted": st.intercepted,
+            })
+        })
+        .collect();
+
+    let skirmishes: Vec<serde_json::Value> = w
+        .skirmishes
+        .iter()
+        .rev()
+        .take(24)
+        .filter(|sk| {
+            let kx = sk.x as f32;
+            let ky = sk.y as f32;
+            kx >= pad_min_x && kx <= pad_max_x && ky >= pad_min_y && ky <= pad_max_y
+        })
+        .map(|sk| {
+            serde_json::json!({
+                "id": sk.id,
+                "tick": sk.tick,
+                "x": sk.x,
+                "y": sk.y,
+                "terrain_note": sk.terrain_note,
+                "summary": sk.summary,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -5770,6 +6064,9 @@ pub async fn get_worldmap_chunks(
         "workplaces": workplaces,
         "power_links": power_links,
         "cart_regions": cart_regions,
+        "levies": levies,
+        "supply_trains": supply_trains,
+        "skirmishes": skirmishes,
     })))
 }
 
@@ -5795,7 +6092,9 @@ pub async fn get_world_finder(
     let allow_cat = |cat: &str| -> bool {
         match cat_filter.as_deref() {
             None => true,
-            Some(f) => f == cat || f.trim_end_matches('s') == cat,
+            Some(f) => {
+                f == cat || f.trim_end_matches('s') == cat || (cat == "levy" && f == "levies")
+            }
         }
     };
 
@@ -5879,6 +6178,38 @@ pub async fn get_world_finder(
                     y: ty,
                     zoom: 1.65,
                     region_id: Some(bp.origin_region_id),
+                    person_id: None,
+                    workplace_id: None,
+                });
+            }
+        }
+
+        if allow_cat("levy") {
+            let mut sorted_levies: Vec<_> =
+                w.levies.iter().filter(|l| levy_is_active(l)).collect();
+            sorted_levies.sort_by(|a, b| {
+                b.member_person_ids
+                    .len()
+                    .cmp(&a.member_person_ids.len())
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let take_n = if cat_filter.is_some() { limit } else { 6 };
+            for levy in sorted_levies.into_iter().take(take_n) {
+                results.push(FinderItem {
+                    category: "levy",
+                    id: format!("levy:{}", levy.id),
+                    title: levy.name.clone(),
+                    subtitle: format!(
+                        "{} · {} citizens · {} · {}% supply",
+                        levy.status.label(),
+                        levy.member_person_ids.len(),
+                        levy.gear_label,
+                        levy.supply_rations
+                    ),
+                    x: levy.x,
+                    y: levy.y,
+                    zoom: 1.65,
+                    region_id: Some(levy.home_region_id),
                     person_id: None,
                     workplace_id: None,
                 });
@@ -6233,6 +6564,62 @@ pub async fn get_world_finder(
                             y: ty,
                             zoom: 1.65,
                             region_id: Some(bp.origin_region_id),
+                            person_id: None,
+                            workplace_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("levy") {
+            for levy in w.levies.iter().filter(|l| levy_is_active(l)) {
+                let name_l = levy.name.to_ascii_lowercase();
+                let actor_l = resolve_actor_name(w, levy.actor_id).to_ascii_lowercase();
+                let home_l = resolve_region_name(w, levy.home_region_id).to_ascii_lowercase();
+                let target_l = resolve_region_name(w, levy.target_region_id).to_ascii_lowercase();
+                let status_l = levy.status.label().to_ascii_lowercase();
+                let status_code_l = levy.status.code().to_ascii_lowercase();
+                let gear_l = levy.gear_label.to_ascii_lowercase();
+                let gear_code_l = levy.gear_tier.code().to_ascii_lowercase();
+                let id_str = format!("levy:{}", levy.id);
+                if name_l.contains(&q_lower)
+                    || actor_l.contains(&q_lower)
+                    || home_l.contains(&q_lower)
+                    || target_l.contains(&q_lower)
+                    || status_l.contains(&q_lower)
+                    || status_code_l.contains(&q_lower)
+                    || gear_l.contains(&q_lower)
+                    || gear_code_l.contains(&q_lower)
+                    || id_str.contains(&q_lower)
+                {
+                    let prio = if name_l.starts_with(&q_lower) {
+                        0
+                    } else if name_l.contains(&q_lower)
+                        || actor_l.contains(&q_lower)
+                        || home_l.contains(&q_lower)
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "levy",
+                            id: id_str,
+                            title: levy.name.clone(),
+                            subtitle: format!(
+                                "{} · {} citizens · {} · {}% supply",
+                                levy.status.label(),
+                                levy.member_person_ids.len(),
+                                levy.gear_label,
+                                levy.supply_rations
+                            ),
+                            x: levy.x,
+                            y: levy.y,
+                            zoom: 1.65,
+                            region_id: Some(levy.home_region_id),
                             person_id: None,
                             workplace_id: None,
                         },
@@ -7026,6 +7413,13 @@ mod tests {
             params.insert("region".to_string(), FieldValue::Entity(rid));
             params.insert("preset".to_string(), FieldValue::Text("hydro_dynamo".into()));
             rt.engine.submit_order(aid, "prototype", params);
+            let mut levy_params = std::collections::BTreeMap::new();
+            levy_params.insert("region".to_string(), FieldValue::Entity(rid));
+            levy_params.insert("count".to_string(), FieldValue::Int(4));
+            if let Some(&target_rid) = rt.engine.world.graph.regions.keys().find(|&&r| r != rid) {
+                levy_params.insert("target".to_string(), FieldValue::Entity(target_rid));
+            }
+            rt.engine.submit_order(aid, "raise_levy", levy_params);
             rt.engine.step_n(1);
         }
 
@@ -7075,6 +7469,9 @@ mod tests {
                 "tech_count",
                 "power_links",
                 "cart_regions",
+                "levies",
+                "supply_trains",
+                "skirmishes",
                 "stats",
             ] {
                 assert!(
@@ -7111,6 +7508,9 @@ mod tests {
                 "workplaces",
                 "power_links",
                 "cart_regions",
+                "levies",
+                "supply_trains",
+                "skirmishes",
             ] {
                 assert!(
                     ch.get(key).is_some(),
@@ -7471,6 +7871,117 @@ mod tests {
                     assert!(
                         !tq_json["results"].as_array().unwrap().is_empty(),
                         "expected tech hit when searching '{bp_tok}'"
+                    );
+                }
+            }
+
+            // 8. /v1/spectator/conflict overview (ideologies, levies, supply_trains, skirmishes)
+            let mut conf_resp = client
+                .get(&format!("{base}/v1/spectator/conflict"))
+                .call()
+                .unwrap();
+            assert_eq!(conf_resp.status().as_u16(), 200);
+            let conf_json: serde_json::Value = conf_resp.body_mut().read_json().unwrap();
+            for ckey in ["tick", "ideologies", "levies", "supply_trains", "skirmishes"] {
+                assert!(
+                    conf_json.get(ckey).is_some(),
+                    "missing key '{ckey}' in /v1/spectator/conflict"
+                );
+            }
+            let ideologies = conf_json["ideologies"].as_array().unwrap();
+            if let Some(first_id) = ideologies.first() {
+                for ikey in [
+                    "region_id",
+                    "region_name",
+                    "actor_id",
+                    "actor_name",
+                    "x",
+                    "y",
+                    "commons_vs_guild",
+                    "ecology_vs_industry",
+                    "open_vs_secret",
+                    "autonomy_vs_state",
+                    "dominant_ethos",
+                    "drift_summary",
+                    "war_weariness",
+                    "tension_score",
+                ] {
+                    assert!(
+                        first_id.as_object().unwrap().contains_key(ikey),
+                        "ideology row missing key '{ikey}'"
+                    );
+                }
+            }
+            let levies = conf_json["levies"].as_array().unwrap();
+            if let Some(first_levy) = levies.first() {
+                for lkey in [
+                    "id",
+                    "name",
+                    "actor_id",
+                    "actor_name",
+                    "home_region_id",
+                    "home_region_name",
+                    "target_region_id",
+                    "target_region_name",
+                    "x",
+                    "y",
+                    "route_tiles",
+                    "chokepoint_tile",
+                    "member_count",
+                    "members",
+                    "gear_tier",
+                    "gear_label",
+                    "gear_units_crafted",
+                    "supply_rations",
+                    "morale",
+                    "strength_score",
+                    "status",
+                    "status_label",
+                    "created_tick",
+                ] {
+                    assert!(
+                        first_levy.as_object().unwrap().contains_key(lkey),
+                        "levy row missing key '{lkey}'"
+                    );
+                }
+            }
+
+            // 9. /v1/spectator/finder?category=levy
+            let mut lf_resp = client
+                .get(&format!("{base}/v1/spectator/finder?q=&category=levy"))
+                .call()
+                .unwrap();
+            assert_eq!(lf_resp.status().as_u16(), 200);
+            let lf_json: serde_json::Value = lf_resp.body_mut().read_json().unwrap();
+            assert_eq!(lf_json["category"].as_str(), Some("levy"));
+            let lf_hits = lf_json["results"].as_array().unwrap();
+            for item in lf_hits {
+                assert_eq!(item["category"].as_str(), Some("levy"));
+                assert!(item["region_id"].as_u64().is_some());
+            }
+            if let Some(first_levy) = levies.first() {
+                assert!(
+                    !lf_hits.is_empty(),
+                    "expected levy hits in /v1/spectator/finder?category=levy when levies exist"
+                );
+                let levy_tok: String = first_levy["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if !levy_tok.is_empty() {
+                    let mut lq_resp = client
+                        .get(&format!(
+                            "{base}/v1/spectator/finder?q={levy_tok}&category=levy"
+                        ))
+                        .call()
+                        .unwrap();
+                    assert_eq!(lq_resp.status().as_u16(), 200);
+                    let lq_json: serde_json::Value = lq_resp.body_mut().read_json().unwrap();
+                    assert!(
+                        !lq_json["results"].as_array().unwrap().is_empty(),
+                        "expected levy hit when searching '{levy_tok}'"
                     );
                 }
             }

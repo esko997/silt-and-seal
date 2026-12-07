@@ -1,6 +1,7 @@
 pub mod archives_v1;
 pub mod biosphere_ca_v1;
 pub mod city_v1;
+pub mod conflict_v2;
 pub mod ecology_v1;
 pub mod economy_v1;
 pub mod epistemic_v1;
@@ -27,6 +28,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(people_v1::PeopleV1::default()),
         Box::new(workplaces_v2::WorkplacesV2Module),
         Box::new(tech_v2::TechV2Module::new()),
+        Box::new(conflict_v2::ConflictV2Module::new()),
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
@@ -3297,5 +3299,763 @@ mod tests {
         }
         assert!(saw_cartwright, "expected STRUCT_CARTWRIGHT stamped onto worldmap");
         assert!(saw_boiler_house, "expected STRUCT_BOILER_HOUSE stamped onto worldmap");
+    }
+
+    #[test]
+    fn ideology_drifts_downstream_from_workplaces_tech_and_ecology() {
+        let cfg = LegendsConfig::default();
+        let (w1, b1) = LegendsGenerator::generate("m4_ideo_test", 11223, &cfg);
+        let mut e1 = SimEngine::new(w1, b1, default_v1_modules());
+        e1.step_n(25);
+
+        let (w2, b2) = LegendsGenerator::generate("m4_ideo_test", 11223, &cfg);
+        let mut e2 = SimEngine::new(w2, b2, default_v1_modules());
+        e2.step_n(25);
+        assert_eq!(
+            e1.state_hash(),
+            e2.state_hash(),
+            "ConflictV2Module ideological seeding & drift must be bit-for-bit deterministic"
+        );
+
+        assert_eq!(
+            e1.world.region_ideologies.len(),
+            e1.world.graph.regions.len(),
+            "expected every region to have a seeded RegionIdeologyState"
+        );
+
+        let sovereigns: Vec<ActorId> = e1
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 sovereigns");
+        let actor_ind = sovereigns[0];
+        let r_ind = e1.world.graph.actor_regions(actor_ind)[0];
+        let r_eco = e1
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&r| r != r_ind)
+            .expect("expected distinct second region");
+
+        // Push r_ind toward Industry & Secret via extra Foundries + exclusive Steam & Combustion blueprints
+        let next_wp_id = e1
+            .world
+            .workplaces
+            .iter()
+            .map(|w| w.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let (ix, iy) = e1
+            .world
+            .worldmap
+            .settlement_anchor(r_ind)
+            .map(|a| (a.x, a.y))
+            .unwrap_or((64, 64));
+        for offset in 0..2u32 {
+            e1.world.workplaces.push(Workplace {
+                id: next_wp_id + offset,
+                name: format!("Heavy Foundry #{}", offset + 1),
+                kind: WorkplaceKind::Foundry,
+                region_id: r_ind,
+                x: ix,
+                y: iy,
+                owner_actor: Some(actor_ind),
+                primary_skill_id: 1,
+                max_workers: 6,
+                worker_ids: Vec::new(),
+                wage_offer: 24,
+                input_item: Some("iron_ore".into()),
+                input_stock: 20,
+                output_item: "iron_ingot".into(),
+                output_stock: 20,
+                output_per_shift: 4,
+                total_produced: 20,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+            });
+        }
+        let mut steam_p = BTreeMap::new();
+        steam_p.insert("region".into(), FieldValue::Entity(r_ind));
+        steam_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        e1.submit_order(actor_ind, "prototype", steam_p);
+
+        let mut ic_p = BTreeMap::new();
+        ic_p.insert("region".into(), FieldValue::Entity(r_ind));
+        ic_p.insert("preset".into(), FieldValue::Text("combustion_engine".into()));
+        e1.submit_order(actor_ind, "prototype", ic_p);
+
+        // Push r_eco toward Ecology & Commons via Farms/Apothecaries and high local salinity / low fertility
+        e1.world.workplaces.retain(|w| {
+            w.region_id != r_eco
+                || !matches!(
+                    w.kind,
+                    WorkplaceKind::Foundry | WorkplaceKind::MineShaft | WorkplaceKind::OilDerrick
+                )
+        });
+        let (ex, ey) = e1
+            .world
+            .worldmap
+            .settlement_anchor(r_eco)
+            .map(|a| (a.x, a.y))
+            .unwrap_or((180, 180));
+        let eco_wp_base = next_wp_id + 10;
+        for (idx, kind) in [
+            WorkplaceKind::FarmPlot,
+            WorkplaceKind::FarmPlot,
+            WorkplaceKind::Apothecary,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (inp, out) = kind.io_recipe();
+            e1.world.workplaces.push(Workplace {
+                id: eco_wp_base + idx as u32,
+                name: format!("Commons {}", kind.label()),
+                kind,
+                region_id: r_eco,
+                x: ex,
+                y: ey,
+                owner_actor: e1.world.graph.region_controller.get(&r_eco).copied().flatten(),
+                primary_skill_id: 1,
+                max_workers: 6,
+                worker_ids: Vec::new(),
+                wage_offer: 12,
+                input_item: inp.map(|s| s.to_string()),
+                input_stock: 4,
+                output_item: out.to_string(),
+                output_stock: 4,
+                output_per_shift: 2,
+                total_produced: 4,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+            });
+        }
+        let max_x = e1.world.worldmap.width.saturating_sub(1) as i32;
+        let max_y = e1.world.worldmap.height.saturating_sub(1) as i32;
+        for ty in (ey as i32 - 10).clamp(0, max_y)..=(ey as i32 + 10).clamp(0, max_y) {
+            for tx in (ex as i32 - 10).clamp(0, max_x)..=(ex as i32 + 10).clamp(0, max_x) {
+                if e1.world.worldmap.get_biome(tx as u16, ty as u16) != BIOME_RIVER_WATER {
+                    e1.world.worldmap.set_salinity(tx as u16, ty as u16, 195);
+                    e1.world.worldmap.set_fertility(tx as u16, ty as u16, 40);
+                }
+            }
+        }
+
+        // Advance across two 24-tick ideological drift cycles
+        e1.step_n(48);
+
+        let ind_state = e1
+            .world
+            .region_ideologies
+            .get(&r_ind)
+            .expect("expected ideology state for r_ind");
+        let eco_state = e1
+            .world
+            .region_ideologies
+            .get(&r_eco)
+            .expect("expected ideology state for r_eco");
+
+        assert!(
+            ind_state.profile.ecology_vs_industry > 15,
+            "expected industrial region to drift strongly +Industry, got {}",
+            ind_state.profile.ecology_vs_industry
+        );
+        assert!(
+            eco_state.profile.ecology_vs_industry < 0,
+            "expected saline agrarian region to drift -Ecology, got {}",
+            eco_state.profile.ecology_vs_industry
+        );
+        assert!(
+            ind_state.profile.ecology_vs_industry > eco_state.profile.ecology_vs_industry + 25,
+            "expected wide ecology_vs_industry divergence ({} vs {})",
+            ind_state.profile.ecology_vs_industry,
+            eco_state.profile.ecology_vs_industry
+        );
+        assert!(
+            ind_state.profile.tension_with(&eco_state.profile) >= 15,
+            "expected positive ideological tension between diverged regions, got {}",
+            ind_state.profile.tension_with(&eco_state.profile)
+        );
+        assert!(!ind_state.drift_summary.is_empty());
+        assert!(!eco_state.drift_summary.is_empty());
+        assert!(!ind_state.dominant_ethos.is_empty());
+        assert!(
+            e1.world
+                .truth
+                .get_measured(r_ind, "ideology.tension")
+                .is_some(),
+            "expected ideology.tension published in TruthRegistry"
+        );
+    }
+
+    #[test]
+    fn real_conscription_pulls_workers_from_workplaces_and_demobilize_restores_them() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("m4_conscript_test", 22334, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        engine.step_n(1);
+
+        let (actor_id, home_rid) = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .find_map(|a| {
+                engine
+                    .world
+                    .graph
+                    .actor_regions(a.id)
+                    .into_iter()
+                    .find(|&rid| {
+                        engine.world.workplaces.iter().any(|wp| {
+                            wp.region_id == rid
+                                && matches!(wp.kind, WorkplaceKind::Workshop | WorkplaceKind::Foundry)
+                                && wp.output_stock >= 4
+                        }) && engine
+                            .world
+                            .people
+                            .iter()
+                            .filter(|p| p.alive && p.region_id == rid && p.workplace_id.is_some())
+                            .count()
+                            >= 8
+                    })
+                    .map(|rid| (a.id, rid))
+            })
+            .expect("expected sovereign region with Workshop/Foundry stock and >= 8 workers");
+
+        let gear_stock_before: u32 = engine
+            .world
+            .workplaces
+            .iter()
+            .filter(|wp| {
+                wp.region_id == home_rid
+                    && matches!(wp.kind, WorkplaceKind::Workshop | WorkplaceKind::Foundry)
+            })
+            .map(|wp| wp.output_stock)
+            .sum();
+        let weariness_before = engine
+            .world
+            .region_ideologies
+            .get(&home_rid)
+            .map(|s| s.war_weariness)
+            .unwrap_or(0);
+
+        // Conscript 6 real workers
+        let mut params = BTreeMap::new();
+        params.insert("region".into(), FieldValue::Entity(home_rid));
+        params.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(actor_id, "raise_levy", params);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.levies.len(), 1, "expected 1 raised citizen levy");
+        let levy = engine.world.levies[0].clone();
+        assert_eq!(levy.member_person_ids.len(), 6);
+        assert!(
+            !levy.former_workplaces.is_empty(),
+            "expected conscripts pulled from real workplaces"
+        );
+        assert!(
+            levy.gear_units_crafted >= 4,
+            "expected real crafted gear drawn from local Workshop/Foundry, got {}",
+            levy.gear_units_crafted
+        );
+        assert!(
+            levy.gear_tier >= GearTier::IronPikes,
+            "expected upgraded gear tier from local stock, got {:?}",
+            levy.gear_tier
+        );
+
+        let gear_stock_after: u32 = engine
+            .world
+            .workplaces
+            .iter()
+            .filter(|wp| {
+                wp.region_id == home_rid
+                    && matches!(wp.kind, WorkplaceKind::Workshop | WorkplaceKind::Foundry)
+            })
+            .map(|wp| wp.output_stock)
+            .sum();
+        assert!(
+            gear_stock_after < gear_stock_before,
+            "expected local Workshop/Foundry stock to decrease ({gear_stock_before} -> {gear_stock_after})"
+        );
+
+        for &pid in &levy.member_person_ids {
+            let p = engine
+                .world
+                .people
+                .iter()
+                .find(|p| p.id == pid)
+                .expect("expected conscripted citizen in world.people");
+            assert_eq!(
+                p.workplace_id, None,
+                "conscripted citizen {} must be detached from workplace",
+                p.name
+            );
+            assert!(
+                p.journal.iter().any(|j| j.contains("Conscripted from")),
+                "expected conscription diary entry for {}, got {:?}",
+                p.name,
+                p.journal
+            );
+            assert!(
+                engine
+                    .world
+                    .workplaces
+                    .iter()
+                    .all(|wp| !wp.worker_ids.contains(&pid)),
+                "conscripted citizen {pid} must be removed from all wp.worker_ids"
+            );
+        }
+
+        let saw_barracks = engine
+            .world
+            .worldmap
+            .chunks
+            .iter()
+            .any(|ch| ch.structure.contains(&STRUCT_BARRACKS));
+        assert!(saw_barracks, "expected STRUCT_BARRACKS stamped onto worldmap");
+        assert!(
+            engine
+                .world
+                .supply_trains
+                .iter()
+                .any(|t| t.levy_id == levy.id),
+            "expected accompanying physical SupplyTrain spawned"
+        );
+        assert!(
+            engine.world.region_ideologies[&home_rid].war_weariness >= weariness_before + 10,
+            "expected war_weariness to increase on conscription"
+        );
+        assert_eq!(
+            engine
+                .world
+                .truth
+                .get_measured(home_rid, "levies.active")
+                .and_then(|v| v.as_i64()),
+            Some(1)
+        );
+
+        // Step 24 ticks across WorkplacesV2 wage cycle; soldiers must stay detached & march in formation
+        engine.step_n(24);
+        let marched = engine.world.levies[0].clone();
+        assert_ne!(marched.status, LevyStatus::Demobilized);
+        assert!(marched.route_idx > 0, "expected levy to advance along route_tiles");
+        for &pid in &marched.member_person_ids {
+            let p = engine.world.people.iter().find(|p| p.id == pid).unwrap();
+            assert_eq!(
+                p.workplace_id, None,
+                "active levy soldier must stay detached across 24-tick wage reallocation"
+            );
+            let dx = p.world_x - marched.x;
+            let dy = p.world_y - marched.y;
+            assert!(
+                dx * dx + dy * dy <= 4.0,
+                "expected soldier ({},{}) to move in formation around levy ({},{})",
+                p.world_x,
+                p.world_y,
+                marched.x,
+                marched.y
+            );
+        }
+
+        // Demobilize and verify restoration to former workplaces & diary logging
+        let mut demob_params = BTreeMap::new();
+        demob_params.insert("levy_id".into(), FieldValue::Int(levy.id as i64));
+        engine.submit_order(actor_id, "demobilize", demob_params);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.levies[0].status, LevyStatus::Demobilized);
+        assert_eq!(
+            engine
+                .world
+                .truth
+                .get_measured(home_rid, "levies.active")
+                .and_then(|v| v.as_i64()),
+            Some(0)
+        );
+        let mut restored_cnt = 0usize;
+        for &(pid, former_wp_id) in &levy.former_workplaces {
+            let p = engine.world.people.iter().find(|p| p.id == pid).unwrap();
+            if p.alive {
+                assert!(
+                    p.journal.iter().any(|j| j.contains("Demobilized from")),
+                    "expected demobilization diary entry for {}",
+                    p.name
+                );
+                if p.workplace_id == Some(former_wp_id) {
+                    let wp = engine
+                        .world
+                        .workplaces
+                        .iter()
+                        .find(|w| w.id == former_wp_id)
+                        .unwrap();
+                    assert!(
+                        wp.worker_ids.contains(&pid),
+                        "expected citizen {pid} back in wp.worker_ids"
+                    );
+                    restored_cnt += 1;
+                }
+            }
+        }
+        assert!(
+            restored_cnt >= 3,
+            "expected surviving conscripts restored to their former workplaces (restored={restored_cnt})"
+        );
+    }
+
+    #[test]
+    fn physical_supply_train_replenishes_levy_and_enemy_can_intercept() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("m4_supply_test", 33445, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        engine.step_n(1);
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 active sovereigns");
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let reg_a = engine.world.graph.actor_regions(actor_a)[0];
+        let reg_b = engine.world.graph.actor_regions(actor_b)[0];
+
+        // Raise levy A marching from reg_a toward reg_b
+        let mut raise_a = BTreeMap::new();
+        raise_a.insert("region".into(), FieldValue::Entity(reg_a));
+        raise_a.insert("target".into(), FieldValue::Entity(reg_b));
+        raise_a.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(actor_a, "raise_levy", raise_a);
+        engine.step_n(1);
+
+        let levy_a_id = engine.world.levies[0].id;
+        assert!(
+            engine.world.levies[0].route_tiles.len() >= 20,
+            "expected contiguous inter-settlement route >= 20 tiles"
+        );
+
+        // Position levy A 18 tiles down its route with depleted rations, clear old trains, and dispatch supply
+        let hold_idx = 18.min(engine.world.levies[0].route_tiles.len() - 1);
+        let (hx, hy) = engine.world.levies[0].route_tiles[hold_idx];
+        {
+            let lv = &mut engine.world.levies[0];
+            lv.route_idx = hold_idx;
+            lv.x = hx as f32;
+            lv.y = hy as f32;
+            lv.status = LevyStatus::HoldingChokepoint;
+            lv.supply_rations = 22;
+        }
+        engine.world.supply_trains.clear();
+
+        let mut sup_p = BTreeMap::new();
+        sup_p.insert("levy_id".into(), FieldValue::Int(levy_a_id as i64));
+        engine.submit_order(actor_a, "dispatch_supply", sup_p);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.supply_trains.len(), 1);
+        let train_id = engine.world.supply_trains[0].id;
+        assert!(!engine.world.supply_trains[0].intercepted);
+
+        let mut replenished = false;
+        for _ in 0..25 {
+            engine.step_n(1);
+            let tr = engine
+                .world
+                .supply_trains
+                .iter()
+                .find(|t| t.id == train_id)
+                .unwrap();
+            if tr.returning && engine.world.levies[0].supply_rations >= 45 {
+                replenished = true;
+                break;
+            }
+        }
+        assert!(
+            replenished,
+            "expected physical SupplyTrain to reach levy A and replenish rations (rations={})",
+            engine.world.levies[0].supply_rations
+        );
+
+        // Part 2: Raise enemy levy B and station it along levy A's supply line to intercept a fresh train
+        let mut raise_b = BTreeMap::new();
+        raise_b.insert("region".into(), FieldValue::Entity(reg_b));
+        raise_b.insert("target".into(), FieldValue::Entity(reg_a));
+        raise_b.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(actor_b, "raise_levy", raise_b);
+        engine.step_n(1);
+
+        let ambush_idx = 6.min(hold_idx.saturating_sub(8)).max(4);
+        let (ax, ay) = engine.world.levies[0].route_tiles[ambush_idx];
+        {
+            let lvb = &mut engine.world.levies[1];
+            lvb.route_tiles = vec![(ax, ay)];
+            lvb.route_idx = 0;
+            lvb.x = ax as f32;
+            lvb.y = ay as f32;
+            lvb.status = LevyStatus::HoldingChokepoint;
+        }
+        engine.world.supply_trains.clear();
+
+        let mut sup_p2 = BTreeMap::new();
+        sup_p2.insert("levy_id".into(), FieldValue::Int(levy_a_id as i64));
+        engine.submit_order(actor_a, "dispatch_supply", sup_p2);
+        engine.step_n(12);
+
+        let ambushed_train = engine
+            .world
+            .supply_trains
+            .last()
+            .expect("expected dispatched supply train");
+        assert!(
+            ambushed_train.intercepted,
+            "expected enemy levy stationed on corridor to intercept SupplyTrain"
+        );
+        assert_eq!(ambushed_train.cargo_rations, 0);
+        assert!(
+            engine.bus.history.iter().any(|ev| {
+                ev.kind == EventKind::CitizenMilestone
+                    && ev.payload["kind"] == "supply_intercepted"
+                    && ev.chronicle_tier == ChronicleTier::Notable
+            }),
+            "expected Notable supply_intercepted CitizenMilestone event"
+        );
+    }
+
+    #[test]
+    fn chokepoint_skirmish_resolves_with_gear_supply_and_bridge_bonus() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("m4_skirmish_test", 44556, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        engine.step_n(1);
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 active sovereigns");
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let reg_a = engine.world.graph.actor_regions(actor_a)[0];
+        let reg_b = engine.world.graph.actor_regions(actor_b)[0];
+
+        // Give actor_a SteamPower + plenty of Workshop/Foundry stock -> PoweredKit (165%)
+        let mut steam_p = BTreeMap::new();
+        steam_p.insert("region".into(), FieldValue::Entity(reg_a));
+        steam_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        engine.submit_order(actor_a, "prototype", steam_p);
+        engine.step_n(1);
+
+        let has_gear_wp_a = engine.world.workplaces.iter().any(|wp| {
+            wp.region_id == reg_a
+                && matches!(wp.kind, WorkplaceKind::Foundry | WorkplaceKind::Workshop)
+        });
+        if has_gear_wp_a {
+            for wp in &mut engine.world.workplaces {
+                if wp.region_id == reg_a
+                    && matches!(wp.kind, WorkplaceKind::Foundry | WorkplaceKind::Workshop)
+                {
+                    wp.output_stock = wp.output_stock.max(16);
+                }
+            }
+        } else {
+            let next_id = engine.world.workplaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+            engine.world.workplaces.push(Workplace {
+                id: next_id,
+                name: "Test Foundry".into(),
+                kind: WorkplaceKind::Foundry,
+                region_id: reg_a,
+                x: 64,
+                y: 64,
+                owner_actor: Some(actor_a),
+                primary_skill_id: 1,
+                max_workers: 6,
+                worker_ids: Vec::new(),
+                wage_offer: 16,
+                input_item: Some("iron_ore".into()),
+                input_stock: 10,
+                output_item: "iron_ingot".into(),
+                output_stock: 16,
+                output_per_shift: 4,
+                total_produced: 16,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+            });
+        }
+        // Drain reg_b Workshop/Foundry stock so levy_b gets Improvised (100%)
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id == reg_b
+                && matches!(wp.kind, WorkplaceKind::Foundry | WorkplaceKind::Workshop)
+            {
+                wp.output_stock = 0;
+            }
+        }
+
+        let mut raise_a = BTreeMap::new();
+        raise_a.insert("region".into(), FieldValue::Entity(reg_a));
+        raise_a.insert("target".into(), FieldValue::Entity(reg_b));
+        raise_a.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(actor_a, "raise_levy", raise_a);
+
+        let mut raise_b = BTreeMap::new();
+        raise_b.insert("region".into(), FieldValue::Entity(reg_b));
+        raise_b.insert("target".into(), FieldValue::Entity(reg_a));
+        raise_b.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(actor_b, "raise_levy", raise_b);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.levies.len(), 2);
+        assert_eq!(engine.world.levies[0].gear_tier, GearTier::PoweredKit);
+        assert_eq!(engine.world.levies[1].gear_tier, GearTier::Improvised);
+
+        // Stamp a river bridge chokepoint and bring both levies into contact
+        engine.world.worldmap.set_biome(120, 120, BIOME_RIVER_WATER);
+        engine.world.worldmap.set_structure(120, 120, STRUCT_BRIDGE);
+
+        let initial_b_members = engine.world.levies[1].member_person_ids.clone();
+        {
+            let lva = &mut engine.world.levies[0];
+            lva.route_tiles = vec![(118, 120), (119, 120), (120, 120)];
+            lva.route_idx = 2;
+            lva.x = 120.0;
+            lva.y = 120.0;
+            lva.status = LevyStatus::HoldingChokepoint;
+            lva.chokepoint_tile = Some((120, 120));
+            lva.supply_rations = 90;
+            lva.morale = 85;
+        }
+        {
+            let lvb = &mut engine.world.levies[1];
+            lvb.route_tiles = vec![(125, 120), (124, 120), (123, 120), (122, 120), (121, 120), (120, 120)];
+            lvb.route_idx = 2;
+            lvb.x = 123.0;
+            lvb.y = 120.0;
+            lvb.status = LevyStatus::Marching;
+            lvb.supply_rations = 15;
+            lvb.morale = 70;
+        }
+
+        engine.step_n(1);
+
+        assert_eq!(engine.world.skirmishes.len(), 1, "expected 1 chokepoint skirmish");
+        let sk = engine.world.skirmishes[0].clone();
+        assert!(
+            sk.terrain_note.contains("Bridge"),
+            "expected River Bridge terrain note, got '{}'",
+            sk.terrain_note
+        );
+        assert_eq!(sk.winner_actor_id, actor_a);
+        assert!(sk.casualties_attacker >= 1, "expected losing attacker casualties");
+        assert_eq!(
+            engine.world.levies[1].status,
+            LevyStatus::Returning,
+            "expected defeated levy to retreat toward home"
+        );
+        assert!(
+            initial_b_members.iter().any(|&pid| {
+                engine
+                    .world
+                    .people
+                    .iter()
+                    .find(|p| p.id == pid)
+                    .map(|p| p.journal.iter().any(|j| j.contains("skirmish")))
+                    .unwrap_or(false)
+            }),
+            "expected wounded/fallen citizen battle diary entry"
+        );
+        assert!(
+            engine.bus.history.iter().any(|ev| {
+                ev.kind == EventKind::CitizenMilestone
+                    && ev.chronicle_tier == ChronicleTier::Historic
+                    && ev.payload["kind"] == "chokepoint_skirmish"
+            }),
+            "expected Historic chokepoint_skirmish CitizenMilestone event"
+        );
+
+        // Part 2: Equal gear, supply, morale & strength — defender holding bridge wins via +25% bonus
+        let (w2, b2) = LegendsGenerator::generate("m4_bridge_bonus_test", 44557, &cfg);
+        let mut e2 = SimEngine::new(w2, b2, default_v1_modules());
+        e2.step_n(1);
+        let sovs2: Vec<ActorId> = e2
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let def_actor = sovs2[0];
+        let att_actor = sovs2[1];
+        let def_reg = e2.world.graph.actor_regions(def_actor)[0];
+        let att_reg = e2.world.graph.actor_regions(att_actor)[0];
+
+        let mut r1 = BTreeMap::new();
+        r1.insert("region".into(), FieldValue::Entity(def_reg));
+        r1.insert("target".into(), FieldValue::Entity(att_reg));
+        r1.insert("count".into(), FieldValue::Int(6));
+        e2.submit_order(def_actor, "raise_levy", r1);
+
+        let mut r2 = BTreeMap::new();
+        r2.insert("region".into(), FieldValue::Entity(att_reg));
+        r2.insert("target".into(), FieldValue::Entity(def_reg));
+        r2.insert("count".into(), FieldValue::Int(6));
+        e2.submit_order(att_actor, "raise_levy", r2);
+        e2.step_n(1);
+
+        // Equalize member strength, gear, supply, and morale on both levies
+        for lv in &mut e2.world.levies {
+            lv.gear_tier = GearTier::IronPikes;
+            lv.supply_rations = 80;
+            lv.morale = 80;
+            for &pid in &lv.member_person_ids {
+                if let Some(p) = e2.world.people.iter_mut().find(|p| p.id == pid) {
+                    p.aptitudes.strength = 60;
+                }
+            }
+        }
+        e2.world.worldmap.set_biome(120, 120, BIOME_RIVER_WATER);
+        e2.world.worldmap.set_structure(120, 120, STRUCT_BRIDGE);
+
+        {
+            let def_lv = &mut e2.world.levies[0];
+            def_lv.route_tiles = vec![(119, 120), (120, 120)];
+            def_lv.route_idx = 1;
+            def_lv.x = 120.0;
+            def_lv.y = 120.0;
+            def_lv.status = LevyStatus::HoldingChokepoint;
+            def_lv.chokepoint_tile = Some((120, 120));
+        }
+        {
+            let att_lv = &mut e2.world.levies[1];
+            att_lv.route_tiles = vec![(124, 120), (123, 120), (122, 120), (121, 120), (120, 120)];
+            att_lv.route_idx = 1;
+            att_lv.x = 123.0;
+            att_lv.y = 120.0;
+            att_lv.status = LevyStatus::Marching;
+        }
+
+        e2.step_n(1);
+        assert_eq!(e2.world.skirmishes.len(), 1);
+        assert_eq!(
+            e2.world.skirmishes[0].winner_actor_id, def_actor,
+            "expected bridge defender to beat equal attacker via +25% chokepoint defense bonus"
+        );
+        assert!(e2.world.skirmishes[0].terrain_note.contains("Bridge"));
     }
 }

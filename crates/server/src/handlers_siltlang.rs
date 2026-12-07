@@ -558,6 +558,9 @@ enum RowRef {
     Skill { id: u32, idx: usize },
     Tech(usize),
     Grid(RegionId),
+    Ideology(RegionId),
+    Levy(usize),
+    Supply(usize),
 }
 
 impl RowRef {
@@ -572,6 +575,9 @@ impl RowRef {
             RowRef::Skill { id, .. } => EntityId(id as u64),
             RowRef::Tech(idx) => EntityId((idx as u64) + 1),
             RowRef::Grid(rid) => rid,
+            RowRef::Ideology(rid) => rid,
+            RowRef::Levy(idx) => EntityId((idx as u64) + 1),
+            RowRef::Supply(idx) => EntityId((idx as u64) + 1),
         }
     }
 
@@ -609,6 +615,17 @@ impl RowRef {
                 .map(|bp| bp.origin_region_id)
                 .unwrap_or(EntityId((idx as u64) + 1)),
             RowRef::Grid(rid) => rid,
+            RowRef::Ideology(rid) => rid,
+            RowRef::Levy(idx) => w
+                .levies
+                .get(idx)
+                .map(|l| l.home_region_id)
+                .unwrap_or(EntityId((idx as u64) + 1)),
+            RowRef::Supply(idx) => w
+                .supply_trains
+                .get(idx)
+                .map(|s| s.origin_region_id)
+                .unwrap_or(EntityId((idx as u64) + 1)),
         }
     }
 }
@@ -782,6 +799,14 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .collect(),
         Collection::Techs => (0..w.tech_blueprints.len()).map(RowRef::Tech).collect(),
         Collection::Grids => w.power_grids.keys().copied().map(RowRef::Grid).collect(),
+        Collection::Ideologies => w
+            .region_ideologies
+            .keys()
+            .copied()
+            .map(RowRef::Ideology)
+            .collect(),
+        Collection::Levies => (0..w.levies.len()).map(RowRef::Levy).collect(),
+        Collection::Supplies => (0..w.supply_trains.len()).map(RowRef::Supply).collect(),
     }
 }
 
@@ -825,6 +850,19 @@ fn eval_filter(
             RowRef::Grid(rid) => {
                 rid == *target || w.graph.region_primary_site(rid) == Some(*target)
             }
+            RowRef::Ideology(rid) => {
+                rid == *target || w.graph.region_primary_site(rid) == Some(*target)
+            }
+            RowRef::Levy(idx) => w
+                .levies
+                .get(idx)
+                .map(|l| target.0 == l.id as u64)
+                .unwrap_or(false),
+            RowRef::Supply(idx) => w
+                .supply_trains
+                .get(idx)
+                .map(|s| target.0 == s.id as u64)
+                .unwrap_or(false),
             RowRef::Entity(id) => {
                 id == *target
                     || (matches!(
@@ -918,6 +956,28 @@ fn eval_filter(
                 RowRef::Grid(rid) => {
                     w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
                 }
+                _ => false,
+            },
+            Collection::Ideologies => match row {
+                RowRef::Ideology(rid) => {
+                    w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
+                }
+                _ => false,
+            },
+            Collection::Levies => match row {
+                RowRef::Levy(idx) => w
+                    .levies
+                    .get(idx)
+                    .map(|l| l.actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Supplies => match row {
+                RowRef::Supply(idx) => w
+                    .supply_trains
+                    .get(idx)
+                    .map(|s| s.actor_id == aid)
+                    .unwrap_or(false),
                 _ => false,
             },
         },
@@ -1148,6 +1208,33 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "loss_w",
             "powered",
             "poles",
+        ],
+        Collection::Ideologies => &[
+            "region",
+            "ethos",
+            "commons_guild",
+            "eco_ind",
+            "open_secret",
+            "auto_state",
+            "weariness",
+            "tension",
+            "drift",
+        ],
+        Collection::Levies => &[
+            "id", "name", "actor", "home", "target", "status", "members", "gear", "supply",
+            "morale", "strength", "x", "y",
+        ],
+        Collection::Supplies => &[
+            "id",
+            "levy",
+            "actor",
+            "origin",
+            "mode",
+            "rations",
+            "returning",
+            "intercepted",
+            "x",
+            "y",
         ],
     }
 }
@@ -1940,6 +2027,106 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Ideologies => {
+            let RowRef::Ideology(rid) = row else {
+                return None;
+            };
+            let st = w.region_ideologies.get(&rid)?;
+            match f.as_str() {
+                "id" | "region" | "region_id" => Some(FieldValue::Entity(st.region_id)),
+                "name" | "region_name" => w
+                    .graph
+                    .regions
+                    .get(&st.region_id)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "actor" | "actor_id" | "ctrl" | "controller" => w
+                    .graph
+                    .region_controller
+                    .get(&st.region_id)
+                    .copied()
+                    .flatten()
+                    .map(FieldValue::Entity),
+                "ethos" | "dominant_ethos" => Some(FieldValue::Text(st.dominant_ethos.clone())),
+                "commons_guild" | "commons_vs_guild" => {
+                    Some(FieldValue::Int(st.profile.commons_vs_guild as i64))
+                }
+                "eco_ind" | "ecology_vs_industry" => {
+                    Some(FieldValue::Int(st.profile.ecology_vs_industry as i64))
+                }
+                "open_secret" | "open_vs_secret" => {
+                    Some(FieldValue::Int(st.profile.open_vs_secret as i64))
+                }
+                "auto_state" | "autonomy_vs_state" => {
+                    Some(FieldValue::Int(st.profile.autonomy_vs_state as i64))
+                }
+                "weariness" | "war_weariness" => Some(FieldValue::Int(st.war_weariness as i64)),
+                "tension" | "tension_score" => Some(FieldValue::Int(st.tension_score as i64)),
+                "drift" | "drift_summary" => Some(FieldValue::Text(st.drift_summary.clone())),
+                _ => None,
+            }
+        }
+        Collection::Levies => {
+            let RowRef::Levy(idx) = row else {
+                return None;
+            };
+            let l = w.levies.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(l.id as i64)),
+                "name" => Some(FieldValue::Text(l.name.clone())),
+                "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(l.actor_id)),
+                "home" | "home_region" | "home_region_id" => {
+                    Some(FieldValue::Entity(l.home_region_id))
+                }
+                "target" | "target_region" | "target_region_id" => {
+                    Some(FieldValue::Entity(l.target_region_id))
+                }
+                "status" => Some(FieldValue::Text(l.status.code().to_string())),
+                "status_label" => Some(FieldValue::Text(l.status.label().to_string())),
+                "members" | "member_count" | "size" => {
+                    Some(FieldValue::Int(l.member_person_ids.len() as i64))
+                }
+                "gear" | "gear_tier" => Some(FieldValue::Text(l.gear_tier.code().to_string())),
+                "gear_label" => Some(FieldValue::Text(l.gear_label.clone())),
+                "gear_units" | "gear_units_crafted" => {
+                    Some(FieldValue::Int(l.gear_units_crafted as i64))
+                }
+                "supply" | "rations" | "supply_rations" => {
+                    Some(FieldValue::Int(l.supply_rations as i64))
+                }
+                "morale" | "mor" => Some(FieldValue::Int(l.morale as i64)),
+                "strength" | "str" | "strength_score" => {
+                    Some(FieldValue::Int(l.strength_score as i64))
+                }
+                "x" => Some(FieldValue::Float(l.x as f64)),
+                "y" => Some(FieldValue::Float(l.y as f64)),
+                "tick" | "created_tick" => Some(FieldValue::Int(l.created_tick as i64)),
+                _ => None,
+            }
+        }
+        Collection::Supplies => {
+            let RowRef::Supply(idx) = row else {
+                return None;
+            };
+            let s = w.supply_trains.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(s.id as i64)),
+                "levy" | "levy_id" => Some(FieldValue::Int(s.levy_id as i64)),
+                "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(s.actor_id)),
+                "origin" | "origin_region" | "origin_region_id" => {
+                    Some(FieldValue::Entity(s.origin_region_id))
+                }
+                "mode" => Some(FieldValue::Text(s.mode.code().to_string())),
+                "mode_label" => Some(FieldValue::Text(s.mode.label().to_string())),
+                "rations" | "cargo" | "cargo_rations" => {
+                    Some(FieldValue::Int(s.cargo_rations as i64))
+                }
+                "returning" => Some(FieldValue::Bool(s.returning)),
+                "intercepted" => Some(FieldValue::Bool(s.intercepted)),
+                "x" => Some(FieldValue::Float(s.x as f64)),
+                "y" => Some(FieldValue::Float(s.y as f64)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -1956,7 +2143,7 @@ fn format_field_cell(
             "ep" => "ep:blind".into(),
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
             | "kin" | "input" | "input_item" | "tech" | "active_tech" | "codex"
-            | "codex_archive_id" => "-".into(),
+            | "codex_archive_id" | "target" | "target_region" | "target_region_id" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -2017,6 +2204,17 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .or_else(|| w.tech_blueprints.get(eid.0.saturating_sub(1) as usize))
             .map(|bp| bp.origin_region_id),
         Collection::Grids => Some(eid),
+        Collection::Ideologies => Some(eid),
+        Collection::Levies => w
+            .levies
+            .get(eid.0.saturating_sub(1) as usize)
+            .or_else(|| w.levies.iter().find(|l| l.id as u64 == eid.0))
+            .map(|l| l.home_region_id),
+        Collection::Supplies => w
+            .supply_trains
+            .get(eid.0.saturating_sub(1) as usize)
+            .or_else(|| w.supply_trains.iter().find(|s| s.id as u64 == eid.0))
+            .map(|s| s.origin_region_id),
         _ => None,
     }
 }
@@ -2975,9 +3173,278 @@ fn build_order_from_action(
             params.insert("region".into(), FieldValue::Entity(rid));
             Ok(("adopt_blueprint".into(), params))
         }
+        "raise_levy" | "levy" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_count = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "home", "from"]).and_then(extract_entity);
+            let mut count =
+                named_arg(&["count", "size", "members", "n"]).and_then(extract_count);
+            let mut target = named_arg(&["target", "to", "dest"]).and_then(extract_entity);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if region.is_none() {
+                if let Some(sr) = sel_region {
+                    if pos.len() >= 2
+                        && extract_explicit_entity(&pos[0].value).is_some()
+                        && extract_count(&pos[1].value).is_some()
+                    {
+                        region = extract_explicit_entity(&pos[0].value);
+                        idx = 1;
+                    } else {
+                        region = Some(sr);
+                    }
+                } else if let Some(first) = pos.first() {
+                    if let Some(r) = extract_entity(&first.value) {
+                        region = Some(r);
+                        idx = 1;
+                    }
+                }
+            }
+
+            for arg in &pos[idx..] {
+                if count.is_none() {
+                    if let Some(n) = extract_count(&arg.value) {
+                        count = Some(n);
+                        continue;
+                    }
+                }
+                if target.is_none() {
+                    if let Some(t) = extract_entity(&arg.value) {
+                        target = Some(t);
+                    }
+                }
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "raise_levy requires a region, e.g. `! raise_levy(e1, 8, e2)` or `@r[id=e1] ! raise_levy(8, e2)`"
+                    .to_string()
+            })?;
+            let cnt = count.unwrap_or(6);
+            if cnt <= 0 {
+                return Err("raise_levy count must be positive".to_string());
+            }
+
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("count".into(), FieldValue::Int(cnt));
+            if let Some(t) = target {
+                params.insert("target".into(), FieldValue::Entity(t));
+            }
+            Ok(("raise_levy".into(), params))
+        }
+        "march_levy" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_levy_id = if col == Collection::Levies {
+                w.levies
+                    .get(eid.0.saturating_sub(1) as usize)
+                    .or_else(|| w.levies.iter().find(|l| l.id as u64 == eid.0))
+                    .map(|l| l.id as i64)
+            } else {
+                None
+            };
+            let mut levy_id = named_arg(&["levy_id", "levy", "id"]).and_then(extract_levy_id);
+            let mut target = named_arg(&["target", "to", "region", "dest"]).and_then(extract_entity);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if levy_id.is_none() {
+                if let Some(slid) = sel_levy_id {
+                    if pos.len() >= 2
+                        && extract_levy_id(&pos[0].value).is_some()
+                        && extract_entity(&pos[1].value).is_some()
+                    {
+                        levy_id = extract_levy_id(&pos[0].value);
+                        if target.is_none() {
+                            target = extract_entity(&pos[1].value);
+                        }
+                    } else {
+                        levy_id = Some(slid);
+                        if target.is_none() {
+                            if let Some(first) = pos.first() {
+                                target = extract_entity(&first.value);
+                            }
+                        }
+                    }
+                } else {
+                    if let Some(first) = pos.first() {
+                        levy_id = extract_levy_id(&first.value);
+                    }
+                    if target.is_none() {
+                        if let Some(second) = pos.get(1) {
+                            target = extract_entity(&second.value);
+                        }
+                    }
+                }
+            } else if target.is_none() {
+                if let Some(first) = pos.first() {
+                    target = extract_entity(&first.value);
+                }
+            }
+
+            let lid = levy_id.ok_or_else(|| {
+                "march_levy requires a levy_id, e.g. `! march_levy(1, e3)` or `@levy[id=1] ! march_levy(e3)`"
+                    .to_string()
+            })?;
+            let tid = target.ok_or_else(|| {
+                "march_levy requires a target region, e.g. `! march_levy(1, e3)` or `@levy[id=1] ! march_levy(e3)`"
+                    .to_string()
+            })?;
+
+            params.insert("levy_id".into(), FieldValue::Int(lid));
+            params.insert("target".into(), FieldValue::Entity(tid));
+            Ok(("march_levy".into(), params))
+        }
+        "demobilize" | "disband" => {
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let sel_levy_id = if col == Collection::Levies {
+                w.levies
+                    .get(eid.0.saturating_sub(1) as usize)
+                    .or_else(|| w.levies.iter().find(|l| l.id as u64 == eid.0))
+                    .map(|l| l.id as i64)
+            } else {
+                None
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let lid = named_arg(&["levy_id", "levy", "id"])
+                .and_then(extract_levy_id)
+                .or_else(|| pos.first().and_then(|a| extract_levy_id(&a.value)))
+                .or(sel_levy_id)
+                .ok_or_else(|| {
+                    "demobilize requires a levy_id, e.g. `! demobilize(1)` or `@levy[id=1] ! demobilize`"
+                        .to_string()
+                })?;
+
+            params.insert("levy_id".into(), FieldValue::Int(lid));
+            Ok(("demobilize".into(), params))
+        }
+        "dispatch_supply" | "resupply" => {
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let sel_levy_id = match col {
+                Collection::Levies => w
+                    .levies
+                    .get(eid.0.saturating_sub(1) as usize)
+                    .or_else(|| w.levies.iter().find(|l| l.id as u64 == eid.0))
+                    .map(|l| l.id as i64),
+                Collection::Supplies => w
+                    .supply_trains
+                    .get(eid.0.saturating_sub(1) as usize)
+                    .or_else(|| w.supply_trains.iter().find(|s| s.id as u64 == eid.0))
+                    .map(|s| s.levy_id as i64),
+                _ => None,
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let lid = named_arg(&["levy_id", "levy", "id"])
+                .and_then(extract_levy_id)
+                .or_else(|| pos.first().and_then(|a| extract_levy_id(&a.value)))
+                .or(sel_levy_id)
+                .ok_or_else(|| {
+                    "dispatch_supply requires a levy_id, e.g. `! dispatch_supply(1)` or `@levy[id=1] ! dispatch_supply`"
+                        .to_string()
+                })?;
+
+            params.insert("levy_id".into(), FieldValue::Int(lid));
+            Ok(("dispatch_supply".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id))"
         )),
+    }
+}
+
+fn parse_levy_id_str(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("levy:")
+        .or_else(|| trimmed.strip_prefix("LEVY:"))
+        .or_else(|| trimmed.strip_prefix("levy"))
+        .or_else(|| trimmed.strip_prefix("LEVY"))
+        .or_else(|| trimmed.strip_prefix('l'))
+        .or_else(|| trimmed.strip_prefix('L'))
+        .unwrap_or(trimmed);
+    stripped.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+fn extract_levy_id(v: &ValueLit) -> Option<i64> {
+    match v {
+        ValueLit::Int(n) if *n > 0 => Some(*n),
+        ValueLit::Ident(s) | ValueLit::Str(s) => parse_levy_id_str(s),
+        _ => None,
     }
 }
 
@@ -3991,5 +4458,190 @@ mod tests {
             adopt_orders[2].params.get("region"),
             Some(&FieldValue::Entity(second_rid))
         );
+    }
+
+    #[test]
+    fn siltlang_exec_ideology_levy_supply_and_demobilize() {
+        let (state, bundle) =
+            AppState::bootstrap("conflict_siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 12;
+        let own_regions = rt.engine.world.graph.actor_regions(aid);
+        let own_rid = own_regions[0];
+        let target_rid = rt
+            .engine
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&rid| rid != own_rid)
+            .unwrap_or(own_rid);
+
+        // 1. Default @ideol, @levy, and @supply queries return exact TSV headers
+        let ideol_q = parse_siltlang_stmt("@ideol").expect("parse @ideol");
+        let ideol_out = exec_stmt(&mut rt, aid, ideol_q).expect("exec @ideol");
+        assert_eq!(
+            ideol_out.lines().next().unwrap_or(""),
+            "region\tethos\tcommons_guild\teco_ind\topen_secret\tauto_state\tweariness\ttension\tdrift"
+        );
+
+        let ideol_own_q =
+            parse_siltlang_stmt("@ideol[own]{region,ethos,tension}").expect("parse @ideol[own]");
+        let ideol_own_out = exec_stmt(&mut rt, aid, ideol_own_q).expect("exec @ideol[own]");
+        assert_eq!(
+            ideol_own_out.lines().next().unwrap_or(""),
+            "region\tethos\ttension"
+        );
+
+        let levy_q = parse_siltlang_stmt("@levy").expect("parse @levy");
+        let levy_out = exec_stmt(&mut rt, aid, levy_q).expect("exec @levy");
+        assert_eq!(
+            levy_out.lines().next().unwrap_or(""),
+            "id\tname\tactor\thome\ttarget\tstatus\tmembers\tgear\tsupply\tmorale\tstrength\tx\ty"
+        );
+
+        let supply_q = parse_siltlang_stmt("@supply").expect("parse @supply");
+        let supply_out = exec_stmt(&mut rt, aid, supply_q).expect("exec @supply");
+        assert_eq!(
+            supply_out.lines().next().unwrap_or(""),
+            "id\tlevy\tactor\torigin\tmode\trations\treturning\tintercepted\tx\ty"
+        );
+
+        // 2. Standalone and targeted raise_levy orders
+        let rl1 = parse_siltlang_stmt(&format!("! raise_levy({own_rid}, 6, {target_rid})"))
+            .expect("parse standalone raise_levy");
+        let rl1_out = exec_stmt(&mut rt, aid, rl1).expect("exec standalone raise_levy");
+        assert!(rl1_out.contains("raise_levy") && rl1_out.contains("queued"));
+
+        let rl2 = parse_siltlang_stmt(&format!("@r[id={own_rid}] ! raise_levy(4, {target_rid})"))
+            .expect("parse targeted raise_levy");
+        let rl2_out = exec_stmt(&mut rt, aid, rl2).expect("exec targeted raise_levy");
+        assert!(rl2_out.contains("raise_levy") && rl2_out.contains("queued"));
+
+        let raise_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "raise_levy")
+            .collect();
+        assert_eq!(raise_orders.len(), 2, "expected 2 queued raise_levy orders");
+        assert_eq!(
+            raise_orders[0].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            raise_orders[0].params.get("count"),
+            Some(&FieldValue::Int(6))
+        );
+        assert_eq!(
+            raise_orders[0].params.get("target"),
+            Some(&FieldValue::Entity(target_rid))
+        );
+        assert_eq!(
+            raise_orders[1].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            raise_orders[1].params.get("count"),
+            Some(&FieldValue::Int(4))
+        );
+        assert_eq!(
+            raise_orders[1].params.get("target"),
+            Some(&FieldValue::Entity(target_rid))
+        );
+
+        // 3. Step simulation so levies materialize, then query @levy and issue march/supply/demobilize
+        rt.engine.step_n(1);
+        assert!(
+            !rt.engine.world.levies.is_empty(),
+            "expected at least one levy after stepping raise_levy"
+        );
+        let first_levy_id = rt.engine.world.levies[0].id as i64;
+
+        let levy_by_id = parse_siltlang_stmt(&format!(
+            "@levy[id={first_levy_id}]{{id,name,actor,home,status,members,gear,supply,morale,strength}}"
+        ))
+        .expect("parse @levy[id=...]");
+        let levy_by_id_out = exec_stmt(&mut rt, aid, levy_by_id).expect("exec @levy[id=...]");
+        assert_eq!(levy_by_id_out.lines().count(), 2);
+
+        let levy_own =
+            parse_siltlang_stmt("@levy[own]{id,name,status,members}").expect("parse @levy[own]");
+        let levy_own_out = exec_stmt(&mut rt, aid, levy_own).expect("exec @levy[own]");
+        assert!(!levy_own_out.contains("(0 rows)"));
+
+        let ml = parse_siltlang_stmt(&format!("! march_levy({first_levy_id}, {target_rid})"))
+            .expect("parse march_levy");
+        let ml_out = exec_stmt(&mut rt, aid, ml).expect("exec march_levy");
+        assert!(ml_out.contains("march_levy") && ml_out.contains("queued"));
+
+        let ds = parse_siltlang_stmt(&format!("! dispatch_supply({first_levy_id})"))
+            .expect("parse dispatch_supply");
+        let ds_out = exec_stmt(&mut rt, aid, ds).expect("exec dispatch_supply");
+        assert!(ds_out.contains("dispatch_supply") && ds_out.contains("queued"));
+
+        let dm = parse_siltlang_stmt(&format!("! demobilize({first_levy_id})"))
+            .expect("parse demobilize");
+        let dm_out = exec_stmt(&mut rt, aid, dm).expect("exec demobilize");
+        assert!(dm_out.contains("demobilize") && dm_out.contains("queued"));
+
+        let dm_targeted =
+            parse_siltlang_stmt(&format!("@levy[id={first_levy_id}] ! disband"))
+                .expect("parse targeted disband");
+        let dm_targeted_out = exec_stmt(&mut rt, aid, dm_targeted).expect("exec targeted disband");
+        assert!(dm_targeted_out.contains("demobilize") && dm_targeted_out.contains("queued"));
+
+        let march_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "march_levy")
+            .collect();
+        assert_eq!(march_orders.len(), 1);
+        assert_eq!(
+            march_orders[0].params.get("levy_id"),
+            Some(&FieldValue::Int(first_levy_id))
+        );
+        assert_eq!(
+            march_orders[0].params.get("target"),
+            Some(&FieldValue::Entity(target_rid))
+        );
+
+        let supply_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "dispatch_supply")
+            .collect();
+        assert_eq!(supply_orders.len(), 1);
+        assert_eq!(
+            supply_orders[0].params.get("levy_id"),
+            Some(&FieldValue::Int(first_levy_id))
+        );
+
+        let demob_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "demobilize")
+            .collect();
+        assert_eq!(demob_orders.len(), 2);
+        assert_eq!(
+            demob_orders[0].params.get("levy_id"),
+            Some(&FieldValue::Int(first_levy_id))
+        );
+        assert_eq!(
+            demob_orders[1].params.get("levy_id"),
+            Some(&FieldValue::Int(first_levy_id))
+        );
+
+        // 4. Step simulation to verify dispatch_supply / demobilize execute cleanly
+        rt.engine.step_n(1);
     }
 }

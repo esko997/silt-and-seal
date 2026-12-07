@@ -229,6 +229,7 @@
         <button class="tab" data-tab="conspiracy">[PLOTS]</button>
         <button class="tab" data-tab="archives">[ARCHIVES]</button>
         <button class="tab" data-tab="tech" id="tab-btn-tech">[TECH]</button>
+        <button class="tab" data-tab="war" id="tab-btn-war">[WAR]</button>
         <button class="tab" data-tab="gm">[GM]</button>
       </nav>
 
@@ -245,6 +246,9 @@
       <div class="tab-body" id="tab-archives"></div>
       <div id="tab-tech" class="tab-body tab-panel" hidden>
         <div class="empty-hint">Awaiting basin technology blueprints &amp; conductive power grids…</div>
+      </div>
+      <div id="tab-war" class="tab-body tab-panel" hidden>
+        <div class="empty-hint">Awaiting citizen levies, physical supply convoys &amp; ideological telemetry…</div>
       </div>
       <div class="tab-body" id="tab-gm"></div>
     </aside>
@@ -291,7 +295,7 @@
       </div>
       <div class="finder-search-row">
         <span class="finder-prompt">&gt;</span>
-        <input id="finder-input" type="text" placeholder="Search settlements, workplaces, skills, tech blueprints, citizens, mineral seams, herds, factions…" autocomplete="off" spellcheck="false" />
+        <input id="finder-input" type="text" placeholder="Search settlements, workplaces, skills, tech blueprints, levies, citizens, mineral seams, herds, factions…" autocomplete="off" spellcheck="false" />
       </div>
       <div class="finder-categories" id="finder-categories" role="tablist" aria-label="Finder Categories">
         <button type="button" class="chip active" data-finder-cat="all">[ALL]</button>
@@ -299,6 +303,7 @@
         <button type="button" class="chip" data-finder-cat="workplace">[WORKPLACES]</button>
         <button type="button" class="chip" data-finder-cat="skill">[SKILLS]</button>
         <button type="button" class="chip" data-finder-cat="tech" data-cat="tech">[TECH]</button>
+        <button type="button" class="chip" data-finder-cat="levy" data-cat="levy">[LEVIES]</button>
         <button type="button" class="chip" data-finder-cat="citizen">[CITIZENS]</button>
         <button type="button" class="chip" data-finder-cat="seam">[SEAMS]</button>
         <button type="button" class="chip" data-finder-cat="herd">[HERDS]</button>
