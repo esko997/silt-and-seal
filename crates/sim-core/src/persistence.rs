@@ -2,29 +2,35 @@ use crate::engine::SimEngine;
 use protocol::WorldEvent;
 use rusqlite::{params, Connection};
 use std::path::Path;
+use std::sync::Mutex;
 
 pub struct SqliteStore {
-    conn: Connection,
+    conn: Mutex<Connection>,
 }
 
 impl SqliteStore {
     pub fn open(path: impl AsRef<Path>) -> rusqlite::Result<Self> {
         let conn = Connection::open(path)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
-        let store = Self { conn };
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
         store.init_schema()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn: Mutex::new(conn),
+        };
         store.init_schema()?;
         Ok(store)
     }
 
     fn init_schema(&self) -> rusqlite::Result<()> {
-        self.conn.execute_batch(
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS world_meta (
                 world_id TEXT PRIMARY KEY,
@@ -71,19 +77,21 @@ impl SqliteStore {
         let world_json = serde_json::to_string(&engine.world).unwrap();
         let modules_json = serde_json::to_string(&mstates).unwrap();
 
-        self.conn.execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
             "INSERT OR REPLACE INTO world_meta (world_id, seed, current_tick, state_hash) VALUES (?1, ?2, ?3, ?4)",
             params![engine.world.world_id, engine.world.seed as i64, engine.world.tick as i64, hash],
         )?;
-        self.conn.execute(
+        conn.execute(
             "INSERT OR REPLACE INTO snapshots (tick, world_json, modules_json, state_hash) VALUES (?1, ?2, ?3, ?4)",
             params![engine.world.tick as i64, world_json, modules_json, hash],
         )?;
         Ok(())
     }
 
-    pub fn append_events(&mut self, events: &[WorldEvent]) -> rusqlite::Result<()> {
-        let tx = self.conn.transaction()?;
+    pub fn append_events(&self, events: &[WorldEvent]) -> rusqlite::Result<()> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
         {
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO events (seq, tick, source_module, kind, chronicle_tier, primary_entity, payload_json)
@@ -106,7 +114,45 @@ impl SqliteStore {
     }
 
     pub fn event_count(&self) -> rusqlite::Result<i64> {
-        self.conn
-            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+    }
+
+    pub fn record_thought(&self, tick: u64, actor_id: protocol::ActorId, body: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO agent_thoughts (tick, actor_id, body) VALUES (?1, ?2, ?3)",
+            params![tick as i64, actor_id.0 as i64, body],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_thoughts(&self, limit: usize) -> rusqlite::Result<Vec<protocol::ThoughtRecord>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT tick, actor_id, body FROM agent_thoughts ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit as i64], |r| {
+            Ok(protocol::ThoughtRecord {
+                tick: r.get::<_, i64>(0)? as u64,
+                actor_id: protocol::EntityId(r.get::<_, i64>(1)? as u64),
+                body: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out.reverse();
+        Ok(out)
+    }
+
+    pub fn record_gm_action(&self, tick: u64, action: &str, payload: &serde_json::Value) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "INSERT INTO gm_actions (tick, action, payload_json) VALUES (?1, ?2, ?3)",
+            params![tick as i64, action, payload.to_string()],
+        )?;
+        Ok(())
     }
 }

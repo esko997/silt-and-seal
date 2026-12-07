@@ -6,6 +6,8 @@ members = [
     "crates/sim-core",
     "crates/sim-modules",
     "crates/sim-soak",
+    "crates/server",
+    "crates/cli",
 ]
 
 [workspace.package]
@@ -22,6 +24,12 @@ rand_chacha = "0.3"
 sha2 = "0.10"
 hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors"] }
+clap = { version = "4", features = ["derive", "env"] }
+ureq = { version = "3", features = ["json"] }
+serde_yaml = "0.9"
 
 protocol = { path = "crates/protocol" }
 policy-dsl = { path = "crates/policy-dsl" }

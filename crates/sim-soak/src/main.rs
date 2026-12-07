@@ -295,7 +295,7 @@ fn run_seed(seed: u64, ticks: u64) -> SeedReport {
 
     // Verify SQLite snapshot + event persistence on first seed
     if seed == 1001 {
-        let mut store = SqliteStore::open_in_memory().expect("sqlite in-memory");
+        let store = SqliteStore::open_in_memory().expect("sqlite in-memory");
         store.save_snapshot(&engine).expect("save snapshot");
         store.append_events(&engine.bus.history).expect("append events");
         let cnt = store.event_count().expect("event count") as usize;

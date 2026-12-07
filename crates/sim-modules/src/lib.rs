@@ -37,7 +37,7 @@ mod tests {
 
         assert_eq!(e1.state_hash(), e2.state_hash());
 
-        let mut store = SqliteStore::open_in_memory().unwrap();
+        let store = SqliteStore::open_in_memory().unwrap();
         store.save_snapshot(&e1).unwrap();
         store.append_events(&e1.bus.history).unwrap();
         assert_eq!(store.event_count().unwrap() as usize, e1.bus.history.len());

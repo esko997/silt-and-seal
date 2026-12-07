@@ -1,0 +1,43 @@
+pub mod handlers_actor;
+pub mod handlers_spectator;
+pub mod state;
+
+use axum::routing::{delete, get, post};
+use axum::Router;
+use state::AppState;
+use tower_http::cors::CorsLayer;
+
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(|| async { "ok" }))
+        // Actor BYOA endpoints (per-actor Bearer token, strictly EpistemicLedger-scoped)
+        .route("/v1/actor/status", get(handlers_actor::get_status))
+        .route("/v1/actor/map", get(handlers_actor::get_map))
+        .route("/v1/actor/inspect/{id}", get(handlers_actor::get_inspect))
+        .route("/v1/actor/ledger", get(handlers_actor::get_ledger))
+        .route("/v1/actor/court", get(handlers_actor::get_court))
+        .route("/v1/actor/archives", get(handlers_actor::get_archives).post(handlers_actor::post_archive_write))
+        .route("/v1/actor/archives/{entry_id}", get(handlers_actor::get_archive_read))
+        .route("/v1/actor/policies", get(handlers_actor::get_policies).post(handlers_actor::post_policy_set))
+        .route("/v1/actor/policies/validate", post(handlers_actor::post_policy_validate))
+        .route("/v1/actor/policies/{name}", delete(handlers_actor::delete_policy))
+        .route("/v1/actor/orders", post(handlers_actor::post_order))
+        .route("/v1/actor/couriers", get(handlers_actor::get_couriers))
+        .route("/v1/actor/couriers/{id}", get(handlers_actor::get_courier_read))
+        .route("/v1/actor/couriers/send", post(handlers_actor::post_courier_send))
+        .route("/v1/actor/thoughts", post(handlers_actor::post_thought))
+        .route("/v1/actor/schema", get(handlers_actor::get_schema))
+        .route("/v1/actor/wait", get(handlers_actor::get_wait))
+        .route("/v1/actor/events", get(handlers_actor::ws_actor_events))
+        // Spectator & Game Master endpoints (gm_token, full TruthRegistry access)
+        .route("/v1/spectator/state", get(handlers_spectator::get_state))
+        .route("/v1/spectator/epistemic-diff", get(handlers_spectator::get_epistemic_diff))
+        .route("/v1/spectator/couriers", get(handlers_spectator::get_all_couriers))
+        .route("/v1/spectator/thoughts", get(handlers_spectator::get_thoughts))
+        .route("/v1/spectator/chronicle", get(handlers_spectator::get_chronicle))
+        .route("/v1/spectator/stream", get(handlers_spectator::ws_spectator_stream))
+        .route("/v1/gm/clock", post(handlers_spectator::post_gm_clock))
+        .route("/v1/gm/inject", post(handlers_spectator::post_gm_inject))
+        .layer(CorsLayer::permissive())
+        .with_state(state)
+}

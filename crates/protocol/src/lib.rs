@@ -1,3 +1,4 @@
+pub mod api;
 pub mod archive;
 pub mod epistemic;
 pub mod events;
@@ -5,6 +6,7 @@ pub mod ids;
 pub mod schema;
 pub mod vec_map;
 
+pub use api::*;
 pub use archive::*;
 pub use epistemic::*;
 pub use events::*;

@@ -1,0 +1,334 @@
+use protocol::*;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sim_core::*;
+use sim_modules::default_v1_modules;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, RwLock};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WakeupConfig {
+    pub periodic_every_ticks: u64,
+    pub max_wakeups_per_hour: usize,
+    pub min_gap_ticks: u64,
+    pub decree_bandwidth_per_season: u32,
+}
+
+impl Default for WakeupConfig {
+    fn default() -> Self {
+        Self {
+            periodic_every_ticks: 30,
+            max_wakeups_per_hour: 12,
+            min_gap_ticks: 3,
+            decree_bandwidth_per_season: 6,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenBundle {
+    pub world_id: String,
+    pub gm_token: String,
+    pub actors: BTreeMap<String, ActorTokenEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActorTokenEntry {
+    pub actor_id: ActorId,
+    pub actor_name: String,
+    pub token: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ActorWakeTracker {
+    pub last_wake_tick: u64,
+    pub recent_wake_times: VecDeque<Instant>,
+    pub pending_ticket: Option<WakeTicket>,
+    pub decrees_used_season: u32,
+    pub last_season_index: u64,
+}
+
+pub struct ServerRuntime {
+    pub engine: SimEngine,
+    pub store: SqliteStore,
+    pub paused: bool,
+    pub tick_ms: u64,
+    pub wakeup_cfg: WakeupConfig,
+    pub gm_token: String,
+    pub token_to_actor: BTreeMap<String, ActorId>,
+    pub actor_to_token: BTreeMap<ActorId, String>,
+    pub wake_trackers: BTreeMap<ActorId, ActorWakeTracker>,
+    pub wake_channels: BTreeMap<ActorId, broadcast::Sender<WakeTicket>>,
+    pub spectator_tx: broadcast::Sender<String>,
+    pub last_persisted_seq: u64,
+}
+
+#[derive(Clone)]
+pub struct AppState {
+    pub inner: Arc<RwLock<ServerRuntime>>,
+}
+
+impl AppState {
+    pub fn bootstrap(
+        world_id: impl Into<String>,
+        seed: u64,
+        db_path: Option<&Path>,
+        tick_ms: u64,
+        paused: bool,
+    ) -> Result<(Self, TokenBundle), String> {
+        let wid = world_id.into();
+        let cfg = LegendsConfig::default();
+        let (world, bus) = LegendsGenerator::generate(wid.clone(), seed, &cfg);
+        let engine = SimEngine::new(world, bus, default_v1_modules());
+
+        let store = match db_path {
+            Some(p) => SqliteStore::open(p).map_err(|e| e.to_string())?,
+            None => SqliteStore::open_in_memory().map_err(|e| e.to_string())?,
+        };
+        store.save_snapshot(&engine).map_err(|e| e.to_string())?;
+        store
+            .append_events(&engine.bus.history)
+            .map_err(|e| e.to_string())?;
+        let last_persisted_seq = engine.bus.next_seq;
+
+        let gm_token = derive_token(seed, "gm", 0);
+        let mut token_to_actor = BTreeMap::new();
+        let mut actor_to_token = BTreeMap::new();
+        let mut wake_trackers = BTreeMap::new();
+        let mut wake_channels = BTreeMap::new();
+        let mut actor_entries = BTreeMap::new();
+
+        for (&aid, actor) in &engine.world.graph.actors {
+            let tok = derive_token(seed, &actor.name, aid.0);
+            token_to_actor.insert(tok.clone(), aid);
+            actor_to_token.insert(aid, tok.clone());
+            wake_trackers.insert(aid, ActorWakeTracker::default());
+            let (tx, _) = broadcast::channel(16);
+            wake_channels.insert(aid, tx);
+            actor_entries.insert(
+                actor.name.clone(),
+                ActorTokenEntry {
+                    actor_id: aid,
+                    actor_name: actor.name.clone(),
+                    token: tok,
+                },
+            );
+        }
+
+        let (spectator_tx, _) = broadcast::channel(64);
+        let bundle = TokenBundle {
+            world_id: wid,
+            gm_token: gm_token.clone(),
+            actors: actor_entries,
+        };
+
+        let rt = ServerRuntime {
+            engine,
+            store,
+            paused,
+            tick_ms: tick_ms.max(50),
+            wakeup_cfg: WakeupConfig::default(),
+            gm_token,
+            token_to_actor,
+            actor_to_token,
+            wake_trackers,
+            wake_channels,
+            spectator_tx,
+            last_persisted_seq,
+        };
+
+        Ok((
+            Self {
+                inner: Arc::new(RwLock::new(rt)),
+            },
+            bundle,
+        ))
+    }
+
+    /// Advance the simulation by one tick, persist events/snapshots, notify spectators & wake scheduler.
+    pub async fn step_once(&self) {
+        let mut rt = self.inner.write().await;
+        rt.step_one_tick_locked();
+    }
+
+    pub fn spawn_clock_loop(&self) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let (paused, sleep_ms) = {
+                    let rt = state.inner.read().await;
+                    (rt.paused, rt.tick_ms)
+                };
+                tokio::time::sleep(Duration::from_millis(sleep_ms.min(250))).await;
+                if paused {
+                    continue;
+                }
+                if sleep_ms > 250 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms - 250)).await;
+                }
+                let still_running = !state.inner.read().await.paused;
+                if still_running {
+                    state.step_once().await;
+                }
+            }
+        })
+    }
+}
+
+impl ServerRuntime {
+    pub fn step_one_tick_locked(&mut self) {
+        self.engine.tick();
+        let tick = self.engine.world.tick;
+        let season = self.engine.world.season();
+        let season_idx = tick / 30;
+
+        // Ensure newly splintered actors (from coups!) get tokens and wake channels automatically
+        let new_actors: Vec<(ActorId, String)> = self
+            .engine
+            .world
+            .graph
+            .actors
+            .iter()
+            .filter(|(aid, _)| !self.actor_to_token.contains_key(aid))
+            .map(|(&aid, a)| (aid, a.name.clone()))
+            .collect();
+        for (aid, name) in new_actors {
+            let tok = derive_token(self.engine.world.seed, &name, aid.0);
+            self.token_to_actor.insert(tok.clone(), aid);
+            self.actor_to_token.insert(aid, tok);
+            self.wake_trackers.insert(aid, ActorWakeTracker::default());
+            let (tx, _) = broadcast::channel(16);
+            self.wake_channels.insert(aid, tx);
+        }
+
+        // Persist newly emitted events & periodic snapshot
+        let new_events: Vec<WorldEvent> = self
+            .engine
+            .bus
+            .current_tick_events
+            .iter()
+            .filter(|e| e.seq > self.last_persisted_seq)
+            .cloned()
+            .collect();
+        if !new_events.is_empty() {
+            let _ = self.store.append_events(&new_events);
+            self.last_persisted_seq = self.engine.bus.next_seq;
+        }
+        if tick % 50 == 0 {
+            let _ = self.store.save_snapshot(&self.engine);
+        }
+
+        // Broadcast spectator tick delta
+        let delta = serde_json::json!({
+            "type": "tick",
+            "tick": tick,
+            "season": season,
+            "event_count": new_events.len(),
+            "notable": new_events.iter().filter(|e| e.chronicle_tier >= ChronicleTier::Notable).collect::<Vec<_>>(),
+        });
+        let _ = self.spectator_tx.send(delta.to_string());
+
+        // Evaluate budgeted Wake-Up Scheduler for each active actor
+        let now = Instant::now();
+        let hour_ago = now.checked_sub(Duration::from_secs(3600));
+        let actor_ids: Vec<ActorId> = self
+            .engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active)
+            .map(|a| a.id)
+            .collect();
+
+        for aid in actor_ids {
+            let tracker = self.wake_trackers.entry(aid).or_default();
+            if tracker.last_season_index != season_idx {
+                tracker.last_season_index = season_idx;
+                tracker.decrees_used_season = 0;
+            }
+            if let Some(cutoff) = hour_ago {
+                while tracker.recent_wake_times.front().map(|&t| t < cutoff).unwrap_or(false) {
+                    tracker.recent_wake_times.pop_front();
+                }
+            }
+
+            let mut reasons = Vec::new();
+            if self.wakeup_cfg.periodic_every_ticks > 0
+                && tick % self.wakeup_cfg.periodic_every_ticks == 0
+            {
+                reasons.push(WakeReason::PeriodicSeason);
+            }
+
+            // Collect high-priority alerts & experiment completions emitted on this tick
+            if let Some(ledger) = self.engine.world.ledgers.get(&aid) {
+                for alert in ledger.pending_alerts.iter().filter(|a| a.tick == tick) {
+                    if alert.tag == "courier_arrived" {
+                        if let Some(cid) = alert.entity_id {
+                            reasons.push(WakeReason::CourierArrivedDiplomatic(cid));
+                        }
+                    } else if alert.tag == "audit_discrepancy" {
+                        if let Some(rid) = alert.entity_id {
+                            reasons.push(WakeReason::AuditDiscrepancyFound(rid));
+                        }
+                    } else if alert.tag == "experiment_done" {
+                        if let Some(rid) = alert.entity_id {
+                            reasons.push(WakeReason::ExperimentCompleted(rid));
+                        }
+                    } else if alert.severity == AlertSeverity::High {
+                        reasons.push(WakeReason::AlertHigh(alert.tag.clone()));
+                    }
+                }
+            }
+
+            if reasons.is_empty() {
+                continue;
+            }
+            let within_gap = tick.saturating_sub(tracker.last_wake_tick) < self.wakeup_cfg.min_gap_ticks;
+            let over_hourly_budget = tracker.recent_wake_times.len() >= self.wakeup_cfg.max_wakeups_per_hour;
+            if within_gap || over_hourly_budget {
+                continue;
+            }
+
+            tracker.last_wake_tick = tick;
+            tracker.recent_wake_times.push_back(now);
+            let ticket = WakeTicket {
+                actor_id: aid,
+                tick,
+                season,
+                reasons,
+            };
+            tracker.pending_ticket = Some(ticket.clone());
+            if let Some(tx) = self.wake_channels.get(&aid) {
+                let _ = tx.send(ticket);
+            }
+        }
+    }
+
+    pub fn consume_decree_budget(&mut self, actor_id: ActorId) -> Result<(u32, u32), (u32, u32)> {
+        let season_idx = self.engine.world.tick / 30;
+        let limit = self.wakeup_cfg.decree_bandwidth_per_season;
+        let tracker = self.wake_trackers.entry(actor_id).or_default();
+        if tracker.last_season_index != season_idx {
+            tracker.last_season_index = season_idx;
+            tracker.decrees_used_season = 0;
+        }
+        if tracker.decrees_used_season >= limit {
+            return Err((tracker.decrees_used_season, limit));
+        }
+        tracker.decrees_used_season += 1;
+        Ok((tracker.decrees_used_season, limit))
+    }
+}
+
+fn derive_token(seed: u64, label: &str, id: u64) -> String {
+    let mut h = Sha256::new();
+    h.update(seed.to_le_bytes());
+    h.update(label.as_bytes());
+    h.update(id.to_le_bytes());
+    let digest = hex::encode(h.finalize());
+    format!("silt_{}", &digest[..24])
+}
