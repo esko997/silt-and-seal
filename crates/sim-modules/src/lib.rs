@@ -9,6 +9,7 @@ pub mod nonstate_v1;
 pub mod people_v1;
 pub mod politics_v1;
 pub mod pops_v1;
+pub mod tech_v2;
 pub mod workplaces_v2;
 pub mod worldmap_v2;
 
@@ -25,6 +26,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(city_v1::CityV1::default()),
         Box::new(people_v1::PeopleV1::default()),
         Box::new(workplaces_v2::WorkplacesV2Module),
+        Box::new(tech_v2::TechV2Module::new()),
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
@@ -2873,5 +2875,427 @@ mod tests {
             level_after > level_before,
             "expected apprentice to keep leveling custom guild skill ({level_before} -> {level_after})"
         );
+    }
+
+    #[test]
+    fn physics_evaluator_rejects_impossible_materials_and_proves_hydro_without_coal() {
+        // 1. Empty blueprint rejected
+        let empty = evaluate_blueprint(&[]);
+        assert!(!empty.viable);
+        assert!(empty.failure_reason.is_some());
+
+        // 2. Coal inside a Wood HeatVessel melts/burns and must fail cleanly
+        let wood_boiler = evaluate_blueprint(&[Coupler::HeatVessel {
+            fuel: MaterialKind::Coal,
+            vessel_mat: MaterialKind::Wood,
+        }]);
+        assert!(!wood_boiler.viable, "Coal in Wood vessel must be rejected");
+        assert!(
+            wood_boiler
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("melt_temp"),
+            "expected melt_temp failure reason, got {:?}",
+            wood_boiler.failure_reason
+        );
+
+        // 3. Wood steam chamber lacks pressure_seal (< 550)
+        let wood_steam = evaluate_blueprint(&[
+            Coupler::HeatVessel {
+                fuel: MaterialKind::Coal,
+                vessel_mat: MaterialKind::Iron,
+            },
+            Coupler::PressureToTorque {
+                fluid: "steam".into(),
+                chamber_mat: MaterialKind::Wood,
+            },
+        ]);
+        assert!(!wood_steam.viable, "Wood steam chamber must fail pressure_seal check");
+        assert!(
+            wood_steam
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("pressure_seal"),
+            "expected pressure_seal failure reason, got {:?}",
+            wood_steam.failure_reason
+        );
+
+        // 4. Non-conductive Wood dynamo coil fails conductivity check (< 200)
+        let wood_coil = evaluate_blueprint(&[
+            Coupler::PressureToTorque {
+                fluid: "water".into(),
+                chamber_mat: MaterialKind::Wood,
+            },
+            Coupler::TorqueToCurrent {
+                coil_mat: MaterialKind::Wood,
+                core_mat: MaterialKind::Iron,
+            },
+        ]);
+        assert!(!wood_coil.viable, "Wood coil must fail conductivity check");
+        assert!(
+            wood_coil
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("conductivity"),
+            "expected conductivity failure reason, got {:?}",
+            wood_coil.failure_reason
+        );
+
+        // 5. Hydro-Electric Dynamo produces electrical grid power with ZERO coal!
+        let hydro_couplers = vec![
+            parse_coupler_spec("pressure_to_torque:water:wood").expect("water rotor spec"),
+            parse_coupler_spec("torque_to_current:copper:iron").expect("copper dynamo spec"),
+        ];
+        let hydro = evaluate_blueprint(&hydro_couplers);
+        assert!(hydro.viable, "Hydro-Electric Dynamo must be viable: {:?}", hydro.failure_reason);
+        assert_eq!(hydro.domain, TechDomain::ElectricalGrid);
+        assert!(hydro.power_watts >= 1100, "expected >= 1100W hydro torque, got {}", hydro.power_watts);
+        assert!(hydro.grid_watts >= 900, "expected >= 900W grid output, got {}", hydro.grid_watts);
+        assert!(
+            !hydro.required_materials.contains(&MaterialKind::Coal),
+            "Hydro-Electric Dynamo must not require Coal"
+        );
+        assert_eq!(hydro.skill_name, "Dynamo-Winding");
+        assert_eq!(hydro.skill_title_noun, "Electro-Wright");
+    }
+
+    #[test]
+    fn bottom_up_tinkering_invents_tech_mints_skills_and_codex_chips() {
+        let cfg = LegendsConfig::default();
+        let (w1, b1) = LegendsGenerator::generate("tech_tinker_test", 55667, &cfg);
+        let mut e1 = SimEngine::new(w1, b1, default_v1_modules());
+        e1.step_n(120);
+
+        // Deterministic parity check
+        let (w2, b2) = LegendsGenerator::generate("tech_tinker_test", 55667, &cfg);
+        let mut e2 = SimEngine::new(w2, b2, default_v1_modules());
+        e2.step_n(120);
+        assert_eq!(
+            e1.state_hash(),
+            e2.state_hash(),
+            "TechV2Module bottom-up tinkering must remain bit-for-bit deterministic"
+        );
+
+        assert!(
+            e1.world.tech_blueprints.len() >= 2,
+            "expected >= 2 organic inventions across 120 ticks, got {}",
+            e1.world.tech_blueprints.len()
+        );
+
+        let bp = &e1.world.tech_blueprints[0];
+        let skill = e1
+            .world
+            .skill_registry
+            .get(bp.minted_skill_id)
+            .expect("expected minted SkillDef in SkillRegistry");
+        assert_eq!(
+            skill.origin,
+            SkillOrigin::TechBlueprint { blueprint_id: bp.id }
+        );
+        assert!(
+            e1.world
+                .people
+                .iter()
+                .any(|p| p.alive && p.skill_level(bp.minted_skill_id) >= 12),
+            "expected local artisans trained in minted tech skill '{}'",
+            bp.minted_skill_name
+        );
+
+        // Verify stealable Blueprint Codex-Chip was inscribed in archives
+        assert!(
+            bp.codex_archive_id.is_some(),
+            "expected blueprint codex_archive_id to be populated"
+        );
+        let expected_entry_id = format!("codex_tech_{}", bp.code);
+        let codex = e1
+            .world
+            .graph
+            .archives
+            .values()
+            .find_map(|a| a.entries.get(&expected_entry_id))
+            .expect("expected CodexChip entry inscribed in world.graph.archives");
+        assert_eq!(codex.kind, EntryKind::CodexChip);
+        assert!(codex.body.contains(&bp.name));
+
+        // Verify Historic CitizenMilestone event emitted & truth published
+        assert!(
+            e1.bus.history.iter().any(|ev| {
+                ev.kind == EventKind::CitizenMilestone
+                    && ev.chronicle_tier == ChronicleTier::Historic
+                    && ev.payload["blueprint_id"].as_u64() == Some(bp.id as u64)
+            }),
+            "expected Historic CitizenMilestone event for organic invention"
+        );
+        let truth_tech = e1
+            .world
+            .truth
+            .get_measured(bp.origin_region_id, "tech.count")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        assert!(truth_tech >= 1, "expected tech.count >= 1 on origin region");
+    }
+
+    #[test]
+    fn steward_prototype_and_adopt_blueprint_build_power_grid_with_i2r_loss() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("tech_grid_test", 66778, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let regions: Vec<RegionId> = engine.world.graph.regions.keys().copied().collect();
+        assert!(regions.len() >= 3, "expected at least 3 regions");
+        let r0 = regions[0];
+        let r1 = regions[1];
+        let r2 = regions[2];
+
+        // 1. Physically impossible prototype order must be rejected
+        let mut bad_params = BTreeMap::new();
+        bad_params.insert("region".into(), FieldValue::Entity(r0));
+        bad_params.insert(
+            "couplers".into(),
+            FieldValue::List(vec![
+                "heat_vessel:coal:wood".into(),
+                "pressure_to_torque:steam:wood".into(),
+            ]),
+        );
+        engine.submit_order(actor_id, "prototype", bad_params);
+        engine.step_n(1);
+
+        assert!(
+            engine.world.tech_blueprints.is_empty(),
+            "impossible prototype must not register a blueprint"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == actor_id
+                    && e.payload["verb"] == "prototype"
+            }),
+            "expected OrderRejected for impossible prototype"
+        );
+
+        // 2. Prototype Copper Hydro-Dynamo in r0
+        let mut copper_params = BTreeMap::new();
+        copper_params.insert("region".into(), FieldValue::Entity(r0));
+        copper_params.insert("preset".into(), FieldValue::Text("hydro_dynamo".into()));
+        engine.submit_order(actor_id, "prototype", copper_params);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.tech_blueprints.len(), 1);
+        let copper_bp_id = engine.world.tech_blueprints[0].id;
+        assert!(engine.world.tech_blueprints[0].grid_watts > 0);
+        let grid_r0 = engine
+            .world
+            .power_grids
+            .get(&r0)
+            .expect("expected PowerGridState in r0")
+            .clone();
+        assert_eq!(grid_r0.conductor_mat, MaterialKind::Copper);
+        assert!(grid_r0.generated_watts > 0);
+        assert!(grid_r0.line_loss_watts > 0);
+        assert!(grid_r0.powered_workplaces > 0);
+        assert!(!grid_r0.links.is_empty());
+        assert!(!grid_r0.pole_tiles.is_empty());
+
+        let mut saw_dynamo = false;
+        let mut saw_pole = false;
+        for ch in &engine.world.worldmap.chunks {
+            for &st in &ch.structure {
+                if st == STRUCT_DYNAMO {
+                    saw_dynamo = true;
+                }
+                if st == STRUCT_POWER_POLE {
+                    saw_pole = true;
+                }
+            }
+        }
+        assert!(saw_dynamo, "expected STRUCT_DYNAMO stamped onto worldmap");
+        assert!(saw_pole, "expected STRUCT_POWER_POLE stamped onto worldmap");
+
+        // 3. Prototype Iron-coil Dynamo in r1 and verify higher conductive I^2R loss ratio than Copper
+        let mut iron_params = BTreeMap::new();
+        iron_params.insert("region".into(), FieldValue::Entity(r1));
+        iron_params.insert(
+            "couplers".into(),
+            FieldValue::List(vec![
+                "pressure_to_torque:water:wood".into(),
+                "torque_to_current:iron:iron".into(),
+            ]),
+        );
+        engine.submit_order(actor_id, "prototype", iron_params);
+        engine.step_n(1);
+
+        let grid_r1 = engine
+            .world
+            .power_grids
+            .get(&r1)
+            .expect("expected PowerGridState in r1")
+            .clone();
+        assert_eq!(grid_r1.conductor_mat, MaterialKind::Iron);
+        let copper_loss_ratio = (grid_r0.line_loss_watts as f64) / (grid_r0.generated_watts as f64);
+        let iron_loss_ratio = (grid_r1.line_loss_watts as f64) / (grid_r1.generated_watts as f64);
+        assert!(
+            iron_loss_ratio > copper_loss_ratio * 2.0,
+            "expected Iron conductor I^2R loss ratio ({iron_loss_ratio:.3}) to greatly exceed Copper ({copper_loss_ratio:.3})"
+        );
+
+        // 4. Adopt Copper Hydro-Dynamo blueprint into r2
+        let adopted_before = engine.world.tech_blueprints[0].adopted_workplaces;
+        let mut adopt_params = BTreeMap::new();
+        adopt_params.insert("blueprint_id".into(), FieldValue::Int(copper_bp_id as i64));
+        adopt_params.insert("region".into(), FieldValue::Entity(r2));
+        engine.submit_order(actor_id, "adopt_blueprint", adopt_params);
+        engine.step_n(1);
+
+        let bp_after = engine
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|b| b.id == copper_bp_id)
+            .unwrap();
+        assert!(
+            bp_after.adopted_workplaces > adopted_before,
+            "expected adopt_blueprint to increment adopted_workplaces"
+        );
+        assert!(
+            bp_after.known_by_actors.contains(&actor_id),
+            "expected actor_id recorded in known_by_actors"
+        );
+        assert!(
+            engine
+                .world
+                .power_grids
+                .get(&r2)
+                .map(|g| g.generated_watts > 0)
+                .unwrap_or(false),
+            "expected adopting electrical blueprint in r2 to build a local PowerGridState"
+        );
+    }
+
+    #[test]
+    fn internal_combustion_and_freight_carts_emerge_from_coupler_physics() {
+        // 1. Freight Cart rolling factor scales monotonically with material hardness & workability
+        let wood_cart = evaluate_blueprint(&[Coupler::RollingContact {
+            mat: MaterialKind::Wood,
+        }]);
+        let iron_cart = evaluate_blueprint(&[Coupler::RollingContact {
+            mat: MaterialKind::Iron,
+        }]);
+        let alloy_cart = evaluate_blueprint(&[Coupler::RollingContact {
+            mat: MaterialKind::SalvageAlloy,
+        }]);
+        assert!(wood_cart.viable && iron_cart.viable && alloy_cart.viable);
+        assert_eq!(wood_cart.domain, TechDomain::Hauling);
+        assert_eq!(wood_cart.skill_name, "Cartwrighting");
+        assert!(
+            wood_cart.rolling_factor_x10 >= 22
+                && wood_cart.rolling_factor_x10 < iron_cart.rolling_factor_x10
+                && iron_cart.rolling_factor_x10 < alloy_cart.rolling_factor_x10,
+            "expected Wood ({}) < Iron ({}) < SalvageAlloy ({}) rolling factor",
+            wood_cart.rolling_factor_x10,
+            iron_cart.rolling_factor_x10,
+            alloy_cart.rolling_factor_x10
+        );
+
+        // 2. Internal Combustion emerges from CrudeOil refining + high-seal combusted_gas chamber
+        let ic_couplers = parse_prototype_preset("combustion_engine").expect("combustion_engine preset");
+        let ic = evaluate_blueprint(&ic_couplers);
+        assert!(ic.viable, "expected combustion_engine preset viable: {:?}", ic.failure_reason);
+        assert_eq!(ic.domain, TechDomain::InternalCombustion);
+        assert!(
+            ic.power_watts >= 5200 && ic.power_watts <= 6800,
+            "expected 5200..=6800W internal combustion power, got {}",
+            ic.power_watts
+        );
+        assert_eq!(ic.skill_name, "Combustion-Tuning");
+        assert_eq!(ic.skill_title_noun, "Enginewright");
+
+        // Copper chamber seal (680) < 700 must fail combusted_gas, and combustion without oil must fail
+        let copper_ic = evaluate_blueprint(&[
+            Coupler::DistillRefine {
+                fuel: MaterialKind::Coal,
+                input: MaterialKind::CrudeOil,
+            },
+            Coupler::PressureToTorque {
+                fluid: "combusted_gas".into(),
+                chamber_mat: MaterialKind::Copper,
+            },
+        ]);
+        assert!(!copper_ic.viable, "Copper chamber must fail combusted_gas pressure_seal check");
+
+        let no_oil_ic = evaluate_blueprint(&[Coupler::PressureToTorque {
+            fluid: "combusted_gas".into(),
+            chamber_mat: MaterialKind::Iron,
+        }]);
+        assert!(!no_oil_ic.viable, "combusted_gas without refined CrudeOil must fail");
+
+        // 3. Live prototyping stamps STRUCT_CARTWRIGHT and STRUCT_BOILER_HOUSE and boosts production
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("tech_ic_cart_test", 77889, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine.world.graph.actor_regions(actor_id)[0];
+
+        let mut cart_params = BTreeMap::new();
+        cart_params.insert("region".into(), FieldValue::Entity(rid));
+        cart_params.insert("preset".into(), FieldValue::Text("freight_cart".into()));
+        engine.submit_order(actor_id, "prototype", cart_params);
+
+        let mut ic_params = BTreeMap::new();
+        ic_params.insert("region".into(), FieldValue::Entity(rid));
+        ic_params.insert("preset".into(), FieldValue::Text("combustion_engine".into()));
+        engine.submit_order(actor_id, "prototype", ic_params);
+
+        engine.step_n(12);
+
+        assert!(
+            engine
+                .world
+                .tech_blueprints
+                .iter()
+                .any(|b| b.domain == TechDomain::Hauling),
+            "expected Hauling freight cart blueprint"
+        );
+        assert!(
+            engine
+                .world
+                .tech_blueprints
+                .iter()
+                .any(|b| b.domain == TechDomain::InternalCombustion),
+            "expected InternalCombustion blueprint"
+        );
+
+        let mut saw_cartwright = false;
+        let mut saw_boiler_house = false;
+        for ch in &engine.world.worldmap.chunks {
+            for &st in &ch.structure {
+                if st == STRUCT_CARTWRIGHT {
+                    saw_cartwright = true;
+                }
+                if st == STRUCT_BOILER_HOUSE {
+                    saw_boiler_house = true;
+                }
+            }
+        }
+        assert!(saw_cartwright, "expected STRUCT_CARTWRIGHT stamped onto worldmap");
+        assert!(saw_boiler_house, "expected STRUCT_BOILER_HOUSE stamped onto worldmap");
     }
 }

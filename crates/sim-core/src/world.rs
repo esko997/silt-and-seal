@@ -219,6 +219,12 @@ pub struct WorldState {
     /// Productive workplaces stamped on the 256x256 worldmap with rosters, wages, and I/O stocks.
     #[serde(default)]
     pub workplaces: Vec<Workplace>,
+    /// Emergent physical technology blueprints discovered via composable couplers.
+    #[serde(default)]
+    pub tech_blueprints: Vec<TechBlueprint>,
+    /// Regional electrical power grids with conductive I^2R losses and pole links.
+    #[serde(default)]
+    pub power_grids: BTreeMap<RegionId, PowerGridState>,
 }
 
 impl WorldState {
@@ -267,6 +273,8 @@ impl WorldState {
             worldmap: ContiguousWorldMap::default(),
             skill_registry: SkillRegistry::default(),
             workplaces: Vec::new(),
+            tech_blueprints: Vec::new(),
+            power_grids: BTreeMap::new(),
         }
     }
 
@@ -304,6 +312,20 @@ impl WorldState {
         hasher.update(self.worldmap.compact_checksum().to_le_bytes());
         hasher.update((self.skill_registry.skills.len() as u64).to_le_bytes());
         hasher.update((self.workplaces.len() as u64).to_le_bytes());
+        hasher.update((self.tech_blueprints.len() as u64).to_le_bytes());
+        let total_bp_watts: u64 = self
+            .tech_blueprints
+            .iter()
+            .map(|b| b.power_watts as u64 + b.grid_watts as u64)
+            .sum();
+        hasher.update(total_bp_watts.to_le_bytes());
+        hasher.update((self.power_grids.len() as u64).to_le_bytes());
+        let total_grid_watts: u64 = self
+            .power_grids
+            .values()
+            .map(|g| g.generated_watts as u64)
+            .sum();
+        hasher.update(total_grid_watts.to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

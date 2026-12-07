@@ -33,6 +33,8 @@ pub enum Collection {
     Herds,      // @herd
     Workplaces, // @work
     Skills,     // @skill
+    Techs,      // @tech
+    Grids,      // @grid
 }
 
 impl Collection {
@@ -57,6 +59,8 @@ impl Collection {
             "herd" | "herds" => Some(Self::Herds),
             "work" | "works" | "workplace" | "workplaces" => Some(Self::Workplaces),
             "skill" | "skills" => Some(Self::Skills),
+            "tech" | "techs" | "blueprint" | "blueprints" | "bp" => Some(Self::Techs),
+            "grid" | "grids" | "power" | "power_grid" => Some(Self::Grids),
             _ => None,
         }
     }
@@ -82,6 +86,8 @@ impl Collection {
             Self::Herds => "@herd",
             Self::Workplaces => "@work",
             Self::Skills => "@skill",
+            Self::Techs => "@tech",
+            Self::Grids => "@grid",
         }
     }
 }
@@ -1415,6 +1421,9 @@ impl SiltParser {
                     | "charter_town"
                     | "found_guild"
                     | "guild"
+                    | "prototype"
+                    | "proto"
+                    | "adopt_blueprint"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1550,13 +1559,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid)"
                 ),
             });
         };
@@ -1924,7 +1933,23 @@ impl SiltParser {
             Tok::Float(f) => Ok(ValueLit::Float(f)),
             Tok::Bool(b) => Ok(ValueLit::Bool(b)),
             Tok::Str(s) => Ok(ValueLit::Str(s)),
-            Tok::Ident(s) => Ok(ValueLit::Ident(s)),
+            Tok::Ident(mut s) => {
+                while matches!(self.peek().kind, Tok::Colon)
+                    && matches!(
+                        self.peek_at(1).map(|tok| &tok.kind),
+                        Some(Tok::Ident(_) | Tok::Int(_))
+                    )
+                {
+                    self.advance(); // ':'
+                    s.push(':');
+                    match self.advance().kind {
+                        Tok::Ident(seg) => s.push_str(&seg),
+                        Tok::Int(n) => s.push_str(&n.to_string()),
+                        _ => unreachable!(),
+                    }
+                }
+                Ok(ValueLit::Ident(s))
+            }
             other => Err(SiltParseError {
                 col: t.col,
                 message: format!("expected literal value, found {other:?}"),
@@ -2011,7 +2036,9 @@ fn compile_selector_to_policy(
         | Collection::Seams
         | Collection::Herds
         | Collection::Workplaces
-        | Collection::Skills => {
+        | Collection::Skills
+        | Collection::Techs
+        | Collection::Grids => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -2933,6 +2960,167 @@ mod tests {
                 assert_eq!(actions[0].args[2].value, ValueLit::Ident("wit".into()));
             }
             other => panic!("expected region-targeted found_guild Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_tech_grid_collections_and_prototype_actions() {
+        let prog = concat!(
+            "@tech{id,code,name,domain,watts,grid_watts,eff,rel,rolling,skill,inventor,region,adopted,codex}; ",
+            "@techs[own]{id,name,domain}; ",
+            "@grid{region,conductor,gen_w,use_w,loss_w,powered,poles}; ",
+            "@grids[own]{region,gen_w,powered}; ",
+            "! prototype(e1, steam_piston); ",
+            "! prototype(e1, heat_vessel:coal:iron, pressure_to_torque:steam:iron); ",
+            "@r[id=e1] ! prototype(hydro_dynamo); ",
+            "prototype(e1, cart_axle); ",
+            "! adopt_blueprint(1, e2); ",
+            "! adopt(1, e2); ",
+            "@r[id=e2] ! adopt_blueprint(1); ",
+            "adopt_blueprint(bp2, e3)"
+        );
+        let stmts = parse_siltlang(prog)
+            .expect("@tech, @grid, prototype, and adopt_blueprint statements should parse");
+        assert_eq!(stmts.len(), 12);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Techs);
+                assert_eq!(selector.filter, None);
+                assert_eq!(
+                    fields,
+                    &[
+                        "id",
+                        "code",
+                        "name",
+                        "domain",
+                        "watts",
+                        "grid_watts",
+                        "eff",
+                        "rel",
+                        "rolling",
+                        "skill",
+                        "inventor",
+                        "region",
+                        "adopted",
+                        "codex"
+                    ]
+                );
+            }
+            other => panic!("expected @tech Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Techs);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["id", "name", "domain"]);
+            }
+            other => panic!("expected @techs[own] Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Grids);
+                assert_eq!(selector.filter, None);
+                assert_eq!(
+                    fields,
+                    &["region", "conductor", "gen_w", "use_w", "loss_w", "powered", "poles"]
+                );
+            }
+            other => panic!("expected @grid Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Grids);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(fields, &["region", "gen_w", "powered"]);
+            }
+            other => panic!("expected @grids[own] Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "prototype");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("steam_piston".into()));
+            }
+            other => panic!("expected standalone prototype preset Action, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "prototype");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                assert_eq!(
+                    actions[0].args[1].value,
+                    ValueLit::Ident("heat_vessel:coal:iron".into())
+                );
+                assert_eq!(
+                    actions[0].args[2].value,
+                    ValueLit::Ident("pressure_to_torque:steam:iron".into())
+                );
+            }
+            other => panic!("expected prototype coupler Action, got {other:?}"),
+        }
+        match &stmts[6] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "prototype");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("hydro_dynamo".into()));
+            }
+            other => panic!("expected targeted prototype Action, got {other:?}"),
+        }
+        match &stmts[7] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "prototype");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("cart_axle".into()));
+            }
+            other => panic!("expected bare prototype Action, got {other:?}"),
+        }
+        match &stmts[8] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "adopt_blueprint");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e2".into()));
+            }
+            other => panic!("expected adopt_blueprint Action, got {other:?}"),
+        }
+        match &stmts[9] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "adopt");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e2".into()));
+            }
+            other => panic!("expected adopt alias Action, got {other:?}"),
+        }
+        match &stmts[10] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(2))));
+                assert_eq!(actions[0].name, "adopt_blueprint");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+            }
+            other => panic!("expected targeted adopt_blueprint Action, got {other:?}"),
+        }
+        match &stmts[11] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "adopt_blueprint");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("bp2".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e3".into()));
+            }
+            other => panic!("expected bare adopt_blueprint Action, got {other:?}"),
         }
     }
 }

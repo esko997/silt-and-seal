@@ -320,10 +320,11 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             for row in targets {
                 let eid = row.entity_id();
                 for (act_idx, act) in actions.iter().enumerate() {
-                    if matches!(
-                        act.name.to_ascii_lowercase().as_str(),
-                        "adopt_codex" | "adopt"
-                    ) {
+                    let act_lower = act.name.to_ascii_lowercase();
+                    if act_lower == "adopt_codex"
+                        || (act_lower == "adopt"
+                            && !is_blueprint_adopt_action(selector.collection, act))
+                    {
                         if adopted_actions.insert(act_idx) {
                             let note = exec_adopt_codex(rt, aid, act)?;
                             notes.push(note);
@@ -555,6 +556,8 @@ enum RowRef {
     Herd { id: u32, idx: usize },
     Workplace { id: u32, idx: usize },
     Skill { id: u32, idx: usize },
+    Tech(usize),
+    Grid(RegionId),
 }
 
 impl RowRef {
@@ -567,6 +570,8 @@ impl RowRef {
             RowRef::Herd { id, .. } => EntityId(id as u64),
             RowRef::Workplace { id, .. } => EntityId(id as u64),
             RowRef::Skill { id, .. } => EntityId(id as u64),
+            RowRef::Tech(idx) => EntityId((idx as u64) + 1),
+            RowRef::Grid(rid) => rid,
         }
     }
 
@@ -598,6 +603,12 @@ impl RowRef {
                 .map(|wp| wp.region_id)
                 .unwrap_or(EntityId(id as u64)),
             RowRef::Skill { id, .. } => EntityId(id as u64),
+            RowRef::Tech(idx) => w
+                .tech_blueprints
+                .get(idx)
+                .map(|bp| bp.origin_region_id)
+                .unwrap_or(EntityId((idx as u64) + 1)),
+            RowRef::Grid(rid) => rid,
         }
     }
 }
@@ -769,6 +780,8 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .enumerate()
             .map(|(idx, s)| RowRef::Skill { id: s.id, idx })
             .collect(),
+        Collection::Techs => (0..w.tech_blueprints.len()).map(RowRef::Tech).collect(),
+        Collection::Grids => w.power_grids.keys().copied().map(RowRef::Grid).collect(),
     }
 }
 
@@ -804,6 +817,14 @@ fn eval_filter(
             RowRef::Herd { id, .. } => target.0 == id as u64,
             RowRef::Workplace { id, .. } => target.0 == id as u64,
             RowRef::Skill { id, .. } => target.0 == id as u64,
+            RowRef::Tech(idx) => w
+                .tech_blueprints
+                .get(idx)
+                .map(|bp| target.0 == bp.id as u64)
+                .unwrap_or(false),
+            RowRef::Grid(rid) => {
+                rid == *target || w.graph.region_primary_site(rid) == Some(*target)
+            }
             RowRef::Entity(id) => {
                 id == *target
                     || (matches!(
@@ -876,6 +897,29 @@ fn eval_filter(
                 _ => false,
             },
             Collection::Skills => true,
+            Collection::Techs => match row {
+                RowRef::Tech(idx) => w
+                    .tech_blueprints
+                    .get(idx)
+                    .map(|bp| {
+                        bp.origin_actor_id == Some(aid)
+                            || bp.known_by_actors.contains(&aid)
+                            || w.graph
+                                .region_controller
+                                .get(&bp.origin_region_id)
+                                .copied()
+                                .flatten()
+                                == Some(aid)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Grids => match row {
+                RowRef::Grid(rid) => {
+                    w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
+                }
+                _ => false,
+            },
         },
         FilterExpr::BorderAny => match col {
             Collection::Routes => {
@@ -1079,6 +1123,31 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "origin",
             "practitioners",
             "tick",
+        ],
+        Collection::Techs => &[
+            "id",
+            "code",
+            "name",
+            "domain",
+            "watts",
+            "grid_watts",
+            "eff",
+            "rel",
+            "rolling",
+            "skill",
+            "inventor",
+            "region",
+            "adopted",
+            "codex",
+        ],
+        Collection::Grids => &[
+            "region",
+            "conductor",
+            "gen_w",
+            "use_w",
+            "loss_w",
+            "powered",
+            "poles",
         ],
     }
 }
@@ -1795,6 +1864,82 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Techs => {
+            let RowRef::Tech(idx) = row else {
+                return None;
+            };
+            let bp = w.tech_blueprints.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(bp.id as i64)),
+                "code" => Some(FieldValue::Text(bp.code.clone())),
+                "name" => Some(FieldValue::Text(bp.name.clone())),
+                "domain" => Some(FieldValue::Text(bp.domain.code().to_string())),
+                "domain_label" => Some(FieldValue::Text(bp.domain.label().to_string())),
+                "watts" | "power" | "power_watts" => Some(FieldValue::Int(bp.power_watts as i64)),
+                "grid_watts" | "grid" => Some(FieldValue::Int(bp.grid_watts as i64)),
+                "eff" | "efficiency" | "efficiency_pct" => {
+                    Some(FieldValue::Int(bp.efficiency_pct as i64))
+                }
+                "rel" | "reliability" | "reliability_pct" => {
+                    Some(FieldValue::Int(bp.reliability_pct as i64))
+                }
+                "rolling" | "rolling_factor" | "rolling_factor_x10" => {
+                    Some(FieldValue::Int(bp.rolling_factor_x10 as i64))
+                }
+                "skill" | "minted_skill" | "minted_skill_name" => {
+                    Some(FieldValue::Text(bp.minted_skill_name.clone()))
+                }
+                "skill_id" | "minted_skill_id" => Some(FieldValue::Int(bp.minted_skill_id as i64)),
+                "inventor" | "inventor_name" => Some(FieldValue::Text(bp.inventor_name.clone())),
+                "region" | "region_id" | "origin_region" | "origin_region_id" => {
+                    Some(FieldValue::Entity(bp.origin_region_id))
+                }
+                "tick" | "discovered_tick" => Some(FieldValue::Int(bp.discovered_tick as i64)),
+                "adopted" | "adopted_workplaces" => {
+                    Some(FieldValue::Int(bp.adopted_workplaces as i64))
+                }
+                "codex" | "codex_archive_id" => bp
+                    .codex_archive_id
+                    .map(|id| FieldValue::Entity(EntityId(id as u64))),
+                "couplers" => Some(FieldValue::List(
+                    bp.couplers.iter().map(|c| c.label()).collect(),
+                )),
+                _ => None,
+            }
+        }
+        Collection::Grids => {
+            let RowRef::Grid(rid) = row else {
+                return None;
+            };
+            let g = w.power_grids.get(&rid)?;
+            match f.as_str() {
+                "id" | "region" | "region_id" => Some(FieldValue::Entity(g.region_id)),
+                "name" => w
+                    .graph
+                    .regions
+                    .get(&g.region_id)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "conductor" | "conductor_mat" => {
+                    Some(FieldValue::Text(g.conductor_mat.code().to_string()))
+                }
+                "conductor_label" => Some(FieldValue::Text(g.conductor_mat.label().to_string())),
+                "gen_w" | "generated" | "generated_watts" => {
+                    Some(FieldValue::Int(g.generated_watts as i64))
+                }
+                "use_w" | "consumed" | "consumed_watts" => {
+                    Some(FieldValue::Int(g.consumed_watts as i64))
+                }
+                "loss_w" | "loss" | "line_loss_watts" => {
+                    Some(FieldValue::Int(g.line_loss_watts as i64))
+                }
+                "powered" | "powered_workplaces" => {
+                    Some(FieldValue::Int(g.powered_workplaces as i64))
+                }
+                "poles" | "pole_count" => Some(FieldValue::Int(g.pole_tiles.len() as i64)),
+                "links" | "link_count" => Some(FieldValue::Int(g.links.len() as i64)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -1810,7 +1955,8 @@ fn format_field_cell(
         None => match f.as_str() {
             "ep" => "ep:blind".into(),
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
-            | "kin" | "input" | "input_item" | "tech" | "active_tech" => "-".into(),
+            | "kin" | "input" | "input_item" | "tech" | "active_tech" | "codex"
+            | "codex_archive_id" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -1864,6 +2010,13 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .iter()
             .find(|wp| wp.id as u64 == eid.0)
             .map(|wp| wp.region_id),
+        Collection::Techs => w
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.id as u64 == eid.0)
+            .or_else(|| w.tech_blueprints.get(eid.0.saturating_sub(1) as usize))
+            .map(|bp| bp.origin_region_id),
+        Collection::Grids => Some(eid),
         _ => None,
     }
 }
@@ -2659,10 +2812,226 @@ fn build_order_from_action(
             params.insert("aptitude".into(), FieldValue::Text(clean_apt.to_string()));
             Ok(("found_guild".into(), params))
         }
+        "prototype" | "proto" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+            let mut preset = named_arg(&["preset", "design", "name"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let mut couplers: Vec<String> = Vec::new();
+            if let Some(cv) = named_arg(&["couplers", "coupler"]) {
+                if let Some(s) = cv.as_str() {
+                    for part in s.split(',') {
+                        let t = part.trim();
+                        if !t.is_empty() {
+                            couplers.push(t.to_string());
+                        }
+                    }
+                }
+            }
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut rest_start = 0usize;
+            if region.is_none() {
+                if let Some(first) = pos.first() {
+                    if let Some(r) = extract_entity(&first.value) {
+                        region = Some(r);
+                        rest_start = 1;
+                    }
+                }
+            }
+
+            let rem: Vec<String> = pos[rest_start..]
+                .iter()
+                .filter_map(|a| a.value.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+
+            if preset.is_none() && couplers.is_empty() {
+                if rem.len() == 1 && !rem[0].contains(':') {
+                    preset = Some(rem[0].clone());
+                } else if !rem.is_empty() {
+                    couplers = rem;
+                }
+            } else if !rem.is_empty() {
+                couplers.extend(rem);
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "prototype requires a region, e.g. `! prototype(e1, steam_piston)` or `@r[id=e1] ! prototype(hydro_dynamo)`"
+                    .to_string()
+            })?;
+            if preset.is_none() && couplers.is_empty() {
+                return Err(
+                    "prototype requires a preset (e.g. `steam_piston`) or couplers (e.g. `heat_vessel:coal:iron, pressure_to_torque:steam:iron`)"
+                        .to_string(),
+                );
+            }
+
+            params.insert("region".into(), FieldValue::Entity(rid));
+            if let Some(p) = preset {
+                params.insert("preset".into(), FieldValue::Text(p));
+            }
+            if !couplers.is_empty() {
+                params.insert("couplers".into(), FieldValue::List(couplers));
+            }
+            Ok(("prototype".into(), params))
+        }
+        "adopt_blueprint" | "adopt" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut blueprint_id =
+                named_arg(&["blueprint_id", "blueprint", "bp", "id"]).and_then(extract_blueprint_id);
+            let mut region = named_arg(&["region", "target", "to"]).and_then(extract_entity);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if blueprint_id.is_none() {
+                if let Some(first) = pos.first() {
+                    if let Some(bid) = extract_blueprint_id(&first.value) {
+                        blueprint_id = Some(bid);
+                        if region.is_none() {
+                            if let Some(second) = pos.get(1) {
+                                region = extract_entity(&second.value);
+                            }
+                        }
+                    } else if col == Collection::Techs {
+                        blueprint_id = w
+                            .tech_blueprints
+                            .iter()
+                            .find(|bp| bp.id as u64 == eid.0)
+                            .or_else(|| w.tech_blueprints.get(eid.0.saturating_sub(1) as usize))
+                            .map(|bp| bp.id);
+                        if region.is_none() {
+                            region = extract_entity(&first.value);
+                        }
+                    }
+                } else if col == Collection::Techs {
+                    blueprint_id = w
+                        .tech_blueprints
+                        .iter()
+                        .find(|bp| bp.id as u64 == eid.0)
+                        .or_else(|| w.tech_blueprints.get(eid.0.saturating_sub(1) as usize))
+                        .map(|bp| bp.id);
+                }
+            } else if region.is_none() {
+                if let Some(first) = pos.first() {
+                    region = extract_entity(&first.value);
+                }
+            }
+
+            let bp_id = blueprint_id.ok_or_else(|| {
+                "adopt_blueprint requires a blueprint id, e.g. `! adopt_blueprint(1, e2)` or `@r[id=e2] ! adopt_blueprint(1)`"
+                    .to_string()
+            })?;
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "adopt_blueprint requires a target region, e.g. `! adopt_blueprint(1, e2)` or `@r[id=e2] ! adopt_blueprint(1)`"
+                    .to_string()
+            })?;
+
+            params.insert("blueprint_id".into(), FieldValue::Int(bp_id as i64));
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("adopt_blueprint".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN))"
         )),
     }
+}
+
+fn parse_blueprint_id_str(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("bp:")
+        .or_else(|| trimmed.strip_prefix("BP:"))
+        .or_else(|| trimmed.strip_prefix("bp"))
+        .or_else(|| trimmed.strip_prefix("BP"))
+        .or_else(|| trimmed.strip_prefix('t'))
+        .or_else(|| trimmed.strip_prefix('T'))
+        .unwrap_or(trimmed);
+    stripped.parse::<u32>().ok()
+}
+
+fn extract_blueprint_id(v: &ValueLit) -> Option<u32> {
+    match v {
+        ValueLit::Int(n) if *n >= 0 && *n <= u32::MAX as i64 => Some(*n as u32),
+        ValueLit::Ident(s) | ValueLit::Str(s) => parse_blueprint_id_str(s),
+        _ => None,
+    }
+}
+
+fn is_blueprint_adopt_action(col: Collection, act: &SiltAction) -> bool {
+    if act.args.iter().any(|a| {
+        a.name
+            .as_deref()
+            .map(|k| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "blueprint_id" | "blueprint" | "bp" | "tech" | "region"
+                )
+            })
+            .unwrap_or(false)
+    }) {
+        return true;
+    }
+    if act.args.iter().any(|a| {
+        a.name
+            .as_deref()
+            .map(|k| matches!(k.to_ascii_lowercase().as_str(), "entry_id" | "codex" | "chip"))
+            .unwrap_or(false)
+    }) {
+        return false;
+    }
+    if matches!(col, Collection::Techs) {
+        return true;
+    }
+    act.args
+        .iter()
+        .find(|a| a.name.is_none())
+        .map(|a| extract_blueprint_id(&a.value).is_some())
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------
@@ -3458,6 +3827,169 @@ mod tests {
         assert_eq!(
             queued[1].params.get("aptitude"),
             Some(&FieldValue::Text("presence".into()))
+        );
+    }
+
+    #[test]
+    fn siltlang_exec_tech_grid_prototype_and_adopt() {
+        let (state, bundle) =
+            AppState::bootstrap("tech_grid_unit", 42, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 12;
+        let own_regions = rt.engine.world.graph.actor_regions(aid);
+        let own_rid = own_regions[0];
+        let second_rid = own_regions.get(1).copied().unwrap_or(own_rid);
+
+        // 1. Default @tech and @grid queries return exact TSV headers
+        let tech_q = parse_siltlang_stmt("@tech").expect("parse @tech");
+        let tech_out = exec_stmt(&mut rt, aid, tech_q).expect("exec @tech");
+        assert_eq!(
+            tech_out.lines().next().unwrap_or(""),
+            "id\tcode\tname\tdomain\twatts\tgrid_watts\teff\trel\trolling\tskill\tinventor\tregion\tadopted\tcodex"
+        );
+
+        let grid_q = parse_siltlang_stmt("@grid").expect("parse @grid");
+        let grid_out = exec_stmt(&mut rt, aid, grid_q).expect("exec @grid");
+        assert_eq!(
+            grid_out.lines().next().unwrap_or(""),
+            "region\tconductor\tgen_w\tuse_w\tloss_w\tpowered\tpoles"
+        );
+
+        // 2. Prototype preset, explicit couplers, and region-targeted preset
+        let p1 = parse_siltlang_stmt(&format!("! prototype({own_rid}, steam_piston)"))
+            .expect("parse prototype preset");
+        let p1_out = exec_stmt(&mut rt, aid, p1).expect("exec prototype preset");
+        assert!(p1_out.contains("prototype") && p1_out.contains("queued"));
+
+        let p2 = parse_siltlang_stmt(&format!(
+            "! prototype({own_rid}, heat_vessel:coal:iron, pressure_to_torque:steam:iron)"
+        ))
+        .expect("parse prototype couplers");
+        let p2_out = exec_stmt(&mut rt, aid, p2).expect("exec prototype couplers");
+        assert!(p2_out.contains("prototype") && p2_out.contains("queued"));
+
+        let p3 = parse_siltlang_stmt(&format!("@r[id={own_rid}] ! prototype(hydro_dynamo)"))
+            .expect("parse targeted prototype");
+        let p3_out = exec_stmt(&mut rt, aid, p3).expect("exec targeted prototype");
+        assert!(p3_out.contains("prototype") && p3_out.contains("queued"));
+
+        let proto_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "prototype")
+            .collect();
+        assert_eq!(proto_orders.len(), 3, "expected 3 queued prototype orders");
+        assert_eq!(
+            proto_orders[0].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            proto_orders[0].params.get("preset"),
+            Some(&FieldValue::Text("steam_piston".into()))
+        );
+        assert_eq!(
+            proto_orders[1].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            proto_orders[1].params.get("couplers"),
+            Some(&FieldValue::List(vec![
+                "heat_vessel:coal:iron".into(),
+                "pressure_to_torque:steam:iron".into(),
+            ]))
+        );
+        assert_eq!(
+            proto_orders[2].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert_eq!(
+            proto_orders[2].params.get("preset"),
+            Some(&FieldValue::Text("hydro_dynamo".into()))
+        );
+
+        // 3. Step simulation so prototype orders mint blueprints/grids, then query @tech & @grid
+        rt.engine.step_n(1);
+        assert!(
+            rt.engine.world.tech_blueprints.len() >= 2,
+            "expected steam_piston and hydro_dynamo blueprints after stepping prototype orders"
+        );
+        assert!(
+            rt.engine.world.power_grids.contains_key(&own_rid),
+            "expected power grid in {own_rid} after prototyping hydro_dynamo"
+        );
+
+        let first_bp_id = rt.engine.world.tech_blueprints[0].id;
+        let bp_by_id = parse_siltlang_stmt(&format!(
+            "@tech[id={first_bp_id}]{{id,code,name,domain,watts,region,adopted,codex}}"
+        ))
+        .expect("parse @tech[id=...]");
+        let bp_by_id_out = exec_stmt(&mut rt, aid, bp_by_id).expect("exec @tech[id=...]");
+        assert_eq!(bp_by_id_out.lines().count(), 2);
+
+        let bp_own =
+            parse_siltlang_stmt("@tech[own]{id,name,domain,watts}").expect("parse @tech[own]");
+        let bp_own_out = exec_stmt(&mut rt, aid, bp_own).expect("exec @tech[own]");
+        assert!(!bp_own_out.contains("(0 rows)"));
+
+        let grid_own = parse_siltlang_stmt("@grid[own]{region,conductor,gen_w,powered,poles}")
+            .expect("parse @grid[own]");
+        let grid_own_out = exec_stmt(&mut rt, aid, grid_own).expect("exec @grid[own]");
+        assert_eq!(
+            grid_own_out.lines().next().unwrap_or(""),
+            "region\tconductor\tgen_w\tpowered\tpoles"
+        );
+        assert!(!grid_own_out.contains("(0 rows)"));
+
+        // 4. adopt_blueprint and adopt alias (plain integer, bp prefix, t prefix, targeted)
+        let a1 = parse_siltlang_stmt(&format!("! adopt_blueprint(1, {second_rid})"))
+            .expect("parse adopt_blueprint");
+        let a1_out = exec_stmt(&mut rt, aid, a1).expect("exec adopt_blueprint");
+        assert!(a1_out.contains("adopt_blueprint") && a1_out.contains("queued"));
+
+        let a2 = parse_siltlang_stmt(&format!("! adopt(bp1, {second_rid})"))
+            .expect("parse adopt bp alias");
+        let a2_out = exec_stmt(&mut rt, aid, a2).expect("exec adopt bp alias");
+        assert!(a2_out.contains("adopt_blueprint") && a2_out.contains("queued"));
+
+        let a3 = parse_siltlang_stmt(&format!("@r[id={second_rid}] ! adopt_blueprint(t2)"))
+            .expect("parse targeted adopt_blueprint");
+        let a3_out = exec_stmt(&mut rt, aid, a3).expect("exec targeted adopt_blueprint");
+        assert!(a3_out.contains("adopt_blueprint") && a3_out.contains("queued"));
+
+        let adopt_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "adopt_blueprint")
+            .collect();
+        assert_eq!(adopt_orders.len(), 3, "expected 3 queued adopt_blueprint orders");
+        assert_eq!(
+            adopt_orders[0].params.get("blueprint_id"),
+            Some(&FieldValue::Int(1))
+        );
+        assert_eq!(
+            adopt_orders[0].params.get("region"),
+            Some(&FieldValue::Entity(second_rid))
+        );
+        assert_eq!(
+            adopt_orders[1].params.get("blueprint_id"),
+            Some(&FieldValue::Int(1))
+        );
+        assert_eq!(
+            adopt_orders[1].params.get("region"),
+            Some(&FieldValue::Entity(second_rid))
+        );
+        assert_eq!(
+            adopt_orders[2].params.get("blueprint_id"),
+            Some(&FieldValue::Int(2))
+        );
+        assert_eq!(
+            adopt_orders[2].params.get("region"),
+            Some(&FieldValue::Entity(second_rid))
         );
     }
 }

@@ -36,11 +36,16 @@ const state = {
   accessMode: null, // "gm" | "spectator" | null
   world: null,
   worldOverview: null, // latest /v1/spectator/worldmap/overview
-  worldOverlay: "none", // "none" | "geology" | "ecology"
+  worldOverlay: "none", // "none" | "geology" | "ecology" | "power"
   worldFeatureCard: null, // pinned seam/herd inspection card in [WORLD 256×256]
   worldOverviewLastFetchMs: 0,
   worldOverviewLastTick: -1,
   worldOverviewInFlight: false,
+  techOverview: null, // latest /v1/spectator/tech
+  techLastFetchMs: 0,
+  techLastTick: -1,
+  techInFlight: false,
+  techMaterialsOpen: false,
   asciiMap: null,
   asciiSite: null,
   townDetail: null, // latest /v1/spectator/town response when zoomed into a living town
@@ -980,6 +985,48 @@ async function fetchWorldOverview(force = false) {
   }
 }
 
+async function fetchTechOverview(force = false) {
+  const now = performance.now();
+  const currentTick = Number(state.world?.tick ?? -1);
+  if (state.techInFlight) return state.techOverview;
+  if (
+    !force &&
+    state.techOverview &&
+    currentTick >= 0 &&
+    currentTick === state.techLastTick &&
+    now - state.techLastFetchMs < 4000
+  ) {
+    return state.techOverview;
+  }
+  if (!force && state.techOverview && now - state.techLastFetchMs < 2400) {
+    return state.techOverview;
+  }
+  state.techInFlight = true;
+  try {
+    const headers = {};
+    if (state.token) {
+      headers.Authorization = `Bearer ${state.token}`;
+    }
+    const qs = state.replayTick != null ? `?tick=${state.replayTick}` : "";
+    const res = await fetch(`/v1/spectator/tech${qs}`, { headers });
+    if (res.status === 404 || !res.ok) {
+      return state.techOverview;
+    }
+    const data = await res.json();
+    if (data && typeof data === "object") {
+      state.techOverview = data;
+      state.techLastFetchMs = performance.now();
+      state.techLastTick = Number(data.tick ?? currentTick);
+      renderTechTab();
+    }
+    return data;
+  } catch {
+    return state.techOverview;
+  } finally {
+    state.techInFlight = false;
+  }
+}
+
 async function fetchWorkplaceDetail(workplaceId) {
   const wid = Number(workplaceId);
   if (!Number.isFinite(wid)) return null;
@@ -1399,8 +1446,24 @@ function switchTab(name) {
     t.classList.toggle("active", t.dataset.tab === name);
   }
   for (const b of document.querySelectorAll(".tab-body")) {
-    b.classList.toggle("active", b.id === `tab-${name}`);
+    const isActive = b.id === `tab-${name}`;
+    b.classList.toggle("active", isActive);
+    if (b.classList.contains("tab-panel")) {
+      b.hidden = !isActive;
+    }
   }
+  if (name === "tech") {
+    if (!state.techOverview) {
+      fetchTechOverview(true);
+    }
+    renderTechTab();
+  }
+}
+
+function openTechTab() {
+  switchTab("tech");
+  const el = $("tab-tech");
+  if (el) el.scrollTop = 0;
 }
 
 function updateChips() {
@@ -1717,6 +1780,7 @@ async function refreshAll() {
     renderTimeline();
     renderStage();
     fetchWorldOverview(firstConnect || state.replayTick != null);
+    fetchTechOverview(firstConnect || state.replayTick != null);
     if (state.selectedWorkplaceId != null) {
       const wid = state.selectedWorkplaceId;
       fetchWorkplaceDetail(wid).then((d) => {
@@ -2586,6 +2650,7 @@ function updateWorldHud(camInfo) {
   const coordsEl = $("wm-coords");
   const geoBtn = $("btn-wm-geology");
   const ecoBtn = $("btn-wm-ecology");
+  const pwrBtn = $("btn-wm-power");
 
   const tier = camInfo?.tier ?? worldViewport?.getTier?.() ?? 1;
   const zoom = camInfo?.zoom ?? worldViewport?.cam?.zoom ?? 0.22;
@@ -2609,11 +2674,18 @@ function updateWorldHud(camInfo) {
   }
   if (geoBtn) {
     geoBtn.classList.toggle("wm-overlay-on", overlay === "geology");
+    geoBtn.classList.toggle("active", overlay === "geology");
     geoBtn.textContent = overlay === "geology" ? "[G: GEOLOGY ON]" : "[G: GEOLOGY]";
   }
   if (ecoBtn) {
     ecoBtn.classList.toggle("wm-overlay-on", overlay === "ecology");
+    ecoBtn.classList.toggle("active", overlay === "ecology");
     ecoBtn.textContent = overlay === "ecology" ? "[E: ECOLOGY ON]" : "[E: ECOLOGY]";
+  }
+  if (pwrBtn) {
+    pwrBtn.classList.toggle("wm-overlay-on", overlay === "power");
+    pwrBtn.classList.toggle("active", overlay === "power");
+    pwrBtn.textContent = overlay === "power" ? "[P: POWER ON]" : "[P: POWER]";
   }
   renderWorldLegend();
 }
@@ -2644,6 +2716,16 @@ function renderWorldLegend() {
         <span><i class="wm-swatch" style="background:#c98b48"></i>Draft Oxen</span>
         <span><i class="wm-swatch" style="background:#f2ebd8"></i>Wool Goats</span>
         <span><i class="wm-swatch" style="background:#6be8e0"></i>Marsh Waterfowl</span>
+      </div>`;
+  } else if (ov === "power") {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="wm-leg-head">⚡ POWER GRID · CONDUCTORS &amp; ENGINES</div>
+      <div class="wm-leg-items">
+        <span><i class="wm-swatch" style="background:#6cfaff"></i>Conductive Wire &amp; Pylons</span>
+        <span><i class="wm-swatch" style="background:#4cf2f0"></i>Dynamo Turbine Hall</span>
+        <span><i class="wm-swatch" style="background:#ff9d3b"></i>Steam Boiler House</span>
+        <span><i class="wm-swatch" style="background:#e0a84b"></i>Cartwright &amp; Freight Carts</span>
       </div>`;
   } else {
     el.classList.add("hidden");
@@ -2778,7 +2860,7 @@ function ensureWorldViewport() {
         if (!state.worldFeatureCard) renderWorldHoverCard(null);
         if (bar) {
           bar.textContent =
-            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [R] Full World.";
+            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [R] Full World.";
         }
         return;
       }
@@ -3238,6 +3320,7 @@ function renderActiveTabs() {
   renderMintTab();
   renderConspiracyTab();
   renderArchivesTab();
+  renderTechTab();
   renderGmTab();
 }
 
@@ -5871,6 +5954,336 @@ function renderMintTab() {
   if (prevScroll > 12) el.scrollTop = prevScroll;
 }
 
+// === [TECH] TAB: EMERGENT PHYSICS TECH TREE, POWER GRIDS & 12-MATERIAL REFERENCE ===
+function techDomainStyle(domain, label) {
+  const s = String(domain || label || "").toLowerCase();
+  if (s.includes("electr") || s.includes("dynamo") || s.includes("grid") || s.includes("wire")) {
+    return { cls: "td-electric", glyph: "⚡" };
+  }
+  if (s.includes("steam") || s.includes("boiler") || s.includes("thermal")) {
+    return { cls: "td-steam", glyph: "♨" };
+  }
+  if (s.includes("combust") || s.includes("oil") || s.includes("engine") || s.includes("ic")) {
+    return { cls: "td-combustion", glyph: "🔥" };
+  }
+  if (s.includes("haul") || s.includes("cart") || s.includes("wheel") || s.includes("transport")) {
+    return { cls: "td-hauling", glyph: "☸" };
+  }
+  if (s.includes("metall") || s.includes("smelt") || s.includes("alloy") || s.includes("forge")) {
+    return { cls: "td-metallurgy", glyph: "⚒" };
+  }
+  return { cls: "td-general", glyph: "◈" };
+}
+
+function fmtWatts(w) {
+  const n = Number(w ?? 0);
+  if (!Number.isFinite(n) || n <= 0) return "0 W";
+  return `${fmtInt(n)} W`;
+}
+
+function fmtMaterialScalar(v) {
+  if (v == null || !Number.isFinite(Number(v))) return "—";
+  const n = Number(v);
+  return Number.isInteger(n) ? String(n) : n.toFixed(1);
+}
+
+function renderTechTab() {
+  const el = $("tab-tech");
+  if (!el) return;
+  const prevScroll = el.scrollTop;
+  const existingDetails = $("tech-materials-details");
+  if (existingDetails) {
+    state.techMaterialsOpen = Boolean(existingDetails.open);
+  }
+
+  const tech = state.techOverview;
+  const blueprints = Array.isArray(tech?.blueprints) ? tech.blueprints : [];
+  const powerGrids = Array.isArray(tech?.power_grids) ? tech.power_grids : [];
+  const materials = Array.isArray(tech?.materials) ? tech.materials : [];
+  const pwrActive = state.worldOverlay === "power";
+
+  // 1. Active Power Grids strip
+  const totalGenW = powerGrids.reduce((acc, g) => acc + Math.max(0, Number(g?.generated_watts ?? 0)), 0);
+  const gridsHtml = powerGrids.length
+    ? powerGrids.map((g) => {
+        const genW = Math.max(0, Number(g.generated_watts ?? 0));
+        const conW = Math.max(0, Number(g.consumed_watts ?? 0));
+        const lossW = Math.max(0, Number(g.line_loss_watts ?? 0));
+        const utilPct = genW > 0 ? Math.min(100, Math.round((conW / genW) * 100)) : 0;
+        const lossPct = genW > 0 ? Math.min(100 - utilPct, Math.round((lossW / genW) * 100)) : 0;
+        const netCls = conW + lossW > genW ? "sem-crit" : utilPct > 80 ? "sem-warn" : "sem-ok";
+        const conductor = g.conductor || g.conductor_code || "Conductive Wire";
+        const rName = g.region_name || regionName(g.region_id);
+        const linkCount = Array.isArray(g.links) ? g.links.length : Number(g.links ?? 0);
+        return `
+          <div class="power-grid-card" ${g.region_id != null ? `data-region="${g.region_id}"` : ""}>
+            <div class="pg-head">
+              <div class="pg-title-wrap">
+                <strong class="pg-region">⚡ ${esc(rName)}</strong>
+                <span class="pg-conductor-pill">${esc(conductor)}</span>
+              </div>
+              <button type="button" class="jump-link pg-fly-btn"
+                data-fly-grid-x="${g.x ?? 128}"
+                data-fly-grid-y="${g.y ?? 128}"
+                data-fly-grid-name="${esc(rName)}"
+                ${g.region_id != null ? `data-fly-grid-region="${g.region_id}"` : ""}>[📍 Fly to Grid]</button>
+            </div>
+            <div class="pg-stats-row">
+              <div class="pg-stat">
+                <span class="pg-stat-k">Generated</span>
+                <span class="pg-stat-v pg-gen">${esc(fmtWatts(genW))}</span>
+              </div>
+              <div class="pg-stat">
+                <span class="pg-stat-k">Consumed</span>
+                <span class="pg-stat-v ${netCls}">${esc(fmtWatts(conW))}</span>
+              </div>
+              <div class="pg-stat">
+                <span class="pg-stat-k">I²R Loss</span>
+                <span class="pg-stat-v pg-loss">${esc(fmtWatts(lossW))}</span>
+              </div>
+            </div>
+            <div class="pg-bar-track" title="Load ${utilPct}% · I²R Loss ${lossPct}%">
+              <div class="pg-bar-load" style="width:${utilPct}%"></div>
+              <div class="pg-bar-loss" style="width:${lossPct}%"></div>
+            </div>
+            <div class="pg-foot">
+              <span>⚒ <strong>${fmtInt(g.powered_workplaces ?? 0)}</strong> powered workplace${Number(g.powered_workplaces ?? 0) === 1 ? "" : "s"}</span>
+              <span>⌁ ${fmtInt(g.pole_count ?? 0)} pole${Number(g.pole_count ?? 0) === 1 ? "" : "s"}${linkCount > 0 ? ` · ${fmtInt(linkCount)} span${linkCount === 1 ? "" : "s"}` : ""}</span>
+            </div>
+          </div>`;
+      }).join("")
+    : `<div class="empty-hint">No conductive power grids energized yet. Dynamos and power poles will appear here once invented.</div>`;
+
+  // 2. Discovered Tech Blueprints schematic cards
+  const blueprintsHtml = blueprints.length
+    ? blueprints.map((bp) => {
+        const domLbl = String(bp.domain_label || bp.domain || "MECHANISM").replaceAll("_", " ").toUpperCase();
+        const dom = techDomainStyle(bp.domain, bp.domain_label);
+        const eff = Math.max(0, Math.min(100, Math.round(Number(bp.efficiency_pct ?? 0))));
+        const rel = Math.max(0, Math.min(100, Math.round(Number(bp.reliability_pct ?? 0))));
+        const powerW = Number(bp.power_watts ?? 0);
+        const gridW = Number(bp.grid_watts ?? 0);
+        const haulMult = Number(bp.rolling_factor_x10 ?? 0);
+        const adopted = Number(bp.adopted_workplaces ?? 0);
+        const couplers = Array.isArray(bp.couplers) ? bp.couplers.filter(Boolean) : [];
+        const couplerHtml = couplers.length
+          ? `<div class="coupler-chain">${couplers
+              .map((c, idx) => `${idx > 0 ? `<span class="coupler-arrow" aria-hidden="true">──▶</span>` : ""}<span class="coupler-node">${esc(c)}</span>`)
+              .join("")}</div>`
+          : "";
+
+        const specPills = [];
+        if (powerW > 0) {
+          specPills.push(`<span class="tech-spec-pill tsp-watt">⚡ ${esc(fmtWatts(powerW))}</span>`);
+        }
+        if (gridW > 0 && gridW !== powerW) {
+          specPills.push(`<span class="tech-spec-pill tsp-grid">⌁ Grid ${esc(fmtWatts(gridW))}</span>`);
+        }
+        if (haulMult > 10) {
+          specPills.push(`<span class="tech-spec-pill tsp-haul">☸ ${(haulMult / 10).toFixed(1)}× Haul</span>`);
+        }
+        if (adopted > 0) {
+          specPills.push(`<span class="tech-spec-pill tsp-adopt">⚒ ${fmtInt(adopted)} workplace${adopted === 1 ? "" : "s"}</span>`);
+        }
+
+        const originName = bp.origin_region_name || (bp.origin_region_id != null ? regionName(bp.origin_region_id) : "Basin");
+        const invLabel = bp.inventor_name ? `👤 ${bp.inventor_name}` : `📍 ${originName}`;
+
+        return `
+          <article class="tech-card ${dom.cls}" ${bp.origin_region_id != null ? `data-region="${bp.origin_region_id}"` : ""}>
+            <div class="tech-card-head">
+              <div class="tech-title-wrap">
+                <strong class="tech-name">${dom.glyph} ${esc(bp.name || bp.code || `Blueprint #${bp.id}`)}</strong>
+                <span class="tech-domain-badge ${dom.cls}">${esc(domLbl)}</span>
+              </div>
+              <span class="tech-tick-meta">T${bp.discovered_tick ?? "?"} · ${esc(originName)}</span>
+            </div>
+            ${specPills.length ? `<div class="tech-specs-row">${specPills.join("")}</div>` : ""}
+            <div class="tech-meters">
+              <div class="tech-meter-row">
+                <span class="tm-lbl">Efficiency</span>
+                <div class="tm-track"><div class="tm-fill tm-eff" style="width:${eff}%"></div></div>
+                <span class="tm-val">${eff}%</span>
+              </div>
+              <div class="tech-meter-row">
+                <span class="tm-lbl">Reliability</span>
+                <div class="tm-track"><div class="tm-fill tm-rel" style="width:${rel}%"></div></div>
+                <span class="tm-val">${rel}%</span>
+              </div>
+            </div>
+            ${couplerHtml}
+            <div class="tech-card-foot">
+              <div class="tech-foot-pills">
+                ${bp.minted_skill_name ? `<span class="tech-skill-pill">+ Skill: ${esc(bp.minted_skill_name)}</span>` : ""}
+                ${bp.codex_archive_id != null ? `<button type="button" class="tech-codex-pill" data-open-codex="${bp.codex_archive_id}" title="Open in [ARCHIVES]">▤ Codex #${bp.codex_archive_id}</button>` : ""}
+              </div>
+              <button type="button" class="jump-link tech-inventor-btn"
+                data-inv-x="${bp.origin_x ?? ""}"
+                data-inv-y="${bp.origin_y ?? ""}"
+                data-inv-region="${bp.origin_region_id ?? ""}"
+                data-inv-person="${bp.inventor_person_id ?? ""}"
+                data-inv-label="${esc(bp.inventor_name || bp.name || originName)}"
+                title="Fly camera to inventor or origin settlement">[${esc(invLabel)}]</button>
+            </div>
+          </article>`;
+      }).join("")
+    : `<div class="empty-hint">${
+        tech
+          ? "No emergent physics blueprints invented yet. Citizens experiment at workshops, foundries, and cartwrights as basin materials converge."
+          : "Awaiting /v1/spectator/tech telemetry from the basin server…"
+      }</div>`;
+
+  // 3. Collapsible 12-Material Physics Reference Table
+  const matRows = materials.length
+    ? materials.map((m) => {
+        const tip = `Density ${fmtMaterialScalar(m.density)} · Hardness ${fmtMaterialScalar(m.hardness)} · Tensile ${fmtMaterialScalar(m.tensile)} · Workability ${fmtMaterialScalar(m.workability)}`;
+        const condNum = Number(m.conductivity ?? 0);
+        const energyNum = Number(m.energy_density ?? 0);
+        const sealNum = Number(m.pressure_seal ?? 0);
+        return `
+          <tr title="${esc(tip)}">
+            <td><strong>${esc(m.label || m.code || "Material")}</strong></td>
+            <td>${esc(fmtMaterialScalar(m.melt_temp))}</td>
+            <td class="${sealNum >= 70 ? "sem-ok" : ""}">${esc(fmtMaterialScalar(m.pressure_seal))}</td>
+            <td class="${condNum >= 70 ? "mat-cond-hi" : ""}">${esc(fmtMaterialScalar(m.conductivity))}</td>
+            <td class="${energyNum >= 70 ? "mat-energy-hi" : ""}">${esc(fmtMaterialScalar(m.energy_density))}</td>
+          </tr>`;
+      }).join("")
+    : `<tr><td colspan="5" class="empty-hint">Material physics table awaiting server telemetry.</td></tr>`;
+
+  const techHint = renderTabHintHtml(
+    "tech",
+    "Inspect emergent physics blueprints, coupler chains, minted trade skills, and live I²R conductive power grids across the 256×256 basin."
+  );
+
+  el.innerHTML = `
+    ${techHint}
+    <div class="card tech-grids-section">
+      <div class="card-head-row">
+        <h3>⚡ Active Power Grids (${powerGrids.length})</h3>
+        <div class="tech-head-right">
+          ${totalGenW > 0 ? `<span class="rail-count">${esc(fmtWatts(totalGenW))} total</span>` : ""}
+          <button type="button" class="tbtn ${pwrActive ? "wm-overlay-on active" : ""}" id="btn-tech-power-overlay" title="Toggle [P: POWER] map overlay">[⚡ ${pwrActive ? "GRID ON" : "GRID VIEW"}]</button>
+        </div>
+      </div>
+      <div class="power-grids-list">${gridsHtml}</div>
+    </div>
+    <div class="card tech-blueprints-section">
+      <div class="card-head-row">
+        <h3>◈ Discovered Tech Blueprints</h3>
+        <span class="rail-count">${blueprints.length} schematic${blueprints.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="tech-blueprints-list">${blueprintsHtml}</div>
+    </div>
+    <div class="card tech-materials-section">
+      <details id="tech-materials-details" class="tech-materials-details" ${state.techMaterialsOpen ? "open" : ""}>
+        <summary class="tech-materials-summary">
+          <span>▸ 12-Material Physics Reference</span>
+          <span class="rail-count">${materials.length || 12} materials</span>
+        </summary>
+        <div class="material-ref-wrap">
+          <table class="diff-table material-ref-table">
+            <thead>
+              <tr>
+                <th>Material</th>
+                <th title="Melting point scalar">Melt</th>
+                <th title="Pressure seal containment scalar">Seal</th>
+                <th title="Electrical conductivity scalar">Cond</th>
+                <th title="Fuel / chemical energy density">Energy</th>
+              </tr>
+            </thead>
+            <tbody>${matRows}</tbody>
+          </table>
+        </div>
+      </details>
+    </div>
+  `;
+
+  const matDetails = $("tech-materials-details");
+  if (matDetails) {
+    matDetails.ontoggle = () => {
+      state.techMaterialsOpen = Boolean(matDetails.open);
+    };
+  }
+
+  const pwrBtn = $("btn-tech-power-overlay");
+  if (pwrBtn) {
+    pwrBtn.onclick = () => {
+      if (state.view !== "world") {
+        state.view = "world";
+        updateChips();
+        updateZoomBreadcrumb();
+        renderStage();
+      }
+      ensureWorldViewport()?.toggleOverlay("power");
+      renderTechTab();
+    };
+  }
+
+  for (const btn of el.querySelectorAll(".pg-fly-btn[data-fly-grid-x]")) {
+    btn.onclick = () => {
+      const gx = Number(btn.dataset.flyGridX);
+      const gy = Number(btn.dataset.flyGridY);
+      const gName = btn.dataset.flyGridName || "Power Grid";
+      const rid = btn.dataset.flyGridRegion !== undefined && btn.dataset.flyGridRegion !== ""
+        ? Number(btn.dataset.flyGridRegion)
+        : null;
+      if (state.view !== "world") {
+        state.view = "world";
+        updateChips();
+        updateZoomBreadcrumb();
+        renderStage();
+      }
+      const vp = ensureWorldViewport();
+      if (vp) {
+        vp.setOverlay("power");
+        vp.resize();
+        vp.flyTo(Number.isFinite(gx) ? gx : 128, Number.isFinite(gy) ? gy : 128, 1.35, `⚡ ${gName}`);
+      } else if (rid != null) {
+        jumpToRegion(rid, { openInspect: false });
+      }
+    };
+  }
+
+  for (const btn of el.querySelectorAll(".tech-inventor-btn")) {
+    btn.onclick = () => {
+      const rx = btn.dataset.invX !== "" ? Number(btn.dataset.invX) : null;
+      const ry = btn.dataset.invY !== "" ? Number(btn.dataset.invY) : null;
+      const rid = btn.dataset.invRegion !== "" ? Number(btn.dataset.invRegion) : null;
+      const pid = btn.dataset.invPerson !== "" ? Number(btn.dataset.invPerson) : null;
+      const lbl = btn.dataset.invLabel || "";
+      if (rx != null && ry != null && Number.isFinite(rx) && Number.isFinite(ry)) {
+        flyToWorld(rx, ry, pid != null ? 1.95 : 1.35, lbl, rid, pid, null);
+      } else if (rid != null && Number.isFinite(rid)) {
+        const st = (state.worldOverview?.settlements || []).find((s) => s.region_id === rid);
+        if (st && st.x != null && st.y != null) {
+          flyToWorld(st.x, st.y, pid != null ? 1.95 : 1.25, lbl, rid, pid, null);
+        } else {
+          jumpToRegion(rid, { openInspect: true });
+        }
+      }
+    };
+  }
+
+  for (const btn of el.querySelectorAll(".tech-codex-pill[data-open-codex]")) {
+    btn.onclick = () => {
+      const archId = Number(btn.dataset.openCodex);
+      if (Number.isFinite(archId)) {
+        const arch = (state.world?.archives || []).find((a) => a.id === archId);
+        if (arch && (arch.entries || []).length > 0) {
+          const chip = arch.entries.find((e) => String(e.kind || "").toLowerCase() === "codex_chip") || arch.entries[0];
+          state.selectedScrollKey = `${arch.id}:${chip.entry_id}`;
+        }
+      }
+      switchTab("archives");
+      renderArchivesTab();
+    };
+  }
+
+  bindDismissableHints(el);
+  if (prevScroll > 12) el.scrollTop = prevScroll;
+}
+
 // === [GM] TAB ===
 function renderGmTab() {
   const el = $("tab-gm");
@@ -6090,6 +6503,8 @@ window.addEventListener("keydown", (ev) => {
       vp.toggleOverlay("geology");
     } else if (ev.key === "e" || ev.key === "E") {
       vp.toggleOverlay("ecology");
+    } else if (ev.key === "p" || ev.key === "P") {
+      vp.toggleOverlay("power");
     } else if (ev.key === "r" || ev.key === "R") {
       vp.resetCamera(true);
     } else if (ev.key === "+" || ev.key === "=") {
@@ -6228,6 +6643,9 @@ if ($("btn-wm-geology")) {
 }
 if ($("btn-wm-ecology")) {
   $("btn-wm-ecology").onclick = () => ensureWorldViewport()?.toggleOverlay("ecology");
+}
+if ($("btn-wm-power")) {
+  $("btn-wm-power").onclick = () => ensureWorldViewport()?.toggleOverlay("power");
 }
 if ($("btn-wm-zoom-in")) {
   $("btn-wm-zoom-in").onclick = () => ensureWorldViewport()?.zoomBy(1.45);
@@ -6402,6 +6820,7 @@ window.SiltApp = {
   flyToWorld: (x, y, zoom, label, regionId, personId, workplaceId = null) =>
     flyToWorld(x, y, zoom, label, regionId, personId, workplaceId),
   openWorkplace: (workplaceId) => selectWorkplace(workplaceId, { fly: true }),
+  openTechTab: () => openTechTab(),
   getChunkWorkplaces: () => worldViewport?.chunkWorkplaces || [],
   getApiHeaders: () => {
     const headers = {};

@@ -104,6 +104,10 @@ const DEFAULT_STRUCTURE_CODES = [
   "apothecary",
   "foundry",
   "scribe_hall",
+  "cartwright",
+  "boiler_house",
+  "dynamo",
+  "power_pole",
 ];
 
 const DEFAULT_VEGETATION_CODES = [
@@ -230,6 +234,9 @@ function normalizeStructureName(raw) {
   if (s.includes("apothecary") || s.includes("clinic") || s.includes("herbal") || s.includes("infirmary")) return "apothecary";
   if (s.includes("foundry") || s.includes("ironworks") || s.includes("blastfurnace")) return "foundry";
   if (s.includes("scribehall") || s.includes("scriptorium") || s.includes("scribe") || s.includes("archivehall")) return "scribe_hall";
+  if (s.includes("cartwright") || s.includes("wheelwright") || s.includes("wainwright")) return "cartwright";
+  if (s.includes("boiler") || s.includes("steamhouse") || s.includes("steamengine")) return "boiler_house";
+  if (s.includes("dynamo") || s.includes("generator") || s.includes("turbine")) return "dynamo";
   if (s.includes("settlementhall") || s.includes("citadel") || s.includes("keep") || s === "hall") return "settlement_hall";
   if (s.includes("house") || s.includes("home") || s.includes("dwelling") || s.includes("hut")) return "house";
   if (s.includes("granary") || s.includes("silo") || s.includes("storehouse")) return "granary";
@@ -346,7 +353,9 @@ function isAnimatedBuilding(st) {
     st === "oil_derrick" ||
     st === "mine_shaft" ||
     st === "bakery" ||
-    st === "foundry"
+    st === "foundry" ||
+    st === "boiler_house" ||
+    st === "dynamo"
   );
 }
 
@@ -381,7 +390,7 @@ export class ContiguousWorldViewport {
 
     this.overview = null;
     this.worldState = null;
-    this.overlay = "none"; // "none" | "geology" | "ecology"
+    this.overlay = "none"; // "none" | "geology" | "ecology" | "power"
     this.selectedRegionId = null;
     this.selectedPersonId = null;
     this.selectedWorkplaceId = null;
@@ -415,7 +424,13 @@ export class ContiguousWorldViewport {
     this.visiblePeople = [];
     this.chunkHerds = [];
     this.chunkWorkplaces = [];
-    this._personInterp = new Map(); // personId -> { x, y }
+    this.powerLinks = [];
+    this._overviewPowerLinks = [];
+    this._chunkPowerLinks = [];
+    this.cartRegions = new Set();
+    this._overviewCartRegions = new Set();
+    this._chunkCartRegions = new Set();
+    this._personInterp = new Map(); // personId -> { x, y, dx, dy }
 
     // Fly-to golden reticle
     this._reticle = null;
@@ -513,6 +528,15 @@ export class ContiguousWorldViewport {
     const prevTick = this._lastOverviewTick;
     this.overview = overview;
     this._learnCodesFromOverview(overview);
+    if (Array.isArray(overview.power_links)) {
+      this._overviewPowerLinks = overview.power_links;
+    }
+    if (Array.isArray(overview.cart_regions)) {
+      this._overviewCartRegions = new Set(
+        overview.cart_regions.map((id) => Number(id)).filter((id) => Number.isFinite(id))
+      );
+    }
+    this._syncTechWorldData();
 
     const newTick = Number(overview.tick ?? 0);
     if (newTick !== prevTick || !this._continentCanvas) {
@@ -544,7 +568,7 @@ export class ContiguousWorldViewport {
   }
 
   setOverlay(mode) {
-    const next = mode === "geology" || mode === "ecology" ? mode : "none";
+    const next = mode === "geology" || mode === "ecology" || mode === "power" ? mode : "none";
     if (this.overlay === next) return this.overlay;
     this.overlay = next;
     this._continentDirty = true;
@@ -554,6 +578,52 @@ export class ContiguousWorldViewport {
     }
     this._emitCameraChange(true);
     return this.overlay;
+  }
+
+  _normalizePowerLink(raw) {
+    if (!raw) return null;
+    if (Array.isArray(raw) && raw.length >= 4) {
+      const x0 = Number(raw[0]);
+      const y0 = Number(raw[1]);
+      const x1 = Number(raw[2]);
+      const y1 = Number(raw[3]);
+      if (Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1)) {
+        return [x0, y0, x1, y1];
+      }
+      return null;
+    }
+    if (typeof raw === "object") {
+      const x0 = Number(raw.x0 ?? raw.from_x);
+      const y0 = Number(raw.y0 ?? raw.from_y);
+      const x1 = Number(raw.x1 ?? raw.to_x);
+      const y1 = Number(raw.y1 ?? raw.to_y);
+      if (Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1)) {
+        return [x0, y0, x1, y1];
+      }
+    }
+    return null;
+  }
+
+  _syncTechWorldData() {
+    const mergedLinks = [];
+    const seen = new Set();
+    const pushLink = (raw) => {
+      const lk = this._normalizePowerLink(raw);
+      if (!lk) return;
+      const keyA = `${lk[0]},${lk[1]}->${lk[2]},${lk[3]}`;
+      const keyB = `${lk[2]},${lk[3]}->${lk[0]},${lk[1]}`;
+      if (seen.has(keyA) || seen.has(keyB)) return;
+      seen.add(keyA);
+      mergedLinks.push(lk);
+    };
+    for (const raw of this._overviewPowerLinks || []) pushLink(raw);
+    for (const raw of this._chunkPowerLinks || []) pushLink(raw);
+    this.powerLinks = mergedLinks;
+
+    const mergedCarts = new Set();
+    for (const id of this._overviewCartRegions || []) mergedCarts.add(id);
+    for (const id of this._chunkCartRegions || []) mergedCarts.add(id);
+    this.cartRegions = mergedCarts;
   }
 
   toggleOverlay(mode) {
@@ -936,6 +1006,14 @@ export class ContiguousWorldViewport {
           } else if (biomeKey === "arid" || biomeKey === "salt" || biomeKey === "ruin") {
             r *= 0.75; g *= 0.68; b *= 0.62;
           }
+        } else if (this.overlay === "power") {
+          if (isRiver) {
+            r = 18; g = 62; b = 82;
+          } else {
+            r *= 0.44;
+            g *= 0.47;
+            b *= 0.56;
+          }
         }
 
         const ox = originX + (gx - gy) * HALF_W;
@@ -1010,8 +1088,20 @@ export class ContiguousWorldViewport {
           if (structKey === "paved_road" || structKey === "dirt_path") {
             ctx.fillStyle = structKey === "paved_road" ? "#dfd6c4" : "#c79f68";
             ctx.fillRect(ox - 1.5, oy + HALF_H - 1, 3, 2);
+          } else if (structKey === "dynamo" || structKey === "power_pole") {
+            const pwr = this.overlay === "power";
+            ctx.fillStyle = pwr ? "#6cfaff" : "#4ce8e0";
+            ctx.fillRect(ox - (pwr ? 3.2 : 2.4), oy + HALF_H - (pwr ? 2.6 : 2), pwr ? 6.4 : 4.8, pwr ? 4.4 : 3.2);
+            ctx.fillStyle = "#ffe678";
+            ctx.fillRect(ox - 1.2, oy + HALF_H - 1.2, 2.4, 1.8);
+          } else if (structKey === "boiler_house") {
+            const pwr = this.overlay === "power";
+            ctx.fillStyle = pwr ? "#ffb648" : "#e8843c";
+            ctx.fillRect(ox - (pwr ? 3.2 : 2.5), oy + HALF_H - (pwr ? 2.5 : 2), pwr ? 6.4 : 5, pwr ? 4.2 : 3.5);
+            ctx.fillStyle = "#fff2c2";
+            ctx.fillRect(ox - 1.0, oy + HALF_H - 1.4, 2.0, 1.5);
           } else {
-            ctx.fillStyle = "#ffe08a";
+            ctx.fillStyle = this.overlay === "power" ? "rgba(210, 184, 130, 0.55)" : "#ffe08a";
             ctx.fillRect(ox - 2.5, oy + HALF_H - 2, 5, 3.5);
             ctx.fillStyle = "#5c3b1a";
             ctx.fillRect(ox - 2.5, oy + HALF_H + 1.5, 5, 1);
@@ -1141,6 +1231,15 @@ export class ContiguousWorldViewport {
       if (Array.isArray(payload.workplaces)) {
         this.chunkWorkplaces = payload.workplaces;
       }
+      if (Array.isArray(payload.power_links)) {
+        this._chunkPowerLinks = payload.power_links;
+      }
+      if (Array.isArray(payload.cart_regions)) {
+        this._chunkCartRegions = new Set(
+          payload.cart_regions.map((id) => Number(id)).filter((id) => Number.isFinite(id))
+        );
+      }
+      this._syncTechWorldData();
 
       for (const ch of payload.chunks) {
         if (ch == null || ch.cx == null || ch.cy == null) continue;
@@ -1314,6 +1413,14 @@ export class ContiguousWorldViewport {
             g = g * 0.42 + fert * 208 * 0.58 + sal * 160 * 0.2;
             b = b * 0.42 + (1 - sal) * fert * 96 * 0.35;
           }
+        } else if (this.overlay === "power") {
+          if (isWater) {
+            r = 18; g = 66; b = 86;
+          } else {
+            r *= 0.43;
+            g *= 0.47;
+            b *= 0.56;
+          }
         }
 
         const elevPx = (isWater ? elev * 0.45 : elev) * ELEV_SCALE;
@@ -1372,7 +1479,15 @@ export class ContiguousWorldViewport {
 
         // Vegetation on unbuilt dry/marsh tiles
         if (vegKey !== "none" && structKey === "none" && !isWater) {
-          this._drawVegetation(ctx, ox, oy, vegKey, wx, wy, this.overlay === "geology" ? 0.55 : 1.0);
+          this._drawVegetation(
+            ctx,
+            ox,
+            oy,
+            vegKey,
+            wx,
+            wy,
+            this.overlay === "geology" ? 0.55 : this.overlay === "power" ? 0.46 : 1.0
+          );
         }
 
         // Distinct SC2K Isometric Buildings
@@ -1383,6 +1498,25 @@ export class ContiguousWorldViewport {
           structKey !== "canal" &&
           structKey !== "bridge"
         ) {
+          if (
+            this.overlay === "power" &&
+            (structKey === "dynamo" || structKey === "boiler_house" || structKey === "power_pole")
+          ) {
+            const isBoiler = structKey === "boiler_house";
+            ctx.save();
+            ctx.fillStyle = isBoiler ? "rgba(255, 174, 66, 0.34)" : "rgba(76, 245, 255, 0.32)";
+            ctx.beginPath();
+            ctx.moveTo(ox, oy);
+            ctx.lineTo(ox + HALF_W, oy + HALF_H);
+            ctx.lineTo(ox, oy + TILE_H);
+            ctx.lineTo(ox - HALF_W, oy + HALF_H);
+            ctx.closePath();
+            ctx.fill();
+            ctx.strokeStyle = isBoiler ? "#ffc45c" : "#6efaff";
+            ctx.lineWidth = 1.4;
+            ctx.stroke();
+            ctx.restore();
+          }
           const factionCol = owner != null && owner > 0 ? this.getActorColor(owner) : "#e09a3e";
           this._drawBuilding(ctx, ox, oy, structKey, factionCol, wx, wy);
           if (isAnimatedBuilding(structKey)) {
@@ -1973,19 +2107,215 @@ export class ContiguousWorldViewport {
       }
 
       case "power_pole": {
-        // Brass-copper lattice pylon + glowing cyan insulators
-        ctx.strokeStyle = "#c49b46";
-        ctx.lineWidth = 1.3;
+        // Slender timber & dark-iron pylon with horizontal crossarm + glowing cyan ceramic insulators
+        const pwr = this.overlay === "power";
+        // Base footing
+        ctx.fillStyle = "#3a3228";
+        ctx.fillRect(ox - 2.2, cy - 0.5, 4.4, 2.0);
+        // Slender timber/iron mast
+        ctx.strokeStyle = "#8f6b40";
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.moveTo(ox - 2.4, cy + 1);
-        ctx.lineTo(ox, cy - 16);
-        ctx.lineTo(ox + 2.4, cy + 1);
-        ctx.moveTo(ox - 5.5, cy - 13);
-        ctx.lineTo(ox + 5.5, cy - 13);
+        ctx.moveTo(ox, cy + 1.0);
+        ctx.lineTo(ox, cy - 16.5);
         ctx.stroke();
-        ctx.fillStyle = "#6bf7ec";
-        ctx.fillRect(ox - 5.8, cy - 13.8, 1.8, 1.8);
-        ctx.fillRect(ox + 4.0, cy - 13.8, 1.8, 1.8);
+        // Dark iron diagonal struts
+        ctx.strokeStyle = "#5c6670";
+        ctx.lineWidth = 1.0;
+        ctx.beginPath();
+        ctx.moveTo(ox - 2.0, cy + 0.8);
+        ctx.lineTo(ox, cy - 11.5);
+        ctx.lineTo(ox + 2.0, cy + 0.8);
+        ctx.moveTo(ox - 2.6, cy - 11.0);
+        ctx.lineTo(ox, cy - 13.6);
+        ctx.lineTo(ox + 2.6, cy - 11.0);
+        ctx.stroke();
+        // Horizontal crossarm
+        ctx.strokeStyle = "#b88c52";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.moveTo(ox - 6.0, cy - 13.6);
+        ctx.lineTo(ox + 6.0, cy - 13.6);
+        ctx.stroke();
+        // Glowing cyan ceramic insulators
+        if (pwr) {
+          ctx.fillStyle = "rgba(84, 248, 255, 0.35)";
+          ctx.beginPath();
+          ctx.arc(ox - 5.2, cy - 14.2, 2.6, 0, Math.PI * 2);
+          ctx.arc(ox + 5.2, cy - 14.2, 2.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = "#4cf5ff";
+        ctx.fillRect(ox - 6.2, cy - 15.2, 2.0, 2.0);
+        ctx.fillRect(ox - 1.0, cy - 15.6, 2.0, 1.8);
+        ctx.fillRect(ox + 4.2, cy - 15.2, 2.0, 2.0);
+        ctx.fillStyle = "#e6ffff";
+        ctx.fillRect(ox - 5.6, cy - 14.8, 1.0, 1.0);
+        ctx.fillRect(ox + 4.7, cy - 14.8, 1.0, 1.0);
+        break;
+      }
+
+      case "cartwright": {
+        // Open timber wheelwright shed with spoked wooden wheel propped outside + wood shavings
+        // Packed earth / wood-shaving yard specks
+        ctx.fillStyle = "#e6c373";
+        ctx.fillRect(ox - 6.2, cy + 0.6, 2.0, 1.1);
+        ctx.fillRect(ox - 3.4, cy + 2.0, 2.4, 1.0);
+        ctx.fillRect(ox + 1.0, cy + 2.4, 2.2, 1.0);
+        ctx.fillStyle = "#c9964c";
+        ctx.fillRect(ox - 4.8, cy + 1.3, 1.5, 1.0);
+        ctx.fillRect(ox + 3.2, cy + 1.4, 1.6, 1.0);
+        // Back wall & timber workbench inside open shed
+        this._drawIsoBox(ctx, ox - 1.4, cy - 0.5, 5.2, 2.6, 5.2, "#8c6135", "#694524", "#4d3118");
+        // Open-front recessed dark interior & sawhorse bench
+        ctx.fillStyle = "#26180d";
+        ctx.fillRect(ox - 5.2, cy - 4.0, 5.6, 4.2);
+        ctx.fillStyle = "#c99455";
+        ctx.fillRect(ox - 4.4, cy - 1.8, 4.2, 1.2);
+        // Timber corner posts
+        ctx.fillStyle = "#a6753f";
+        ctx.fillRect(ox - 5.8, cy - 6.4, 1.2, 6.8);
+        ctx.fillRect(ox + 0.6, cy - 5.6, 1.2, 6.2);
+        // Slanted plank roof overhanging open front
+        ctx.fillStyle = "#b88246";
+        ctx.beginPath();
+        ctx.moveTo(ox - 1.6, cy - 10.2);
+        ctx.lineTo(ox + 4.8, cy - 6.2);
+        ctx.lineTo(ox - 1.2, cy - 3.2);
+        ctx.lineTo(ox - 7.4, cy - 6.6);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#e0b06e";
+        ctx.fillRect(ox - 4.8, cy - 7.6, 6.4, 1.1);
+        // Large spoked wooden wagon wheel propped outside on the right
+        const wx0 = ox + 4.8;
+        const wy0 = cy - 2.6;
+        ctx.strokeStyle = "#59381c";
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.arc(wx0, wy0, 3.6, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.strokeStyle = "#d9a256";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(wx0, wy0, 3.4, 0, Math.PI * 2);
+        ctx.moveTo(wx0 - 3.2, wy0);
+        ctx.lineTo(wx0 + 3.2, wy0);
+        ctx.moveTo(wx0, wy0 - 3.2);
+        ctx.lineTo(wx0, wy0 + 3.2);
+        ctx.moveTo(wx0 - 2.2, wy0 - 2.2);
+        ctx.lineTo(wx0 + 2.2, wy0 + 2.2);
+        ctx.moveTo(wx0 + 2.2, wy0 - 2.2);
+        ctx.lineTo(wx0 - 2.2, wy0 + 2.2);
+        ctx.stroke();
+        ctx.fillStyle = "#ffe099";
+        ctx.fillRect(wx0 - 0.8, wy0 - 0.8, 1.6, 1.6);
+        break;
+      }
+
+      case "boiler_house": {
+        // Riveted dark-iron horizontal cylindrical boiler + red brick chimney + glowing orange firebox
+        // Masonry stone foundation cradle
+        this._drawIsoBox(ctx, ox, cy + 1.2, 7.6, 3.8, 3.0, "#756d63", "#575049", "#3d3833");
+        // Red brick chimney stack at back-right (billowing white steam rises from here)
+        ctx.fillStyle = "#a84432";
+        ctx.fillRect(ox + 2.4, cy - 16.2, 3.4, 13.6);
+        ctx.fillStyle = "#7a2f22";
+        ctx.fillRect(ox + 4.4, cy - 16.2, 1.4, 13.6);
+        // Chimney stone collar & soot rim
+        ctx.fillStyle = "#d9cbb4";
+        ctx.fillRect(ox + 2.0, cy - 16.6, 4.2, 1.3);
+        ctx.fillStyle = "#2b2420";
+        ctx.fillRect(ox + 2.4, cy - 17.2, 3.4, 0.9);
+        // Riveted dark-iron horizontal cylindrical boiler barrel
+        ctx.fillStyle = "#2d323a";
+        ctx.fillRect(ox - 6.4, cy - 9.2, 10.6, 6.8);
+        ctx.beginPath();
+        ctx.arc(ox - 6.4, cy - 5.8, 3.4, Math.PI * 0.5, Math.PI * 1.5);
+        ctx.arc(ox + 4.2, cy - 5.8, 3.4, -Math.PI * 0.5, Math.PI * 0.5);
+        ctx.fill();
+        // Metallic upper sheen along barrel
+        ctx.fillStyle = "#5c6573";
+        ctx.fillRect(ox - 6.0, cy - 8.4, 9.8, 1.8);
+        // Iron boiler straps & bright rivet pips
+        ctx.fillStyle = "#191c22";
+        ctx.fillRect(ox - 3.6, cy - 9.3, 1.2, 7.0);
+        ctx.fillRect(ox + 0.6, cy - 9.3, 1.2, 7.0);
+        ctx.fillStyle = "#a9b4c2";
+        ctx.fillRect(ox - 3.3, cy - 8.4, 0.8, 0.8);
+        ctx.fillRect(ox - 3.3, cy - 5.8, 0.8, 0.8);
+        ctx.fillRect(ox + 0.9, cy - 8.4, 0.8, 0.8);
+        ctx.fillRect(ox + 0.9, cy - 5.8, 0.8, 0.8);
+        // Brass steam dome & pressure pipe on top
+        ctx.fillStyle = "#d9a23b";
+        ctx.fillRect(ox - 2.2, cy - 11.8, 3.2, 2.6);
+        ctx.fillStyle = "#ffe082";
+        ctx.fillRect(ox - 1.8, cy - 11.6, 1.4, 1.2);
+        ctx.strokeStyle = "#e0a848";
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        ctx.moveTo(ox + 1.0, cy - 10.5);
+        ctx.lineTo(ox + 2.8, cy - 10.5);
+        ctx.stroke();
+        // Glowing molten-orange arched firebox at boiler base
+        ctx.fillStyle = "#240d06";
+        ctx.beginPath();
+        ctx.arc(ox - 2.6, cy - 1.2, 2.4, Math.PI, 0);
+        ctx.lineTo(ox - 0.2, cy + 1.2);
+        ctx.lineTo(ox - 5.0, cy + 1.2);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#ff6d1c";
+        ctx.beginPath();
+        ctx.arc(ox - 2.6, cy - 1.0, 1.8, Math.PI, 0);
+        ctx.lineTo(ox - 0.8, cy + 0.9);
+        ctx.lineTo(ox - 4.4, cy + 0.9);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillStyle = "#ffe570";
+        ctx.fillRect(ox - 3.4, cy - 1.1, 1.6, 1.4);
+        break;
+      }
+
+      case "dynamo": {
+        // Brass/copper-coil turbine hall with tall insulator spires + electric cyan-gold core
+        const pwr = this.overlay === "power";
+        // Heavy slate-and-iron generator plinth
+        this._drawIsoBox(ctx, ox, cy + 1.4, 8.2, 4.1, 5.4, "#4b5563", "#343b46", "#232830");
+        // Copper-wound turbine coil drum across upper hall
+        ctx.fillStyle = "#b85d2e";
+        ctx.fillRect(ox - 5.6, cy - 9.8, 11.2, 5.6);
+        // Wound copper coil striations
+        ctx.fillStyle = "#e88a48";
+        for (let i = -4.2; i <= 4.2; i += 2.1) {
+          ctx.fillRect(ox + i, cy - 9.6, 1.1, 5.2);
+        }
+        // Polished brass end-caps & commutator rings
+        ctx.fillStyle = "#e6b84c";
+        ctx.fillRect(ox - 6.6, cy - 10.2, 1.8, 6.4);
+        ctx.fillRect(ox + 4.8, cy - 10.2, 1.8, 6.4);
+        ctx.fillStyle = "#fff0a8";
+        ctx.fillRect(ox - 6.4, cy - 9.6, 1.0, 2.2);
+        ctx.fillRect(ox + 5.0, cy - 9.6, 1.0, 2.2);
+        // Glowing cyan-electric induction core window on facade
+        ctx.fillStyle = "#082026";
+        ctx.fillRect(ox - 3.4, cy - 3.2, 6.8, 2.6);
+        ctx.fillStyle = pwr ? "#78ffff" : "#4cf2f0";
+        ctx.fillRect(ox - 2.8, cy - 2.7, 5.6, 1.6);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(ox - 1.4, cy - 2.4, 2.8, 0.9);
+        // Tall twin brass-and-ceramic insulator spires
+        for (const sx of [-4.0, 4.0]) {
+          ctx.fillStyle = "#d4a442";
+          ctx.fillRect(ox + sx - 0.8, cy - 17.6, 1.6, 7.6);
+          // Ceramic insulator discs
+          ctx.fillStyle = "#5cfaff";
+          ctx.fillRect(ox + sx - 1.8, cy - 14.2, 3.6, 1.2);
+          ctx.fillRect(ox + sx - 1.5, cy - 16.2, 3.0, 1.1);
+          // Glowing spire tip
+          ctx.fillStyle = pwr ? "#ffffff" : "#ffe678";
+          ctx.fillRect(ox + sx - 1.0, cy - 18.6, 2.0, 1.6);
+        }
         break;
       }
 
@@ -2176,7 +2506,7 @@ export class ContiguousWorldViewport {
     this._hitSeams = [];
     this._hitHerds = [];
 
-    // Smoothly interpolate living citizen commute positions
+    // Smoothly interpolate living citizen commute positions & track facing vector
     if (Array.isArray(this.visiblePeople) && this.visiblePeople.length) {
       const pSmooth = 1 - Math.exp(-dt * 6.5);
       const activeIds = new Set();
@@ -2185,10 +2515,18 @@ export class ContiguousWorldViewport {
         activeIds.add(p.id);
         const cur = this._personInterp.get(p.id);
         if (!cur || Math.hypot(p.x - cur.x, p.y - cur.y) > 24) {
-          this._personInterp.set(p.id, { x: p.x, y: p.y });
+          this._personInterp.set(p.id, { x: p.x, y: p.y, dx: 0.7, dy: -0.35 });
         } else {
+          const prevX = cur.x;
+          const prevY = cur.y;
           cur.x += (p.x - cur.x) * pSmooth;
           cur.y += (p.y - cur.y) * pSmooth;
+          const mvX = cur.x - prevX;
+          const mvY = cur.y - prevY;
+          if (Math.hypot(mvX, mvY) > 0.002) {
+            cur.dx = cur.dx * 0.75 + mvX * 0.25;
+            cur.dy = cur.dy * 0.75 + mvY * 0.25;
+          }
         }
       }
       if (this._personInterp.size > activeIds.size + 64) {
@@ -2227,10 +2565,13 @@ export class ContiguousWorldViewport {
     // 5) Livestock Herds (multi-sprite pixel clusters in Tier 2+, grazing dots in Tier 1)
     this._drawHerdsLayer(ctx, now, tier);
 
-    // 6) Tier 2 & Tier 3: Living Citizens with Role Colors, Carried Bundles, Activity Pips & Hover
+    // 6) Tier 2 & Tier 3: Living Citizens with Role Colors, Carried Bundles, Freight Carts & Hover
     if (z >= TIER2_ZOOM) {
       this._drawPeopleLayer(ctx, now, tier);
     }
+
+    // 6b) Conductive Power Grid Lines & Electric Pulses (subtle normally, vivid in [P: POWER] overlay)
+    this._drawPowerGridLayer(ctx, now, tier);
 
     // 7) X-Ray Home ↔ Workplace Commute Arcs (drawn ON TOP of buildings & citizens so never buried!)
     if (z >= TIER2_ZOOM) {
@@ -2377,12 +2718,89 @@ export class ContiguousWorldViewport {
       }
     }
 
-    // Subtle rising kiln / workshop / derrick / bakery / foundry smoke & ember puffs
+    // Subtle rising kiln / workshop / derrick / bakery / foundry / boiler steam & dynamo spark animations
     if (visibleAnimated.length) {
       const t = now * 0.001;
+      const pwrOverlay = this.overlay === "power";
       for (const a of visibleAnimated) {
         const s = this.worldToScreen(a.wx + 0.5, a.wy + 0.5, a.elev);
         if (s.x < -30 || s.y < -30 || s.x > this.viewW + 30 || s.y > this.viewH + 30) continue;
+
+        if (a.kind === "dynamo") {
+          // Animated crackling cyan-gold electric spark pips around twin insulator spires
+          const spireY = s.y - 17.8 * z;
+          const leftX = s.x - 4.0 * z;
+          const rightX = s.x + 4.0 * z;
+          const seed = tileHash(a.wx, a.wy) * 10;
+
+          // Subtle electric cyan halo in power overlay
+          if (pwrOverlay) {
+            const glowPulse = 0.25 + 0.2 * Math.sin(t * 7 + seed);
+            ctx.fillStyle = `rgba(76, 250, 255, ${glowPulse.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(s.x, spireY + 3 * z, 9.5 * z, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Intermittent crackling micro-arc between the twin spires
+          const arcBeat = Math.sin(t * 14 + seed * 3.1);
+          if (arcBeat > 0.25) {
+            const jagY = spireY + Math.sin(t * 41 + seed) * 2.4 * z;
+            ctx.save();
+            ctx.strokeStyle = arcBeat > 0.72 ? "#ffffff" : "#5cfaff";
+            ctx.lineWidth = Math.max(1.0, (pwrOverlay ? 1.8 : 1.2) * z);
+            ctx.beginPath();
+            ctx.moveTo(leftX, spireY);
+            ctx.lineTo(s.x - 1.2 * z, jagY - 1.2 * z);
+            ctx.lineTo(s.x + 1.4 * z, jagY + 1.0 * z);
+            ctx.lineTo(rightX, spireY);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Crackling cyan-gold spark pips bursting off spire tips
+          for (let p = 0; p < 4; p++) {
+            const spCycle = (t * 1.65 + p * 0.25 + seed) % 1;
+            const ang = p * 1.7 + Math.floor(t * 5 + p) * 1.1 + seed;
+            const anchorX = p % 2 === 0 ? leftX : rightX;
+            const dist = (1.5 + spCycle * 7.2) * z;
+            const sx = anchorX + Math.cos(ang) * dist;
+            const sy = spireY + Math.sin(ang) * dist * 0.7 - spCycle * 4.5 * z;
+            const alpha = (1 - spCycle) * (pwrOverlay ? 0.98 : 0.88);
+            const sz = Math.max(1.3, (pwrOverlay ? 2.2 : 1.7) * z * (1 - spCycle * 0.35));
+            ctx.fillStyle = p % 2 === 0
+              ? `rgba(88, 252, 255, ${alpha.toFixed(3)})`
+              : `rgba(255, 224, 96, ${alpha.toFixed(3)})`;
+            ctx.fillRect(sx - sz * 0.5, sy - sz * 0.5, sz, sz);
+          }
+          continue;
+        }
+
+        if (a.kind === "boiler_house") {
+          // Billowing pressurized white steam puffs rising from brick chimney + warm firebox pulse
+          const baseOffX = 4.1 * z;
+          const baseOffY = -17.2 * z;
+          if (pwrOverlay) {
+            const glowPulse = 0.22 + 0.16 * Math.sin(t * 5 + a.wx);
+            ctx.fillStyle = `rgba(255, 178, 66, ${glowPulse.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(s.x, s.y - 4 * z, 9.0 * z, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          for (let p = 0; p < 4; p++) {
+            const cycle = (t * 0.78 + p * 0.25 + tileHash(a.wx, a.wy)) % 1;
+            const px = s.x + baseOffX + Math.sin(cycle * 6 + a.wx + p) * 3.4 * z + cycle * 7.5 * z;
+            const py = s.y + baseOffY - cycle * 26 * z;
+            const rad = (2.3 + cycle * 4.6) * z;
+            const alpha = (1 - cycle) * 0.62;
+            ctx.fillStyle = `rgba(244, 250, 255, ${alpha.toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(px, py, rad, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          continue;
+        }
+
         const baseOffY =
           a.kind === "oil_derrick" ? -19 * z :
           a.kind === "foundry" ? -17.5 * z :
@@ -2424,6 +2842,122 @@ export class ContiguousWorldViewport {
         }
       }
     }
+  }
+
+  _drawPowerGridLayer(ctx, now, tier) {
+    if (!Array.isArray(this.powerLinks) || !this.powerLinks.length) return;
+
+    const z = this.cam.zoom;
+    const pwrMode = this.overlay === "power";
+    const liftY = tier >= 2 ? 12.6 * z : 2.2;
+    const t = now * 0.001;
+
+    ctx.save();
+    ctx.lineCap = "round";
+
+    const nodeSet = pwrMode ? new Map() : null;
+
+    for (let i = 0; i < this.powerLinks.length; i++) {
+      const lk = this.powerLinks[i];
+      if (!lk || lk.length < 4) continue;
+      const [x0, y0, x1, y1] = lk;
+
+      const s0 = this.worldToScreen(x0 + 0.5, y0 + 0.5, this._sampleElevation(x0, y0));
+      const s1 = this.worldToScreen(x1 + 0.5, y1 + 0.5, this._sampleElevation(x1, y1));
+
+      const p0x = s0.x;
+      const p0y = s0.y - liftY;
+      const p1x = s1.x;
+      const p1y = s1.y - liftY;
+
+      // Frustum cull offscreen spans
+      const minX = Math.min(p0x, p1x);
+      const maxX = Math.max(p0x, p1x);
+      const minY = Math.min(p0y, p1y);
+      const maxY = Math.max(p0y, p1y);
+      if (maxX < -40 || minX > this.viewW + 40 || maxY < -40 || minY > this.viewH + 40) continue;
+
+      const span = Math.hypot(p1x - p0x, p1y - p0y);
+      const sag = tier >= 2 ? clamp(span * 0.085, 2.0, 18.0) : clamp(span * 0.05, 1.0, 6.0);
+      const cx = (p0x + p1x) * 0.5;
+      const cy = (p0y + p1y) * 0.5 + sag;
+
+      if (pwrMode) {
+        // Vivid electric cyan outer aura
+        ctx.strokeStyle = "rgba(60, 240, 255, 0.28)";
+        ctx.lineWidth = Math.max(4.0, 4.4 * z);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+
+        // Crisp electric-cyan conductor wire
+        ctx.strokeStyle = "#6cfaff";
+        ctx.lineWidth = Math.max(1.6, 1.7 * z);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+
+        nodeSet.set(`${x0},${y0}`, { x: p0x, y: p0y });
+        nodeSet.set(`${x1},${y1}`, { x: p1x, y: p1y });
+      } else {
+        // Subtle dark copper-cable sheath + delicate conductive cyan glint
+        ctx.strokeStyle = "rgba(18, 28, 34, 0.58)";
+        ctx.lineWidth = Math.max(1.5, 1.8 * z);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+
+        ctx.strokeStyle = tier >= 2 ? "rgba(92, 232, 228, 0.62)" : "rgba(92, 232, 228, 0.44)";
+        ctx.lineWidth = Math.max(0.9, 1.05 * z);
+        ctx.beginPath();
+        ctx.moveTo(p0x, p0y);
+        ctx.quadraticCurveTo(cx, cy, p1x, p1y);
+        ctx.stroke();
+      }
+
+      // Animated electric-cyan current pulses traveling along the catenary wire
+      const pulseCount = pwrMode ? 2 : 1;
+      const speed = pwrMode ? 0.62 : 0.42;
+      for (let k = 0; k < pulseCount; k++) {
+        const u = (t * speed + i * 0.29 + k * 0.5) % 1;
+        const inv = 1 - u;
+        const qx = inv * inv * p0x + 2 * inv * u * cx + u * u * p1x;
+        const qy = inv * inv * p0y + 2 * inv * u * cy + u * u * p1y;
+        const pr = pwrMode ? Math.max(2.4, 2.3 * z) : Math.max(1.4, 1.45 * z);
+
+        if (pwrMode) {
+          ctx.fillStyle = "rgba(92, 250, 255, 0.36)";
+          ctx.beginPath();
+          ctx.arc(qx, qy, pr * 2.1, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillStyle = pwrMode ? (k === 0 ? "#ffffff" : "#ffe26a") : "#8cfcff";
+        ctx.beginPath();
+        ctx.arc(qx, qy, pr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // Glowing pole/dynamo junction pips in [P: POWER] overlay
+    if (pwrMode && nodeSet && nodeSet.size) {
+      const nPulse = 0.65 + 0.35 * Math.sin(t * 6.5);
+      for (const pt of nodeSet.values()) {
+        const nr = Math.max(2.8, 2.6 * z);
+        ctx.fillStyle = `rgba(255, 212, 92, ${(0.35 + nPulse * 0.35).toFixed(3)})`;
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, nr * 1.9, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#6cfaff";
+        ctx.beginPath();
+        ctx.arc(pt.x, pt.y, nr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    ctx.restore();
   }
 
   _drawWorkplacesLayer(ctx, now, tier) {
@@ -2928,9 +3462,88 @@ export class ContiguousWorldViewport {
       ctx.fillStyle = skinCol;
       ctx.fillRect(px - 1.4 * scale, py - 7.8 * scale, 2.8 * scale, 2.2 * scale);
 
-      // Crisp color-coded carried resource bundle / crate pixel
+      // Crisp color-coded carried resource bundle / crate pixel — or 2-wheel pixel freight cart when region has wheel/cart tech!
       const bundle = carryingBundleMeta(p.carrying);
-      if (bundle) {
+      const hasFreightCart = Boolean(
+        bundle && p.region_id != null && this.cartRegions.has(Number(p.region_id))
+      );
+      if (hasFreightCart) {
+        // Compute trailing offset behind the citizen's screen-space travel vector
+        let sdx = 1.0;
+        let sdy = -0.35;
+        if (interp) {
+          const isoDx = (interp.dx - interp.dy) * HALF_W;
+          const isoDy = (interp.dx + interp.dy) * HALF_H;
+          const len = Math.hypot(isoDx, isoDy);
+          if (len > 0.001) {
+            sdx = isoDx / len;
+            sdy = isoDy / len;
+          }
+        }
+        const trailDist = 7.4 * scale;
+        const cx = px - sdx * trailDist;
+        const cy = s.y - sdy * trailDist * 0.55;
+        const cartBob = moving ? Math.abs(Math.sin(t * 1.15 + (p.id ?? 0))) * 0.8 * scale : 0;
+        const cpy = cy - cartBob;
+
+        // Cart ground shadow
+        ctx.fillStyle = "rgba(8, 6, 4, 0.44)";
+        ctx.beginPath();
+        ctx.ellipse(cx, cy + 1.2 * scale, 4.4 * scale, 1.8 * scale, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Timber tow shafts connecting cart to citizen
+        ctx.strokeStyle = "#8a5a2e";
+        ctx.lineWidth = Math.max(1.0, 1.1 * scale);
+        ctx.beginPath();
+        ctx.moveTo(cx, cpy - 2.2 * scale);
+        ctx.lineTo(px, py - 3.2 * scale);
+        ctx.stroke();
+
+        // Wooden freight cart body with dark pixel outline
+        const cw = 6.6 * scale;
+        const ch = 3.2 * scale;
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(cx - cw * 0.5 - 0.7, cpy - ch - 2.0 * scale - 0.7, cw + 1.4, ch + 1.4);
+        ctx.fillStyle = "#8c5b2e";
+        ctx.fillRect(cx - cw * 0.5, cpy - ch - 2.0 * scale, cw, ch);
+        ctx.fillStyle = "#c78e4e";
+        ctx.fillRect(cx - cw * 0.5, cpy - ch - 2.0 * scale, cw, Math.max(1.0, 0.9 * scale));
+
+        // Heaped color-coded cargo inside the freight cart
+        const heapW = 4.6 * scale;
+        const heapH = 2.4 * scale;
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(cx - heapW * 0.5 - 0.5, cpy - ch - 3.4 * scale - 0.5, heapW + 1.0, heapH + 1.0);
+        ctx.fillStyle = bundle.fill;
+        ctx.fillRect(cx - heapW * 0.5, cpy - ch - 3.4 * scale, heapW, heapH);
+        ctx.fillStyle = bundle.hi;
+        ctx.fillRect(cx - heapW * 0.5, cpy - ch - 3.4 * scale, heapW * 0.55, heapH * 0.45);
+
+        // Two crisp spoked pixel wheels (left & right axle ends)
+        const wheelR = Math.max(1.6, 1.7 * scale);
+        const wheelY = cpy - 1.3 * scale;
+        const spokeAng = moving ? t * 2.8 + (p.id ?? 0) : 0.4;
+        for (const wox of [-2.2 * scale, 2.2 * scale]) {
+          const wx0 = cx + wox;
+          ctx.fillStyle = "#120e0a";
+          ctx.beginPath();
+          ctx.arc(wx0, wheelY, wheelR + 0.6, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#d9a256";
+          ctx.lineWidth = Math.max(0.9, 0.9 * scale);
+          ctx.beginPath();
+          ctx.arc(wx0, wheelY, wheelR * 0.85, 0, Math.PI * 2);
+          ctx.stroke();
+          // Rotating wheel spoke & hub
+          ctx.beginPath();
+          ctx.moveTo(wx0 - Math.cos(spokeAng) * wheelR * 0.75, wheelY - Math.sin(spokeAng) * wheelR * 0.75);
+          ctx.lineTo(wx0 + Math.cos(spokeAng) * wheelR * 0.75, wheelY + Math.sin(spokeAng) * wheelR * 0.75);
+          ctx.stroke();
+          ctx.fillStyle = "#ffe6a3";
+          ctx.fillRect(wx0 - 0.5 * scale, wheelY - 0.5 * scale, 1.0 * scale, 1.0 * scale);
+        }
+      } else if (bundle) {
         const bw = Math.max(2.6, 2.8 * scale);
         const bh = Math.max(2.6, 2.8 * scale);
         const bx = px + 1.8 * scale;

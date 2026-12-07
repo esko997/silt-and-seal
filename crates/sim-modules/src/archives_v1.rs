@@ -331,13 +331,14 @@ impl SimModule for ArchivesV1 {
                         }
                     }
 
-                    // Extreme clerical unrest burns an unguarded treatise!
+                    // Extreme clerical unrest burns an unguarded flammable parchment treatise
+                    // (etched alloy Codex-Chips survive archive fires and must be stolen, not burned).
                     if clergy_unrest > 0.72 && arc.entries.len() > 1 {
                         if let Some(victim_key) = arc
                             .entries
-                            .keys()
-                            .find(|k| !k.starts_with("charter_"))
-                            .cloned()
+                            .iter()
+                            .find(|(k, e)| !k.starts_with("charter_") && e.kind != EntryKind::CodexChip)
+                            .map(|(k, _)| k.clone())
                         {
                             arc.entries.remove(&victim_key);
                             burned_info = Some((arc.site_id, victim_key.clone()));

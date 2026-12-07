@@ -1046,14 +1046,14 @@ input:focus, select:focus, textarea:focus {
   flex-shrink: 0;
 }
 .tab {
-  flex: 1;
+  flex: 1 1 auto;
   background: transparent;
   color: var(--muted);
   border: none;
   border-bottom: 2px solid transparent;
   border-right: 1px solid #262019;
-  padding: 6px 2px;
-  font-size: 9.8px;
+  padding: 6px 1px;
+  font-size: 9.3px;
   font-weight: 700;
   cursor: pointer;
   letter-spacing: 0.01em;
@@ -4562,6 +4562,14 @@ body.observatory-mode #auth-wrap:not(.open) {
   color: #b8ffca;
   font-weight: 700;
 }
+#btn-wm-power.wm-overlay-on,
+#btn-tech-power-overlay.wm-overlay-on {
+  background: #0d242b;
+  border-color: #5cf5ff;
+  color: #b8feff;
+  font-weight: 700;
+  box-shadow: 0 0 8px rgba(76, 245, 255, 0.28);
+}
 
 .worldmap-canvas-wrap {
   position: relative;
@@ -4853,6 +4861,12 @@ body.observatory-mode #auth-wrap:not(.open) {
   color: #8bf7f0;
   border-color: #29858a;
   background: #0d2428;
+}
+.finder-cat-badge.fc-tech {
+  color: #7dfaff;
+  border-color: #36a8b8;
+  background: linear-gradient(90deg, #0d2329 0%, #241b0b 100%);
+  box-shadow: 0 0 6px rgba(76, 245, 255, 0.16);
 }
 .finder-cat-badge.fc-citizen {
   color: #a6f2cf;
@@ -5317,6 +5331,385 @@ body.observatory-mode #auth-wrap:not(.open) {
 }
 .skill-pill.sk-master .skill-pill-fill {
   background: linear-gradient(90deg, #2b8f84, #6cf5e6);
+}
+
+/* ======================== M3 TECH TREE, POWER GRIDS & MATERIAL PHYSICS ======================== */
+.tech-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.power-grids-list,
+.tech-blueprints-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 6px;
+}
+
+.power-grid-card {
+  background: linear-gradient(180deg, #101b1f 0%, #11100d 100%);
+  border: 1px solid #2b545e;
+  border-left: 3px solid #52e8f2;
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.pg-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.pg-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.pg-region {
+  font-size: 11px;
+  color: #c8fbff;
+}
+.pg-conductor-pill {
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  color: #ffe28c;
+  background: #241b0c;
+  border: 1px solid #7a5c28;
+  white-space: nowrap;
+}
+.pg-stats-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+.pg-stat {
+  display: flex;
+  flex-direction: column;
+  padding: 3px 5px;
+  background: #0b0e10;
+  border: 1px solid #233338;
+}
+.pg-stat-k {
+  font-size: 8.6px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.pg-stat-v {
+  font-size: 10.6px;
+  font-weight: 700;
+  color: var(--ink);
+}
+.pg-stat-v.pg-gen {
+  color: #6efaff;
+}
+.pg-stat-v.pg-loss {
+  color: #f0a448;
+}
+.pg-bar-track {
+  display: flex;
+  height: 5px;
+  background: #0a0c0e;
+  border: 1px solid #25363c;
+  overflow: hidden;
+}
+.pg-bar-load {
+  height: 100%;
+  background: linear-gradient(90deg, #2799a8, #6cfaff);
+}
+.pg-bar-loss {
+  height: 100%;
+  background: linear-gradient(90deg, #c96828, #f2b449);
+}
+.pg-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 9.6px;
+  color: var(--muted);
+}
+.pg-foot strong {
+  color: #fff0cc;
+}
+
+.tech-card {
+  background: linear-gradient(180deg, #1a1610 0%, #12100c 100%);
+  border: 1px solid var(--border-hi);
+  border-left: 3px solid var(--ochre);
+  padding: 7px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.tech-card.td-electric {
+  border-left-color: #5cf5ff;
+  background: linear-gradient(180deg, #101b1e 0%, #12100d 100%);
+}
+.tech-card.td-steam {
+  border-left-color: #f09c3e;
+}
+.tech-card.td-combustion {
+  border-left-color: #e8623c;
+}
+.tech-card.td-hauling {
+  border-left-color: #d6a44e;
+}
+.tech-card.td-metallurgy {
+  border-left-color: #c87b4a;
+}
+
+.tech-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.tech-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.tech-name {
+  font-size: 11.2px;
+  color: #fff2d4;
+}
+.tech-domain-badge {
+  font-size: 8.6px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  padding: 1px 5px;
+  border: 1px solid #6b5328;
+  background: #241b0d;
+  color: #ffe39a;
+  white-space: nowrap;
+}
+.tech-domain-badge.td-electric {
+  color: #7dfaff;
+  border-color: #2f8b96;
+  background: #0c2226;
+}
+.tech-domain-badge.td-steam {
+  color: #ffd38a;
+  border-color: #9e6524;
+  background: #2b1c0b;
+}
+.tech-domain-badge.td-combustion {
+  color: #ffb096;
+  border-color: #9e432a;
+  background: #2b140e;
+}
+.tech-domain-badge.td-hauling {
+  color: #f0d799;
+  border-color: #7d6230;
+  background: #241c0f;
+}
+.tech-tick-meta {
+  font-size: 9.4px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.tech-specs-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.tech-spec-pill {
+  font-size: 9.2px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border: 1px solid var(--border);
+  background: #0f0d0a;
+  color: var(--ink);
+}
+.tech-spec-pill.tsp-watt {
+  color: #7dfaff;
+  border-color: #2c7882;
+  background: #0b1c20;
+}
+.tech-spec-pill.tsp-grid {
+  color: #ffe488;
+  border-color: #7a6024;
+  background: #21190b;
+}
+.tech-spec-pill.tsp-haul {
+  color: #f2cf7e;
+  border-color: #755b2c;
+  background: #1f170c;
+}
+.tech-spec-pill.tsp-adopt {
+  color: #a8e88c;
+  border-color: #3f6e34;
+  background: #111e10;
+}
+
+.tech-meters {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.tech-meter-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 9.2px;
+}
+.tm-lbl {
+  color: var(--muted);
+  flex-shrink: 0;
+}
+.tm-track {
+  flex: 1;
+  height: 5px;
+  background: #0a0907;
+  border: 1px solid #30281e;
+  overflow: hidden;
+  min-width: 28px;
+}
+.tm-fill {
+  height: 100%;
+}
+.tm-fill.tm-eff {
+  background: linear-gradient(90deg, #2d8f99, #6efaff);
+}
+.tm-fill.tm-rel {
+  background: linear-gradient(90deg, #b87b24, #f0c451);
+}
+.tm-val {
+  color: #efe4ce;
+  font-weight: 700;
+  min-width: 28px;
+  text-align: right;
+  flex-shrink: 0;
+}
+
+.coupler-chain {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 6px;
+  background: #0d0b08;
+  border: 1px solid #352b1f;
+}
+.coupler-node {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 6px;
+  background: #191510;
+  border: 1px solid #634d2c;
+  color: #ffecc2;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+.coupler-arrow {
+  color: #5ce8e2;
+  font-size: 9.5px;
+  font-weight: 700;
+  user-select: none;
+}
+
+.tech-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px dotted #342b20;
+}
+.tech-foot-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.tech-skill-pill {
+  font-size: 9.2px;
+  font-weight: 700;
+  padding: 1px 6px;
+  color: #9bf5eb;
+  background: #0d2324;
+  border: 1px solid #2b7a78;
+}
+.tech-codex-pill {
+  font-size: 9.2px;
+  font-weight: 700;
+  padding: 1px 6px;
+  color: #ffe38f;
+  background: #231a0c;
+  border: 1px solid #8c6928;
+  cursor: pointer;
+}
+.tech-codex-pill:hover {
+  background: #362711;
+  border-color: #ffe38f;
+  color: #fff6d6;
+}
+
+.tech-materials-details {
+  width: 100%;
+}
+.tech-materials-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 10.6px;
+  font-weight: 700;
+  color: var(--ochre);
+  list-style: none;
+  user-select: none;
+}
+.tech-materials-summary::-webkit-details-marker {
+  display: none;
+}
+.tech-materials-details[open] .tech-materials-summary {
+  margin-bottom: 6px;
+  padding-bottom: 5px;
+  border-bottom: 1px solid var(--border);
+}
+.material-ref-wrap {
+  overflow-x: auto;
+}
+.material-ref-table {
+  width: 100%;
+  font-size: 9.8px;
+}
+.material-ref-table th {
+  color: var(--ochre);
+  text-align: right;
+}
+.material-ref-table th:first-child,
+.material-ref-table td:first-child {
+  text-align: left;
+}
+.material-ref-table td {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.mat-cond-hi {
+  color: #6efaff;
+  font-weight: 700;
+}
+.mat-energy-hi {
+  color: #ffb84d;
+  font-weight: 700;
 }
 
 /* ======================== RESPONSIVE BREAKPOINTS ======================== */

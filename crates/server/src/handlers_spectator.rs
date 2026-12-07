@@ -3676,6 +3676,145 @@ pub async fn get_workplace_detail(
     })))
 }
 
+fn collect_cart_regions(w: &sim_core::WorldState) -> Vec<RegionId> {
+    let mut cart_bp_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut regions: std::collections::BTreeSet<RegionId> = std::collections::BTreeSet::new();
+    for bp in &w.tech_blueprints {
+        let code_l = bp.code.to_ascii_lowercase();
+        let is_hauling = bp.domain == TechDomain::Hauling
+            || bp.rolling_factor_x10 > 10
+            || code_l.contains("cart")
+            || code_l.contains("wagon");
+        if is_hauling {
+            cart_bp_names.insert(bp.name.to_ascii_lowercase());
+            cart_bp_names.insert(code_l);
+            if bp.adopted_workplaces > 0 {
+                regions.insert(bp.origin_region_id);
+            }
+        }
+    }
+    for wp in &w.workplaces {
+        if let Some(ref tech_name) = wp.active_tech_name {
+            let tl = tech_name.to_ascii_lowercase();
+            if cart_bp_names.contains(&tl)
+                || tl.contains("cart")
+                || tl.contains("wagon")
+                || tl.contains("axle")
+            {
+                regions.insert(wp.region_id);
+            }
+        }
+    }
+    regions.into_iter().collect()
+}
+
+/// Tech blueprints, regional power grids, and base material physics (`GET /v1/spectator/tech`).
+pub async fn get_tech_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorldQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    let default_x = w.worldmap.width / 2;
+    let default_y = w.worldmap.height / 2;
+
+    let blueprints: Vec<serde_json::Value> = w
+        .tech_blueprints
+        .iter()
+        .map(|bp| {
+            let (anchor_x, anchor_y) = w
+                .worldmap
+                .settlement_anchor(bp.origin_region_id)
+                .map(|s| (s.x, s.y))
+                .unwrap_or((default_x, default_y));
+            let couplers: Vec<String> = bp.couplers.iter().map(|c| c.label()).collect();
+            serde_json::json!({
+                "id": bp.id,
+                "code": bp.code,
+                "name": bp.name,
+                "domain": bp.domain.code(),
+                "domain_label": bp.domain.label(),
+                "couplers": couplers,
+                "inventor_person_id": bp.inventor_person_id,
+                "inventor_name": bp.inventor_name,
+                "origin_region_id": bp.origin_region_id,
+                "origin_region_name": resolve_region_name(w, bp.origin_region_id),
+                "origin_x": anchor_x,
+                "origin_y": anchor_y,
+                "discovered_tick": bp.discovered_tick,
+                "minted_skill_id": bp.minted_skill_id,
+                "minted_skill_name": bp.minted_skill_name,
+                "power_watts": bp.power_watts,
+                "grid_watts": bp.grid_watts,
+                "efficiency_pct": bp.efficiency_pct,
+                "reliability_pct": bp.reliability_pct,
+                "rolling_factor_x10": bp.rolling_factor_x10,
+                "adopted_workplaces": bp.adopted_workplaces,
+                "codex_archive_id": bp.codex_archive_id,
+            })
+        })
+        .collect();
+
+    let power_grids: Vec<serde_json::Value> = w
+        .power_grids
+        .values()
+        .map(|g| {
+            let (anchor_x, anchor_y) = w
+                .worldmap
+                .settlement_anchor(g.region_id)
+                .map(|s| (s.x, s.y))
+                .unwrap_or((default_x, default_y));
+            serde_json::json!({
+                "region_id": g.region_id,
+                "region_name": resolve_region_name(w, g.region_id),
+                "x": anchor_x,
+                "y": anchor_y,
+                "conductor": g.conductor_mat.label(),
+                "conductor_code": g.conductor_mat.code(),
+                "generated_watts": g.generated_watts,
+                "consumed_watts": g.consumed_watts,
+                "line_loss_watts": g.line_loss_watts,
+                "powered_workplaces": g.powered_workplaces,
+                "pole_count": g.pole_tiles.len(),
+                "links": g.links,
+            })
+        })
+        .collect();
+
+    let materials: Vec<serde_json::Value> = MaterialKind::all()
+        .iter()
+        .map(|m| {
+            let p = m.props();
+            serde_json::json!({
+                "code": m.code(),
+                "label": m.label(),
+                "density": p.density,
+                "hardness": p.hardness,
+                "tensile": p.tensile,
+                "melt_temp": p.melt_temp,
+                "pressure_seal": p.pressure_seal,
+                "conductivity": p.conductivity,
+                "energy_density": p.energy_density,
+                "workability": p.workability,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "blueprints": blueprints,
+        "power_grids": power_grids,
+        "materials": materials,
+    })))
+}
+
 /// Full ground-truth world snapshot for the Web Spectator & TUI clients (live or historical `?tick=T`).
 pub async fn get_world_snapshot(
     State(state): State<AppState>,
@@ -5384,6 +5523,12 @@ pub async fn get_worldmap_overview(
         .filter(|&&st| st > 0)
         .count();
     let total_livestock: usize = w.worldmap.herds.iter().map(|h| h.count as usize).sum();
+    let power_links: Vec<[u16; 4]> = w
+        .power_grids
+        .values()
+        .flat_map(|g| g.links.iter().map(|&(x0, y0, x1, y1)| [x0, y0, x1, y1]))
+        .collect();
+    let cart_regions = collect_cart_regions(w);
 
     Ok(Json(serde_json::json!({
         "tick": w.tick,
@@ -5406,6 +5551,9 @@ pub async fn get_worldmap_overview(
         "seams": seams,
         "herds": herds,
         "corridors": corridors,
+        "tech_count": w.tech_blueprints.len(),
+        "power_links": power_links,
+        "cart_regions": cart_regions,
         "stats": {
             "total_tiles": total_tiles,
             "developed_tiles": developed_tiles,
@@ -5449,6 +5597,8 @@ pub async fn get_worldmap_chunks(
             "people": Vec::<serde_json::Value>::new(),
             "herds": Vec::<serde_json::Value>::new(),
             "workplaces": Vec::<serde_json::Value>::new(),
+            "power_links": Vec::<[u16; 4]>::new(),
+            "cart_regions": Vec::<RegionId>::new(),
         })));
     }
 
@@ -5584,6 +5734,28 @@ pub async fn get_worldmap_chunks(
         })
         .collect();
 
+    let pad_min_x = min_x - 2.0;
+    let pad_max_x = max_x + 2.0;
+    let pad_min_y = min_y - 2.0;
+    let pad_max_y = max_y + 2.0;
+    let mut power_links: Vec<[u16; 4]> = Vec::new();
+    for g in w.power_grids.values() {
+        for &(x0, y0, x1, y1) in &g.links {
+            let seg_min_x = x0.min(x1) as f32;
+            let seg_max_x = x0.max(x1) as f32;
+            let seg_min_y = y0.min(y1) as f32;
+            let seg_max_y = y0.max(y1) as f32;
+            if seg_max_x >= pad_min_x
+                && seg_min_x <= pad_max_x
+                && seg_max_y >= pad_min_y
+                && seg_min_y <= pad_max_y
+            {
+                power_links.push([x0, y0, x1, y1]);
+            }
+        }
+    }
+    let cart_regions = collect_cart_regions(w);
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -5596,10 +5768,12 @@ pub async fn get_worldmap_chunks(
         "people": people,
         "herds": herds,
         "workplaces": workplaces,
+        "power_links": power_links,
+        "cart_regions": cart_regions,
     })))
 }
 
-/// Universal Ctrl+K world finder across settlements, workplaces, skills, seams, herds, citizens, and factions (`GET /v1/spectator/finder`).
+/// Universal Ctrl+K world finder across settlements, tech blueprints, workplaces, skills, seams, herds, citizens, and factions (`GET /v1/spectator/finder`).
 pub async fn get_world_finder(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5665,6 +5839,46 @@ pub async fn get_world_finder(
                     y: s.y as f32,
                     zoom: 1.05,
                     region_id: Some(s.region_id),
+                    person_id: None,
+                    workplace_id: None,
+                });
+            }
+        }
+
+        if allow_cat("tech") {
+            let mut sorted_bps: Vec<_> = w.tech_blueprints.iter().collect();
+            sorted_bps.sort_by(|a, b| {
+                b.adopted_workplaces
+                    .cmp(&a.adopted_workplaces)
+                    .then_with(|| b.power_watts.cmp(&a.power_watts))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let take_n = if cat_filter.is_some() { limit } else { 6 };
+            for bp in sorted_bps.into_iter().take(take_n) {
+                let (tx, ty) = w
+                    .worldmap
+                    .settlement_anchor(bp.origin_region_id)
+                    .map(|s| (s.x as f32, s.y as f32))
+                    .unwrap_or((
+                        (w.worldmap.width as f32) * 0.5,
+                        (w.worldmap.height as f32) * 0.5,
+                    ));
+                let origin_region_name = resolve_region_name(w, bp.origin_region_id);
+                results.push(FinderItem {
+                    category: "tech",
+                    id: format!("tech:{}", bp.id),
+                    title: bp.name.clone(),
+                    subtitle: format!(
+                        "{} · {}W · {} · {}",
+                        bp.domain.label(),
+                        bp.power_watts,
+                        bp.minted_skill_name,
+                        origin_region_name
+                    ),
+                    x: tx,
+                    y: ty,
+                    zoom: 1.65,
+                    region_id: Some(bp.origin_region_id),
                     person_id: None,
                     workplace_id: None,
                 });
@@ -5955,6 +6169,70 @@ pub async fn get_world_finder(
                             y: s.y as f32,
                             zoom: 1.05,
                             region_id: Some(s.region_id),
+                            person_id: None,
+                            workplace_id: None,
+                        },
+                    ));
+                }
+            }
+        }
+
+        if allow_cat("tech") {
+            for bp in &w.tech_blueprints {
+                let name_l = bp.name.to_ascii_lowercase();
+                let code_l = bp.code.to_ascii_lowercase();
+                let domain_l = bp.domain.label().to_ascii_lowercase();
+                let domain_code_l = bp.domain.code().to_ascii_lowercase();
+                let skill_l = bp.minted_skill_name.to_ascii_lowercase();
+                let inv_l = bp.inventor_name.to_ascii_lowercase();
+                let origin_region_name = resolve_region_name(w, bp.origin_region_id);
+                let origin_l = origin_region_name.to_ascii_lowercase();
+                let id_str = format!("tech:{}", bp.id);
+                if name_l.contains(&q_lower)
+                    || code_l.contains(&q_lower)
+                    || domain_l.contains(&q_lower)
+                    || domain_code_l.contains(&q_lower)
+                    || skill_l.contains(&q_lower)
+                    || inv_l.contains(&q_lower)
+                    || origin_l.contains(&q_lower)
+                    || id_str.contains(&q_lower)
+                {
+                    let prio = if name_l.starts_with(&q_lower) || code_l.starts_with(&q_lower) {
+                        0
+                    } else if name_l.contains(&q_lower)
+                        || code_l.contains(&q_lower)
+                        || domain_l.starts_with(&q_lower)
+                        || skill_l.contains(&q_lower)
+                    {
+                        1
+                    } else {
+                        2
+                    };
+                    let (tx, ty) = w
+                        .worldmap
+                        .settlement_anchor(bp.origin_region_id)
+                        .map(|s| (s.x as f32, s.y as f32))
+                        .unwrap_or((
+                            (w.worldmap.width as f32) * 0.5,
+                            (w.worldmap.height as f32) * 0.5,
+                        ));
+                    ranked.push((
+                        prio,
+                        FinderItem {
+                            category: "tech",
+                            id: id_str,
+                            title: bp.name.clone(),
+                            subtitle: format!(
+                                "{} · {}W · {} · {}",
+                                bp.domain.label(),
+                                bp.power_watts,
+                                bp.minted_skill_name,
+                                origin_region_name
+                            ),
+                            x: tx,
+                            y: ty,
+                            zoom: 1.65,
+                            region_id: Some(bp.origin_region_id),
                             person_id: None,
                             workplace_id: None,
                         },
@@ -6737,9 +7015,19 @@ mod tests {
 
     #[tokio::test]
     async fn worldmap_and_finder_endpoints_work_under_public_spectator_mode() {
-        let (state, _bundle) =
+        let (state, bundle) =
             AppState::bootstrap("worldmap_finder_unit", 42, None, 1000, true).unwrap();
         state.set_public_spectator(true).await;
+        {
+            let aid = bundle.actors.values().next().unwrap().actor_id;
+            let mut rt = state.inner.write().await;
+            let rid = rt.engine.world.graph.actor_regions(aid)[0];
+            let mut params = std::collections::BTreeMap::new();
+            params.insert("region".to_string(), FieldValue::Entity(rid));
+            params.insert("preset".to_string(), FieldValue::Text("hydro_dynamo".into()));
+            rt.engine.submit_order(aid, "prototype", params);
+            rt.engine.step_n(1);
+        }
 
         let app = build_router(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -6784,6 +7072,9 @@ mod tests {
                 "seams",
                 "herds",
                 "corridors",
+                "tech_count",
+                "power_links",
+                "cart_regions",
                 "stats",
             ] {
                 assert!(
@@ -6818,6 +7109,8 @@ mod tests {
                 "people",
                 "herds",
                 "workplaces",
+                "power_links",
+                "cart_regions",
             ] {
                 assert!(
                     ch.get(key).is_some(),
@@ -7075,6 +7368,111 @@ mod tests {
                     q_res.iter().any(|r| r["title"].as_str() == Some(first_name)),
                     "expected settlement '{first_name}' when searching '{token}'"
                 );
+            }
+
+            // 6. /v1/spectator/tech overview (blueprints, power_grids, materials)
+            let mut tech_resp = client
+                .get(&format!("{base}/v1/spectator/tech"))
+                .call()
+                .unwrap();
+            assert_eq!(tech_resp.status().as_u16(), 200);
+            let tech_json: serde_json::Value = tech_resp.body_mut().read_json().unwrap();
+            for tkey in ["tick", "blueprints", "power_grids", "materials"] {
+                assert!(
+                    tech_json.get(tkey).is_some(),
+                    "missing key '{tkey}' in /v1/spectator/tech"
+                );
+            }
+            let mats = tech_json["materials"].as_array().unwrap();
+            assert!(!mats.is_empty(), "expected non-empty materials table in /v1/spectator/tech");
+            for mkey in [
+                "code",
+                "label",
+                "density",
+                "hardness",
+                "tensile",
+                "melt_temp",
+                "pressure_seal",
+                "conductivity",
+                "energy_density",
+                "workability",
+            ] {
+                assert!(
+                    mats[0].as_object().unwrap().contains_key(mkey),
+                    "material row missing key '{mkey}'"
+                );
+            }
+            let bps = tech_json["blueprints"].as_array().unwrap();
+            if let Some(first_bp) = bps.first() {
+                for bkey in [
+                    "id",
+                    "code",
+                    "name",
+                    "domain",
+                    "domain_label",
+                    "couplers",
+                    "inventor_person_id",
+                    "inventor_name",
+                    "origin_region_id",
+                    "origin_region_name",
+                    "origin_x",
+                    "origin_y",
+                    "discovered_tick",
+                    "minted_skill_id",
+                    "minted_skill_name",
+                    "power_watts",
+                    "grid_watts",
+                    "efficiency_pct",
+                    "reliability_pct",
+                    "rolling_factor_x10",
+                    "adopted_workplaces",
+                    "codex_archive_id",
+                ] {
+                    assert!(
+                        first_bp.as_object().unwrap().contains_key(bkey),
+                        "blueprint row missing key '{bkey}'"
+                    );
+                }
+            }
+
+            // 7. /v1/spectator/finder?category=tech
+            let mut tf_resp = client
+                .get(&format!("{base}/v1/spectator/finder?q=&category=tech"))
+                .call()
+                .unwrap();
+            assert_eq!(tf_resp.status().as_u16(), 200);
+            let tf_json: serde_json::Value = tf_resp.body_mut().read_json().unwrap();
+            assert_eq!(tf_json["category"].as_str(), Some("tech"));
+            let tf_hits = tf_json["results"].as_array().unwrap();
+            for item in tf_hits {
+                assert_eq!(item["category"].as_str(), Some("tech"));
+                assert!(item["region_id"].as_u64().is_some());
+            }
+            if let Some(first_bp) = bps.first() {
+                assert!(
+                    !tf_hits.is_empty(),
+                    "expected tech hits in /v1/spectator/finder?category=tech when blueprints exist"
+                );
+                let bp_tok: String = first_bp["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric())
+                    .collect();
+                if !bp_tok.is_empty() {
+                    let mut tq_resp = client
+                        .get(&format!(
+                            "{base}/v1/spectator/finder?q={bp_tok}&category=tech"
+                        ))
+                        .call()
+                        .unwrap();
+                    assert_eq!(tq_resp.status().as_u16(), 200);
+                    let tq_json: serde_json::Value = tq_resp.body_mut().read_json().unwrap();
+                    assert!(
+                        !tq_json["results"].as_array().unwrap().is_empty(),
+                        "expected tech hit when searching '{bp_tok}'"
+                    );
+                }
             }
         });
 

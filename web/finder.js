@@ -7,6 +7,7 @@
     settlement: { glyph: "⌂", label: "SETTLEMENT", cls: "fc-settlement", defaultZoom: 1.05 },
     workplace:  { glyph: "⚒", label: "WORK",       cls: "fc-workplace",  defaultZoom: 1.75 },
     skill:      { glyph: "✦", label: "SKILL",      cls: "fc-skill",      defaultZoom: 1.75 },
+    tech:       { glyph: "⚡", label: "TECH",       cls: "fc-tech",       defaultZoom: 1.45 },
     citizen:    { glyph: "👤", label: "CITIZEN",    cls: "fc-citizen",    defaultZoom: 2.15 },
     seam:       { glyph: "◆", label: "SEAM",       cls: "fc-seam",       defaultZoom: 1.25 },
     herd:       { glyph: "🐂", label: "HERD",       cls: "fc-herd",       defaultZoom: 1.35 },
@@ -19,6 +20,7 @@
     if (s.startsWith("settle") || s === "region" || s === "regions" || s === "town") return "settlement";
     if (s.startsWith("work") || s === "building" || s === "shop" || s === "foundry" || s === "bakery" || s === "apothecary" || s === "scribe_hall") return "workplace";
     if (s.startsWith("skill") || s.startsWith("craft") || s.startsWith("trade")) return "skill";
+    if (s.startsWith("tech") || s.startsWith("blue") || s.startsWith("invent") || s.startsWith("grid") || s.startsWith("power") || s.startsWith("boiler") || s.startsWith("dynamo") || s.startsWith("cart")) return "tech";
     if (s.startsWith("citiz") || s.startsWith("person") || s === "people") return "citizen";
     if (s.startsWith("seam") || s.startsWith("deposit") || s.startsWith("mineral") || s.startsWith("ore")) return "seam";
     if (s.startsWith("herd") || s.startsWith("livestock") || s.startsWith("wildlife")) return "herd";
@@ -105,6 +107,28 @@
             region_id: wp.region_id ?? null,
             person_id: null,
             workplace_id: wp.id,
+          });
+        }
+      }
+    }
+
+    if (category === "all" || category === "tech") {
+      const bps = s.techOverview?.blueprints || [];
+      for (const bp of bps) {
+        const sub = `${bp.domain_label || bp.domain || "Tech"} · ${bp.origin_region_name || "Basin"}${bp.power_watts ? ` · ${bp.power_watts}W` : ""}${bp.minted_skill_name ? ` · +${bp.minted_skill_name}` : ""}`;
+        const couplersTxt = Array.isArray(bp.couplers) ? bp.couplers.join(" ") : "";
+        if (matchText(bp.name) || matchText(sub) || matchText(couplersTxt) || matchText(bp.inventor_name)) {
+          out.push({
+            category: "tech",
+            id: bp.id,
+            title: bp.name || bp.code || `Blueprint #${bp.id}`,
+            subtitle: sub,
+            x: bp.origin_x ?? 128,
+            y: bp.origin_y ?? 128,
+            zoom: 1.45,
+            region_id: bp.origin_region_id ?? null,
+            person_id: null,
+            workplace_id: null,
           });
         }
       }
@@ -254,8 +278,9 @@
   function renderCategoryChips() {
     const wrap = $("finder-categories");
     if (!wrap) return;
-    for (const btn of wrap.querySelectorAll("[data-finder-cat]")) {
-      btn.classList.toggle("active", btn.dataset.finderCat === state.category);
+    for (const btn of wrap.querySelectorAll("[data-finder-cat], [data-cat]")) {
+      const cat = btn.dataset.finderCat || btn.dataset.cat;
+      btn.classList.toggle("active", cat === state.category);
     }
   }
 
@@ -283,8 +308,8 @@
     if (!state.results.length) {
       listEl.innerHTML = `<div class="finder-empty">${
         state.query
-          ? `No world features matched "${esc(state.query)}". Try another settlement, workplace, skill, citizen, seam, herd, or switch category.`
-          : "Type a settlement, workplace, skill, citizen, mineral seam, herd, or faction name to fly straight there."
+          ? `No world features matched "${esc(state.query)}". Try another settlement, workplace, skill, tech blueprint, citizen, seam, herd, or switch category.`
+          : "Type a settlement, workplace, skill, tech blueprint, citizen, mineral seam, herd, or faction name to fly straight there."
       }</div>`;
       return;
     }
@@ -434,9 +459,9 @@
     });
 
     if (cats) {
-      for (const btn of cats.querySelectorAll("[data-finder-cat]")) {
+      for (const btn of cats.querySelectorAll("[data-finder-cat], [data-cat]")) {
         btn.addEventListener("click", () => {
-          state.category = btn.dataset.finderCat || "all";
+          state.category = btn.dataset.finderCat || btn.dataset.cat || "all";
           renderCategoryChips();
           runQuery(true);
           input.focus();
