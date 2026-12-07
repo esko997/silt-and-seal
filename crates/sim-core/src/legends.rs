@@ -445,6 +445,7 @@ impl LegendsGenerator {
                         secret_food_stash: 0,
                         secret_coin_stash: 0.0,
                         memories: Vec::new(),
+                        person_id: None,
                     },
                 );
                 world
@@ -481,6 +482,7 @@ impl LegendsGenerator {
                     secret_food_stash: 0,
                     secret_coin_stash: 0.0,
                     memories: Vec::new(),
+                    person_id: None,
                 },
             );
             let army_id = world.graph.alloc_id();
@@ -848,10 +850,19 @@ impl LegendsGenerator {
                 let home_y = rng.gen_range(14u8..=18u8);
                 let hh_start_idx = world.people.len();
 
+                let mut used_firsts: Vec<usize> = Vec::new();
                 for member_i in 0..hh_size {
                     let pid = world.next_person_id;
                     world.next_person_id += 1;
-                    let fname = citizen_first[(pid as usize + rng.gen_range(0..citizen_first.len())) % citizen_first.len()];
+                    let mut fidx = (pid as usize + rng.gen_range(0..citizen_first.len())) % citizen_first.len();
+                    for _ in 0..citizen_first.len() {
+                        if !used_firsts.contains(&fidx) {
+                            break;
+                        }
+                        fidx = (fidx + 1) % citizen_first.len();
+                    }
+                    used_firsts.push(fidx);
+                    let fname = citizen_first[fidx];
                     let role = role_wheel[rng.gen_range(0..role_wheel.len())];
                     let (work_x, work_y) = match role {
                         HumanRole::Farmer => (rng.gen_range(8u8..=21u8), if rng.gen_bool(0.5) { 18 } else { 22 }),
@@ -923,6 +934,24 @@ impl LegendsGenerator {
                         if oid != my_id {
                             world.people[idx].add_or_strengthen_tie(oid, TieKind::Family, 85);
                         }
+                    }
+                }
+            }
+
+            // Link this region's appointed Governor (if any) to an actual living resident in `world.people`!
+            if let Some(&gov_id) = world.graph.office_assignment.get(&(rid, OfficeKind::Governor)) {
+                if let Some(gov_ch) = world.graph.characters.get_mut(&gov_id) {
+                    let pidx = world
+                        .people
+                        .iter()
+                        .position(|p| p.region_id == rid && p.role == HumanRole::Elder)
+                        .or_else(|| world.people.iter().position(|p| p.region_id == rid));
+                    if let Some(idx) = pidx {
+                        let person = &mut world.people[idx];
+                        gov_ch.person_id = Some(person.id);
+                        person.name = gov_ch.name.clone();
+                        person.role = HumanRole::Elder;
+                        person.log_event(0, format!("Appointed Governor of {}", world.graph.regions[&rid].name));
                     }
                 }
             }

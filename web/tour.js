@@ -118,7 +118,7 @@ const TOUR_STEPS = [
   {
     title: "Welcome to the Living Valley",
     targetSelector: ".center-stage",
-    dock: "top-right",
+    dock: "stage-bottom-center",
     body: "You are watching a living desert valley of ~1,500 individual simulated humans, cellular organisms, and AI stewards. Every harvest, caravan, rumor, and outbreak emerges live from ground-level physics and human choices.",
     tip: "Tip: Drag to pan, scroll to zoom, and hover any badge or glyph for a live causal explanation.",
     onEnter: () => {
@@ -130,7 +130,7 @@ const TOUR_STEPS = [
   {
     title: "Zoom Into a Living Town",
     targetSelector: "#view-iso",
-    dock: "bottom-right",
+    dock: "stage-bottom-center",
     body: "Double-clicking any province opens its living 16×16 SimCity-style isometric district. Watch real pixel citizens walk the streets, haul grain and stone, tend irrigated terraces, and raise new buildings under animated scaffolding.",
     tip: "Hover any walking citizen to see their role and live task — or click them to read their diary.",
     onEnter: () => {
@@ -142,7 +142,7 @@ const TOUR_STEPS = [
   {
     title: "Toggle [B] Cellular Biosphere",
     targetSelector: "#view-iso",
-    dock: "bottom-right",
+    dock: "stage-bottom-center",
     body: "Press [B] (or click [B: BIO CELLS]) to reveal the live 32×32 cellular biosphere beneath every street. Watch GrainCrop, SaltReed, AlkaliLichen, AmberMycelia, SporeCap, and crimson waterborne Pathogen plumes grow and compete with the aquifer.",
     tip: "Emerald cells feed the town; pulsing crimson plumes spread waterborne illness to nearby residents.",
     onEnter: () => {
@@ -154,7 +154,7 @@ const TOUR_STEPS = [
   {
     title: "Toggle [U] SC2K Underground X-Ray",
     targetSelector: "#view-iso",
-    dock: "bottom-right",
+    dock: "stage-bottom-center",
     body: "Press [U] (or click [U: UNDERGROUND]) to peel back the desert crust into a SimCity 2000 subterranean cutaway. Trace glowing verdigris aquifers, creeping alkali salt veins, pre-collapse stone conduits, and corrupt governors' hidden skimming vaults.",
     tip: "Works both in the zoomed 16×16 district and across the full Basin World Atlas!",
     onEnter: () => {
@@ -166,7 +166,7 @@ const TOUR_STEPS = [
   {
     title: "Follow the Story & Click Anyone",
     targetSelector: ".right-rail",
-    dock: "center-left",
+    dock: "stage-bottom-center",
     body: "Track unfolding intrigue in the Drama Spotlight and Chronicler Dispatches on the right. Click any walking pixel citizen on the street to inspect their Life Card, family ties, and diary — or toggle [🎬 FOLLOW] for hands-free aquarium mode!",
     tip: "Re-open this tour anytime with [? TOUR], or browse every sprite & icon in [? GUIDE].",
     showMeetButton: true,
@@ -256,22 +256,40 @@ function positionTourElements() {
     ring.style.display = "none";
   }
 
-  // Dock the floating card so it never obscures the main visual being demonstrated
-  const cw = Math.min(390, vw - 24);
+  // Anchor floating tour card at bottom-center of the map canvas, always clear of #drama-spotlight
+  const stageEl = document.querySelector(".stage-wrap") || document.querySelector(".center-stage");
+  const spotlightEl = document.getElementById("drama-spotlight");
+  const stageRect = stageEl ? stageEl.getBoundingClientRect() : null;
+  const maxStageW = stageRect && stageRect.width > 240 ? stageRect.width - 28 : vw - 24;
+  const cw = Math.min(410, Math.max(280, Math.round(maxStageW)));
   card.style.width = `${cw}px`;
-  const ch = card.offsetHeight || 220;
-  let left = Math.round((vw - cw) / 2);
-  let top = Math.round(vh - ch - 28);
+  card.style.bottom = "auto";
+  card.style.transform = "none";
 
-  if (stepDef.dock === "top-right") {
-    left = Math.max(16, vw - cw - 24);
-    top = 56;
-  } else if (stepDef.dock === "bottom-right") {
-    left = Math.max(16, vw - cw - 24);
-    top = Math.max(52, vh - ch - 24);
-  } else if (stepDef.dock === "center-left") {
-    left = 24;
-    top = Math.max(56, Math.round((vh - ch) / 2));
+  const ch = card.offsetHeight || 210;
+  let left = Math.round((vw - cw) / 2);
+  let top = Math.round(vh - ch - 64);
+
+  if (stageRect && stageRect.width > 200 && stageRect.height > 180) {
+    left = Math.round(stageRect.left + (stageRect.width - cw) / 2);
+    top = Math.round(Math.min(stageRect.bottom - ch - 34, vh - ch - 64));
+  }
+
+  // Defensive check: ensure the tour card never overlaps #drama-spotlight
+  if (spotlightEl) {
+    const sp = spotlightEl.getBoundingClientRect();
+    const overlapsSp =
+      left < sp.right + 8 &&
+      left + cw > sp.left - 8 &&
+      top < sp.bottom + 8 &&
+      top + ch > sp.top - 8;
+    if (overlapsSp) {
+      if (sp.left - cw - 16 >= 12) {
+        left = Math.round(sp.left - cw - 16);
+      } else {
+        top = Math.round(Math.min(vh - ch - 16, sp.bottom + 12));
+      }
+    }
   }
 
   left = Math.max(12, Math.min(left, vw - cw - 12));

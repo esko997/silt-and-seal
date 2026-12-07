@@ -703,6 +703,19 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
                     .collect()
             })
             .unwrap_or_default(),
+        Collection::Biosphere => {
+            let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
+            w.graph
+                .regions
+                .keys()
+                .copied()
+                .filter(|rid| {
+                    own_regions.contains(rid)
+                        || ledger.map(|l| l.entities.contains_key(rid)).unwrap_or(false)
+                })
+                .map(RowRef::Entity)
+                .collect()
+        }
     }
 }
 
@@ -736,12 +749,17 @@ fn eval_filter(
             RowRef::Fsm { actor_id, .. } => actor_id == *target,
             RowRef::Entity(id) => {
                 id == *target
-                    || (matches!(col, Collection::Markets | Collection::Districts)
-                        && w.graph.region_primary_site(id) == Some(*target))
+                    || (matches!(
+                        col,
+                        Collection::Markets | Collection::Districts | Collection::Biosphere
+                    ) && w.graph.region_primary_site(id) == Some(*target))
             }
         },
         FilterExpr::Own => match col {
-            Collection::Regions | Collection::Markets | Collection::Districts => {
+            Collection::Regions
+            | Collection::Markets
+            | Collection::Districts
+            | Collection::Biosphere => {
                 w.graph.region_controller.get(&eid).copied().flatten() == Some(aid)
             }
             Collection::Sites => w.graph.site_controller.get(&eid).copied().flatten() == Some(aid),
@@ -784,7 +802,10 @@ fn eval_filter(
                 let b = w.graph.region_controller.get(&r.to_region).copied().flatten() == Some(aid);
                 a ^ b
             }
-            Collection::Regions | Collection::Markets | Collection::Districts => {
+            Collection::Regions
+            | Collection::Markets
+            | Collection::Districts
+            | Collection::Biosphere => {
                 let own = w.graph.region_controller.get(&eid).copied().flatten() == Some(aid);
                 own && w
                     .graph
@@ -807,7 +828,10 @@ fn eval_filter(
                     let cb = w.graph.region_controller.get(&r.to_region).copied().flatten();
                     (ca == Some(aid) && cb == Some(ta)) || (cb == Some(aid) && ca == Some(ta))
                 }
-                Collection::Regions | Collection::Markets | Collection::Districts => w
+                Collection::Regions
+                | Collection::Markets
+                | Collection::Districts
+                | Collection::Biosphere => w
                     .graph
                     .neighbor_regions(eid)
                     .into_iter()
@@ -935,6 +959,17 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "region", "name", "charter", "roads", "canals", "buildings", "building",
         ],
         Collection::Fsms => &["name", "init", "transitions", "triggers", "states"],
+        Collection::Biosphere => &[
+            "id",
+            "name",
+            "crops",
+            "reeds",
+            "mycelia",
+            "pathogens",
+            "pop",
+            "sick",
+            "mood",
+        ],
     }
 }
 
@@ -1518,6 +1553,44 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Biosphere => {
+            let reg = w.graph.regions.get(&eid)?;
+            let is_own = w.graph.region_controller.get(&eid).copied().flatten() == Some(aid);
+            let bio_metric = |key: &str| -> Option<FieldValue> {
+                if let Some(rec) = ledger.and_then(|l| l.get_field(eid, key)) {
+                    return Some(rec.value.clone());
+                }
+                if is_own {
+                    return w.truth.get_measured(eid, key).cloned();
+                }
+                None
+            };
+            match f.as_str() {
+                "id" | "region" | "region_id" => Some(FieldValue::Entity(eid)),
+                "name" => Some(FieldValue::Text(reg.name.clone())),
+                "crops" | "crops_ripe" | "bio.crops_ripe" => bio_metric("bio.crops_ripe"),
+                "reeds" | "reed_cells" | "bio.reed_cells" => bio_metric("bio.reed_cells"),
+                "mycelia" | "mycelia_cells" | "bio.mycelia_cells" => {
+                    bio_metric("bio.mycelia_cells")
+                }
+                "pathogens" | "pathogen_cells" | "bio.pathogen_cells" => {
+                    bio_metric("bio.pathogen_cells")
+                }
+                "pop" | "people" | "citizens" | "people.count" => bio_metric("people.count"),
+                "sick" | "people.sick" => bio_metric("people.sick"),
+                "mood" | "avg_mood" | "people.avg_mood" => bio_metric("people.avg_mood"),
+                "building" | "people.building" => bio_metric("people.building"),
+                "ep" => ledger
+                    .and_then(|l| {
+                        l.get_field(eid, "people.count")
+                            .or_else(|| l.get_field(eid, "bio.crops_ripe"))
+                    })
+                    .map(|r| FieldValue::Text(r.ep_stamp(w.tick))),
+                _ => ledger
+                    .and_then(|l| l.get_field(eid, &canonical_metric(&f)))
+                    .map(|r| r.value.clone()),
+            }
+        }
     }
 }
 
@@ -1575,7 +1648,10 @@ fn sanitize_tsv(s: &str) -> String {
 
 fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Option<RegionId> {
     match col {
-        Collection::Regions | Collection::Markets | Collection::Districts => Some(eid),
+        Collection::Regions
+        | Collection::Markets
+        | Collection::Districts
+        | Collection::Biosphere => Some(eid),
         Collection::Sites => w.graph.sites.get(&eid).map(|s| s.region_id),
         Collection::Estates => w.graph.estates.get(&eid).map(|e| e.region_id),
         Collection::Archives => w.graph.archives.get(&eid).map(|a| a.region_id),
@@ -2140,8 +2216,48 @@ fn build_order_from_action(
             params.insert("charter".into(), FieldValue::Text(mode.to_string()));
             Ok(("set_charter".into(), params))
         }
+        "plant_reeds" => {
+            let rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid))
+                .ok_or_else(|| {
+                    "plant_reeds requires a region, e.g. `! plant_reeds(e1)` or `@r[id=e1] ! plant_reeds`"
+                        .to_string()
+                })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("plant_reeds".into(), params))
+        }
+        "commission_healers" | "healers" => {
+            let rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid))
+                .ok_or_else(|| {
+                    "commission_healers requires a region, e.g. `! healers(e1)` or `@r[id=e1] ! commission_healers`"
+                        .to_string()
+                })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("commission_healers".into(), params))
+        }
+        "quarantine" => {
+            let rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid))
+                .ok_or_else(|| {
+                    "quarantine requires a region, e.g. `! quarantine(e1)` or `@r[id=e1] ! quarantine`"
+                        .to_string()
+                })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("quarantine".into(), params))
+        }
+        "sponsor_festival" | "festival" => {
+            let rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid))
+                .ok_or_else(|| {
+                    "sponsor_festival requires a region, e.g. `! festival(e1)` or `@r[id=e1] ! sponsor_festival`"
+                        .to_string()
+                })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("sponsor_festival".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN))"
         )),
     }
 }
@@ -2613,6 +2729,47 @@ mod tests {
                 .get(&sov_a)
                 .map(|v| v.is_empty())
                 .unwrap_or(true)
+        );
+    }
+
+    #[test]
+    fn siltlang_exec_bio_query_and_steward_civic_orders() {
+        let (state, bundle) =
+            AppState::bootstrap("bio_steward_unit", 88, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+
+        // 1. @bio[own] returns living valley TSV with all expected columns
+        let bio_stmt = parse_siltlang_stmt("@bio[own]").expect("parse @bio[own]");
+        let bio_out = exec_stmt(&mut rt, aid, bio_stmt).expect("exec @bio[own]");
+        let first_line = bio_out.lines().next().unwrap_or("");
+        assert_eq!(
+            first_line,
+            "id\tname\tcrops\treeds\tmycelia\tpathogens\tpop\tsick\tmood"
+        );
+        assert!(
+            bio_out.contains(&own_rid.to_string()),
+            "expected own region {own_rid} in @bio[own] output:\n{bio_out}"
+        );
+
+        // 2. Both bare/selector-less aliases and @r[id=eN] ! forms queue orders cleanly
+        let prog = format!(
+            "! plant_reeds({own_rid}); healers({own_rid}); quarantine({own_rid}); @r[id={own_rid}] ! sponsor_festival"
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse steward stmt");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec steward stmt");
+            assert!(out.contains("queued"), "expected queued order note, got {out}");
+        }
+        rt.engine.step_n(1);
+        assert!(
+            rt.engine
+                .bus
+                .history
+                .iter()
+                .any(|e| e.kind == EventKind::TownFestivalHeld && e.primary_entity == own_rid),
+            "expected TownFestivalHeld after executing SiltLang steward civic orders"
         );
     }
 }

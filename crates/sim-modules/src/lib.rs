@@ -1652,4 +1652,265 @@ mod tests {
             "expected people.count truth metric to be published"
         );
     }
+
+    #[test]
+    fn steward_civic_orders_plant_reeds_and_commission_healers() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("steward_orders_test", 30303, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active Sovereign actor");
+        let rid = engine.world.graph.actor_regions(actor_id)[0];
+        if let Some(curr) = engine.world.currencies.get_mut(&actor_id) {
+            curr.treasury_coin = curr.treasury_coin.max(500.0);
+        }
+
+        // 1. plant_reeds increases SaltReed cell count and emits Minor CitizenMilestone
+        let reeds_before = engine.world.biospheres[&rid]
+            .cells
+            .iter()
+            .filter(|c| c.organism == OrganismKind::SaltReed)
+            .count();
+        let mut p_reeds = BTreeMap::new();
+        p_reeds.insert("region".into(), FieldValue::Entity(rid));
+        engine.submit_order(actor_id, "plant_reeds", p_reeds);
+        engine.step_n(1);
+
+        let reeds_after = engine.world.biospheres[&rid]
+            .cells
+            .iter()
+            .filter(|c| c.organism == OrganismKind::SaltReed)
+            .count();
+        assert!(
+            reeds_after > reeds_before,
+            "expected plant_reeds to increase SaltReed cell count ({reeds_before} -> {reeds_after})"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.primary_entity == rid
+                    && e.chronicle_tier == ChronicleTier::Minor
+                    && e.payload["summary"]
+                        .as_str()
+                        .map(|s| s.contains("Salt-Reeds"))
+                        .unwrap_or(false)
+            }),
+            "expected Minor CitizenMilestone event for plant_reeds"
+        );
+
+        // 2. commission_healers promotes 3 healers, logs diary entry, halves canal pathogen load, and emits Notable HealerTreatedOutbreak
+        let strain_id = engine
+            .world
+            .pathogen_strains
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or(1);
+        {
+            let bio = engine.world.biospheres.get_mut(&rid).unwrap();
+            for &cx in &[9u8, 11u8] {
+                let nb = bio.get_mut(cx, 20);
+                nb.pathogen_id = 0;
+                nb.pathogen_load = 0;
+            }
+            let canal = bio.get_mut(10, 20);
+            canal.water = 230;
+            canal.pathogen_id = strain_id;
+            canal.pathogen_load = 80;
+        }
+        let healers_before = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid && p.role == HumanRole::Healer)
+            .count();
+
+        let mut p_heal = BTreeMap::new();
+        p_heal.insert("region".into(), FieldValue::Entity(rid));
+        engine.submit_order(actor_id, "commission_healers", p_heal);
+        engine.step_n(1);
+
+        let healers_after = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid && p.role == HumanRole::Healer)
+            .count();
+        assert!(
+            healers_after >= healers_before + 3,
+            "expected commission_healers to promote 3 healers ({healers_before} -> {healers_after})"
+        );
+        assert!(
+            engine.world.people.iter().any(|p| {
+                p.alive
+                    && p.region_id == rid
+                    && p.role == HumanRole::Healer
+                    && p.journal
+                        .iter()
+                        .any(|j| j.contains("Commissioned as town healer"))
+            }),
+            "expected commissioned healers to record diary entry"
+        );
+        let load_after = engine.world.biospheres[&rid].get(10, 20).pathogen_load;
+        assert!(
+            load_after <= 45,
+            "expected commission_healers to halve canal pathogen_load from 80 (got {load_after})"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::HealerTreatedOutbreak
+                    && e.primary_entity == rid
+                    && e.chronicle_tier == ChronicleTier::Notable
+            }),
+            "expected Notable HealerTreatedOutbreak event from commission_healers"
+        );
+
+        // 3. quarantine sets 20-tick quarantine, keeps Symptomatic citizens strictly SickAtHome with food delivered
+        let sick_idx = engine
+            .world
+            .people
+            .iter()
+            .position(|p| p.alive && p.region_id == rid)
+            .expect("expected alive citizen in region");
+        {
+            let p = &mut engine.world.people[sick_idx];
+            p.infection_strain = strain_id;
+            p.infection_stage = InfectionStage::Symptomatic;
+            p.infection_timer = 10;
+            p.health = 220;
+            p.hunger = 170;
+        }
+        let mut p_quar = BTreeMap::new();
+        p_quar.insert("region".into(), FieldValue::Entity(rid));
+        engine.submit_order(actor_id, "quarantine", p_quar);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.primary_entity == rid
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["summary"]
+                        .as_str()
+                        .map(|s| s.contains("quarantine"))
+                        .unwrap_or(false)
+            }),
+            "expected Notable CitizenMilestone event for quarantine"
+        );
+        assert_eq!(
+            engine.world.people[sick_idx].fsm_state,
+            HumanFsmState::SickAtHome,
+            "expected active quarantine to keep high-health Symptomatic citizen strictly SickAtHome"
+        );
+        assert!(
+            engine.world.people[sick_idx].hunger < 100,
+            "expected quarantined sick citizen to receive food delivery"
+        );
+
+        // 4. sponsor_festival lifts citizen mood and emits Notable TownFestivalHeld
+        for p in &mut engine.world.people {
+            if p.alive && p.region_id == rid {
+                p.mood = 20;
+            }
+        }
+        let mood_before: i64 = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid)
+            .map(|p| p.mood as i64)
+            .sum();
+        let mut p_fest = BTreeMap::new();
+        p_fest.insert("region".into(), FieldValue::Entity(rid));
+        engine.submit_order(actor_id, "sponsor_festival", p_fest);
+        engine.step_n(1);
+
+        let mood_after: i64 = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid)
+            .map(|p| p.mood as i64)
+            .sum();
+        assert!(
+            mood_after > mood_before,
+            "expected sponsor_festival to lift citizen mood ({mood_before} -> {mood_after})"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::TownFestivalHeld
+                    && e.primary_entity == rid
+                    && e.chronicle_tier == ChronicleTier::Notable
+            }),
+            "expected Notable TownFestivalHeld event from sponsor_festival"
+        );
+    }
+
+    #[test]
+    fn uncontracted_mercenary_does_not_starve_host_town() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("merc_host_test", 40404, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let merc_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Mercenary)
+            .map(|a| a.id)
+            .expect("expected active Mercenary actor");
+        assert!(
+            !engine.world.merc_contracts.contains_key(&merc_id),
+            "expected mercenary to start uncontracted"
+        );
+
+        let (merc_army_id, host_rid) = engine
+            .world
+            .graph
+            .armies
+            .values()
+            .find(|a| a.active && a.owner_actor_id == merc_id)
+            .map(|a| (a.id, a.location.current_region()))
+            .expect("expected active standing mercenary army");
+
+        // Start with low food_supply so an unprotected mercenary would immediately strip-forage host_rid
+        if let Some(army) = engine.world.graph.armies.get_mut(&merc_army_id) {
+            army.food_supply = 10;
+        }
+
+        engine.step_n(60);
+
+        let merc_foraged = engine.bus.history.iter().any(|e| {
+            e.kind == EventKind::ArmyForaged
+                && e.primary_entity == host_rid
+                && e.secondary_entities.contains(&merc_army_id)
+        });
+        assert!(
+            !merc_foraged,
+            "expected uncontracted mercenary camp not to emit ArmyForaged against host town"
+        );
+
+        let host_food = engine
+            .world
+            .truth
+            .get_measured(host_rid, "stocks.food")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        assert!(
+            host_food > 0,
+            "expected host region {host_rid} food not to be strip-foraged to zero (got {host_food})"
+        );
+        assert!(
+            engine.world.graph.armies[&merc_army_id].food_supply >= 60,
+            "expected uncontracted mercenary camp to self-sustain its own supply"
+        );
+    }
 }

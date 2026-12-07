@@ -4,6 +4,8 @@
 const CREST_SIZE = 16;
 const HERALDRY_CACHE = new Map();
 const CREST_URL_CACHE = new Map();
+const REGISTERED_SOVEREIGN_SLOTS = new Map();
+let _registeredSovereignSig = "";
 
 // ---------------------------------------------------------------------------
 // Curated High-Contrast 2-Tone Heraldic Palettes (never muddy or ambiguous)
@@ -402,6 +404,42 @@ function renderCrestDataUrl(crestIndex, primary, secondary, dark) {
 }
 
 // ---------------------------------------------------------------------------
+// World Actor Registration: Guaranteed Unique Sequential Sovereign Heraldry
+// ---------------------------------------------------------------------------
+export function registerWorldActors(actors) {
+  if (!Array.isArray(actors)) return;
+  const sovereigns = actors
+    .filter((a) => {
+      if (!a || (a.id == null && a.actor_id == null)) return false;
+      const k = String(a.actor_kind ?? a.kind ?? "sovereign").toLowerCase();
+      return !FREE_POWER_PALETTES[k];
+    })
+    .slice()
+    .sort((a, b) => {
+      const aid = a.id ?? a.actor_id;
+      const bid = b.id ?? b.actor_id;
+      const na = Number(aid);
+      const nb = Number(bid);
+      if (Number.isFinite(na) && Number.isFinite(nb) && na !== nb) return na - nb;
+      return String(aid).localeCompare(String(bid));
+    });
+
+  const sig = sovereigns.map((a) => String(a.id ?? a.actor_id)).join(",");
+  if (sig === _registeredSovereignSig && REGISTERED_SOVEREIGN_SLOTS.size === sovereigns.length) {
+    return;
+  }
+
+  _registeredSovereignSig = sig;
+  REGISTERED_SOVEREIGN_SLOTS.clear();
+  HERALDRY_CACHE.clear();
+
+  for (let i = 0; i < sovereigns.length; i++) {
+    const sid = String(sovereigns[i].id ?? sovereigns[i].actor_id);
+    REGISTERED_SOVEREIGN_SLOTS.set(sid, i);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Public API: getFactionHeraldry(actorOrId, actorKind, name)
 // ---------------------------------------------------------------------------
 export function getFactionHeraldry(actorOrId, actorKind, name) {
@@ -448,19 +486,26 @@ export function getFactionHeraldry(actorOrId, actorKind, name) {
     secondary = fp.secondary;
     dark = fp.dark;
     crestIndex = fp.crestIndex;
+  } else if (REGISTERED_SOVEREIGN_SLOTS.has(idStr)) {
+    // Guaranteed unique sequential palette & crest index per Sovereign sorted by actor.id:
+    // #0 Burnished Ochre + Split Sluice, #1 Oxidized Verdigris + Twin Chalice, #2+ Crimson, Violet, Cobalt, Moss...
+    const slot = REGISTERED_SOVEREIGN_SLOTS.get(idStr);
+    const pal = SOVEREIGN_PALETTES[slot % SOVEREIGN_PALETTES.length];
+    primary = pal.primary;
+    secondary = pal.secondary;
+    dark = pal.dark;
+    crestIndex = slot % CREST_NAMES.length;
   } else {
-    // Curated Sovereign palette: spread sequential actor IDs cleanly across the 8 high-contrast palettes
-    const palIdx = Number.isFinite(numId)
-      ? Math.abs(Math.trunc(numId)) % SOVEREIGN_PALETTES.length
-      : h % SOVEREIGN_PALETTES.length;
+    // Fallback Knuth multiplicative hash (high bits so IDs separated by 8 never collide)
+    const knuth = Number.isFinite(numId)
+      ? (Math.imul(Math.trunc(numId), 2654435761) >>> 0)
+      : h;
+    const palIdx = (knuth >>> 24) % SOVEREIGN_PALETTES.length;
     const pal = SOVEREIGN_PALETTES[palIdx];
     primary = pal.primary;
     secondary = pal.secondary;
     dark = pal.dark;
-    // Spread sovereigns across crests 0..4 (plus 5..7 via hash offset if many sovereigns)
-    crestIndex = Number.isFinite(numId)
-      ? (Math.abs(Math.trunc(numId)) + (h % 3)) % 5
-      : h % 5;
+    crestIndex = ((knuth >>> 16) ^ (knuth >>> 8)) % 5;
   }
 
   const crestName = CREST_NAMES[crestIndex % CREST_NAMES.length];

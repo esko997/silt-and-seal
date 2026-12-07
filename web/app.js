@@ -7,7 +7,7 @@ import {
 } from "./tooltips.js";
 import { IsoViewport } from "./iso/renderer.js";
 import { getCoinDataUrl } from "./iso/sprites.js";
-import { getFactionHeraldry } from "./iso/heraldry.js";
+import { getFactionHeraldry, registerWorldActors } from "./iso/heraldry.js";
 import { getPortraitDataUrl } from "/iso/portraits.js";
 import {
   initOnboarding,
@@ -110,6 +110,35 @@ function fmtVal(fv) {
 function fmtInt(n) {
   if (n == null || !Number.isFinite(Number(n))) return "0";
   return Math.round(Number(n)).toLocaleString("en-US");
+}
+
+function fmtCompactPop(n) {
+  const num = Number(n ?? 0);
+  if (!Number.isFinite(num)) return "0";
+  if (Math.abs(num) >= 1000) {
+    return `${(num / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  }
+  return String(Math.round(num));
+}
+
+function formatInflationInline(rate, compact = false) {
+  const raw = Number(rate ?? 0);
+  const clamped = Math.max(-0.99, Math.min(9.99, Number.isFinite(raw) ? raw : 0));
+  const absPct = Math.abs(clamped * 100).toFixed(1);
+  if (clamped < -0.05) {
+    return {
+      text: compact ? `−${absPct}% defl` : `deflation ${absPct}%`,
+      cls: "sem-defl",
+      isDeflation: true,
+    };
+  }
+  const signedPct = `${clamped >= 0.005 ? "+" : ""}${(clamped * 100).toFixed(1)}%`;
+  const cls = clamped >= 0.15 ? "sem-crit" : clamped >= 0.05 ? "sem-warn" : "sem-ok";
+  return {
+    text: compact ? signedPct : `inf ${signedPct}`,
+    cls,
+    isDeflation: false,
+  };
 }
 
 function actorHeraldry(actorOrId) {
@@ -1301,6 +1330,7 @@ async function refreshAll() {
     const [world, asciiMap, snaps, thoughts, couriersAll, chronicle] = results;
 
     state.world = world;
+    registerWorldActors(world?.actors || []);
     state.asciiMap = asciiMap;
     if (state.zoomedRegionId != null) {
       state.asciiSite = results[6] || state.asciiSite;
@@ -1723,8 +1753,8 @@ function renderFactionRail() {
             </div>
           </div>
           <div class="fc-stats">
-            <span>${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtInt(totalPops)} pop</span>
-            <span>${(a.policies || []).length} pol${(a.fsms || []).length ? ` · ${a.fsms.length} fsm` : ""}${mind.model ? ` · ${esc(mind.model.slice(0, 8))}` : ""}</span>
+            <span class="fc-stat-seg">${a.region_count ?? 0} hold${(a.region_count ?? 0) === 1 ? "" : "s"} · ${fmtCompactPop(totalPops)} pop</span>
+            <span class="fc-stat-seg">${(a.policies || []).length} pol${(a.fsms || []).length ? ` · ${a.fsms.length} fsm` : ""}</span>
           </div>
           ${curHtml}
         </div>`;
@@ -2614,6 +2644,32 @@ function renderStoryTab() {
 
   const visible = items.slice(0, 120);
 
+  // Compact pinned Latest Chronicler Dispatches strip so letter bursts never bury them
+  const allDispatches = state.dispatches || [];
+  let pinnedDispatchesHtml = "";
+  if (state.storyFilter === "all" && allDispatches.length > 0) {
+    const pinnedList = allDispatches.slice(0, 2);
+    pinnedDispatchesHtml = `
+      <div class="story-pinned-dispatches">
+        <div class="story-pinned-head">
+          <span class="dispatch-star-badge" data-tip="chronicler">★ LATEST DISPATCHES</span>
+          ${allDispatches.length > 1 ? `<button type="button" class="jump-link" id="btn-story-all-dispatches">[View all ${allDispatches.length}]</button>` : ""}
+        </div>
+        <div class="story-pinned-list">
+          ${pinnedList.map((d) => {
+            const span = d.from_tick != null && d.to_tick != null ? `T${d.from_tick}–T${d.to_tick}` : `T${d.to_tick ?? d.from_tick ?? w.tick}`;
+            const rid = d.spotlight_region != null && regionById(d.spotlight_region) ? d.spotlight_region : null;
+            return `
+              <div class="story-pinned-row">
+                <span class="story-pinned-tick">${esc(span)}</span>
+                <span class="story-pinned-hl" title="${esc(d.body || d.headline || "")}">${esc(d.headline || "Basin Dispatch")}</span>
+                ${rid != null ? `<button type="button" class="jump-link" data-jump-region="${rid}">[→ ${esc(regionName(rid))}]</button>` : ""}
+              </div>`;
+          }).join("")}
+        </div>
+      </div>`;
+  }
+
   const cardsHtml = visible.map((it) => {
     if (it.type === "dispatch") {
       const d = it.data;
@@ -2627,7 +2683,7 @@ function renderStoryTab() {
       return `
         <article class="story-card story-dispatch">
           <div class="story-meta">
-            <span class="story-kind" data-tip="chronicler">◈ CHRONICLER · ${esc(span)}</span>
+            <span class="story-kind" data-tip="chronicler"><span class="dispatch-star-badge">★ CHRONICLER</span> · ${esc(span)}</span>
             <span>${esc(model || "wire")}</span>
           </div>
           <div class="story-headline">${esc(d.headline || "Basin Dispatch")}</div>
@@ -2710,6 +2766,7 @@ function renderStoryTab() {
       ${fBtn("events", "[EVENTS]")}
       <button class="chip minor-toggle ${state.storyShowMinor ? "active" : ""}" id="btn-story-minor" title="Toggle minor routine events">[${state.storyShowMinor ? "✓" : "+"}minor]</button>
     </div>
+    ${pinnedDispatchesHtml}
     <div class="story-stream">
       ${cardsHtml || `<div class="empty-hint">No entries matching this filter yet.</div>`}
     </div>
@@ -2719,6 +2776,13 @@ function renderStoryTab() {
   for (const b of el.querySelectorAll("[data-sf]")) {
     b.onclick = () => {
       state.storyFilter = b.dataset.sf;
+      renderStoryTab();
+    };
+  }
+  const allDispBtn = $("btn-story-all-dispatches");
+  if (allDispBtn) {
+    allDispBtn.onclick = () => {
+      state.storyFilter = "chronicler";
       renderStoryTab();
     };
   }
@@ -3043,15 +3107,34 @@ function findStrainInfo(strainId) {
 }
 
 function citizenNeedBarRow(label, val, invertBad = false) {
-  const raw = Math.max(0, Math.min(1, Number(val ?? 0)));
-  const pct = Math.round(raw * 100);
-  const score = invertBad ? 1 - raw : raw;
+  // Biological Person fields (health, energy, hunger, thirst) are u8 (0..255)
+  const clamped = Math.max(0, Math.min(255, Number(val ?? 0)));
+  const pct = Math.round(clamped / 2.55);
+  const frac = pct / 100;
+  const score = invertBad ? 1 - frac : frac;
   const cls = score < 0.32 ? "crit" : score < 0.62 ? "warn" : "ok";
   return `
     <div class="cbar-row">
       <span class="cbar-lbl">${esc(label)}</span>
       <div class="cbar-track"><div class="cbar-fill cb-${cls}" style="width:${pct}%"></div></div>
       <span class="cbar-val sem-${cls}">${pct}%</span>
+    </div>`;
+}
+
+function citizenMoodBarRow(moodVal) {
+  // Person mood is i8 (-100..+100)
+  const m = Math.max(-100, Math.min(100, Math.round(Number(moodVal ?? 0))));
+  const fillPct = Math.round((m + 100) / 2);
+  const cls = m < -25 ? "crit" : m < 10 ? "warn" : "ok";
+  const signedStr = m > 0 ? `+${m}` : `${m}`;
+  return `
+    <div class="cbar-row">
+      <span class="cbar-lbl">Mood</span>
+      <div class="cbar-track cbar-track-centered">
+        <div class="cbar-fill cb-${cls}" style="width:${fillPct}%"></div>
+        <span class="cbar-midtick" title="Neutral mood (0)"></span>
+      </div>
+      <span class="cbar-val sem-${cls}">${signedStr}</span>
     </div>`;
 }
 
@@ -3085,32 +3168,43 @@ function renderCitizenLifeCardHtml(r) {
   const fsmCls = citizenFsmBadgeClass(p.fsm_state);
   const carrying = p.carrying && String(p.carrying).toLowerCase() !== "none" ? String(p.carrying) : null;
 
-  // Pathogen & Immunity block
-  const infStrain = p.infection_strain != null ? findStrainInfo(p.infection_strain) : null;
+  // Pathogen & Immunity block (only show crimson INFECTED when infection_strain > 0 && stage !== "healthy")
+  const strainNum = Number(p.infection_strain ?? 0);
+  const stageLow = String(p.infection_stage || "healthy").toLowerCase();
+  const isInfected = strainNum > 0 && stageLow !== "healthy";
+  const infStrain = isInfected ? findStrainInfo(strainNum) : null;
   const infStage = p.infection_stage ? String(p.infection_stage).replaceAll("_", " ").toUpperCase() : "";
   const immList = Array.isArray(p.immune_strains) ? p.immune_strains : [];
-  let pathogenHtml = "";
-  if (p.infection_strain != null || immList.length > 0) {
-    const infLine = p.infection_strain != null
-      ? `<div class="cpath-active" data-tip="pathogen_strain">
-          <strong>☣ INFECTED:</strong> ${esc(infStrain?.name || `Strain #${p.infection_strain}`)}
+  const immSummary = immList.length > 0
+    ? `<span class="cpath-imm-count">Immune to ${immList.length} strain${immList.length === 1 ? "" : "s"}</span>`
+    : "";
+  const immLine = immList.length > 0
+    ? `<div class="cpath-immune" data-tip="pathogen_strain">
+        <span class="cpath-imm-lbl">IMMUNE:</span>
+        ${immList.map((sid) => {
+          const st = findStrainInfo(sid);
+          return `<span class="badge ok">${esc(st?.name || `Strain #${sid}`)}</span>`;
+        }).join("")}
+      </div>`
+    : "";
+  const pathogenHtml = isInfected
+    ? `<div class="citizen-pathogen-box">
+        <div class="cpath-active" data-tip="pathogen_strain">
+          <strong>☣ INFECTED:</strong> ${esc(infStrain?.name || `Strain #${strainNum}`)}
           <span class="badge deceived">${esc(infStage || "ACTIVE")}</span>
           ${infStrain ? `<span class="cpath-flags">${infStrain.waterborne ? "waterborne " : ""}${infStrain.airborne ? "airborne " : ""}${infStrain.salt_hardy ? "salt-hardy " : ""}sev ${Number(infStrain.severity ?? 0).toFixed(2)}</span>` : ""}
-        </div>`
-      : "";
-    const immLine = immList.length > 0
-      ? `<div class="cpath-immune" data-tip="pathogen_strain">
-          <span class="cpath-imm-lbl">IMMUNE:</span>
-          ${immList.map((sid) => {
-            const st = findStrainInfo(sid);
-            return `<span class="badge ok">${esc(st?.name || `Strain #${sid}`)}</span>`;
-          }).join("")}
-        </div>`
-      : "";
-    pathogenHtml = `<div class="citizen-pathogen-box">${infLine}${immLine}</div>`;
-  }
+        </div>
+        ${immLine}
+      </div>`
+    : `<div class="citizen-pathogen-box cpath-healthy-box">
+        <div class="cpath-healthy-row" data-tip="pathogen_strain">
+          <span class="badge ok cpath-healthy-badge">✓ Healthy</span>
+          ${immSummary}
+        </div>
+        ${immLine}
+      </div>`;
 
-  // Clickable Social Ties
+  // Clickable Social Ties (tie.strength is u8 0..100)
   const ties = Array.isArray(p.ties) ? p.ties : [];
   const tiesHtml = ties.length
     ? `<div class="citizen-ties-wrap">
@@ -3127,7 +3221,7 @@ function renderCitizenLifeCardHtml(r) {
             return `<button type="button" class="tie-btn ${tCls}" data-select-person="${t.other_id}" ${existsInTown ? "" : 'disabled title="Not currently in this district"'}>
               <span class="tie-kind">${esc(kindRaw)}</span>
               <span class="tie-name">${esc(t.other_name || `#${t.other_id}`)}</span>
-              ${t.strength != null ? `<span class="tie-str">${Math.round(Number(t.strength) * 100)}%</span>` : ""}
+              ${t.strength != null ? `<span class="tie-str">${Math.round(Number(t.strength))}%</span>` : ""}
             </button>`;
           }).join("")}
         </div>
@@ -3182,14 +3276,14 @@ function renderCitizenLifeCardHtml(r) {
         ${citizenNeedBarRow("Energy", p.energy, false)}
         ${citizenNeedBarRow("Hunger", p.hunger, true)}
         ${citizenNeedBarRow("Thirst", p.thirst, true)}
-        ${citizenNeedBarRow("Mood", p.mood, false)}
+        ${citizenMoodBarRow(p.mood)}
       </div>
 
       <div class="kv-grid citizen-stats-grid">
         <div class="kv-row"><span class="kv-k">Coin</span><span class="sem-ok">${Math.round(Number(p.coin ?? 0))}</span></div>
-        <div class="kv-row"><span class="kv-k">Skill</span><span>${Math.round(Number(p.skill ?? 0) * 100)}%</span></div>
-        <div class="kv-row"><span class="kv-k">Honesty</span><span>${Math.round(Number(p.honesty ?? 0) * 100)}%</span></div>
-        <div class="kv-row"><span class="kv-k">Diligence</span><span>${Math.round(Number(p.diligence ?? 0) * 100)}%</span></div>
+        <div class="kv-row"><span class="kv-k">Skill</span><span>${Math.round(Number(p.skill ?? 0))}%</span></div>
+        <div class="kv-row"><span class="kv-k">Honesty</span><span>${Math.round(Number(p.honesty ?? 0))}%</span></div>
+        <div class="kv-row"><span class="kv-k">Diligence</span><span>${Math.round(Number(p.diligence ?? 0))}%</span></div>
       </div>
 
       ${pathogenHtml}
@@ -3214,7 +3308,9 @@ function renderLivingSummaryCardHtml(r, w) {
 
   const pop = ls?.population ?? (state.townDetail?.people?.length || 0);
   const sick = ls?.sick_count ?? 0;
-  const moodPct = ls?.avg_mood != null ? Math.round(ls.avg_mood * 100) : null;
+  const avgMood = ls?.avg_mood != null ? Math.max(-100, Math.min(100, Math.round(Number(ls.avg_mood)))) : null;
+  const avgMoodStr = avgMood != null ? (avgMood > 0 ? `+${avgMood}` : `${avgMood}`) : "—";
+  const avgMoodCls = avgMood == null ? "" : avgMood < -20 ? "sem-crit" : avgMood < 10 ? "sem-warn" : "sem-ok";
   const healers = ls?.healers ?? 0;
   const builders = ls?.builders ?? 0;
   const activeIds = Array.isArray(ls?.active_strain_ids) ? ls.active_strain_ids : [];
@@ -3243,7 +3339,7 @@ function renderLivingSummaryCardHtml(r, w) {
       <div class="kv-grid">
         <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Residents</span><span><strong>${fmtInt(pop)}</strong></span></div>
         <div class="kv-row"><span class="kv-k" data-tip="pathogen_strain">Sick Now</span><span class="${sick > 0 ? "sem-crit" : "sem-ok"}">${sick > 0 ? `☣ ${sick}` : "0"}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Avg Mood</span><span class="${moodPct != null && moodPct < 45 ? "sem-warn" : "sem-ok"}">${moodPct != null ? `${moodPct}%` : "—"}</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Avg Mood</span><span class="${avgMoodCls}">${avgMoodStr}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="human_fsm">Healers / Build</span><span>${healers} / ${builders}</span></div>
       </div>
       ${strainsHtml}
@@ -3409,7 +3505,7 @@ function renderInspectTab() {
         <div class="kv-row"><span class="kv-k" data-tip="market_price">Street $Food</span><span>${priceBadge(mkt.food_price, mkt.official_food_price)}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="price_fog">Official $Food</span><span>$${(mkt.official_food_price ?? mkt.food_price).toFixed(2)} ${fogSt.lying ? '<span class="badge deceived" data-tip="price_fog">LYING</span>' : '<span class="badge ok">sync</span>'}</span></div>
         <div class="kv-row"><span class="kv-k" data-tip="market_price">$Water / $Salv</span><span>$${mkt.water_price.toFixed(2)} / $${mkt.salvage_price.toFixed(2)}</span></div>
-        <div class="kv-row"><span class="kv-k" data-tip="inflation">$Spore / Inf</span><span>$${mkt.spores_price.toFixed(2)} · ${(mkt.inflation_ema * 100).toFixed(1)}%</span></div>
+        <div class="kv-row"><span class="kv-k" data-tip="inflation">$Spore / Inf</span><span>$${mkt.spores_price.toFixed(2)} · <span class="${formatInflationInline(mkt.inflation_ema, true).cls}">${formatInflationInline(mkt.inflation_ema, true).text}</span></span></div>
       </div>`
     : `<div class="empty-hint">No local market telemetry.</div>`;
   const curFrozen = ctrlCur && (ctrlCur.credit_frozen_until || 0) > (w.tick ?? 0);
@@ -4526,7 +4622,7 @@ function renderMintTab() {
                 </div>
                 <div class="mint-sub-row">
                   <span class="mint-purity-tag ${tierInfo.cls}" data-tip="debasement">${purityPct}% · ${tierInfo.label}</span>
-                  <span class="mint-debase">debased ${c.debase_count ?? 0}× · inf ${((c.inflation_rate ?? 0) * 100).toFixed(1)}%</span>
+                  <span class="mint-debase">debased ${c.debase_count ?? 0}× · <span class="${formatInflationInline(c.inflation_rate, false).cls}">${formatInflationInline(c.inflation_rate, false).text}</span></span>
                 </div>
               </div>
               ${frozen ? `<span class="credit-frozen-stamp" data-tip="sovereign_debt">CREDIT FROZEN<br/>T${c.credit_frozen_until}</span>` : ""}
@@ -4626,8 +4722,7 @@ function renderMintTab() {
     const r = row.region;
     const fCls = row.food_price > 2.2 ? "sem-crit" : row.food_price >= 1.3 ? "sem-warn" : "sem-ok";
     const wCls = row.water_price > 2.2 ? "sem-crit" : row.water_price >= 1.3 ? "sem-warn" : "sem-ok";
-    const infPct = (row.inflation_ema * 100).toFixed(1);
-    const infCls = row.inflation_ema >= 0.15 ? "sem-crit" : row.inflation_ema >= 0.05 ? "sem-warn" : "sem-ok";
+    const infInfo = formatInflationInline(row.inflation_ema, true);
     const fogHtml = row.lying
       ? `<span class="badge deceived" data-tip="price_fog" data-tip-detail="Street $${row.food_price.toFixed(2)} vs Official $${row.official_food_price.toFixed(2)}">FOG!</span>`
       : `<span class="badge ok" data-tip="price_fog">sync</span>`;
@@ -4639,7 +4734,7 @@ function renderMintTab() {
         <td class="${wCls}">$${row.water_price.toFixed(2)}</td>
         <td>$${row.salvage_price.toFixed(2)}</td>
         <td>$${row.spores_price.toFixed(2)}</td>
-        <td class="${infCls}">${infPct}%</td>
+        <td class="${infInfo.cls}">${infInfo.text}</td>
         <td>${fogHtml}</td>
       </tr>`;
   }).join("");

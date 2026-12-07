@@ -28,6 +28,7 @@ pub enum Collection {
     Currency,  // @cur
     Districts, // @d
     Fsms,      // @fsm
+    Biosphere, // @bio
 }
 
 impl Collection {
@@ -47,6 +48,7 @@ impl Collection {
             "cur" | "currency" | "coin" | "mint" => Some(Self::Currency),
             "d" | "dist" | "district" | "districts" | "city" | "cities" => Some(Self::Districts),
             "fsm" | "fsms" | "automaton" | "automata" => Some(Self::Fsms),
+            "bio" | "biosphere" | "valley" | "ecology" => Some(Self::Biosphere),
             _ => None,
         }
     }
@@ -67,6 +69,7 @@ impl Collection {
             Self::Currency => "@cur",
             Self::Districts => "@d",
             Self::Fsms => "@fsm",
+            Self::Biosphere => "@bio",
         }
     }
 }
@@ -717,6 +720,13 @@ pub fn canonical_metric(raw: &str) -> String {
         "surv" | "need_survival" | "pop.need_survival" => "pop.need_survival".into(),
         "mil" | "militancy" | "pop.militancy" => "pop.militancy".into(),
         "pop.literacy" => "pop.literacy".into(),
+        "crops" | "crops_ripe" | "bio.crops_ripe" => "bio.crops_ripe".into(),
+        "reeds" | "reed_cells" | "bio.reed_cells" => "bio.reed_cells".into(),
+        "mycelia" | "mycelia_cells" | "bio.mycelia_cells" => "bio.mycelia_cells".into(),
+        "pathogens" | "pathogen_cells" | "bio.pathogen_cells" => "bio.pathogen_cells".into(),
+        "pop" | "people.count" => "people.count".into(),
+        "sick" | "people.sick" => "people.sick".into(),
+        "mood" | "avg_mood" | "people.avg_mood" => "people.avg_mood".into(),
         other => other.to_string(),
     }
 }
@@ -1318,6 +1328,12 @@ impl SiltParser {
                     | "charter"
                     | "adopt_codex"
                     | "adopt"
+                    | "plant_reeds"
+                    | "commission_healers"
+                    | "healers"
+                    | "quarantine"
+                    | "sponsor_festival"
+                    | "festival"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1408,12 +1424,14 @@ impl SiltParser {
     fn parse_selector(&mut self) -> Result<Selector, SiltParseError> {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
-        let tag = self.expect_ident("collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm)")?;
+        let tag = self.expect_ident(
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio)",
+        )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio)"
                 ),
             });
         };
@@ -1854,7 +1872,8 @@ fn compile_selector_to_policy(
         | Collection::Markets
         | Collection::Currency
         | Collection::Districts
-        | Collection::Fsms => {
+        | Collection::Fsms
+        | Collection::Biosphere => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -2468,6 +2487,79 @@ mod tests {
                 );
             }
             other => panic!("expected adopt_codex Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_bio_collection_and_steward_civic_orders() {
+        let prog = concat!(
+            "@bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; ",
+            "! plant_reeds(e1); ",
+            "healers(e1); ",
+            "quarantine(e1); ",
+            "festival(e1); ",
+            "@r[id=e5] ! plant_reeds; ",
+            "@r[id=e5] ! commission_healers; ",
+            "@r[id=e5] ! quarantine; ",
+            "@r[id=e5] ! sponsor_festival"
+        );
+        let stmts = parse_siltlang(prog).expect("@bio and steward civic orders should parse");
+        assert_eq!(stmts.len(), 9);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Biosphere);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(
+                    fields,
+                    &[
+                        "id",
+                        "name",
+                        "crops",
+                        "reeds",
+                        "mycelia",
+                        "pathogens",
+                        "pop",
+                        "sick",
+                        "mood"
+                    ]
+                );
+            }
+            other => panic!("expected @bio Query, got {other:?}"),
+        }
+
+        for (idx, expected_name) in [
+            (1, "plant_reeds"),
+            (2, "healers"),
+            (3, "quarantine"),
+            (4, "festival"),
+        ] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, expected_name);
+                    assert_eq!(actions[0].args.len(), 1);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                }
+                other => panic!("expected bare/selector-less {expected_name} Action, got {other:?}"),
+            }
+        }
+
+        for (idx, expected_name) in [
+            (5, "plant_reeds"),
+            (6, "commission_healers"),
+            (7, "quarantine"),
+            (8, "sponsor_festival"),
+        ] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Regions);
+                    assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(5))));
+                    assert_eq!(actions[0].name, expected_name);
+                    assert!(actions[0].args.is_empty());
+                }
+                other => panic!("expected region-targeted {expected_name} Action, got {other:?}"),
+            }
         }
     }
 }

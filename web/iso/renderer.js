@@ -9,7 +9,7 @@ import {
   SKIRT_H,
   ELEV_STEP,
 } from "./sprites.js";
-import { getFactionHeraldry } from "./heraldry.js";
+import { getFactionHeraldry, registerWorldActors } from "./heraldry.js";
 
 const FACTION_PALETTE = [
   "#e09a3e",
@@ -300,6 +300,7 @@ export class IsoViewport {
     if ("highlightedGlyphs" in next) this.highlightedGlyphs = next.highlightedGlyphs;
 
     if (this.world !== prevWorld) {
+      registerWorldActors(this.world?.actors || []);
       this._rebuildWorldLayout();
       const key = `${this.world?.world_id ?? ""}:${(this.world?.regions || []).length}`;
       if (!this.hasAutoFitWorld || key !== this.lastWorldKey) {
@@ -820,6 +821,11 @@ export class IsoViewport {
 
     ctx.restore();
 
+    // Subtle seasonal atmospheric lighting & weather on both World Atlas & Living Town
+    if (!this.underground) {
+      this._drawSeasonalAtmosphere(ctx, rect.width, rect.height, ts);
+    }
+
     // Screen-space HUD overlay for Underground Cutaway (World & District modes)
     if (this.underground) {
       this._drawUndergroundHud(ctx, rect.width, rect.height);
@@ -848,6 +854,95 @@ export class IsoViewport {
       ctx.lineTo(w, y + 0.5);
     }
     ctx.stroke();
+  }
+
+  _drawSeasonalAtmosphere(ctx, viewW, viewH, ts) {
+    const season = String(this.world?.season || "dry").toLowerCase();
+    ctx.save();
+
+    if (season === "spore_rains") {
+      // Gentle cool teal-amber rain mist wash
+      const mist = ctx.createLinearGradient(0, 0, 0, viewH);
+      mist.addColorStop(0, "rgba(42, 136, 128, 0.07)");
+      mist.addColorStop(0.6, "rgba(38, 96, 92, 0.03)");
+      mist.addColorStop(1, "rgba(186, 136, 56, 0.06)");
+      ctx.fillStyle = mist;
+      ctx.fillRect(0, 0, viewW, viewH);
+
+      // Fine diagonal teal-amber pixel raindrop streaks
+      const dropCount = Math.min(54, Math.max(22, Math.floor((viewW * viewH) / 15000)));
+      const speedY = 0.24;
+      const speedX = -0.10;
+      for (let i = 0; i < dropCount; i++) {
+        const h = hashInt(i * 977 + 131);
+        const phaseX = (h % 1000) / 1000;
+        const phaseY = ((h >>> 10) % 1000) / 1000;
+        const x = (((phaseX * viewW + ts * speedX) % viewW) + viewW) % viewW;
+        const y = (((phaseY * viewH + ts * speedY) % viewH) + viewH) % viewH;
+        const isAmber = (i % 4) === 0;
+        ctx.fillStyle = isAmber ? "rgba(238, 188, 92, 0.34)" : "rgba(116, 232, 218, 0.36)";
+        const rx = Math.round(x);
+        const ry = Math.round(y);
+        ctx.fillRect(rx, ry, 1, 2);
+        ctx.fillRect(rx - 1, ry + 2, 1, 2);
+      }
+    } else if (season === "static_cold") {
+      // Crisp pale ice-blue atmospheric frost rim along viewport edges
+      const cx = viewW * 0.5;
+      const cy = viewH * 0.5;
+      const rInner = Math.min(viewW, viewH) * 0.36;
+      const rOuter = Math.hypot(cx, cy);
+      const frost = ctx.createRadialGradient(cx, cy, rInner, cx, cy, rOuter);
+      frost.addColorStop(0, "rgba(155, 215, 255, 0)");
+      frost.addColorStop(0.75, "rgba(148, 212, 255, 0.05)");
+      frost.addColorStop(1, "rgba(168, 224, 255, 0.14)");
+      ctx.fillStyle = frost;
+      ctx.fillRect(0, 0, viewW, viewH);
+
+      // Subtle slow twinkling ice-crystal motes near periphery
+      const moteCount = 24;
+      for (let i = 0; i < moteCount; i++) {
+        const h = hashInt(i * 613 + 73);
+        const px0 = ((h % 997) / 997) * viewW;
+        const py0 = (((h >>> 10) % 991) / 991) * viewH;
+        const twinkle = 0.5 + 0.5 * Math.sin(ts / 550 + i * 2.1);
+        if (twinkle < 0.45) continue;
+        ctx.fillStyle = `rgba(204, 238, 255, ${(0.14 + twinkle * 0.24).toFixed(2)})`;
+        ctx.fillRect(Math.round(px0), Math.round(py0), 2, 2);
+      }
+    } else if (season === "alkali_wind") {
+      // Subtle pale desert alkali haze
+      const haze = ctx.createLinearGradient(0, 0, viewW, viewH);
+      haze.addColorStop(0, "rgba(235, 214, 165, 0.07)");
+      haze.addColorStop(0.5, "rgba(218, 198, 152, 0.03)");
+      haze.addColorStop(1, "rgba(240, 226, 188, 0.07)");
+      ctx.fillStyle = haze;
+      ctx.fillRect(0, 0, viewW, viewH);
+
+      // Drifting golden-white alkali dust motes sweeping across canvas
+      const dustCount = Math.min(44, Math.max(18, Math.floor((viewW * viewH) / 18000)));
+      for (let i = 0; i < dustCount; i++) {
+        const h = hashInt(i * 541 + 29);
+        const baseX = ((h % 1000) / 1000) * viewW;
+        const baseY = (((h >>> 10) % 1000) / 1000) * viewH;
+        const speed = 0.045 + ((h >>> 20) % 5) * 0.012;
+        const x = (baseX + ts * speed) % viewW;
+        const y = baseY + Math.sin(ts / 700 + i * 1.4) * 5;
+        ctx.fillStyle = (i & 1) === 0 ? "rgba(255, 244, 212, 0.34)" : "rgba(232, 200, 128, 0.30)";
+        ctx.fillRect(Math.round(x), Math.round(y), (i % 3) === 0 ? 2 : 1, 1);
+      }
+    } else {
+      // "dry" (default): subtle warm ochre desert sun glow from upper-left
+      const sunR = Math.max(viewW, viewH) * 0.72;
+      const sun = ctx.createRadialGradient(viewW * 0.14, viewH * 0.08, 12, viewW * 0.14, viewH * 0.08, sunR);
+      sun.addColorStop(0, "rgba(242, 182, 86, 0.09)");
+      sun.addColorStop(0.45, "rgba(224, 154, 62, 0.03)");
+      sun.addColorStop(1, "rgba(224, 154, 62, 0)");
+      ctx.fillStyle = sun;
+      ctx.fillRect(0, 0, viewW, viewH);
+    }
+
+    ctx.restore();
   }
 
   // =========================================================================
@@ -2855,6 +2950,69 @@ export class IsoViewport {
     const hoveredCrowd = this.hoveredHit?.hotspotKind === "crowd";
     let hoveredOverlayTag = null;
     const pendingProgressBars = [];
+    const smokeEmitters = [];
+
+    // Precompute SC2K 16-mask road/canal neighbor graphs & automatic canal bridges
+    const roadSet = new Set();
+    const canalSet = new Set();
+    const sluiceSet = new Set();
+    const bridgeAxisMap = new Map(); // "gx,gy" -> "ns" | "ew"
+    if (simDistrict) {
+      for (const [k, dec] of simDecals.entries()) {
+        if (dec.kind === "road") roadSet.add(k);
+        else if (dec.kind === "canal") canalSet.add(k);
+      }
+      for (const [k, b] of buildings.entries()) {
+        if (b.hotspotKind === "sluice" || b.kind === "sluice_ok" || b.kind === "sluice_damaged") {
+          sluiceSet.add(k);
+        }
+      }
+      for (const k of canalSet) {
+        const [cxStr, cyStr] = k.split(",");
+        const gx0 = Number(cxStr);
+        const gy0 = Number(cyStr);
+        const roadN = roadSet.has(`${gx0},${gy0 - 1}`);
+        const roadS = roadSet.has(`${gx0},${gy0 + 1}`);
+        const roadE = roadSet.has(`${gx0 + 1},${gy0}`);
+        const roadW = roadSet.has(`${gx0 - 1},${gy0}`);
+        const canalN = canalSet.has(`${gx0},${gy0 - 1}`);
+        const canalS = canalSet.has(`${gx0},${gy0 + 1}`);
+        const canalE = canalSet.has(`${gx0 + 1},${gy0}`);
+        const canalW = canalSet.has(`${gx0 - 1},${gy0}`);
+        if (
+          (roadN && roadS) ||
+          (roadN && canalS && roadSet.has(`${gx0},${gy0 + 2}`)) ||
+          (roadS && canalN && roadSet.has(`${gx0},${gy0 - 2}`))
+        ) {
+          bridgeAxisMap.set(k, "ns");
+        } else if (
+          (roadE && roadW) ||
+          (roadE && canalW && roadSet.has(`${gx0 - 2},${gy0}`)) ||
+          (roadW && canalE && roadSet.has(`${gx0 + 2},${gy0}`))
+        ) {
+          bridgeAxisMap.set(k, "ew");
+        }
+      }
+    }
+
+    const computeRoadMask = (gx0, gy0) => {
+      let m = 0;
+      if (roadSet.has(`${gx0},${gy0 - 1}`) || bridgeAxisMap.get(`${gx0},${gy0 - 1}`) === "ns") m |= 1; // N
+      if (roadSet.has(`${gx0 + 1},${gy0}`) || bridgeAxisMap.get(`${gx0 + 1},${gy0}`) === "ew") m |= 2; // E
+      if (roadSet.has(`${gx0},${gy0 + 1}`) || bridgeAxisMap.get(`${gx0},${gy0 + 1}`) === "ns") m |= 4; // S
+      if (roadSet.has(`${gx0 - 1},${gy0}`) || bridgeAxisMap.get(`${gx0 - 1},${gy0}`) === "ew") m |= 8; // W
+      return m;
+    };
+
+    const computeCanalMask = (gx0, gy0) => {
+      let m = 0;
+      const isWater = (x, y) => canalSet.has(`${x},${y}`) || sluiceSet.has(`${x},${y}`);
+      if (isWater(gx0, gy0 - 1)) m |= 1; // N
+      if (isWater(gx0 + 1, gy0)) m |= 2; // E
+      if (isWater(gx0, gy0 + 1)) m |= 4; // S
+      if (isWater(gx0 - 1, gy0)) m |= 8; // W
+      return m;
+    };
 
     for (let sum = 0; sum <= 30; sum++) {
       for (let gx = 0; gx < 16; gx++) {
@@ -2889,17 +3047,28 @@ export class IsoViewport {
         if (simDistrict) {
           if (simDecal) {
             if (simDecal.kind === "road") {
-              ctx.drawImage(atlas.decals.road, drawX, drawY);
+              const rMask = computeRoadMask(gx, gy);
+              ctx.drawImage(atlas.getRoadTile(rMask), drawX, drawY);
               tileMeta.kind = "road";
               tileMeta.glyph = "urban_charter";
               tileMeta.label = simDecal.label;
               tileMeta.detail = simDecal.detail;
             } else if (simDecal.kind === "canal") {
-              ctx.drawImage(atlas.decals.water_canal[frame2], drawX, drawY);
-              tileMeta.kind = "canal";
-              tileMeta.glyph = "~";
-              tileMeta.label = simDecal.label;
-              tileMeta.detail = simDecal.detail;
+              const bAxis = bridgeAxisMap.get(key);
+              if (bAxis) {
+                ctx.drawImage(atlas.getBridgeTile(bAxis, frame2), drawX, drawY - 8);
+                tileMeta.kind = "bridge";
+                tileMeta.glyph = "urban_charter";
+                tileMeta.label = "Stone Canal Bridge";
+                tileMeta.detail = `Arched sandstone crossing · ${simDecal.detail}`;
+              } else {
+                const cMask = computeCanalMask(gx, gy);
+                ctx.drawImage(atlas.getCanalTile(cMask, frame2), drawX, drawY);
+                tileMeta.kind = "canal";
+                tileMeta.glyph = "~";
+                tileMeta.label = simDecal.label;
+                tileMeta.detail = simDecal.detail;
+              }
             } else if (simDecal.kind === "farm_terrace") {
               ctx.drawImage(atlas.decals[farmHealthy ? "farm_healthy" : "farm_withered"], drawX, drawY);
               tileMeta.kind = "farm";
@@ -2909,13 +3078,22 @@ export class IsoViewport {
             }
           }
         } else {
-          // Static fallback canal & farms
+          // Static fallback canal & farms (with auto-tiled canal + central sandstone bridge at gx=5)
           if (gy === 10) {
-            ctx.drawImage(atlas.decals.water_canal[frame2], drawX, drawY);
-            tileMeta.kind = "canal";
-            tileMeta.glyph = "~";
-            tileMeta.label = "District Irrigation Canal";
-            tileMeta.detail = `Aquifer level ${Math.round(wt * 100)}%`;
+            if (gx === 5) {
+              ctx.drawImage(atlas.getBridgeTile("ns", frame2), drawX, drawY - 8);
+              tileMeta.kind = "bridge";
+              tileMeta.glyph = "urban_charter";
+              tileMeta.label = "Stone Canal Bridge";
+              tileMeta.detail = `Arched sandstone crossing · Aquifer ${Math.round(wt * 100)}%`;
+            } else {
+              const fallbackCanalMask = (gx > 0 ? 8 : 0) | (gx < 15 ? 2 : 0);
+              ctx.drawImage(atlas.getCanalTile(fallbackCanalMask, frame2), drawX, drawY);
+              tileMeta.kind = "canal";
+              tileMeta.glyph = "~";
+              tileMeta.label = "District Irrigation Canal";
+              tileMeta.detail = `Aquifer level ${Math.round(wt * 100)}%`;
+            }
           }
           const isFarm = gy >= 11 && gy <= 14 && gx >= 1 && gx <= 9 && gx !== 5;
           if (isFarm) {
@@ -2994,10 +3172,20 @@ export class IsoViewport {
           if (b.kind === "hold") spr = atlas.getHoldSprite(fCol, frame2);
           else if (b.kind === "granary") spr = atlas.getGranarySprite(b.foodDays, false);
           else if (b.kind === "workshop") spr = atlas.buildings.workshop[frame2];
+          else if (b.kind === "bazaar") spr = atlas.buildings.bazaar_anim ? atlas.buildings.bazaar_anim[frame2] : atlas.buildings.bazaar;
           else if (b.kind === "road") spr = null;
           else if (b.kind === "canal") spr = null;
           else if (b.kind === "farm_terrace") spr = null;
           else spr = atlas.buildings[b.kind] || null;
+
+          if (!b.underConstruction && (b.kind === "workshop" || b.kind === "bazaar")) {
+            smokeEmitters.push({
+              x: wp.x + (b.kind === "workshop" ? 6 : 0),
+              y: wp.y - (b.kind === "workshop" ? 20 : 12),
+              seed: gx * 31 + gy * 17 + (b.kind === "workshop" ? 3 : 11),
+              warm: b.kind === "bazaar",
+            });
+          }
 
           if (hoveredTileKey === key) {
             this._drawPulseRing(ctx, wp.x, wp.y - 2, 22, "#ffe478");
@@ -3109,6 +3297,24 @@ export class IsoViewport {
     // Draw miniature progress bars cleanly on top of all scaffolding!
     for (const pb of pendingProgressBars) {
       this._drawConstructionProgressBar(ctx, pb.wx, pb.wy, pb.pct, pb.isSovereign);
+    }
+
+    // Subtle rising pixel chimney/brazier smoke wisps above workshops & bazaars
+    if (smokeEmitters.length) {
+      ctx.save();
+      for (const em of smokeEmitters) {
+        for (let i = 0; i < 3; i++) {
+          const phase = ((ts / 1400) + (em.seed % 11) * 0.13 + i * 0.33) % 1;
+          const sx = Math.round(em.x + Math.sin(phase * 4.5 + em.seed) * 2.2);
+          const sy = Math.round(em.y - phase * 11);
+          const alpha = ((1 - phase) * 0.45).toFixed(2);
+          ctx.fillStyle = em.warm
+            ? `rgba(218, 206, 186, ${alpha})`
+            : `rgba(176, 172, 178, ${alpha})`;
+          ctx.fillRect(sx, sy, phase > 0.55 ? 2 : 1, phase > 0.55 ? 2 : 1);
+        }
+      }
+      ctx.restore();
     }
 
     // Wave A4: Render Individual Walking Living Citizens from /v1/spectator/town (or static crowd fallback)
@@ -3325,17 +3531,24 @@ export class IsoViewport {
         if (orgMeta && biomass > 4) {
           const bFrac = clamp(biomass / 255, 0.08, 1);
           const [r0, g0, b0] = orgMeta.rgb;
-          const fillA = (0.20 + bFrac * 0.52).toFixed(2);
+          const isLichen = org === 3;
+          // Tone down AlkaliLichen alpha (<= 0.32) so town buildings, roads & walking citizens stay razor-sharp!
+          const fillA = isLichen
+            ? (0.12 + bFrac * 0.20).toFixed(2)
+            : (0.20 + bFrac * 0.52).toFixed(2);
           this._drawSubDiamondFill(ctx, sx, sy, subHW - 0.5, subHH - 0.3, `rgba(${r0},${g0},${b0},${fillA})`);
           // Crisp pixel colony cluster in center of micro-cell
-          ctx.fillStyle = orgMeta.color;
+          ctx.fillStyle = isLichen ? `rgba(${r0},${g0},${b0},0.40)` : orgMeta.color;
           ctx.fillRect(Math.round(sx - 1), Math.round(sy - 1), 2, 2);
-          if (biomass > 110) {
+          if (biomass > 110 && !isLichen) {
             ctx.fillStyle = "rgba(255, 252, 232, 0.78)";
             ctx.fillRect(Math.round(sx), Math.round(sy - 1), 1, 1);
             ctx.fillStyle = orgMeta.color;
             ctx.fillRect(Math.round(sx - 3), Math.round(sy), 2, 1);
             ctx.fillRect(Math.round(sx + 2), Math.round(sy), 2, 1);
+          } else if (biomass > 150 && isLichen) {
+            ctx.fillStyle = "rgba(232, 226, 208, 0.32)";
+            ctx.fillRect(Math.round(sx), Math.round(sy - 1), 1, 1);
           }
         }
 
@@ -3389,7 +3602,7 @@ export class IsoViewport {
       const roleStr = String(p.role || "Citizen");
       const roleLow = roleStr.toLowerCase();
       const fsmLow = String(p.fsm_state || "idle").toLowerCase();
-      const isSick = String(p.infection_stage || "").toLowerCase() === "symptomatic";
+      const isSick = Number(p.infection_strain ?? 0) > 0 && String(p.infection_stage || "").toLowerCase() === "symptomatic";
       const isHealer = roleLow.includes("heal");
       const isSelected = this.selectedPersonId === p.id;
       const isHovered = this.hoveredHit?.kind === "person" && this.hoveredHit.personId === p.id;
@@ -3487,6 +3700,10 @@ export class IsoViewport {
       const sickSuffix = isSick ? " · ☣ SICK" : "";
       const label = `${p.name || `Citizen #${p.id}`} · ${roleStr} · ${formatPersonStateLabel(p.fsm_state)}${carrySuffix}${sickSuffix}`;
 
+      const healthPct = Math.round(clamp(Number(p.health ?? 255), 0, 255) / 2.55);
+      const moodSigned = Math.round(clamp(Number(p.mood ?? 0), -100, 100));
+      const moodStr = moodSigned > 0 ? `+${moodSigned}` : `${moodSigned}`;
+
       this.personHitboxes.push({
         kind: "person",
         entityId: p.id,
@@ -3498,9 +3715,9 @@ export class IsoViewport {
         h: 15,
         glyph: "human_fsm",
         label,
-        detail: `Age ${p.age_seasons ?? "?"}s · Mood ${Math.round((p.mood ?? 0.5) * 100)}% · Health ${Math.round((p.health ?? 1) * 100)}% · Click for Life Card`,
+        detail: `Age ${p.age_seasons ?? "?"}s · Mood ${moodStr} · Health ${healthPct}% · Click for Life Card`,
         tooltipTitle: `👤 ${p.name || `Citizen #${p.id}`}`,
-        tooltipLive: `${roleStr} (${p.creed || "local"}) — ${formatPersonStateLabel(p.fsm_state)}${carrySuffix}. Health ${Math.round((p.health ?? 1) * 100)}%, Mood ${Math.round((p.mood ?? 0.5) * 100)}%, Coin ${Math.round(p.coin ?? 0)}.${isSick ? " Symptomatic infection active!" : ""}`,
+        tooltipLive: `${roleStr} (${p.creed || "local"}) — ${formatPersonStateLabel(p.fsm_state)}${carrySuffix}. Health ${healthPct}%, Mood ${moodStr}, Coin ${Math.round(p.coin ?? 0)}.${isSick ? " Symptomatic infection active!" : ""}`,
         person: p,
       });
 

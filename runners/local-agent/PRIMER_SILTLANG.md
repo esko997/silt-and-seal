@@ -3,7 +3,9 @@ Every report carries `ep:source/age/status`: distant data ages, and greedy/fearf
 World physics are black-box (test remedies with `exp(...)` and record findings in Archives); diplomacy is pure prose via couriers.
 
 USE `run_silt_x(program)` TO BATCH QUERIES, REDUCTIONS, ORDERS, POLICIES & AGENDA IN ONE CALL (separate with `;`):
-- Collections: `@r` regions, `@s` sites, `@e` routes, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@p` POPs, `@m` markets, `@cur` currency, `@d` cities, `@fsm` mini-AIs.
+- Collections: `@r` regions, `@s` sites, `@e` routes, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@p` POPs, `@m` markets, `@cur` currency, `@d` cities, `@fsm` mini-AIs, `@bio` living valley.
+- Living valley biosphere query: `@bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}`
+- Steward civic orders: `! plant_reeds(e1); healers(e1); quarantine(e1); festival(e1)` (or `@r[id=e1] ! plant_reeds` / `commission_healers` / `quarantine` / `sponsor_festival`).
 - City & FSM queries: `@d[own]{region,charter,roads,canals,buildings,building}` | `@fsm{name,init,transitions,triggers,states}`.
 - Economy & POP queries: `@p[mil>0.5]{region,prof,creed,sz,surv,mil}` | `@m[own]{id,name,$food,$water,inf,ep}` (ledger-reported prices; audit for street Price Fog) | `@cur{code,treasury,purity,fx,inf,debt,frozen}`.
 - Monetary & subsidy orders: `! debase(0.15); borrow(300); repay(200); default` | `! subsidize(e5, food, 50)` (or `@r[id=e5] ! subsidize(food, 50)`; policy alias `sub(res, amt)`).

@@ -12,6 +12,39 @@ pub struct PeopleV1 {
     pub last_festival_tick: BTreeMap<RegionId, u64>,
     #[serde(default)]
     pub active_outbreak: BTreeMap<RegionId, bool>,
+    #[serde(default)]
+    pub quarantined_until: BTreeMap<RegionId, u64>,
+}
+
+const YOUNG_FIRST_NAMES: &[&str] = &[
+    "Maren", "Bram", "Tala", "Orrin", "Ilsa", "Pell", "Yara", "Daro", "Sable", "Kestrel",
+    "Vane", "Nox", "Riven", "Harrow", "Cora", "Linden", "Sora", "Fenn", "Orla", "Bex",
+    "Jora", "Thane", "Vela", "Garr", "Nira", "Dax", "Milo", "Asha", "Torin", "Edda",
+];
+
+const APPRENTICE_ROLES: &[HumanRole] = &[
+    HumanRole::Farmer,
+    HumanRole::Farmer,
+    HumanRole::WaterBearer,
+    HumanRole::Builder,
+    HumanRole::Stonecutter,
+    HumanRole::Baker,
+    HumanRole::SporeForager,
+    HumanRole::Scribe,
+    HumanRole::Healer,
+];
+
+fn charge_civic_coin(world: &mut WorldState, actor_id: ActorId, cost: f64) -> Result<(), String> {
+    if let Some(curr) = world.currencies.get_mut(&actor_id) {
+        if curr.treasury_coin < cost {
+            return Err(format!(
+                "insufficient treasury coin ({:.1} < {cost:.1})",
+                curr.treasury_coin
+            ));
+        }
+        curr.treasury_coin = (curr.treasury_coin - cost).max(0.0);
+    }
+    Ok(())
 }
 
 fn step_toward(x: &mut u8, y: &mut u8, tx: u8, ty: u8, steps: u8) {
@@ -68,13 +101,269 @@ impl SimModule for PeopleV1 {
                 },
             ],
             symptoms: vec![],
-            order_verbs: vec![],
+            order_verbs: vec![
+                OrderVerbSpec {
+                    verb: "plant_reeds".into(),
+                    summary: "Seed SaltReed clusters along canal banks in region to naturally desalinate soil (region)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "commission_healers".into(),
+                    summary: "Train 3 local healers & sanitize canal water in region (region)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "quarantine".into(),
+                    summary: "Order 20-tick home quarantine for sick citizens in region to halt airborne spread (region)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "sponsor_festival".into(),
+                    summary: "Sponsor a civic harvest festival (45 coin) to lift citizen mood & calm unrest (region)".into(),
+                },
+            ],
             policy_predicates: vec![],
             policy_actions: vec![],
         }
     }
 
     fn init_legends(&mut self, _ctx: &mut LegendsCtx) {}
+
+    fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
+        if !matches!(
+            order.verb.as_str(),
+            "plant_reeds" | "commission_healers" | "quarantine" | "sponsor_festival"
+        ) {
+            return None;
+        }
+
+        let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
+            return Some(OrderOutcome::Rejected {
+                reason: "missing region id".into(),
+            });
+        };
+        if ctx
+            .world
+            .graph
+            .region_controller
+            .get(&rid)
+            .copied()
+            .flatten()
+            != Some(order.actor_id)
+        {
+            return Some(OrderOutcome::Rejected {
+                reason: "actor does not control target region".into(),
+            });
+        }
+        let rname = ctx
+            .world
+            .graph
+            .regions
+            .get(&rid)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| rid.to_string());
+
+        match order.verb.as_str() {
+            "plant_reeds" => {
+                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, 15.0) {
+                    return Some(OrderOutcome::Rejected { reason });
+                }
+                let mut planted = 0usize;
+                if let Some(bio) = ctx.world.biospheres.get_mut(&rid) {
+                    let w = bio.width;
+                    let h = bio.height;
+                    for &prefer_non_crop in &[true, false] {
+                        if planted >= 16 {
+                            break;
+                        }
+                        for &y in &[19u8, 22u8] {
+                            if y >= h || planted >= 16 {
+                                break;
+                            }
+                            for x in 0..w {
+                                if planted >= 16 {
+                                    break;
+                                }
+                                let cell = bio.get_mut(x, y);
+                                if cell.organism == OrganismKind::SaltReed {
+                                    continue;
+                                }
+                                if prefer_non_crop && cell.organism == OrganismKind::GrainCrop {
+                                    continue;
+                                }
+                                cell.organism = OrganismKind::SaltReed;
+                                cell.biomass = 110;
+                                cell.salt = cell.salt.saturating_sub(15);
+                                planted += 1;
+                            }
+                        }
+                    }
+                }
+                ctx.bus.emit(
+                    ctx.tick,
+                    "people.v1",
+                    EventKind::CitizenMilestone,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "summary": format!(
+                            "Water-bearers planted Salt-Reeds along {rname}'s canals to leach alkali crust."
+                        ),
+                        "planted": planted,
+                    }),
+                    ChronicleTier::Minor,
+                );
+                Some(OrderOutcome::Accepted {
+                    note: format!("planted {planted} Salt-Reed clusters along {rname}'s canals"),
+                })
+            }
+            "commission_healers" => {
+                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, 35.0) {
+                    return Some(OrderOutcome::Rejected { reason });
+                }
+                let mut candidates: Vec<(usize, u8, u32)> = ctx
+                    .world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive && p.region_id == rid && p.role != HumanRole::Healer)
+                    .map(|(idx, p)| (idx, p.diligence, p.id))
+                    .collect();
+                candidates.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+                let mut promoted = 0usize;
+                for (idx, _, _) in candidates.into_iter().take(3) {
+                    let p = &mut ctx.world.people[idx];
+                    p.role = HumanRole::Healer;
+                    p.skill = p.skill.saturating_add(15).min(100);
+                    p.work_x = 18;
+                    p.work_y = 12;
+                    p.log_event(ctx.tick, "Commissioned as town healer");
+                    promoted += 1;
+                }
+
+                let mut is_canal_district = [false; 256];
+                if let Some(dgrid) = ctx.world.districts.get(&rid) {
+                    for cell in &dgrid.cells {
+                        if cell.x < 16 && cell.y < 16 && cell.kind == DistrictTileKind::Canal {
+                            is_canal_district[(cell.y as usize) * 16 + (cell.x as usize)] = true;
+                        }
+                    }
+                }
+                let mut sanitized_cells = 0usize;
+                if let Some(bio) = ctx.world.biospheres.get_mut(&rid) {
+                    let w = bio.width as usize;
+                    let h = bio.height as usize;
+                    for y in 0..h {
+                        let canal_band = y == 20 || y == 21;
+                        let dy_row = (y / 2).min(15) * 16;
+                        for x in 0..w {
+                            let di = dy_row + (x / 2).min(15);
+                            if canal_band || is_canal_district[di] {
+                                let cell = &mut bio.cells[y * w + x];
+                                if cell.pathogen_load > 0 {
+                                    cell.pathogen_load /= 2;
+                                    if cell.pathogen_load == 0 {
+                                        cell.pathogen_id = 0;
+                                    }
+                                    sanitized_cells += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "people.v1",
+                    EventKind::HealerTreatedOutbreak,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "commissioned_healers": promoted,
+                        "sanitized_cells": sanitized_cells,
+                        "summary": format!(
+                            "Commissioned {promoted} local healers and sanitized canal water in {rname}."
+                        ),
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "commissioned {promoted} healers and sanitized {sanitized_cells} canal cells in {rname}"
+                    ),
+                })
+            }
+            "quarantine" => {
+                let actor_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&order.actor_id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| order.actor_id.to_string());
+                let until_tick = ctx.tick + 20;
+                self.quarantined_until.insert(rid, until_tick);
+                ctx.bus.emit(
+                    ctx.tick,
+                    "people.v1",
+                    EventKind::CitizenMilestone,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "summary": format!(
+                            "{actor_name} enacted a 20-tick public health quarantine in {rname}."
+                        ),
+                        "until_tick": until_tick,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted {
+                    note: format!("enacted public health quarantine in {rname} until t{until_tick}"),
+                })
+            }
+            "sponsor_festival" => {
+                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, 45.0) {
+                    return Some(OrderOutcome::Rejected { reason });
+                }
+                let mut boosted = 0usize;
+                let mut mood_sum: i64 = 0;
+                for p in &mut ctx.world.people {
+                    if p.alive && p.region_id == rid {
+                        p.mood = p.mood.saturating_add(18).min(100);
+                        p.stress = p.stress.saturating_sub(10);
+                        boosted += 1;
+                        mood_sum += p.mood as i64;
+                    }
+                }
+                for est in ctx.world.graph.estates.values_mut() {
+                    if est.region_id == rid {
+                        est.unrest = (est.unrest - 0.14).max(0.02);
+                    }
+                }
+                self.last_festival_tick.insert(rid, ctx.tick);
+                let avg_mood = if boosted > 0 {
+                    mood_sum / (boosted as i64)
+                } else {
+                    0
+                };
+                ctx.bus.emit(
+                    ctx.tick,
+                    "people.v1",
+                    EventKind::TownFestivalHeld,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "sponsored_by": order.actor_id,
+                        "avg_mood": avg_mood,
+                        "alive": boosted,
+                        "summary": format!("Civic harvest festival sponsored in {rname}."),
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted {
+                    note: format!("sponsored harvest festival in {rname} ({boosted} citizens celebrated)"),
+                })
+            }
+            _ => None,
+        }
+    }
 
     fn tick(&mut self, ctx: &mut TickCtx) {
         let tick = ctx.tick;
@@ -136,9 +425,6 @@ impl SimModule for PeopleV1 {
             p.hunger = p.hunger.saturating_add(4);
             p.thirst = p.thirst.saturating_add(5);
             p.energy = p.energy.saturating_sub(3);
-            if tick % 30 == 0 {
-                p.age_seasons = p.age_seasons.saturating_add(1);
-            }
 
             if p.hunger > 180 || p.thirst > 180 {
                 p.mood = p.mood.saturating_sub(3).max(-100);
@@ -196,9 +482,19 @@ impl SimModule for PeopleV1 {
             }
 
             let rid = p.region_id;
+            let in_quarantine = self
+                .quarantined_until
+                .get(&rid)
+                .copied()
+                .unwrap_or(0)
+                > tick;
 
             // Desperate Migration (Rare, Organic)
-            if p.hunger > 225 && p.mood < -50 && tick % 20 == 0 {
+            if p.hunger > 225
+                && p.mood < -50
+                && tick % 20 == 0
+                && !(in_quarantine && p.infection_stage == InfectionStage::Symptomatic)
+            {
                 let nbs = world.graph.neighbor_regions(rid);
                 let cur_price = food_price_by_region.get(&rid).copied().unwrap_or(1.0);
                 let best_dest = nbs
@@ -237,7 +533,7 @@ impl SimModule for PeopleV1 {
             let mut chosen_patient: Option<usize> = None;
             let mut chosen_build_cell: Option<(u8, u8)> = None;
 
-            if p.infection_stage == InfectionStage::Symptomatic && p.health < 165 {
+            if p.infection_stage == InfectionStage::Symptomatic && (in_quarantine || p.health < 165) {
                 // Priority 1: SickAtHome
                 p.fsm_state = HumanFsmState::SickAtHome;
                 p.target_x = p.home_x;
@@ -336,6 +632,14 @@ impl SimModule for PeopleV1 {
                     if arrived {
                         p.energy = p.energy.saturating_add(12).min(240);
                         p.health = p.health.saturating_add(3);
+                    }
+                    if in_quarantine {
+                        if p.hunger > 90 {
+                            p.hunger = 35;
+                        }
+                        if p.thirst > 90 {
+                            p.thirst = 35;
+                        }
                     }
                     if p.infection_strain != 0 {
                         if let Some(bio) = world.biospheres.get_mut(&rid) {
@@ -636,10 +940,16 @@ impl SimModule for PeopleV1 {
         }
 
         // Socializing friend ties & bounded airborne pathogen spread
-        for (_bucket, indices) in social_buckets {
+        for ((bucket_rid, _, _), indices) in social_buckets {
             if indices.len() < 2 {
                 continue;
             }
+            let bucket_quarantined = self
+                .quarantined_until
+                .get(&bucket_rid)
+                .copied()
+                .unwrap_or(0)
+                > tick;
             let limit = indices.len().min(6);
             for k in 0..(limit - 1) {
                 let a = indices[k];
@@ -674,7 +984,10 @@ impl SimModule for PeopleV1 {
                             .map(|s| (s.airborne, s.incubation_ticks, s.name.clone()));
                         if let Some((airborne, inc, sname)) = strain_info {
                             if airborne >= 20 {
-                                let prob = (airborne as f64 / 360.0).clamp(0.04, 0.22);
+                                let mut prob = (airborne as f64 / 360.0).clamp(0.04, 0.22);
+                                if bucket_quarantined {
+                                    prob *= 0.15;
+                                }
                                 if ctx.rng.gen_bool(prob) {
                                     let dst = &mut world.people[dst_idx];
                                     dst.infection_strain = src_strain;
@@ -816,6 +1129,202 @@ impl SimModule for PeopleV1 {
                     if p.alive && festival_regions.contains(&p.region_id) {
                         p.mood = p.mood.saturating_add(10).min(100);
                     }
+                }
+            }
+        }
+
+        // 5. Real Generational Lifecycle (every 45 ticks)
+        if tick > 0 && tick % 45 == 0 {
+            let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
+            let mut deceased_kin: Vec<(String, Vec<u32>)> = Vec::new();
+
+            for (idx, p) in world.people.iter_mut().enumerate() {
+                if !p.alive {
+                    continue;
+                }
+                id_to_idx.insert(p.id, idx);
+                p.age_seasons = p.age_seasons.saturating_add(1);
+                if p.age_seasons > 290 && p.health < 70 {
+                    p.alive = false;
+                    p.log_event(tick, "Passed away peacefully surrounded by kin");
+                    let family_ids: Vec<u32> = p
+                        .ties
+                        .iter()
+                        .filter(|t| t.kind == TieKind::Family)
+                        .map(|t| t.other_id)
+                        .collect();
+                    if !family_ids.is_empty() {
+                        deceased_kin.push((p.name.clone(), family_ids));
+                    }
+                }
+            }
+
+            for (deceased_name, family_ids) in deceased_kin {
+                for fid in family_ids {
+                    if let Some(&fidx) = id_to_idx.get(&fid) {
+                        let kin = &mut world.people[fidx];
+                        if kin.alive {
+                            kin.log_event(tick, format!("Remembered {deceased_name} fondly"));
+                        }
+                    }
+                }
+            }
+
+            let mut alive_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+            let mut households_by_region: BTreeMap<RegionId, BTreeMap<u32, Vec<usize>>> =
+                BTreeMap::new();
+            for (idx, p) in world.people.iter().enumerate() {
+                if !p.alive {
+                    continue;
+                }
+                *alive_by_region.entry(p.region_id).or_insert(0) += 1;
+                households_by_region
+                    .entry(p.region_id)
+                    .or_default()
+                    .entry(p.household_id)
+                    .or_default()
+                    .push(idx);
+            }
+
+            for &rid in &rids {
+                let mut alive_cnt = alive_by_region.get(&rid).copied().unwrap_or(0);
+                if alive_cnt >= 320 {
+                    continue;
+                }
+                let Some(hh_map) = households_by_region.get(&rid) else {
+                    continue;
+                };
+                let rname = world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+
+                let mut happy_hhs: Vec<(usize, u32, Vec<usize>)> = Vec::new();
+                for (&hh_id, members) in hh_map {
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let count = members.len() as i32;
+                    let avg_mood = members
+                        .iter()
+                        .map(|&idx| world.people[idx].mood as i32)
+                        .sum::<i32>()
+                        / count;
+                    let avg_hunger = members
+                        .iter()
+                        .map(|&idx| world.people[idx].hunger as i32)
+                        .sum::<i32>()
+                        / count;
+                    if avg_mood >= 15 && avg_hunger < 110 {
+                        happy_hhs.push((members.len(), hh_id, members.clone()));
+                    }
+                }
+                happy_hhs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+                for (_, hh_id, members) in happy_hhs.into_iter().take(2) {
+                    if alive_cnt >= 320 {
+                        break;
+                    }
+                    let parent = &world.people[members[0]];
+                    let surname = parent
+                        .name
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or("Siltborn")
+                        .to_string();
+                    let home_x = parent.home_x;
+                    let home_y = parent.home_y;
+                    let creed = parent.creed.clone();
+                    let member_ids: Vec<u32> = members.iter().map(|&idx| world.people[idx].id).collect();
+                    let existing_firsts: Vec<String> = members
+                        .iter()
+                        .filter_map(|&idx| world.people[idx].name.split_whitespace().next())
+                        .map(|s| s.to_string())
+                        .collect();
+
+                    if world.next_person_id == 0 {
+                        world.next_person_id = (world.people.len() as u32) + 1;
+                    }
+                    let new_id = world.next_person_id;
+                    world.next_person_id = world.next_person_id.saturating_add(1);
+
+                    let mut fidx = (new_id as usize + ctx.rng.gen_range(0..YOUNG_FIRST_NAMES.len()))
+                        % YOUNG_FIRST_NAMES.len();
+                    for _ in 0..YOUNG_FIRST_NAMES.len() {
+                        if !existing_firsts.iter().any(|s| s == YOUNG_FIRST_NAMES[fidx]) {
+                            break;
+                        }
+                        fidx = (fidx + 1) % YOUNG_FIRST_NAMES.len();
+                    }
+                    let fname = YOUNG_FIRST_NAMES[fidx];
+
+                    let role = APPRENTICE_ROLES[ctx.rng.gen_range(0..APPRENTICE_ROLES.len())];
+                    let (work_x, work_y) = match role {
+                        HumanRole::Farmer => (
+                            ctx.rng.gen_range(8u8..=21u8),
+                            if ctx.rng.gen_bool(0.5) { 18 } else { 22 },
+                        ),
+                        HumanRole::WaterBearer => (ctx.rng.gen_range(6u8..=24u8), 20),
+                        HumanRole::Stonecutter => (22, 10),
+                        HumanRole::Builder => (ctx.rng.gen_range(10u8..=22u8), 14),
+                        HumanRole::Baker | HumanRole::Trader => (16, 16),
+                        HumanRole::SporeForager => (
+                            ctx.rng.gen_range(4u8..=26u8),
+                            ctx.rng.gen_range(24u8..=28u8),
+                        ),
+                        HumanRole::Scribe => (12, 10),
+                        HumanRole::Healer | HumanRole::Elder => (18, 12),
+                        HumanRole::Guard => (14, 14),
+                    };
+
+                    let mut apprentice = Person {
+                        id: new_id,
+                        name: format!("{fname} {surname}"),
+                        age_seasons: 20,
+                        household_id: hh_id,
+                        region_id: rid,
+                        x: home_x,
+                        y: home_y,
+                        home_x,
+                        home_y,
+                        work_x,
+                        work_y,
+                        target_x: work_x,
+                        target_y: work_y,
+                        role,
+                        creed,
+                        fsm_state: HumanFsmState::RestingHome,
+                        hunger: 25,
+                        thirst: 25,
+                        energy: 210,
+                        health: 235,
+                        mood: 30,
+                        stress: 10,
+                        honesty: ctx.rng.gen_range(60..=95),
+                        diligence: ctx.rng.gen_range(50..=92),
+                        sociability: ctx.rng.gen_range(40..=90),
+                        skill: ctx.rng.gen_range(15..=40),
+                        coin: 18,
+                        carrying: None,
+                        infection_strain: 0,
+                        infection_stage: InfectionStage::Healthy,
+                        infection_timer: 0,
+                        immune_strains: Vec::new(),
+                        ties: Vec::new(),
+                        journal: Vec::new(),
+                        alive: true,
+                    };
+                    apprentice.log_event(tick, format!("Came of age in {rname}"));
+                    for &mid in &member_ids {
+                        apprentice.add_or_strengthen_tie(mid, TieKind::Family, 85);
+                    }
+                    for &m_idx in &members {
+                        world.people[m_idx].add_or_strengthen_tie(new_id, TieKind::Family, 85);
+                    }
+                    world.people.push(apprentice);
+                    alive_cnt += 1;
                 }
             }
         }

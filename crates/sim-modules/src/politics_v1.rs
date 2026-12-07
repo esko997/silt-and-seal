@@ -145,9 +145,22 @@ impl SimModule for PoliticsV1 {
                     }
                 }
 
-                // Appoint replacement official
+                // Appoint replacement official from actual living town citizens when available!
                 let rep_id = ctx.world.graph.alloc_id();
-                let rep_name = format!("Warden #{}", rep_id.0);
+                let pidx = ctx
+                    .world
+                    .people
+                    .iter()
+                    .position(|p| p.alive && p.region_id == rid && matches!(p.role, HumanRole::Elder | HumanRole::Scribe))
+                    .or_else(|| ctx.world.people.iter().position(|p| p.alive && p.region_id == rid));
+                let (rep_name, rep_person_id) = if let Some(idx) = pidx {
+                    let person = &mut ctx.world.people[idx];
+                    person.role = HumanRole::Elder;
+                    person.log_event(ctx.tick, format!("Elevated to {:?} after purge of {}", office, victim_name));
+                    (person.name.clone(), Some(person.id))
+                } else {
+                    (format!("Warden #{}", rep_id.0), None)
+                };
                 let mut replacement = Character {
                     id: rep_id,
                     name: rep_name.clone(),
@@ -166,6 +179,7 @@ impl SimModule for PoliticsV1 {
                     secret_food_stash: 0,
                     secret_coin_stash: 0.0,
                     memories: Vec::new(),
+                    person_id: rep_person_id,
                 };
                 replacement.push_memory(
                     ctx.tick,

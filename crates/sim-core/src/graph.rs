@@ -157,6 +157,9 @@ pub struct Character {
     pub secret_coin_stash: f64,
     #[serde(default)]
     pub memories: Vec<CharacterMemory>,
+    /// Optional link to this official's actual living individual `Person` in `world.people`.
+    #[serde(default)]
+    pub person_id: Option<u32>,
 }
 
 impl Character {

@@ -177,6 +177,7 @@ impl SimModule for LogisticsV1 {
                         secret_food_stash: 0,
                         secret_coin_stash: 0.0,
                         memories: Vec::new(),
+                        person_id: None,
                     },
                 );
 
@@ -505,9 +506,15 @@ impl SimModule for LogisticsV1 {
             army_mut.location = new_loc;
             army_mut.path = new_path;
 
-            // Consume supply or forage locally
+            // Consume supply or forage locally (uncontracted mercenary camps self-sustain peacefully
+            // instead of strip-foraging their neutral host town to zero food!)
+            let is_idle_merc = owner_kind == Some(ActorKind::Mercenary) && capture_owner.is_none();
             let need = (army_mut.strength / 25).max(2);
-            if army_mut.food_supply >= need {
+            if is_idle_merc {
+                if army_mut.food_supply < 60 {
+                    army_mut.food_supply = 60;
+                }
+            } else if army_mut.food_supply >= need {
                 army_mut.food_supply -= need;
             } else {
                 army_mut.food_supply = 0;

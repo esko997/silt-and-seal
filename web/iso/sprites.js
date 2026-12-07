@@ -1092,7 +1092,7 @@ function buildHoardVaultSprite(tier = "med", frame = 0) {
   return addPixelOutline(canvas, "#1c0909");
 }
 
-function buildBazaarSprite() {
+function buildBazaarSprite(frame = 0) {
   const { canvas, ctx } = makeCanvas(48, 48);
 
   // Flagstone market courtyard base
@@ -1124,38 +1124,264 @@ function buildBazaarSprite() {
   drawStall(30, 35, "#c43f37", "#f2e5c9");
   drawStall(23, 38, "#4b9e92", "#e8c35a");
 
+  // Courtyard spice-cooker clay brazier with glowing ember & subtle animated rising smoke wisp
+  const f = frame & 1;
+  rect(ctx, 22, 27, 4, 3, "#6b503b");
+  hline(ctx, 22, 25, 27, "#8f6d52");
+  px(ctx, 23, 27, f === 0 ? "#ff9d3b" : "#ffd257");
+  px(ctx, 24, 27, f === 0 ? "#ffd257" : "#ff7036");
+
+  // Subtle animated rising pixel chimney/brazier smoke wisps
+  const wisp = [
+    [23 + f, 23, "#b8b0a4"],
+    [24 - f, 20, "#a39c90"],
+    [23 + f, 17, "#8c867c"],
+    [25 - f, 14, "#7a756d"],
+  ];
+  for (const [sx, sy, col] of wisp) {
+    px(ctx, sx, sy, col);
+    px(ctx, sx + 1, sy, col);
+  }
+
   return addPixelOutline(canvas, "#1a140f");
 }
 
 // ---------------------------------------------------------------------------
-// 3A. SLICE 5C LIVING CITY TILE SPRITES
-// (road, quarry, tenement, workshop [2f], vault, scaffolding [2f])
+// 3A. SC2K 16-MASK ISOMETRIC AUTO-TILING: ROADS, CANALS & ARCHED BRIDGES
+// Bitmask: N (y-1) = 1 | E (x+1) = 2 | S (y+1) = 4 | W (x-1) = 8
 // ---------------------------------------------------------------------------
-function buildRoadSprite() {
+function pixelToIsoUV(x, y) {
+  const dx = x - 23.5;
+  const dy = y - 11.5;
+  return {
+    u: (dx + 2 * dy) / 24, // -1 = W (NW edge), +1 = E (SE edge)
+    v: (2 * dy - dx) / 24, // -1 = N (NE edge), +1 = S (SW edge)
+  };
+}
+
+function inAutoTileMask(u, v, mask, halfW) {
+  if (Math.abs(u) <= halfW && Math.abs(v) <= halfW) return true;
+  if ((mask & 1) && v <= 0 && Math.abs(u) <= halfW) return true; // N
+  if ((mask & 2) && u >= 0 && Math.abs(v) <= halfW) return true; // E
+  if ((mask & 4) && v >= 0 && Math.abs(u) <= halfW) return true; // S
+  if ((mask & 8) && u <= 0 && Math.abs(v) <= halfW) return true; // W
+  return false;
+}
+
+function buildRoadTile(mask = 0) {
+  const m = mask & 15;
   const { canvas, ctx } = makeCanvas(TILE_W, TILE_H);
-  // Paved dressed-stone causeway diamond with sandstone flagstones & raised curbs
-  for (let y = 1; y < TILE_H - 1; y++) {
+  const wRoad = m === 0 ? 0.42 : 0.34;
+  const wCurb = m === 0 ? 0.54 : 0.46;
+
+  for (let y = 0; y < TILE_H; y++) {
     const [x0, x1] = diamondRowSpan(y);
-    for (let x = x0 + 1; x <= x1 - 1; x++) {
-      const distEdge = Math.min(x - x0, x1 - x);
-      const n = hash2d(x, y, 613);
-      if (distEdge <= 2) {
-        // Raised dressed-stone road curb
-        px(ctx, x, y, y < 12 ? "#c2b396" : "#6e624e");
+    for (let x = x0; x <= x1; x++) {
+      const { u, v } = pixelToIsoUV(x, y);
+      const onRoad = inAutoTileMask(u, v, m, wRoad);
+      const onCurb = !onRoad && inAutoTileMask(u, v, m, wCurb);
+      if (!onRoad && !onCurb) continue;
+
+      const n = hash2d(x, y, 613 + m * 31);
+
+      if (onCurb) {
+        // Sun-lit NW/NE outer sandstone curb vs shaded SE/SW curb lip
+        const nw = pixelToIsoUV(x - 1, y - 1);
+        const se = pixelToIsoUV(x + 1, y + 1);
+        const nwOut = !inAutoTileMask(nw.u, nw.v, m, wCurb);
+        const seOut = !inAutoTileMask(se.u, se.v, m, wCurb);
+        let col = "#b5a07d";
+        if (nwOut) col = "#e6d7b8";
+        else if (seOut) col = "#635540";
+        else if (n > 0.72) col = "#c9b592";
+        else if (n < 0.25) col = "#8f7d60";
+        px(ctx, x, y, col);
       } else {
-        // Interlocking stone paver grid with wheel-track wear
-        const paverSeam = ((x + y * 2) % 8 === 0) || ((x - y * 2 + 48) % 8 === 0);
-        const centerLine = Math.abs(x - 24) <= 1 && (y % 4 < 2);
-        let col = "#968872";
-        if (paverSeam) col = "#635847";
-        else if (centerLine) col = "#c7b899";
-        else if (n > 0.78) col = "#aba08a";
-        else if (n < 0.20) col = "#7d705c";
+        // Paved warm-sandstone SC2K causeway with interlocking cobble flagstones
+        const gu = (u + 2) * 5.2;
+        const gv = (v + 2) * 5.2;
+        const rowShift = (Math.floor(gv) & 1) * 0.5;
+        const fu = (gu + rowShift) - Math.floor(gu + rowShift);
+        const fv = gv - Math.floor(gv);
+        const isSeam = fu < 0.14 || fv < 0.16;
+
+        // Subtle sunlit center paving stones along active axes
+        const onCenterNS = ((m & 5) !== 0) && Math.abs(u) < 0.08 && (Math.floor((v + 2) * 4) & 1) === 0;
+        const onCenterEW = ((m & 10) !== 0) && Math.abs(v) < 0.08 && (Math.floor((u + 2) * 4) & 1) === 0;
+        const isMedallion = m === 0 && Math.abs(u) < 0.16 && Math.abs(v) < 0.16;
+
+        let col = "#bfa984";
+        if (isMedallion) {
+          col = (Math.abs(u) < 0.08 && Math.abs(v) < 0.08) ? "#e8d8b5" : "#8f7a5a";
+        } else if (isSeam) {
+          col = "#877558";
+        } else if (onCenterNS || onCenterEW) {
+          col = "#dfd1b4";
+        } else if (n > 0.76) {
+          col = "#d6c5a3";
+        } else if (n < 0.20) {
+          col = "#a6906d";
+        }
         px(ctx, x, y, col);
       }
     }
   }
   return canvas;
+}
+
+function buildCanalTile(mask = 0, frame = 0) {
+  const m = mask & 15;
+  const f = frame & 1;
+  const { canvas, ctx } = makeCanvas(TILE_W, TILE_H);
+  const wWater = m === 0 ? 0.34 : 0.30;
+  const wLip = m === 0 ? 0.42 : 0.38;
+  const wWall = m === 0 ? 0.54 : 0.49;
+
+  for (let y = 0; y < TILE_H; y++) {
+    const [x0, x1] = diamondRowSpan(y);
+    for (let x = x0; x <= x1; x++) {
+      const { u, v } = pixelToIsoUV(x, y);
+      const inWater = inAutoTileMask(u, v, m, wWater);
+      const inLip = !inWater && inAutoTileMask(u, v, m, wLip);
+      const inWall = !inWater && !inLip && inAutoTileMask(u, v, m, wWall);
+      if (!inWater && !inLip && !inWall) continue;
+
+      const n = hash2d(x, y, 719 + m * 23);
+
+      if (inWater) {
+        // Shadow cast by upper-left stone aqueduct coping onto water bank
+        const nw = pixelToIsoUV(x - 1, y - 1);
+        const bankShadow = !inAutoTileMask(nw.u, nw.v, m, wWater);
+        const deepRim = !inAutoTileMask(u, v, m, wWater - 0.07);
+
+        // Animated shimmering verdigris ripples flowing along canal axis
+        const flowCoord = (m & 5) && !(m & 10)
+          ? Math.round((v + 2) * 14 + (u + 2) * 3)
+          : Math.round((u + 2) * 14 + (v + 2) * 3);
+        const wave = ((flowCoord + f * 3) % 6) === 0;
+        const glint = (((x + y * 2 + f * 4) % 11) === 0) && !bankShadow;
+
+        let col = "#2a847a";
+        if (bankShadow) col = "#184f49";
+        else if (glint) col = "#a8fff4";
+        else if (wave) col = "#54c9bc";
+        else if (deepRim) col = "#206961";
+        else if (n > 0.78) col = "#3ba397";
+        px(ctx, x, y, col);
+      } else if (inLip) {
+        // Inner cut-stone aqueduct coping rim
+        const se = pixelToIsoUV(x + 1, y + 1);
+        const litCoping = inAutoTileMask(se.u, se.v, m, wWater);
+        px(ctx, x, y, litCoping ? "#d1c5ad" : "#9c907b");
+      } else {
+        // Dressed-stone outer embankment masonry blocks
+        const se = pixelToIsoUV(x + 1, y + 1);
+        const outerDrop = !inAutoTileMask(se.u, se.v, m, wWall);
+        const joint = (Math.floor((u + v + 4) * 5) + Math.floor((u - v + 4) * 5)) & 1;
+        let col = joint ? "#857a67" : "#756b5a";
+        if (outerDrop) col = "#4d4539";
+        else if (n > 0.80) col = "#a69a84";
+        px(ctx, x, y, col);
+      }
+    }
+  }
+  return canvas;
+}
+
+// 48×32 SC2K Arched Sandstone Bridge spanning across an animated canal (draw at drawX, drawY - 8)
+function buildBridgeTile(axis = "ns", frame = 0) {
+  const isNS = axis === "ns";
+  const f = frame & 1;
+  const { canvas, ctx } = makeCanvas(TILE_W, TILE_H + 8);
+  const Y_OFF = 8;
+
+  // 1. Base perpendicular animated canal flowing smoothly underneath the bridge
+  const canalMask = isNS ? (2 | 8) : (1 | 4);
+  const baseCanal = buildCanalTile(canalMask, f);
+  ctx.drawImage(baseCanal, 0, Y_OFF);
+
+  // 2. Dark vaulted water shadow underneath the bridge arch
+  for (let y = 0; y < TILE_H; y++) {
+    const [x0, x1] = diamondRowSpan(y);
+    for (let x = x0; x <= x1; x++) {
+      const { u, v } = pixelToIsoUV(x, y);
+      const along = isNS ? v : u;
+      const across = isNS ? u : v;
+      if (Math.abs(across) <= 0.44 && Math.abs(along) <= 0.42) {
+        px(ctx, x, y + Y_OFF, Math.abs(along) < 0.25 ? "#123834" : "#1a4d47");
+      }
+    }
+  }
+
+  // 3. Draw arched sandstone bridge masonry walls, vaulted arch side & cobble roadway deck
+  // Iterate top-to-bottom in diamond space so front parapets cleanly overlap rear masonry
+  for (let y = 0; y < TILE_H; y++) {
+    const [x0, x1] = diamondRowSpan(y);
+    for (let x = x0; x <= x1; x++) {
+      const { u, v } = pixelToIsoUV(x, y);
+      const along = isNS ? v : u;
+      const across = isNS ? u : v;
+      const absAcross = Math.abs(across);
+      if (absAcross > 0.48) continue;
+
+      const archCurve = Math.cos(Math.min(1, Math.abs(along)) * Math.PI * 0.5);
+      const lift = Math.round(archCurve * 4);
+      const deckY = y + Y_OFF - lift;
+      const groundY = y + Y_OFF;
+      const n = hash2d(x, y, 829 + (isNS ? 17 : 43));
+
+      // Masonry arch side-wall / abutment below deck (visible on front-facing bridge flank)
+      const isFrontFlank = isNS ? (across >= 0.30) : (across >= 0.30);
+      if (isFrontFlank && lift > 0) {
+        for (let sy = deckY + 1; sy <= groundY; sy++) {
+          // Carve open vaulted arch over the canal center (|along| < 0.32)
+          const archOpening = Math.abs(along) < 0.30 && (sy > deckY + 1);
+          if (archOpening) continue;
+          const isArchVoussoir = Math.abs(along) < 0.38 && sy === deckY + 1;
+          const wallCol = isArchVoussoir
+            ? "#9c8868"
+            : sy === groundY
+            ? "#594b38"
+            : "#78664d";
+          px(ctx, x, sy, wallCol);
+        }
+      }
+
+      // Bridge roadway cobbles vs raised sandstone parapet walls
+      if (absAcross <= 0.33) {
+        const seam = ((Math.floor((along + 2) * 6) + Math.floor((across + 2) * 4)) & 1) === 0 && n < 0.32;
+        const centerKeystone = Math.abs(across) < 0.08 && (Math.floor((along + 2) * 4) & 1) === 0;
+        let col = "#c9b38c";
+        if (centerKeystone) col = "#e8dac0";
+        else if (seam) col = "#8f7b5c";
+        else if (n > 0.72) col = "#dccba9";
+        else if (n < 0.22) col = "#ad9772";
+        px(ctx, x, deckY, col);
+      } else {
+        // Raised dressed-stone parapet wall (+2px above deck) with bright keystone coping
+        const isSunParapet = across < 0;
+        const wallCol = isSunParapet ? "#c7b493" : "#877559";
+        const capCol = isSunParapet ? "#f2e5c9" : "#d4c3a1";
+        const isPost = Math.abs(along) < 0.14 || Math.abs(Math.abs(along) - 0.78) < 0.10;
+        px(ctx, x, deckY, "#695a44");
+        px(ctx, x, deckY - 1, wallCol);
+        px(ctx, x, deckY - 2, isPost ? "#fff4d9" : capCol);
+        if (isPost) {
+          px(ctx, x, deckY - 3, isSunParapet ? "#fff8e6" : "#d9c8a6");
+        }
+      }
+    }
+  }
+
+  return canvas;
+}
+
+// ---------------------------------------------------------------------------
+// 3B. SLICE 5C LIVING CITY TILE SPRITES
+// (road, quarry, tenement, workshop [2f], vault, scaffolding [2f])
+// ---------------------------------------------------------------------------
+function buildRoadSprite() {
+  return buildRoadTile(15);
 }
 
 function buildQuarrySprite() {
@@ -1894,6 +2120,10 @@ export function getSpriteAtlas() {
 
   const holdCache = new Map();
   const armyCache = new Map();
+  const roadTileCache = new Map();
+  const canalTileCache = new Map();
+  const bridgeTileCache = new Map();
+  const bazaarAnim = [buildBazaarSprite(0), buildBazaarSprite(1)];
 
   const atlas = {
     TILE_W,
@@ -1919,7 +2149,8 @@ export function getSpriteAtlas() {
       ruin: buildRuinSprite(),
       shrine: buildShrineSprite(),
       archive: buildArchiveSprite(),
-      bazaar: buildBazaarSprite(),
+      bazaar: bazaarAnim[0],
+      bazaar_anim: bazaarAnim,
       quarry: buildQuarrySprite(),
       tenement: buildTenementSprite(),
       workshop: [buildWorkshopSprite(0), buildWorkshopSprite(1)],
@@ -1956,6 +2187,34 @@ export function getSpriteAtlas() {
     getBiomeTile(biomeTag, variant = 0) {
       const list = biomes[biomeTag] || biomes.alkali_steppe;
       return list[Math.abs(variant | 0) % list.length];
+    },
+
+    getRoadTile(mask = 0) {
+      const m = mask & 15;
+      if (!roadTileCache.has(m)) {
+        roadTileCache.set(m, buildRoadTile(m));
+      }
+      return roadTileCache.get(m);
+    },
+
+    getCanalTile(mask = 0, frame = 0) {
+      const m = mask & 15;
+      const f = frame & 1;
+      const k = (m << 1) | f;
+      if (!canalTileCache.has(k)) {
+        canalTileCache.set(k, buildCanalTile(m, f));
+      }
+      return canalTileCache.get(k);
+    },
+
+    getBridgeTile(axis = "ns", frame = 0) {
+      const a = axis === "ew" ? "ew" : "ns";
+      const f = frame & 1;
+      const k = `${a}|${f}`;
+      if (!bridgeTileCache.has(k)) {
+        bridgeTileCache.set(k, buildBridgeTile(a, f));
+      }
+      return bridgeTileCache.get(k);
     },
 
     getHoldSprite(factionColor = "#e09a3e", frame = 0) {
@@ -1999,4 +2258,16 @@ export function getSpriteAtlas() {
 
   _atlas = atlas;
   return _atlas;
+}
+
+export function getRoadTile(mask = 0) {
+  return getSpriteAtlas().getRoadTile(mask);
+}
+
+export function getCanalTile(mask = 0, frame = 0) {
+  return getSpriteAtlas().getCanalTile(mask, frame);
+}
+
+export function getBridgeTile(axis = "ns", frame = 0) {
+  return getSpriteAtlas().getBridgeTile(axis, frame);
 }
