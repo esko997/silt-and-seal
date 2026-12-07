@@ -265,6 +265,20 @@ impl SimModule for CityV1 {
                     });
                 };
 
+                if kind == DistrictTileKind::Sluice {
+                    let existing_sluices = ctx
+                        .world
+                        .districts
+                        .get(&rid)
+                        .map(|g| count_kind(g, DistrictTileKind::Sluice))
+                        .unwrap_or(0);
+                    if existing_sluices >= 4 {
+                        return Some(OrderOutcome::Rejected {
+                            reason: "town already has max sluice tiles (4); use '! repair' to restore pre-collapse sluice integrity".into(),
+                        });
+                    }
+                }
+
                 let coin_cost = match kind {
                     DistrictTileKind::Archive
                     | DistrictTileKind::Sluice

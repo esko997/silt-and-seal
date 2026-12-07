@@ -72,17 +72,22 @@ TOOLS_SILTLANG = [
             "description": (
                 "Execute a batched SiltLang program (semicolon-separated queries, APL reductions, "
                 "orders, standing policies, and Royal Agenda updates) in a single call. "
+                "Use square brackets for filters (e.g. '@fsm[name=steward]{...}', NOT '@fsm{name=steward}{...}') "
+                "and avoid ';' inside 'ag:' text values. "
                 "Example: '@r[own]{id,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; "
-                "@o{id,name,region,loy}; ! plant_reeds(e1); ! healers(e1); ! quarantine(e1); ! festival(e1); "
+                "@o{id,name,region,loy}; @r[id=e1] ! repair(2); ! settle(e5); "
+                "! plant_reeds(e1); ! healers(e1); ! quarantine(e1); ! festival(e1); "
                 "p:drought prio=20 cd=10 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought; "
-                "ag: doing=stabilize south | why=salinity | next=audit e5'"
+                "ag: doing=stabilize south | why=salinity | next=audit e5'. "
+                "Note: use '@r[id=eN] ! repair(2)' for 'sym:sluice_groan' (instead of building duplicate sluices) "
+                "and '! settle(eN)' to peacefully charter & incorporate an adjacent unclaimed frontier town (100 coin)."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "program": {
                         "type": "string",
-                        "description": "One or more SiltLang statements separated by `;`.",
+                        "description": "One or more SiltLang statements separated by `;` (do not use `;` inside `ag:` text).",
                     }
                 },
                 "required": ["program"],
@@ -389,11 +394,20 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
         "Inspect `@bio[own]` each wake-up (crops, reeds, mycelia, pathogens, pop, sick, mood). "
         "Grounded civic orders: `! plant_reeds(eN)` (filter canal salt/pathogens), "
         "`! healers(eN)` (treat sick during outbreaks), `! quarantine(eN)` (contain contagion), "
-        "`! festival(eN)` (lift citizen mood in prosperous towns).\n"
+        "`! festival(eN)` (lift citizen mood in prosperous towns), "
+        "`@r[id=eN] ! repair(2)` (repair pre-collapse sluice/aquifer integrity on `sym:sluice_groan` instead of building duplicate sluices), "
+        "`! settle(eN)` (peacefully charter & incorporate an adjacent unclaimed frontier town for 100 coin).\n"
         if use_siltlang and not is_exile
         else ""
     )
-    system_prompt = primer + steward_hint + persona_block
+    syntax_hint = (
+        "\nSILTLANG SYNTAX REMINDERS:\n"
+        "- Avoid `;` inside `ag:` text values (`;` separates statements).\n"
+        "- Always use square brackets for filters: `@fsm[name=steward]{...}` (NOT `@fsm{name=steward}{...}`).\n"
+        if use_siltlang
+        else ""
+    )
+    system_prompt = primer + steward_hint + syntax_hint + persona_block
 
     if args.dry_run:
         print("=== DRY-RUN CONTEXT BRIEF ===")
@@ -628,6 +642,16 @@ def main() -> int:
         return 0
 
     print(f"local-agent watching {args.server} with model={args.model} via {args.api_base}")
+    post_activity(
+        args.server,
+        args.token,
+        "sleeping",
+        "watching the basins",
+        None,
+        None,
+        args.model,
+        error_count=0,
+    )
     backoff = 5
     while True:
         rc, out = exec_silt(

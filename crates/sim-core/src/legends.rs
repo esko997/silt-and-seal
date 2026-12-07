@@ -162,6 +162,7 @@ impl LegendsGenerator {
         }
 
         // 3. Populate Sites inside each Region (Settlement + Granary + occasional Sluice/Ruin/Shrine)
+        let mut ruin_idx = 0usize;
         for (idx, &rid) in region_ids.iter().enumerate() {
             let rname = world.graph.regions[&rid].name.clone();
             let set_id = world.graph.alloc_id();
@@ -221,25 +222,43 @@ impl LegendsGenerator {
                 world.graph.regions.get_mut(&rid).unwrap().site_ids.push(sid);
 
                 // Seed a degraded ancient RuinFragment archive in Ruins!
+                // Alternate alkali_remedy and spore_stabilizer tablets so both hidden remedies are empirically discoverable.
                 if kind == SiteKind::Ruin {
                     let aid = world.graph.alloc_id();
                     let mut entries = BTreeMap::new();
-                    let clue = format!(
-                        "frag: ancient sluice basin={} obs:alkali_remedy={} sym:soil_crust_white",
-                        world.graph.regions[&rid].basin_id,
-                        world.physics.alkali_remedy
-                    );
+                    let basin = world.graph.regions[&rid].basin_id;
+                    let clarity = rng.gen_range(0.40..0.58);
+                    let is_spore_tablet = ruin_idx % 2 == 1;
+                    let (tags, title, clue) = if is_spore_tablet {
+                        (
+                            vec!["ruin".into(), "spores".into(), "pre_collapse".into()],
+                            format!("Spore Tablet of {rname}"),
+                            format!(
+                                "frag: ancient conservatory basin={} obs:spore_stabilizer={} sym:spore_amber_haze",
+                                basin, world.physics.spore_stabilizer
+                            ),
+                        )
+                    } else {
+                        (
+                            vec!["ruin".into(), "soil".into(), "pre_collapse".into()],
+                            format!("Tablet of {rname}"),
+                            format!(
+                                "frag: ancient sluice basin={} obs:alkali_remedy={} sym:soil_crust_white",
+                                basin, world.physics.alkali_remedy
+                            ),
+                        )
+                    };
                     entries.insert(
                         format!("ruin_{}", sid.0),
                         ArchiveEntry {
                             entry_id: format!("ruin_{}", sid.0),
                             kind: EntryKind::RuinFragment,
-                            tags: vec!["ruin".into(), "soil".into(), "pre_collapse".into()],
-                            title: format!("Tablet of {rname}"),
+                            tags,
+                            title,
                             body: clue,
                             authored_tick: 0,
                             last_recopied_tick: 0,
-                            clarity: rng.gen_range(0.40..0.58),
+                            clarity,
                             provenance: EntryProvenance::ExcavatedRuin,
                             biography: vec![ProvenanceEvent {
                                 tick: 0,
@@ -249,6 +268,34 @@ impl LegendsGenerator {
                             }],
                         },
                     );
+                    // In compact 4-5 region worlds with only 1 Ruin site, include a companion spore_stabilizer tablet too.
+                    if region_count >= 4 && region_count <= 5 && ruin_idx == 0 {
+                        let spore_id = format!("ruin_spore_{}", sid.0);
+                        entries.insert(
+                            spore_id.clone(),
+                            ArchiveEntry {
+                                entry_id: spore_id,
+                                kind: EntryKind::RuinFragment,
+                                tags: vec!["ruin".into(), "spores".into(), "pre_collapse".into()],
+                                title: format!("Spore Tablet of {rname}"),
+                                body: format!(
+                                    "frag: ancient conservatory basin={} obs:spore_stabilizer={} sym:spore_amber_haze",
+                                    basin, world.physics.spore_stabilizer
+                                ),
+                                authored_tick: 0,
+                                last_recopied_tick: 0,
+                                clarity,
+                                provenance: EntryProvenance::ExcavatedRuin,
+                                biography: vec![ProvenanceEvent {
+                                    tick: 0,
+                                    actor: None,
+                                    action: "sealed_in_ruin".into(),
+                                    detail: format!("Pre-collapse spore clay tablet sealed in {rname} Sunken Vault"),
+                                }],
+                            },
+                        );
+                    }
+                    ruin_idx += 1;
                     world.graph.archives.insert(
                         aid,
                         Archive {
@@ -422,8 +469,22 @@ impl LegendsGenerator {
                     .map(|e| e.id);
                 let first = CHAR_FIRST[(a_idx * 4 + r_offset + rng.gen_range(0..4)) % CHAR_FIRST.len()];
                 let last = CHAR_LAST[(rid.0 as usize + rng.gen_range(0..3)) % CHAR_LAST.len()];
-                // Grounded human distribution: most governors are honest stewards; only ~25% of distant officials are tempted to skim
-                let greedy_bias: f64 = if r_offset > 0 && rng.gen_bool(0.25) { 0.24 } else { 0.0 };
+                // Grounded human distribution: ~75% of governors are honest stewards;
+                // ~25% of outer governors have modest ambition/greed (0.54..0.70) so occasional real skimming & BlindedByLie occur organically.
+                let tempted = r_offset > 0 && rng.gen_bool(0.25);
+                let (loyalty, greed, ambition) = if tempted {
+                    (
+                        rng.gen_range(0.42f64..0.54f64),
+                        rng.gen_range(0.54f64..0.70f64),
+                        rng.gen_range(0.54f64..0.70f64),
+                    )
+                } else {
+                    (
+                        rng.gen_range(0.60f64..0.88f64),
+                        rng.gen_range(0.14f64..0.42f64),
+                        rng.gen_range(0.18f64..0.56f64),
+                    )
+                };
 
                 world.graph.characters.insert(
                     gov_id,
@@ -435,9 +496,9 @@ impl LegendsGenerator {
                         office: OfficeKind::Governor,
                         location_region_id: rid,
                         alive: true,
-                        loyalty: (rng.gen_range(0.58f64..0.88f64) - greedy_bias * 0.45).clamp(0.28, 0.96),
-                        greed: (rng.gen_range(0.14f64..0.46f64) + greedy_bias).clamp(0.10, 0.90),
-                        ambition: rng.gen_range(0.18..0.68),
+                        loyalty,
+                        greed,
+                        ambition,
                         self_preservation: rng.gen_range(0.25..0.72),
                         honor: rng.gen_range(0.38..0.85),
                         audit_fear: 0.10,

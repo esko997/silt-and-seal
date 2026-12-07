@@ -2,6 +2,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
+use std::collections::BTreeMap;
 
 const MUTATION_PREFIXES: &[&str] = &["Amber", "Glass", "Brine", "Ash", "Chalk", "Wadi"];
 const MUTATION_SUFFIXES: &[&str] = &["-Cough", "-Ague", "-Fever", "-Rot"];
@@ -292,6 +293,22 @@ impl SimModule for BiosphereCaV1 {
                                 } else if seed_mycelia && new_w >= 80 && new_organic >= 65 {
                                     new_org = OrganismKind::AmberMycelia;
                                     new_bio = 50;
+                                } else if season == Season::SporeRains
+                                    && new_w >= 100
+                                    && new_salt <= 85
+                                {
+                                    // Low-rate deterministic germination during SporeRains so AmberMycelia never goes permanently extinct
+                                    let h = ctx
+                                        .tick
+                                        .wrapping_mul(2654435761)
+                                        .wrapping_add(rid.0.wrapping_mul(40503))
+                                        .wrapping_add((x as u64).wrapping_mul(73856093))
+                                        .wrapping_add((y as u64).wrapping_mul(19349663));
+                                    if h % 4096 == 0 {
+                                        new_org = OrganismKind::AmberMycelia;
+                                        new_bio = 55;
+                                        new_organic = new_organic.max(70);
+                                    }
                                 }
                             }
                         }
@@ -342,123 +359,207 @@ impl SimModule for BiosphereCaV1 {
             std::mem::swap(&mut bio.cells, &mut next_buf);
         }
 
-        // 4. Rare Strain Mutation (every 60 ticks)
-        if ctx.tick > 0 && ctx.tick % 60 == 0 && ctx.world.pathogen_strains.len() < 8 {
-            let candidate = ctx
+        // 4. Rare Strain Mutation & Endemic Re-Bloom (every 60 ticks, capped at 12 strains)
+        if ctx.tick > 0 && ctx.tick % 60 == 0 {
+            let active_parent = if ctx.world.pathogen_strains.len() < 12 {
+                ctx.world
+                    .pathogen_strains
+                    .values()
+                    .find(|s| s.active_cases >= 8)
+                    .cloned()
+            } else {
+                None
+            };
+
+            let total_active_cases: u32 = ctx
                 .world
                 .pathogen_strains
                 .values()
-                .find(|s| s.active_cases >= 8)
-                .cloned();
-            if let Some(parent) = candidate {
-                let existing_names: Vec<String> = ctx
-                    .world
-                    .pathogen_strains
-                    .values()
-                    .map(|s| s.name.clone())
-                    .collect();
-                let mut h = (ctx.tick as usize)
-                    .wrapping_add((parent.id as usize) * 7)
-                    .wrapping_add(ctx.world.pathogen_strains.len() * 13);
-                let mut name = String::new();
-                for _ in 0..(MUTATION_PREFIXES.len() * MUTATION_SUFFIXES.len()) {
-                    let pre = MUTATION_PREFIXES[h % MUTATION_PREFIXES.len()];
-                    let suf = MUTATION_SUFFIXES[(h / MUTATION_PREFIXES.len()) % MUTATION_SUFFIXES.len()];
-                    let cand = format!("{pre}{suf}");
-                    if !existing_names.contains(&cand) {
-                        name = cand;
-                        break;
+                .map(|s| s.active_cases)
+                .sum();
+
+            // Determine either an active-outbreak mutation OR a rare SporeRains endemic re-bloom when valley-wide infections are 0
+            let emergence: Option<(Option<PathogenStrain>, RegionId)> = if let Some(p) = active_parent
+            {
+                let origin = p.origin_region;
+                Some((Some(p), origin))
+            } else if total_active_cases == 0
+                && season == Season::SporeRains
+                && ctx.tick >= 180
+                && ctx.tick % 120 == 60
+                && ctx.rng.gen_bool(0.35)
+            {
+                let mut alive_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+                for p in &ctx.world.people {
+                    if p.alive {
+                        *alive_by_region.entry(p.region_id).or_insert(0) += 1;
                     }
-                    h = h.wrapping_add(1);
                 }
-                if name.is_empty() {
-                    name = format!(
-                        "{}{}-{}",
-                        MUTATION_PREFIXES[h % MUTATION_PREFIXES.len()],
-                        MUTATION_SUFFIXES[h % MUTATION_SUFFIXES.len()],
-                        ctx.world.next_strain_id
-                    );
-                }
-
-                let new_id = if ctx.world.next_strain_id == 0 {
-                    ctx.world.next_strain_id = 2;
-                    1
+                let dense_humid: Vec<RegionId> = rids
+                    .iter()
+                    .copied()
+                    .filter(|rid| {
+                        alive_by_region.get(rid).copied().unwrap_or(0) >= 80
+                            && ctx
+                                .world
+                                .biospheres
+                                .get(rid)
+                                .map(|b| b.cells.iter().any(|c| c.water >= 135))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                if !dense_humid.is_empty() {
+                    let target_rid = dense_humid[ctx.rng.gen_range(0..dense_humid.len())];
+                    let latest_parent = ctx.world.pathogen_strains.values().next_back().cloned();
+                    Some((latest_parent, target_rid))
                 } else {
-                    let id = ctx.world.next_strain_id;
-                    ctx.world.next_strain_id = ctx.world.next_strain_id.saturating_add(1);
-                    id
-                };
+                    None
+                }
+            } else {
+                None
+            };
 
-                let waterborne =
-                    (parent.waterborne as i16 + ctx.rng.gen_range(-10i16..=12i16)).clamp(15, 85) as u8;
-                let airborne =
-                    (parent.airborne as i16 + ctx.rng.gen_range(-8i16..=12i16)).clamp(10, 70) as u8;
-                let severity =
-                    (parent.severity as i16 + ctx.rng.gen_range(-6i16..=8i16)).clamp(15, 55) as u8;
-                let salt_hardy = parent.salt_hardy || ctx.rng.gen_bool(0.35);
+            if let Some((parent_opt, origin_region)) = emergence {
+                if ctx.world.pathogen_strains.len() < 12 {
+                    let existing_names: Vec<String> = ctx
+                        .world
+                        .pathogen_strains
+                        .values()
+                        .map(|s| s.name.clone())
+                        .collect();
+                    let parent_id_seed = parent_opt.as_ref().map(|p| p.id as usize).unwrap_or(1);
+                    let mut h = (ctx.tick as usize)
+                        .wrapping_add(parent_id_seed * 7)
+                        .wrapping_add(ctx.world.pathogen_strains.len() * 13);
+                    let mut name = String::new();
+                    for _ in 0..(MUTATION_PREFIXES.len() * MUTATION_SUFFIXES.len()) {
+                        let pre = MUTATION_PREFIXES[h % MUTATION_PREFIXES.len()];
+                        let suf = MUTATION_SUFFIXES
+                            [(h / MUTATION_PREFIXES.len()) % MUTATION_SUFFIXES.len()];
+                        let cand = format!("{pre}{suf}");
+                        if !existing_names.contains(&cand) {
+                            name = cand;
+                            break;
+                        }
+                        h = h.wrapping_add(1);
+                    }
+                    if name.is_empty() {
+                        name = format!(
+                            "{}{}-{}",
+                            MUTATION_PREFIXES[h % MUTATION_PREFIXES.len()],
+                            MUTATION_SUFFIXES[h % MUTATION_SUFFIXES.len()],
+                            ctx.world.next_strain_id
+                        );
+                    }
 
-                let daughter = PathogenStrain {
-                    id: new_id,
-                    name: name.clone(),
-                    parent_strain: Some(parent.id),
-                    born_tick: ctx.tick,
-                    origin_region: parent.origin_region,
-                    waterborne,
-                    airborne,
-                    severity,
-                    incubation_ticks: parent.incubation_ticks.clamp(3, 6),
-                    shedding_ticks: parent.shedding_ticks.clamp(8, 14),
-                    salt_hardy,
-                    total_cases: 0,
-                    active_cases: 0,
-                };
-                ctx.world.pathogen_strains.insert(new_id, daughter);
+                    let new_id = if ctx.world.next_strain_id == 0 {
+                        ctx.world.next_strain_id = 2;
+                        1
+                    } else {
+                        let id = ctx.world.next_strain_id;
+                        ctx.world.next_strain_id = ctx.world.next_strain_id.saturating_add(1);
+                        id
+                    };
 
-                // Seed daughter strain onto 2 wet cells in its origin region
-                if let Some(bio) = ctx.world.biospheres.get_mut(&parent.origin_region) {
-                    let mut seeded = 0usize;
-                    let w = bio.width;
-                    let h = bio.height;
-                    for &(sx, sy) in &[(10u8, 20u8), (11u8, 20u8)] {
-                        if sx < w && sy < h {
-                            let c = bio.get_mut(sx, sy);
-                            if c.water >= 135 {
-                                c.pathogen_id = new_id;
-                                c.pathogen_load = 50;
-                                seeded += 1;
+                    let (base_wb, base_ab, base_sev, base_inc, base_shed, base_salt, parent_id) =
+                        match &parent_opt {
+                            Some(p) => (
+                                p.waterborne,
+                                p.airborne,
+                                p.severity,
+                                p.incubation_ticks,
+                                p.shedding_ticks,
+                                p.salt_hardy,
+                                Some(p.id),
+                            ),
+                            None => (50, 24, 24, 4, 10, false, None),
+                        };
+                    let waterborne =
+                        (base_wb as i16 + ctx.rng.gen_range(-10i16..=12i16)).clamp(42, 85) as u8;
+                    let airborne =
+                        (base_ab as i16 + ctx.rng.gen_range(-8i16..=12i16)).clamp(20, 70) as u8;
+                    let severity =
+                        (base_sev as i16 + ctx.rng.gen_range(-6i16..=8i16)).clamp(15, 55) as u8;
+                    let salt_hardy = base_salt || ctx.rng.gen_bool(0.35);
+
+                    let daughter = PathogenStrain {
+                        id: new_id,
+                        name: name.clone(),
+                        parent_strain: parent_id,
+                        born_tick: ctx.tick,
+                        origin_region,
+                        waterborne,
+                        airborne,
+                        severity,
+                        incubation_ticks: base_inc.clamp(3, 6),
+                        shedding_ticks: base_shed.clamp(8, 14),
+                        salt_hardy,
+                        total_cases: 0,
+                        active_cases: 0,
+                    };
+                    ctx.world.pathogen_strains.insert(new_id, daughter);
+
+                    // Seed daughter strain onto wet cells in its origin region
+                    if let Some(bio) = ctx.world.biospheres.get_mut(&origin_region) {
+                        let mut seeded = 0usize;
+                        let w = bio.width;
+                        let h = bio.height;
+                        for &(sx, sy) in &[(10u8, 20u8), (11u8, 20u8), (12u8, 20u8)] {
+                            if sx < w && sy < h {
+                                let c = bio.get_mut(sx, sy);
+                                if c.water >= 135 {
+                                    c.pathogen_id = new_id;
+                                    c.pathogen_load = 55;
+                                    seeded += 1;
+                                }
+                            }
+                        }
+                        if seeded < 2 {
+                            for cell in &mut bio.cells {
+                                if cell.water >= 135 && cell.pathogen_id != new_id {
+                                    cell.pathogen_id = new_id;
+                                    cell.pathogen_load = 55;
+                                    seeded += 1;
+                                    if seeded >= 2 {
+                                        break;
+                                    }
+                                }
                             }
                         }
                     }
-                    if seeded < 2 {
-                        for cell in &mut bio.cells {
-                            if cell.water >= 135 && cell.pathogen_id != new_id {
-                                cell.pathogen_id = new_id;
-                                cell.pathogen_load = 50;
-                                seeded += 1;
-                                if seeded >= 2 {
-                                    break;
+
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "biosphere_ca.v1",
+                        EventKind::PathogenEmerged,
+                        origin_region,
+                        vec![],
+                        serde_json::json!({
+                            "strain_id": new_id,
+                            "name": name,
+                            "parent_strain": parent_id,
+                            "waterborne": waterborne,
+                            "airborne": airborne,
+                            "severity": severity,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                } else if let Some(reseed) = parent_opt {
+                    // Already at 12-strain cap: re-seed the latest endemic strain onto wet canal cells
+                    if let Some(bio) = ctx.world.biospheres.get_mut(&origin_region) {
+                        let w = bio.width;
+                        let h = bio.height;
+                        for &(sx, sy) in &[(10u8, 20u8), (11u8, 20u8), (12u8, 20u8)] {
+                            if sx < w && sy < h {
+                                let c = bio.get_mut(sx, sy);
+                                if c.water >= 135 {
+                                    c.pathogen_id = reseed.id;
+                                    c.pathogen_load = 55;
                                 }
                             }
                         }
                     }
                 }
-
-                ctx.bus.emit(
-                    ctx.tick,
-                    "biosphere_ca.v1",
-                    EventKind::PathogenEmerged,
-                    parent.origin_region,
-                    vec![],
-                    serde_json::json!({
-                        "strain_id": new_id,
-                        "name": name,
-                        "parent_strain": parent.id,
-                        "waterborne": waterborne,
-                        "airborne": airborne,
-                        "severity": severity,
-                    }),
-                    ChronicleTier::Notable,
-                );
             }
         }
     }

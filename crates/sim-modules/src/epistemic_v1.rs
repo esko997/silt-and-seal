@@ -387,14 +387,27 @@ impl SimModule for EpistemicV1 {
             })
             .collect();
         for (car_id, owner, dest_r, obs_food) in arrivals {
+            let has_coverup = self
+                .active_coverups
+                .contains_key(&(owner, dest_r, "stocks.food".to_string()));
             if let Some(ledger) = ctx.world.ledgers.get_mut(&owner) {
-                if let Some(official_food) = ledger
-                    .get_field(dest_r, "stocks.food")
-                    .and_then(|r| r.value.as_i64())
-                {
+                let official_opt = ledger.get_field(dest_r, "stocks.food").and_then(|r| {
+                    r.value
+                        .as_i64()
+                        .map(|val| (val, r.deception_trace.is_some()))
+                });
+                if let Some((official_food, has_trace)) = official_opt {
+                    let abs_gap = (official_food - obs_food).abs();
                     let denom = official_food.max(obs_food).max(1) as f64;
-                    let gap = ((official_food - obs_food).abs() as f64) / denom;
-                    if gap > 0.15 {
+                    let gap = (abs_gap as f64) / denom;
+                    // Routine courier-transit food drift (<25% relative OR <80 absolute when no DeceptionTrace)
+                    // does not trigger false ContradictionDetected spam against honest governors.
+                    let triggers = if has_trace || has_coverup {
+                        gap > 0.15
+                    } else {
+                        gap >= 0.25 && abs_gap >= 80
+                    };
+                    if triggers {
                         if let Some(ent) = ledger.entities.get_mut(&dest_r) {
                             if let Some(rec) = ent.fields.get_mut("stocks.food") {
                                 rec.audit_status = AuditStatus::Contradicted;

@@ -2256,8 +2256,103 @@ fn build_order_from_action(
             params.insert("region".into(), FieldValue::Entity(rid));
             Ok(("sponsor_festival".into(), params))
         }
+        "repair" | "repair_infra" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let is_explicit_entity = |v: &ValueLit| -> bool {
+                matches!(
+                    v,
+                    ValueLit::Ident(s) | ValueLit::Str(s) if parse_entity_str(s).is_some()
+                )
+            };
+            let extract_amt = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+            let mut amount = named_arg(&["amount", "amt", "salvage"]).and_then(extract_amt);
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+
+            if sel_region.is_some() {
+                if let Some(first) = pos.first() {
+                    if is_explicit_entity(&first.value) && region.is_none() {
+                        region = extract_entity(&first.value);
+                        if amount.is_none() {
+                            amount = pos.get(1).and_then(|a| extract_amt(&a.value));
+                        }
+                    } else if amount.is_none() {
+                        amount = extract_amt(&first.value);
+                    }
+                }
+            } else if let Some(first) = pos.first() {
+                if is_explicit_entity(&first.value) {
+                    if region.is_none() {
+                        region = extract_entity(&first.value);
+                    }
+                    if amount.is_none() {
+                        amount = pos.get(1).and_then(|a| extract_amt(&a.value));
+                    }
+                } else if pos.len() >= 2 && is_explicit_entity(&pos[1].value) {
+                    if amount.is_none() {
+                        amount = extract_amt(&first.value);
+                    }
+                    if region.is_none() {
+                        region = extract_entity(&pos[1].value);
+                    }
+                } else {
+                    if region.is_none() {
+                        region = extract_entity(&first.value);
+                    }
+                    if amount.is_none() {
+                        amount = pos.get(1).and_then(|a| extract_amt(&a.value));
+                    }
+                }
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "repair requires a region, e.g. `! repair(e1, 2)` or `@r[id=e1] ! repair(2)`"
+                    .to_string()
+            })?;
+            let amt = amount.unwrap_or(2).clamp(1, 20);
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("amount".into(), FieldValue::Int(amt));
+            Ok(("repair_infra".into(), params))
+        }
+        "settle" | "settle_frontier" | "charter_town" => {
+            let rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid))
+                .ok_or_else(|| {
+                    "settle requires an unclaimed frontier region, e.g. `! settle(e6)` or `@r[id=e6] ! settle`"
+                        .to_string()
+                })?;
+            params.insert("region".into(), FieldValue::Entity(rid));
+            Ok(("settle_frontier".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN))"
         )),
     }
 }
@@ -2770,6 +2865,89 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == EventKind::TownFestivalHeld && e.primary_entity == own_rid),
             "expected TownFestivalHeld after executing SiltLang steward civic orders"
+        );
+    }
+
+    #[test]
+    fn siltlang_exec_repair_settle_and_curly_fsm_query() {
+        let (state, bundle) =
+            AppState::bootstrap("repair_settle_unit", 61, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        if let Some(curr) = rt.engine.world.currencies.get_mut(&aid) {
+            curr.treasury_coin = curr.treasury_coin.max(400.0);
+        }
+
+        // Find a route-adjacent unclaimed frontier region without hostile armies
+        let own_regions = rt.engine.world.graph.actor_regions(aid);
+        let frontier_rid = own_regions
+            .iter()
+            .flat_map(|&r| rt.engine.world.graph.neighbor_regions(r))
+            .find(|nb| {
+                rt.engine
+                    .world
+                    .graph
+                    .region_controller
+                    .get(nb)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            })
+            .unwrap_or_else(|| {
+                let nb = rt.engine.world.graph.neighbor_regions(own_rid)[0];
+                rt.engine.world.graph.region_controller.insert(nb, None);
+                for army in rt.engine.world.graph.armies.values_mut() {
+                    if army.owner_actor_id != aid && army.location.current_region() == nb {
+                        army.active = false;
+                    }
+                }
+                nb
+            });
+
+        // 1. Both targeted `@r[id=eN] ! repair(2)` and standalone `! repair(eN, 3)` queue `repair_infra`
+        let repair_prog = format!("@r[id={own_rid}] ! repair(2); ! repair({own_rid}, 3)");
+        for raw in split_statements(&repair_prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse repair");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec repair");
+            assert!(out.contains("repair_infra"), "expected repair_infra order, got {out}");
+        }
+
+        // 2. `! settle(eFrontier)` queues `settle_frontier` and incorporates the frontier town
+        let settle_stmt =
+            parse_siltlang_stmt(&format!("! settle({frontier_rid})")).expect("parse settle");
+        let settle_out = exec_stmt(&mut rt, aid, settle_stmt).expect("exec settle");
+        assert!(
+            settle_out.contains("settle_frontier"),
+            "expected settle_frontier order, got {settle_out}"
+        );
+        rt.engine.step_n(1);
+
+        assert_eq!(
+            rt.engine
+                .world
+                .graph
+                .region_controller
+                .get(&frontier_rid)
+                .copied()
+                .flatten(),
+            Some(aid),
+            "expected frontier town {frontier_rid} to be peacefully chartered by {aid}"
+        );
+
+        // 3. Install FSM and query it with curly-brace filter `@fsm{name=steward}{name,init}`
+        let fsm_stmt = parse_siltlang_stmt(
+            "fsm:steward @r[own] init=CALM :: CALM: food_d<20 -> ration(.75) => ALERT",
+        )
+        .expect("parse fsm:steward");
+        exec_stmt(&mut rt, aid, fsm_stmt).expect("install fsm:steward");
+
+        let q_stmt =
+            parse_siltlang_stmt("@fsm{name=steward}{name,init}").expect("parse curly @fsm filter");
+        let q_out = exec_stmt(&mut rt, aid, q_stmt).expect("exec curly @fsm filter");
+        assert!(
+            q_out.contains("steward\tCALM"),
+            "expected filtered @fsm row, got:\n{q_out}"
         );
     }
 }

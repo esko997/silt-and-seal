@@ -155,7 +155,39 @@ pub enum SiltStmt {
     Agenda(AgendaOp),
 }
 
+fn starts_siltlang_stmt(s: &str) -> bool {
+    let t = s.trim_start();
+    if t.is_empty() {
+        return true;
+    }
+    let bytes = t.as_bytes();
+    match bytes[0] {
+        b'@' | b'!' => true,
+        b'+' | b'<' | b'>' | b'#' => bytes.get(1) == Some(&b'/'),
+        b'p' | b'P' => bytes.get(1) == Some(&b':'),
+        b'f' | b'F' => {
+            bytes.len() >= 4
+                && bytes[1].eq_ignore_ascii_case(&b's')
+                && bytes[2].eq_ignore_ascii_case(&b'm')
+                && bytes[3] == b':'
+        }
+        b'a' | b'A' => {
+            (bytes.len() >= 3 && bytes[1].eq_ignore_ascii_case(&b'g') && bytes[2] == b':')
+                || (bytes.len() >= 4
+                    && bytes[1].eq_ignore_ascii_case(&b'v')
+                    && bytes[2].eq_ignore_ascii_case(&b'g')
+                    && bytes[3] == b'/')
+                || t.eq_ignore_ascii_case("ag")
+                || (bytes.len() >= 3
+                    && bytes[1].eq_ignore_ascii_case(&b'g')
+                    && (bytes[2].is_ascii_whitespace() || bytes[2] == b';'))
+        }
+        _ => false,
+    }
+}
+
 /// Split a SiltLang program into non-empty top-level statements separated by `;` outside quotes.
+/// Agenda (`ag:`) statements preserve embedded `;` unless the text after `;` starts another SiltLang statement.
 pub fn split_statements(program: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = program.as_bytes();
@@ -178,6 +210,9 @@ pub fn split_statements(program: &str) -> Vec<&str> {
             b'"' | b'\'' => quote = Some(b),
             b';' => {
                 let seg = program[start..i].trim();
+                if strip_agenda_prefix(seg).is_some() && !starts_siltlang_stmt(&program[i + 1..]) {
+                    continue;
+                }
                 if !seg.is_empty() {
                     out.push(seg);
                 }
@@ -263,6 +298,7 @@ fn parse_agenda_stmt(rest: &str) -> Result<SiltStmt, SiltParseError> {
     let mut doing: Option<String> = None;
     let mut why: Option<String> = None;
     let mut next: Option<String> = None;
+    let mut last_field: Option<&str> = None;
 
     for part in body.split('|') {
         let seg = part.trim();
@@ -273,9 +309,18 @@ fn parse_agenda_stmt(rest: &str) -> Result<SiltStmt, SiltParseError> {
             let key = k.trim().to_ascii_lowercase();
             let val = strip_quotes(v.trim()).to_string();
             match key.as_str() {
-                "doing" | "do" | "goal" => doing = Some(val),
-                "why" | "reason" => why = Some(val),
-                "next" | "plan" => next = Some(val),
+                "doing" | "do" | "goal" => {
+                    doing = Some(val);
+                    last_field = Some("doing");
+                }
+                "why" | "reason" => {
+                    why = Some(val);
+                    last_field = Some("why");
+                }
+                "next" | "plan" => {
+                    next = Some(val);
+                    last_field = Some("next");
+                }
                 _ => {
                     return Err(SiltParseError {
                         col: 1,
@@ -285,15 +330,32 @@ fn parse_agenda_stmt(rest: &str) -> Result<SiltStmt, SiltParseError> {
                     });
                 }
             }
-        } else if doing.is_none() {
-            doing = Some(strip_quotes(seg).to_string());
         } else {
-            return Err(SiltParseError {
-                col: 1,
-                message: format!(
-                    "expected key=value segment in agenda (doing=/why=/next=), got '{seg}'"
-                ),
-            });
+            let text = strip_quotes(seg);
+            match last_field {
+                Some("doing") => {
+                    if let Some(ref mut d) = doing {
+                        d.push_str(" | ");
+                        d.push_str(text);
+                    }
+                }
+                Some("why") => {
+                    if let Some(ref mut w) = why {
+                        w.push_str(" | ");
+                        w.push_str(text);
+                    }
+                }
+                Some("next") => {
+                    if let Some(ref mut n) = next {
+                        n.push_str(" | ");
+                        n.push_str(text);
+                    }
+                }
+                _ => {
+                    doing = Some(text.to_string());
+                    last_field = Some("doing");
+                }
+            }
         }
     }
 
@@ -1334,6 +1396,11 @@ impl SiltParser {
                     | "quarantine"
                     | "sponsor_festival"
                     | "festival"
+                    | "repair"
+                    | "repair_infra"
+                    | "settle"
+                    | "settle_frontier"
+                    | "charter_town"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1421,6 +1488,50 @@ impl SiltParser {
         Some(op)
     }
 
+    fn looks_like_curly_filter(&self) -> bool {
+        if !matches!(self.peek().kind, Tok::LBrace) {
+            return false;
+        }
+        let mut depth = 0usize;
+        let mut i = self.pos;
+        let mut has_filter_tok = false;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                Tok::LBrace => depth += 1,
+                Tok::RBrace => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let next_is_followup = matches!(
+                            self.tokens.get(i + 1).map(|t| &t.kind),
+                            Some(Tok::LBrace | Tok::Bang | Tok::Dot)
+                        );
+                        return has_filter_tok || next_is_followup;
+                    }
+                }
+                Tok::Eq
+                | Tok::EqEq
+                | Tok::Ne
+                | Tok::Lt
+                | Tok::Le
+                | Tok::Gt
+                | Tok::Ge
+                | Tok::Amp
+                | Tok::Pipe
+                | Tok::Question
+                | Tok::Bang
+                | Tok::Colon
+                | Tok::LParen => {
+                    if depth == 1 {
+                        has_filter_tok = true;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
     fn parse_selector(&mut self) -> Result<Selector, SiltParseError> {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
@@ -1443,6 +1554,15 @@ impl SiltParser {
                 Some(self.parse_filter_or()?)
             };
             self.expect(Tok::RBracket, "']'")?;
+            expr
+        } else if self.looks_like_curly_filter() {
+            self.advance(); // '{'
+            let expr = if matches!(self.peek().kind, Tok::RBrace) {
+                None
+            } else {
+                Some(self.parse_filter_or()?)
+            };
+            self.expect(Tok::RBrace, "'}'")?;
             expr
         } else {
             None
@@ -2559,6 +2679,89 @@ mod tests {
                     assert!(actions[0].args.is_empty());
                 }
                 other => panic!("expected region-targeted {expected_name} Action, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_repair_settle_agenda_semicolons_and_curly_fsm_filters() {
+        let prog = concat!(
+            "@r[id=e1] ! repair(2); ",
+            "! repair(e1, 3); ",
+            "! settle(e6); ",
+            "charter_town(e6); ",
+            "ag: doing=reinforce sluice | why=groan persists; dry season prep | extra note | next=audit e5; ",
+            "@fsm[name=steward]{name,init,states}; ",
+            "@fsm{name=steward}{name,states}; ",
+            "@fsm{name=steward}"
+        );
+        let stmts = parse_siltlang(prog).expect("ergonomic siltlang program should parse");
+        assert_eq!(stmts.len(), 8);
+
+        match &stmts[0] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(selector.filter, Some(FilterExpr::Id(EntityId(1))));
+                assert_eq!(actions[0].name, "repair");
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(2));
+            }
+            other => panic!("expected targeted repair Action, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "repair");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Int(3));
+            }
+            other => panic!("expected standalone repair Action, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "settle");
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e6".into()));
+            }
+            other => panic!("expected settle Action, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "charter_town");
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e6".into()));
+            }
+            other => panic!("expected charter_town Action, got {other:?}"),
+        }
+        assert_eq!(
+            stmts[4],
+            SiltStmt::Agenda(AgendaOp::Set {
+                doing: Some("reinforce sluice".into()),
+                why: Some("groan persists; dry season prep | extra note".into()),
+                next: Some("audit e5".into()),
+            })
+        );
+        for (idx, expected_fields) in [
+            (5, vec!["name", "init", "states"]),
+            (6, vec!["name", "states"]),
+            (7, vec![]),
+        ] {
+            match &stmts[idx] {
+                SiltStmt::Query { selector, fields } => {
+                    assert_eq!(selector.collection, Collection::Fsms);
+                    assert_eq!(
+                        selector.filter,
+                        Some(FilterExpr::Compare {
+                            metric: "name".into(),
+                            op: CompOp::Eq,
+                            value: ValueLit::Ident("steward".into()),
+                        })
+                    );
+                    let expected: Vec<String> =
+                        expected_fields.into_iter().map(String::from).collect();
+                    assert_eq!(fields, &expected);
+                }
+                other => panic!("expected @fsm filtered Query at idx {idx}, got {other:?}"),
             }
         }
     }

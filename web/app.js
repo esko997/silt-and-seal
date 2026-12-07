@@ -232,15 +232,21 @@ function translateActivityDetail(detail, actState) {
     if (actState === "error") return "Turn failed — retrying";
     if (actState === "backoff") return "Cooling down before retry";
     if (actState === "offline") return "No recent heartbeat";
+    if (actState === "idle") return "No LLM runner connected";
     if (actState === "exiled") return "Plotting from exile";
     if (actState === "retired") return "Yielded the seal";
-    return "Awaiting next turn";
+    return "Watching the basins";
   }
 
   const low = raw.toLowerCase();
   // Translate raw CLI/tool calls into plain English
   if (low.startsWith("silt ") || low.includes("silt ")) {
-    if (/\bsilt\s+(x|survey|status|map|inspect|world|brief|look)\b/.test(low)) return "Surveying realm & markets";
+    if (/\bsilt\s+(x|survey|status|map|inspect|world|brief|look)\b/.test(low)) {
+      if (/\bsettle\b/.test(low)) return "Chartering frontier settlement";
+      if (/\brepair\b/.test(low)) return "Repairing basin infrastructure";
+      if (/\b(plant_reeds|healers|quarantine|festival)\b/.test(low)) return "Issuing civic stewardship decree";
+      return "Surveying realm & markets";
+    }
     if (/\bpolicy\b/.test(low)) return "Setting border & tax policy";
     if (/\bdebase\b/.test(low)) return "Debasing sovereign currency";
     if (/\b(borrow|repay|default|debt|loan)\b/.test(low)) return "Managing sovereign debt";
@@ -263,60 +269,115 @@ function translateActivityDetail(detail, actState) {
   return raw.length > 48 ? `${raw.slice(0, 47)}…` : raw;
 }
 
-function formatMindStatus(actor, act) {
-  const st = String(act?.state || (actor?.active === false ? "retired" : "sleeping")).toLowerCase();
-  const stepStr = act?.step && act?.max_steps ? ` ${act.step}/${act.max_steps}` : "";
-  const errStr = act?.error_count && act.error_count > 1 ? `×${act.error_count}` : "";
+function isRunnerConnected(actor, act) {
+  if (!actor || actor.active === false || !act) return false;
+  const st = String(act.state || "").toLowerCase();
+  if (st !== "thinking" && st !== "tool" && st !== "sleeping") return false;
+  const isHistorical = Boolean(state.world?.is_historical || state.replayTick != null);
+  const staleSecs = act.stale_seconds != null && Number.isFinite(Number(act.stale_seconds))
+    ? Number(act.stale_seconds)
+    : null;
+  if (!isHistorical && (act.updated_at_epoch ?? 0) > 0 && staleSecs != null && staleSecs >= 120) {
+    return false;
+  }
+  return true;
+}
 
-  let badgeText = "● IDLE";
-  let badgeClass = "ms-sleeping";
+function formatMindStatus(actor, act) {
+  const isHistorical = Boolean(state.world?.is_historical || state.replayTick != null);
+  const staleSecs = act?.stale_seconds != null && Number.isFinite(Number(act.stale_seconds))
+    ? Number(act.stale_seconds)
+    : null;
+  const isStaleOffline = !isHistorical
+    && (act?.updated_at_epoch ?? 0) > 0
+    && staleSecs != null
+    && staleSecs >= 120;
+  const rawState = String(act?.state || (actor?.active === false ? "retired" : "idle")).toLowerCase();
+  const st = actor?.active === false
+    ? "retired"
+    : (rawState === "offline" || isStaleOffline)
+    ? "offline"
+    : rawState;
+  const stepParens = act?.step && act?.max_steps ? ` (${act.step}/${act.max_steps})` : "";
+  const errStr = act?.error_count && act.error_count > 1 ? ` ×${act.error_count}` : "";
+  const model = shortModelName(act?.model);
+  const tick = Number(state.world?.tick ?? 0);
+  const ticksToNextSeason = 30 - (tick % 30);
+
+  let badgeText = "◇ NO RUNNER";
+  let badgeHtml = esc(badgeText);
+  let badgeClass = "ms-idle act-idle";
+  let plainText = translateActivityDetail(act?.detail, st);
+
   switch (st) {
     case "thinking":
-      badgeText = `◉ THINK${stepStr}`;
-      badgeClass = "ms-thinking";
+      badgeText = `● THINKING${stepParens}`;
+      badgeHtml = `<span class="act-dot">●</span> THINKING${esc(stepParens)}`;
+      badgeClass = "ms-thinking act-thinking";
       break;
     case "tool":
-      badgeText = "⚙ ACTING";
-      badgeClass = "ms-tool";
+      badgeText = "● RUNNING CMD";
+      badgeHtml = `<span class="act-dot">●</span> RUNNING CMD`;
+      badgeClass = "ms-tool act-thinking";
       break;
+    case "sleeping": {
+      const fresh = staleSecs == null || staleSecs < 90;
+      const suffix = fresh ? "" : ` (${Math.round(staleSecs)}s)`;
+      badgeText = `● ONLINE · WATCHING${suffix}`;
+      badgeHtml = `<span class="act-dot">●</span> ONLINE · WATCHING${esc(suffix)}`;
+      badgeClass = "ms-sleeping act-online act-watching";
+      plainText = model
+        ? `${model} · next wake ~${ticksToNextSeason}t`
+        : `next wake ~${ticksToNextSeason}t`;
+      break;
+    }
     case "error":
-      badgeText = `▲ ERR${errStr}`;
-      badgeClass = "ms-error";
+      badgeText = `⚠ ERROR${errStr}`;
+      badgeHtml = esc(badgeText);
+      badgeClass = "ms-error act-error";
       break;
     case "backoff":
-      badgeText = "◌ BACKOFF";
-      badgeClass = "ms-backoff";
+      badgeText = "⚠ BACKOFF";
+      badgeHtml = esc(badgeText);
+      badgeClass = "ms-backoff act-backoff";
       break;
-    case "offline":
-      badgeText = "✖ OFFLINE";
-      badgeClass = "ms-offline";
+    case "offline": {
+      const ago = staleSecs != null && staleSecs > 0 ? ` (${Math.round(staleSecs)}s ago)` : "";
+      badgeText = `○ OFFLINE${ago}`;
+      badgeHtml = esc(badgeText);
+      badgeClass = "ms-offline act-offline";
+      plainText = model ? `${model} · no recent heartbeat` : translateActivityDetail(act?.detail, "offline");
       break;
+    }
     case "exiled":
       badgeText = "◇ EXILED";
+      badgeHtml = esc(badgeText);
       badgeClass = "ms-exiled";
       break;
     case "retired":
       badgeText = "† RETIRED";
+      badgeHtml = esc(badgeText);
       badgeClass = "ms-retired";
       break;
     default:
-      badgeText = "● IDLE";
-      badgeClass = "ms-sleeping";
+      badgeText = "◇ NO RUNNER";
+      badgeHtml = esc(badgeText);
+      badgeClass = "ms-idle act-idle";
+      plainText = "No LLM runner connected";
       break;
   }
 
-  const plainText = translateActivityDetail(act?.detail, st);
-  const model = shortModelName(act?.model);
   const rawParts = [];
   if (model) rawParts.push(`model=${model}`);
   if (act?.step && act?.max_steps) rawParts.push(`step=${act.step}/${act.max_steps}`);
   if (act?.error_count) rawParts.push(`errors=${act.error_count}`);
-  if (act?.stale_seconds != null && act.stale_seconds > 0) rawParts.push(`stale=${Math.round(act.stale_seconds)}s`);
+  if (staleSecs != null && staleSecs > 0) rawParts.push(`stale=${Math.round(staleSecs)}s`);
   if (act?.detail) rawParts.push(`raw="${act.detail}"`);
 
   return {
     state: st,
     badgeText,
+    badgeHtml,
     badgeClass,
     plainText,
     model,
@@ -1725,7 +1786,16 @@ function renderFactionRail() {
     }
   }
 
-  $("factions-count").textContent = `${actors.filter((a) => a.active !== false).length}/${actors.length}`;
+  const activeActors = actors.filter((a) => a.active !== false);
+  const onlineCount = activeActors.filter((a) => isRunnerConnected(a, getActorActivity(a))).length;
+  const totalRunners = activeActors.length || actors.length;
+  const countEl = $("factions-count");
+  if (countEl) {
+    countEl.textContent = `${onlineCount}/${totalRunners} ONLINE`;
+    countEl.classList.toggle("all-online", totalRunners > 0 && onlineCount === totalRunners);
+    countEl.classList.toggle("some-offline", totalRunners > 0 && onlineCount > 0 && onlineCount < totalRunners);
+    countEl.classList.toggle("none-online", totalRunners > 0 && onlineCount === 0);
+  }
 
   if (!actors.length) {
     rail.innerHTML = `<div class="empty-hint">No sovereign factions in basin.</div>`;
@@ -1774,7 +1844,7 @@ function renderFactionRail() {
                 <span class="realm-badge st-${esc(rStatus)}" data-actor-id="${a.id}" data-tip="realm_status">${esc(rLabel)}</span>
               </div>
               <div class="fc-mind">
-                <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${esc(mind.badgeText)}</span>
+                <span class="mind-tag ${mind.badgeClass}" data-actor-id="${a.id}" data-tip="agent_offline" ${mind.tipDetail ? `data-tip-detail="${esc(mind.tipDetail)}"` : ""}>${mind.badgeHtml}</span>
                 <span class="mind-detail" title="${esc(mind.plainText)}${mind.model ? ` (${mind.model})` : ""}">${esc(mind.plainText)}</span>
               </div>
             </div>

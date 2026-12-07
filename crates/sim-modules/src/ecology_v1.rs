@@ -91,10 +91,16 @@ impl SimModule for EcologyV1 {
                     gloss: "Abrasive silica winds grounding couriers".into(),
                 },
             ],
-            order_verbs: vec![OrderVerbSpec {
-                verb: "experiment".into(),
-                summary: "Run empirical field trial in region (region, action)".into(),
-            }],
+            order_verbs: vec![
+                OrderVerbSpec {
+                    verb: "experiment".into(),
+                    summary: "Run empirical field trial in region (region, action)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "repair_infra".into(),
+                    summary: "Repair pre-collapse sluices and relieve sluice_stress (region, amount?)".into(),
+                },
+            ],
             policy_predicates: vec![],
             policy_actions: vec![
                 ActionSpec {
@@ -138,36 +144,109 @@ impl SimModule for EcologyV1 {
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
-        if order.verb != "experiment" {
-            return None;
+        match order.verb.as_str() {
+            "experiment" => {
+                let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "missing region entity id".into(),
+                    });
+                };
+                let Some(action) = order.params.get("action").and_then(|v| v.as_str()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "missing experiment action tag".into(),
+                    });
+                };
+                if ctx.world.graph.region_controller.get(&rid).copied().flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor does not control target region".into(),
+                    });
+                }
+                self.next_exp_id += 1;
+                let eid = self.next_exp_id;
+                self.experiments.push(PendingExperiment {
+                    exp_id: eid,
+                    actor_id: order.actor_id,
+                    region_id: rid,
+                    action: action.to_string(),
+                    resolves_at_tick: ctx.tick + 4,
+                });
+                Some(OrderOutcome::Accepted {
+                    note: format!("exp:{eid} scheduled for tick {}", ctx.tick + 4),
+                })
+            }
+            "repair_infra" | "repair" => {
+                let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "missing region entity id".into(),
+                    });
+                };
+                if ctx.world.graph.region_controller.get(&rid).copied().flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor does not control target region".into(),
+                    });
+                }
+                let amount = order
+                    .params
+                    .get("amount")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(2)
+                    .clamp(1, 20);
+                let scale = (amount as f64 / 2.0).clamp(0.5, 3.0);
+                let Some(st) = self.regions.get_mut(&rid) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown region {rid}"),
+                    });
+                };
+                st.sluice_stress = (st.sluice_stress - 0.25 * scale).max(0.05);
+                let new_stress = st.sluice_stress;
+
+                if let Some(reg) = ctx.world.graph.regions.get(&rid) {
+                    let sids = reg.site_ids.clone();
+                    for sid in sids {
+                        if let Some(site) = ctx.world.graph.sites.get_mut(&sid) {
+                            if site.site_kind == SiteKind::Sluice {
+                                site.integrity = (site.integrity + 0.18 * scale).min(1.0);
+                                let recently_repaired = site
+                                    .biography
+                                    .last()
+                                    .map(|ev| {
+                                        ev.action == "repaired"
+                                            && ctx.tick.saturating_sub(ev.tick) < 30
+                                    })
+                                    .unwrap_or(false);
+                                if !recently_repaired {
+                                    push_site_biography(
+                                        site,
+                                        ctx.tick,
+                                        Some(order.actor_id),
+                                        "repaired",
+                                        format!(
+                                            "Sluice reinforced by salvage crews (integrity {:.2})",
+                                            site.integrity
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
+                    ctx.world
+                        .pending_stock_deltas
+                        .push((sid, ResourceKind::Salvage, -(amount * 2).min(20)));
+                }
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "repaired sluice infrastructure in {rid} (amount={amount}, stress={new_stress:.2})"
+                    ),
+                })
+            }
+            _ => None,
         }
-        let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
-            return Some(OrderOutcome::Rejected {
-                reason: "missing region entity id".into(),
-            });
-        };
-        let Some(action) = order.params.get("action").and_then(|v| v.as_str()) else {
-            return Some(OrderOutcome::Rejected {
-                reason: "missing experiment action tag".into(),
-            });
-        };
-        if ctx.world.graph.region_controller.get(&rid).copied().flatten() != Some(order.actor_id) {
-            return Some(OrderOutcome::Rejected {
-                reason: "actor does not control target region".into(),
-            });
-        }
-        self.next_exp_id += 1;
-        let eid = self.next_exp_id;
-        self.experiments.push(PendingExperiment {
-            exp_id: eid,
-            actor_id: order.actor_id,
-            region_id: rid,
-            action: action.to_string(),
-            resolves_at_tick: ctx.tick + 4,
-        });
-        Some(OrderOutcome::Accepted {
-            note: format!("exp:{eid} scheduled for tick {}", ctx.tick + 4),
-        })
     }
 
     fn apply_policy_action(&mut self, action: &PolicyAction, ctx: &mut PolicyCtx) -> bool {
@@ -257,14 +336,45 @@ impl SimModule for EcologyV1 {
                     }
                     let d_sal = st.salinity - prev_sal;
                     let d_sp = st.spore_density - prev_sp;
+                    let is_known_tag = exp.action.eq_ignore_ascii_case(&physics.alkali_remedy)
+                        || exp.action.eq_ignore_ascii_case(&physics.alkali_aggravant)
+                        || exp.action.eq_ignore_ascii_case(&physics.spore_stabilizer)
+                        || exp.action.eq_ignore_ascii_case(&physics.spore_blight_trigger);
+                    let sal_sym = if d_sal < -0.05 {
+                        " sym:-soil_crust_white"
+                    } else if d_sal > 0.05 {
+                        " sym:soil_crust_white"
+                    } else {
+                        ""
+                    };
+                    let spore_sym = if d_sp < -0.05 {
+                        " sym:-spore_amber_haze"
+                    } else if d_sp > 0.05 {
+                        " sym:spore_amber_haze"
+                    } else {
+                        ""
+                    };
+                    let empirical_note = if !is_known_tag {
+                        if st.spore_density > 0.45 && st.salinity > 0.40 {
+                            " | note: soil salinity & white crust showed no shift; airborne amber spores remained unaltered (try ash/fallow/leach/gypsum soil trials, brine/mist/smoke/chalk/shade spore protocols, or excavated ruin tablets)"
+                        } else if st.spore_density > 0.45 {
+                            " | note: soil salinity & white crust showed no shift; airborne amber spores remained unaltered (try brine/mist, smoke, chalk, or shade protocols, or excavated ruin tablets)"
+                        } else {
+                            " | note: soil salinity & white crust showed no shift; airborne amber spores remained unaltered (try ash, fallow, leach, or gypsum soil protocols, or excavated ruin tablets)"
+                        }
+                    } else {
+                        ""
+                    };
                     format!(
-                        "exp:{} act={} @{} -> obs:salinity={:+.2} obs:spores={:+.2}{}",
+                        "exp:{} act={} @{} -> obs:salinity={:+.2} obs:spores={:+.2}{}{}{}",
                         exp.exp_id,
                         exp.action,
                         exp.region_id,
                         d_sal,
                         d_sp,
-                        if d_sal < -0.05 { " sym:-soil_crust_white" } else if d_sal > 0.05 { " sym:soil_crust_white" } else { "" }
+                        sal_sym,
+                        spore_sym,
+                        empirical_note
                     )
                 } else {
                     format!("exp:{} failed: unknown region", exp.exp_id)

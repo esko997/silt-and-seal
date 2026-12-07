@@ -375,6 +375,13 @@ impl SimModule for PeopleV1 {
         let mut food_cost_by_region: BTreeMap<RegionId, i32> = BTreeMap::new();
         let mut food_price_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
         let mut under_construction_by_region: BTreeMap<RegionId, (u8, u8)> = BTreeMap::new();
+        let mut unrest_acc: BTreeMap<RegionId, (f64, usize)> = BTreeMap::new();
+        for est in world.graph.estates.values() {
+            let e = unrest_acc.entry(est.region_id).or_insert((0.0, 0));
+            e.0 += est.unrest;
+            e.1 += 1;
+        }
+        let mut target_mood_by_region: BTreeMap<RegionId, i8> = BTreeMap::new();
 
         for &rid in &rids {
             if let Some(sid) = world.graph.region_primary_site(rid) {
@@ -395,6 +402,34 @@ impl SimModule for PeopleV1 {
                     under_construction_by_region.insert(rid, (cell.x, cell.y));
                 }
             }
+            let fprice = food_price_by_region.get(&rid).copied().unwrap_or(1.0);
+            let avg_unrest = unrest_acc
+                .get(&rid)
+                .map(|&(s, c)| if c > 0 { s / (c as f64) } else { 0.15 })
+                .unwrap_or(0.15);
+            let active_ob = self.active_outbreak.get(&rid).copied().unwrap_or(false);
+            let has_storm = world
+                .truth
+                .entities
+                .get(&rid)
+                .map(|t| t.symptoms.contains("sym:glass_storm"))
+                .unwrap_or(false);
+            let mut base_target: i32 = 58;
+            if fprice <= 1.25 {
+                base_target += 6;
+            } else if fprice >= 2.2 {
+                base_target -= 14;
+            } else if fprice >= 1.6 {
+                base_target -= 7;
+            }
+            base_target -= (avg_unrest * 18.0).round() as i32;
+            if active_ob {
+                base_target -= 12;
+            }
+            if has_storm {
+                base_target -= 8;
+            }
+            target_mood_by_region.insert(rid, base_target.clamp(25, 65) as i8);
         }
 
         // Snapshot symptomatic citizens per region: (person_idx, home_x, home_y)
@@ -426,12 +461,45 @@ impl SimModule for PeopleV1 {
             p.thirst = p.thirst.saturating_add(5);
             p.energy = p.energy.saturating_sub(3);
 
+            let eq_base = target_mood_by_region
+                .get(&p.region_id)
+                .copied()
+                .unwrap_or(52) as i32;
+            let health_adj = if p.health > 200 {
+                4
+            } else if p.health < 140 {
+                -10
+            } else {
+                0
+            };
+            let stress_adj = -((p.stress as i32) / 6);
+            let trait_spread = ((p.id % 11) as i32) - 5;
+            let personal_target =
+                (eq_base + health_adj + stress_adj + trait_spread).clamp(15, 78) as i8;
+
             if p.hunger > 180 || p.thirst > 180 {
                 p.mood = p.mood.saturating_sub(3).max(-100);
                 p.stress = p.stress.saturating_add(3).min(100);
             } else if p.hunger < 90 && p.thirst < 90 && p.health > 180 {
-                p.mood = p.mood.saturating_add(1).min(100);
+                if p.mood < personal_target.saturating_add(8).min(85)
+                    && (tick + p.id as u64) % 3 == 0
+                {
+                    p.mood = p.mood.saturating_add(1).min(100);
+                }
                 p.stress = p.stress.saturating_sub(1);
+            }
+
+            // Gentle natural mood regression every 15 ticks toward living equilibrium target (~25..65 base)
+            if tick > 0 && tick % 15 == 0 {
+                if p.mood > personal_target.saturating_add(15) {
+                    p.mood = p.mood.saturating_sub(4).max(personal_target);
+                } else if p.mood > personal_target {
+                    p.mood = p.mood.saturating_sub(2).max(personal_target);
+                } else if p.mood < personal_target.saturating_sub(15) {
+                    p.mood = p.mood.saturating_add(3).min(personal_target);
+                } else if p.mood < personal_target {
+                    p.mood = p.mood.saturating_add(1).min(personal_target);
+                }
             }
 
             match p.infection_stage {
@@ -687,7 +755,7 @@ impl SimModule for PeopleV1 {
                             p.coin -= food_cost;
                         }
                         p.hunger = 12;
-                        p.mood = p.mood.saturating_add(6).min(100);
+                        p.mood = p.mood.saturating_add(3).min(95);
                     }
                     social_buckets
                         .entry((rid, p.x / 2, p.y / 2))
@@ -762,7 +830,7 @@ impl SimModule for PeopleV1 {
                 }
                 HumanFsmState::Socializing => {
                     if arrived {
-                        p.mood = p.mood.saturating_add(3).min(100);
+                        p.mood = p.mood.saturating_add(2).min(95);
                         p.stress = p.stress.saturating_sub(4);
                     }
                     social_buckets
@@ -829,7 +897,9 @@ impl SimModule for PeopleV1 {
                             | HumanRole::Guard
                             | HumanRole::Elder => {
                                 p.coin += 4;
-                                p.mood = p.mood.saturating_add(2).min(100);
+                                if p.mood < personal_target.saturating_add(12).min(90) {
+                                    p.mood = p.mood.saturating_add(1).min(95);
+                                }
                                 if p.role == HumanRole::Scribe && tick % 20 == 0 {
                                     let lit = world.region_literacy.entry(rid).or_insert(0.30);
                                     *lit = (*lit + 0.0005).min(0.95);
@@ -837,7 +907,9 @@ impl SimModule for PeopleV1 {
                             }
                             HumanRole::Healer => {
                                 p.coin += 3;
-                                p.mood = p.mood.saturating_add(2).min(100);
+                                if p.mood < personal_target.saturating_add(12).min(90) {
+                                    p.mood = p.mood.saturating_add(1).min(95);
+                                }
                             }
                         }
                     }
@@ -966,9 +1038,9 @@ impl SimModule for PeopleV1 {
                 );
 
                 world.people[a].add_or_strengthen_tie(id_b, TieKind::Friend, 8);
-                world.people[a].mood = world.people[a].mood.saturating_add(5).min(100);
+                world.people[a].mood = world.people[a].mood.saturating_add(2).min(95);
                 world.people[b].add_or_strengthen_tie(id_a, TieKind::Friend, 8);
-                world.people[b].mood = world.people[b].mood.saturating_add(5).min(100);
+                world.people[b].mood = world.people[b].mood.saturating_add(2).min(95);
 
                 // Airborne spread a -> b or b -> a
                 let pairs = [(stage_a, strain_a, b), (stage_b, strain_b, a)];
@@ -1083,13 +1155,23 @@ impl SimModule for PeopleV1 {
                     );
                 }
 
-                // Town Festival Held (grounded community joy calms unrest!)
+                // Town Festival Held (grounded post-harvest celebration with >= 120-tick cooldown & mood < 80 cap)
                 let fest_ready = self
                     .last_festival_tick
                     .get(&rid)
-                    .map(|&last| tick.saturating_sub(last) >= 60)
+                    .map(|&last| tick.saturating_sub(last) >= 120)
                     .unwrap_or(true);
-                if avg_mood >= 20 && sick_pct < 8 && tick >= 20 && fest_ready {
+                let post_harvest_window =
+                    matches!(world.season(), Season::SporeRains | Season::StaticCold)
+                        || food_price_by_region.get(&rid).copied().unwrap_or(1.5) <= 1.25;
+                if avg_mood >= 25
+                    && avg_mood < 80
+                    && sick_pct < 8
+                    && tick >= 60
+                    && fest_ready
+                    && post_harvest_window
+                    && ((tick / 20) + rid.0) % 3 == 0
+                {
                     self.last_festival_tick.insert(rid, tick);
                     festival_regions.push(rid);
                     for est in world.graph.estates.values_mut() {
@@ -1144,7 +1226,22 @@ impl SimModule for PeopleV1 {
                 }
                 id_to_idx.insert(p.id, idx);
                 p.age_seasons = p.age_seasons.saturating_add(1);
-                if p.age_seasons > 290 && p.health < 70 {
+                if p.age_seasons >= 260 {
+                    let wear: u8 = if p.age_seasons >= 320 { 10 } else { 4 };
+                    p.health = p.health.saturating_sub(wear);
+                }
+                let pass_prob: f64 = if p.age_seasons >= 400 {
+                    1.0
+                } else if p.age_seasons >= 360 {
+                    0.45
+                } else if p.age_seasons >= 320 {
+                    if p.health < 120 { 0.24 } else { 0.14 }
+                } else if p.age_seasons >= 260 {
+                    if p.health < 100 { 0.09 } else { 0.035 }
+                } else {
+                    0.0
+                };
+                if pass_prob > 0.0 && (pass_prob >= 1.0 || ctx.rng.gen_bool(pass_prob)) {
                     p.alive = false;
                     p.log_event(tick, "Passed away peacefully surrounded by kin");
                     let family_ids: Vec<u32> = p
@@ -1217,13 +1314,13 @@ impl SimModule for PeopleV1 {
                         .map(|&idx| world.people[idx].hunger as i32)
                         .sum::<i32>()
                         / count;
-                    if avg_mood >= 15 && avg_hunger < 110 {
+                    if avg_mood >= 10 && avg_hunger < 130 {
                         happy_hhs.push((members.len(), hh_id, members.clone()));
                     }
                 }
                 happy_hhs.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-                for (_, hh_id, members) in happy_hhs.into_iter().take(2) {
+                for (_, hh_id, members) in happy_hhs.into_iter().take(4) {
                     if alive_cnt >= 320 {
                         break;
                     }
@@ -1282,7 +1379,7 @@ impl SimModule for PeopleV1 {
                     let mut apprentice = Person {
                         id: new_id,
                         name: format!("{fname} {surname}"),
-                        age_seasons: 20,
+                        age_seasons: ctx.rng.gen_range(56u16..=72u16),
                         household_id: hh_id,
                         region_id: rid,
                         x: home_x,
@@ -1325,6 +1422,15 @@ impl SimModule for PeopleV1 {
                     }
                     world.people.push(apprentice);
                     alive_cnt += 1;
+                }
+            }
+        }
+
+        // 6. Waning Immunity across Decades (every 450 ticks)
+        if tick > 0 && tick % 450 == 0 {
+            for p in &mut world.people {
+                if p.alive && !p.immune_strains.is_empty() && ctx.rng.gen_bool(0.35) {
+                    p.immune_strains.remove(0);
                 }
             }
         }

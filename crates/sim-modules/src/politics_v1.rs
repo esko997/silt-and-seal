@@ -68,6 +68,10 @@ impl SimModule for PoliticsV1 {
                     verb: "abdicate".into(),
                     summary: "Retire permanently from the world with an epitaph (epitaph?)".into(),
                 },
+                OrderVerbSpec {
+                    verb: "settle_frontier".into(),
+                    summary: "Peacefully charter an unclaimed route-adjacent frontier town (region; 100 coin)".into(),
+                },
             ],
             policy_predicates: vec![],
             policy_actions: vec![
@@ -161,6 +165,20 @@ impl SimModule for PoliticsV1 {
                 } else {
                     (format!("Warden #{}", rep_id.0), None)
                 };
+                let tempted = ctx.rng.gen_bool(0.25);
+                let (rep_loyalty, rep_greed, rep_ambition) = if tempted {
+                    (
+                        ctx.rng.gen_range(0.44f64..0.56f64),
+                        ctx.rng.gen_range(0.54f64..0.70f64),
+                        ctx.rng.gen_range(0.54f64..0.70f64),
+                    )
+                } else {
+                    (
+                        ctx.rng.gen_range(0.58f64..0.86f64),
+                        ctx.rng.gen_range(0.14f64..0.42f64),
+                        ctx.rng.gen_range(0.20f64..0.58f64),
+                    )
+                };
                 let mut replacement = Character {
                     id: rep_id,
                     name: rep_name.clone(),
@@ -169,9 +187,9 @@ impl SimModule for PoliticsV1 {
                     office,
                     location_region_id: rid,
                     alive: true,
-                    loyalty: ctx.rng.gen_range(0.55..0.85),
-                    greed: ctx.rng.gen_range(0.15..0.55),
-                    ambition: ctx.rng.gen_range(0.20..0.60),
+                    loyalty: rep_loyalty,
+                    greed: rep_greed,
+                    ambition: rep_ambition,
                     self_preservation: ctx.rng.gen_range(0.55..0.90),
                     honor: ctx.rng.gen_range(0.30..0.75),
                     audit_fear: 0.35,
@@ -453,6 +471,254 @@ impl SimModule for PoliticsV1 {
                 );
                 Some(OrderOutcome::Accepted {
                     note: format!("abdicated: {epitaph}"),
+                })
+            }
+            "settle_frontier" | "settle" | "charter_town" => {
+                let Some(actor) = ctx.world.graph.actors.get(&order.actor_id) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "unknown actor".into(),
+                    });
+                };
+                if !actor.active || actor.actor_kind != ActorKind::Sovereign {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "settle_frontier requires an active Sovereign actor".into(),
+                    });
+                }
+                let actor_name = actor.name.clone();
+                let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "missing region id".into(),
+                    });
+                };
+                let Some(rname) = ctx.world.graph.regions.get(&rid).map(|r| r.name.clone()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown region {rid}"),
+                    });
+                };
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("{rname} ({rid}) is already controlled by a sovereign"),
+                    });
+                }
+                let has_adjacent_owned =
+                    ctx.world.graph.neighbor_regions(rid).into_iter().any(|nb| {
+                        ctx.world
+                            .graph
+                            .region_controller
+                            .get(&nb)
+                            .copied()
+                            .flatten()
+                            == Some(order.actor_id)
+                    });
+                if !has_adjacent_owned {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "actor must control at least one region route-adjacent to {rname} ({rid})"
+                        ),
+                    });
+                }
+                let hostile_army = ctx.world.graph.armies.values().any(|army| {
+                    if !army.active || army.strength <= 0 || army.location.current_region() != rid {
+                        return false;
+                    }
+                    if army.owner_actor_id == order.actor_id {
+                        return false;
+                    }
+                    let owner_kind = ctx
+                        .world
+                        .graph
+                        .actors
+                        .get(&army.owner_actor_id)
+                        .map(|a| a.actor_kind);
+                    if owner_kind == Some(ActorKind::Mercenary) {
+                        match ctx.world.merc_contracts.get(&army.owner_actor_id) {
+                            None => false, // uncontracted mercenary camp is neutral
+                            Some(contract) => contract.employer_actor_id != order.actor_id,
+                        }
+                    } else {
+                        true
+                    }
+                });
+                if hostile_army {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "cannot peacefully charter {rname} ({rid}) while a hostile army occupies the town"
+                        ),
+                    });
+                }
+                let cost = 100.0;
+                let treasury = ctx
+                    .world
+                    .currencies
+                    .get(&order.actor_id)
+                    .map(|c| c.treasury_coin)
+                    .unwrap_or(0.0);
+                if treasury < cost {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "insufficient treasury coin to charter {rname} ({treasury:.1} < {cost:.1})"
+                        ),
+                    });
+                }
+
+                // Deduct 100 coin and transfer peaceful control of region & its sites
+                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                    curr.treasury_coin = (curr.treasury_coin - cost).max(0.0);
+                }
+                ctx.world
+                    .graph
+                    .region_controller
+                    .insert(rid, Some(order.actor_id));
+                let site_ids = ctx.world.graph.regions[&rid].site_ids.clone();
+                for sid in site_ids {
+                    ctx.world
+                        .graph
+                        .site_controller
+                        .insert(sid, Some(order.actor_id));
+                    if let Some(site) = ctx.world.graph.sites.get_mut(&sid) {
+                        site.biography.push(ProvenanceEvent {
+                            tick: ctx.tick,
+                            actor: Some(order.actor_id),
+                            action: "chartered".into(),
+                            detail: format!("Peacefully chartered into {actor_name}"),
+                        });
+                        if site.biography.len() > 12 {
+                            let excess = site.biography.len() - 12;
+                            site.biography.drain(0..excess);
+                        }
+                    }
+                }
+                for est in ctx.world.graph.estates.values_mut() {
+                    if est.region_id == rid {
+                        est.unrest = (est.unrest - 0.08).max(0.04);
+                        est.loyalty = (est.loyalty + 0.08).min(0.92);
+                    }
+                }
+
+                // Elevate a real living citizen of the frontier town to serve as Governor
+                let gov_id = ctx.world.graph.alloc_id();
+                let estate_id = ctx
+                    .world
+                    .graph
+                    .estates
+                    .values()
+                    .find(|e| e.region_id == rid && e.estate_kind == EstateKind::WaterGuild)
+                    .map(|e| e.id);
+                let pidx = ctx
+                    .world
+                    .people
+                    .iter()
+                    .position(|p| {
+                        p.alive
+                            && p.region_id == rid
+                            && matches!(p.role, HumanRole::Elder | HumanRole::Scribe)
+                    })
+                    .or_else(|| {
+                        ctx.world
+                            .people
+                            .iter()
+                            .position(|p| p.alive && p.region_id == rid)
+                    });
+                let (gov_name, gov_person_id) = if let Some(idx) = pidx {
+                    let person = &mut ctx.world.people[idx];
+                    person.role = HumanRole::Elder;
+                    person.log_event(
+                        ctx.tick,
+                        format!("Elevated to Governor of {rname} under {actor_name}'s charter"),
+                    );
+                    (person.name.clone(), Some(person.id))
+                } else {
+                    (format!("Charter Warden #{}", gov_id.0), None)
+                };
+
+                let tempted = ctx.rng.gen_bool(0.25);
+                let (loyalty, greed, ambition) = if tempted {
+                    (
+                        ctx.rng.gen_range(0.42f64..0.54f64),
+                        ctx.rng.gen_range(0.54f64..0.70f64),
+                        ctx.rng.gen_range(0.54f64..0.70f64),
+                    )
+                } else {
+                    (
+                        ctx.rng.gen_range(0.60f64..0.88f64),
+                        ctx.rng.gen_range(0.14f64..0.42f64),
+                        ctx.rng.gen_range(0.18f64..0.56f64),
+                    )
+                };
+                let mut governor = Character {
+                    id: gov_id,
+                    name: gov_name.clone(),
+                    home_actor_id: order.actor_id,
+                    estate_id,
+                    office: OfficeKind::Governor,
+                    location_region_id: rid,
+                    alive: true,
+                    loyalty,
+                    greed,
+                    ambition,
+                    self_preservation: ctx.rng.gen_range(0.25..0.72),
+                    honor: ctx.rng.gen_range(0.40..0.85),
+                    audit_fear: 0.10,
+                    plotting_coup: false,
+                    secret_food_stash: 0,
+                    secret_coin_stash: 0.0,
+                    memories: Vec::new(),
+                    person_id: gov_person_id,
+                };
+                governor.push_memory(
+                    ctx.tick,
+                    MemoryKind::ReceivedPatronage,
+                    estate_id,
+                    format!("Chartered as Governor of {rname} by {actor_name}"),
+                );
+                ctx.world.graph.characters.insert(gov_id, governor);
+                ctx.world
+                    .graph
+                    .office_assignment
+                    .insert((rid, OfficeKind::Governor), gov_id);
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::SuccessionAppointed,
+                    gov_id,
+                    vec![order.actor_id, rid],
+                    serde_json::json!({
+                        "name": gov_name,
+                        "region": rid,
+                        "estate": estate_id,
+                    }),
+                    ChronicleTier::Minor,
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "politics.v1",
+                    EventKind::CitizenMilestone,
+                    rid,
+                    vec![order.actor_id, gov_id],
+                    serde_json::json!({
+                        "region": rid,
+                        "actor": order.actor_id,
+                        "governor": gov_id,
+                        "summary": format!(
+                            "CHARTER: {actor_name} peacefully chartered frontier town {rname}; citizen {gov_name} elevated as Governor."
+                        ),
+                    }),
+                    ChronicleTier::Historic,
+                );
+
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "peacefully chartered frontier town {rname} ({rid}) for 100 coin; {gov_name} ({gov_id}) elevated as Governor"
+                    ),
                 })
             }
             _ => None,

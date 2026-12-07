@@ -1913,4 +1913,328 @@ mod tests {
             "expected uncontracted mercenary camp to self-sustain its own supply"
         );
     }
+
+    #[test]
+    fn settle_frontier_peaceful_incorporation_and_guards() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("settle_frontier_test", 50505, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let mut sovs = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id);
+        let sov_a = sovs.next().expect("expected first sovereign");
+        let sov_b = sovs.next().expect("expected second sovereign");
+
+        let own_a = engine.world.graph.actor_regions(sov_a);
+        let frontier_rid = own_a
+            .iter()
+            .flat_map(|&r| engine.world.graph.neighbor_regions(r))
+            .find(|nb| {
+                engine
+                    .world
+                    .graph
+                    .region_controller
+                    .get(nb)
+                    .copied()
+                    .flatten()
+                    .is_none()
+            })
+            .unwrap_or_else(|| {
+                let nb = engine.world.graph.neighbor_regions(own_a[0])[0];
+                engine.world.graph.region_controller.insert(nb, None);
+                nb
+            });
+
+        if let Some(curr) = engine.world.currencies.get_mut(&sov_a) {
+            curr.treasury_coin = 250.0;
+        }
+
+        // 1. Hostile rival army stationed in frontier town must block peaceful chartering
+        let rival_army_id = engine
+            .world
+            .graph
+            .armies
+            .values()
+            .find(|a| a.active && a.owner_actor_id == sov_b)
+            .map(|a| a.id)
+            .expect("expected active rival army");
+        let orig_loc = engine.world.graph.armies[&rival_army_id].location.clone();
+        engine.world.graph.armies.get_mut(&rival_army_id).unwrap().location =
+            EntityLocation::InRegion {
+                region_id: frontier_rid,
+            };
+
+        let mut blocked_params = BTreeMap::new();
+        blocked_params.insert("region".into(), FieldValue::Entity(frontier_rid));
+        engine.submit_order(sov_a, "settle_frontier", blocked_params);
+        engine.step_n(1);
+
+        assert_eq!(
+            engine
+                .world
+                .graph
+                .region_controller
+                .get(&frontier_rid)
+                .copied()
+                .flatten(),
+            None,
+            "hostile army must block peaceful frontier settlement"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == sov_a
+                    && e.payload["verb"] == "settle_frontier"
+            }),
+            "expected OrderRejected when hostile army occupies frontier town"
+        );
+
+        // 2. Once hostile army leaves, peaceful chartering succeeds, deducts 100 coin, and elevates a real citizen Governor
+        engine.world.graph.armies.get_mut(&rival_army_id).unwrap().location = orig_loc;
+        let treasury_before = engine.world.currencies[&sov_a].treasury_coin;
+
+        let mut ok_params = BTreeMap::new();
+        ok_params.insert("region".into(), FieldValue::Entity(frontier_rid));
+        engine.submit_order(sov_a, "settle_frontier", ok_params);
+        engine.step_n(1);
+
+        assert_eq!(
+            engine
+                .world
+                .graph
+                .region_controller
+                .get(&frontier_rid)
+                .copied()
+                .flatten(),
+            Some(sov_a),
+            "expected frontier region {frontier_rid} to transfer peacefully to {sov_a}"
+        );
+        let treasury_after = engine.world.currencies[&sov_a].treasury_coin;
+        assert!(
+            treasury_after <= treasury_before - 50.0,
+            "expected 100 coin charter cost deducted ({treasury_before:.1} -> {treasury_after:.1})"
+        );
+        let gov_id = engine
+            .world
+            .graph
+            .office_assignment
+            .get(&(frontier_rid, OfficeKind::Governor))
+            .copied()
+            .expect("expected elevated Governor in chartered frontier town");
+        let gov = &engine.world.graph.characters[&gov_id];
+        assert_eq!(gov.home_actor_id, sov_a);
+        assert!(
+            gov.person_id.is_some(),
+            "expected frontier Governor to be linked to a real living citizen"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderExecuted
+                    && e.primary_entity == sov_a
+                    && e.payload["verb"] == "settle_frontier"
+            }),
+            "expected OrderExecuted for settle_frontier"
+        );
+    }
+
+    #[test]
+    fn sluice_tile_cap_rejects_fifth_sluice_and_repair_works() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("sluice_cap_test", 60606, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine.world.graph.actor_regions(actor_id)[0];
+        if let Some(curr) = engine.world.currencies.get_mut(&actor_id) {
+            curr.treasury_coin = 800.0;
+        }
+
+        // Fill up to 4 Sluice tiles in the region
+        let existing = engine
+            .world
+            .districts
+            .get(&rid)
+            .map(|g| {
+                g.cells
+                    .iter()
+                    .filter(|c| c.kind == DistrictTileKind::Sluice)
+                    .count()
+            })
+            .unwrap_or(0);
+        for _ in existing..4 {
+            let mut p = BTreeMap::new();
+            p.insert("region".into(), FieldValue::Entity(rid));
+            p.insert("kind".into(), FieldValue::Text("sluice".into()));
+            engine.submit_order(actor_id, "zone_tile", p);
+            engine.step_n(1);
+        }
+        let count_at_cap = engine.world.districts[&rid]
+            .cells
+            .iter()
+            .filter(|c| c.kind == DistrictTileKind::Sluice)
+            .count();
+        assert_eq!(count_at_cap, 4, "expected exactly 4 sluice tiles at cap");
+
+        // 5th sluice must be rejected with clear repair hint
+        let mut extra = BTreeMap::new();
+        extra.insert("region".into(), FieldValue::Entity(rid));
+        extra.insert("kind".into(), FieldValue::Text("sluice".into()));
+        engine.submit_order(actor_id, "zone_tile", extra);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == actor_id
+                    && e.payload["reason"]
+                        .as_str()
+                        .map(|r| r.contains("max sluice tiles (4)") && r.contains("! repair"))
+                        .unwrap_or(false)
+            }),
+            "expected 5th sluice tile to be rejected with '! repair' hint"
+        );
+
+        // Direct `repair_infra` order must succeed cleanly
+        let mut rep = BTreeMap::new();
+        rep.insert("region".into(), FieldValue::Entity(rid));
+        rep.insert("amount".into(), FieldValue::Int(2));
+        engine.submit_order(actor_id, "repair_infra", rep);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderExecuted
+                    && e.primary_entity == actor_id
+                    && e.payload["verb"] == "repair_infra"
+            }),
+            "expected direct repair_infra order to execute cleanly"
+        );
+    }
+
+    #[test]
+    fn mood_equilibrium_regression_and_festival_cooldown() {
+        let cfg = LegendsConfig {
+            region_count: 6,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("mood_eq_test", 70707, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let rid = *engine.world.graph.regions.keys().next().unwrap();
+        for p in &mut engine.world.people {
+            if p.alive && p.region_id == rid {
+                p.mood = 100;
+            }
+        }
+
+        // Run 240 ticks and verify mood regresses naturally below 95 instead of pegging at +100
+        engine.step_n(240);
+
+        let alive: Vec<&Person> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid)
+            .collect();
+        assert!(!alive.is_empty());
+        let avg_mood: f64 =
+            alive.iter().map(|p| p.mood as f64).sum::<f64>() / (alive.len() as f64);
+        assert!(
+            avg_mood < 95.0,
+            "expected natural mood regression away from +100 ceiling (got avg_mood={avg_mood:.2})"
+        );
+        assert!(
+            avg_mood >= 20.0,
+            "expected healthy baseline mood above 20 (got avg_mood={avg_mood:.2})"
+        );
+
+        // Verify per-region festival cooldown (>= 120 ticks between spontaneous TownFestivalHeld events)
+        let mut last_by_region: BTreeMap<RegionId, u64> = BTreeMap::new();
+        for ev in engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::TownFestivalHeld)
+        {
+            if let Some(prev) = last_by_region.insert(ev.primary_entity, ev.tick) {
+                assert!(
+                    ev.tick.saturating_sub(prev) >= 120,
+                    "festival cooldown violated in {}: prev={} cur={}",
+                    ev.primary_entity,
+                    prev,
+                    ev.tick
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ruin_tablets_include_spore_stabilizer_and_unknown_exp_gives_feedback() {
+        for region_count in [4usize, 6usize] {
+            let cfg = LegendsConfig {
+                region_count,
+                actor_count: 2,
+                prehistory_years: 100,
+            };
+            let (w, _b) = LegendsGenerator::generate("ruin_clue_test", 80808, &cfg);
+            let expected_clue = format!("obs:spore_stabilizer={}", w.physics.spore_stabilizer);
+            let has_spore_tablet = w.graph.archives.values().any(|arc| {
+                arc.entries.values().any(|entry| {
+                    entry.kind == EntryKind::RuinFragment
+                        && entry.body.contains(&expected_clue)
+                        && entry.body.contains("sym:spore_amber_haze")
+                })
+            });
+            assert!(
+                has_spore_tablet,
+                "expected at least one RuinFragment tablet hinting at spore_stabilizer in {region_count}-region world"
+            );
+        }
+
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("exp_feedback_test", 90909, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected sovereign");
+        let rid = engine.world.graph.actor_regions(actor_id)[0];
+
+        let mut p = BTreeMap::new();
+        p.insert("region".into(), FieldValue::Entity(rid));
+        p.insert("action".into(), FieldValue::Text("mystery_tea".into()));
+        engine.submit_order(actor_id, "experiment", p);
+        engine.step_n(5);
+
+        let log = &engine.world.ledgers[&actor_id].experiment_log;
+        let line = log
+            .last()
+            .expect("expected resolved experiment entry in actor ledger");
+        assert!(
+            line.contains("soil salinity & white crust showed no shift"),
+            "expected informative empirical feedback on unknown exp(), got: {line}"
+        );
+        assert!(
+            !line.contains(&engine.world.physics.spore_stabilizer)
+                && !line.contains(&engine.world.physics.alkali_remedy),
+            "unknown exp() feedback must not leak exact hidden remedy tags: {line}"
+        );
+    }
 }
