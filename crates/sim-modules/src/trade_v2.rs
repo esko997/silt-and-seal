@@ -704,7 +704,26 @@ impl TradeV2Module {
             };
 
             let mode = best_supply_mode(world, orig);
-            let transport_cost = transport_cost_for_mode(mode);
+            let slope_surcharge = if world.worldmap.is_initialized() {
+                let mw = world.worldmap.width.saturating_sub(1);
+                let mh = world.worldmap.height.saturating_sub(1);
+                let (ox, oy) = settlement_coords(world, orig);
+                let (dx, dy) = settlement_coords(world, dest);
+                let mx = ((ox as u32 + dx as u32) / 2) as u16;
+                let my = ((oy as u32 + dy as u32) / 2) as u16;
+                let e_orig = world.worldmap.get_elevation(ox.min(mw), oy.min(mh)) as f64;
+                let e_dest = world.worldmap.get_elevation(dx.min(mw), dy.min(mh)) as f64;
+                let e_mid = world.worldmap.get_elevation(mx.min(mw), my.min(mh)) as f64;
+                let avg_elev = (e_orig + e_dest + e_mid) / 3.0;
+                if avg_elev > 130.0 {
+                    round2((avg_elev - 130.0) * 0.008)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            let transport_cost = round2(transport_cost_for_mode(mode) + slope_surcharge);
             let orig_fx = world
                 .currencies
                 .get(&seller)
@@ -890,9 +909,26 @@ impl TradeV2Module {
             }
 
             let last_idx = cv.route_tiles.len().saturating_sub(1);
-            let prev_idx = cv.route_idx;
-            let step = cv.mode.tiles_per_tick().max(1);
-            cv.route_idx = (cv.route_idx + step).min(last_idx);
+            let prev_idx = cv.route_idx.min(last_idx);
+            let mut step = cv.mode.tiles_per_tick().max(1);
+            if step > 1 && world.worldmap.is_initialized() && prev_idx < last_idx {
+                let mw = world.worldmap.width.saturating_sub(1);
+                let mh = world.worldmap.height.saturating_sub(1);
+                let (cx, cy) = cv.route_tiles[prev_idx];
+                let cur_elev = world.worldmap.get_elevation(cx.min(mw), cy.min(mh));
+                let next_tile_idx = (prev_idx + 1).min(last_idx);
+                let (nx, ny) = cv.route_tiles[next_tile_idx];
+                let next_elev = world.worldmap.get_elevation(nx.min(mw), ny.min(mh));
+                let peek_idx = (prev_idx + step).min(last_idx);
+                let (px, py) = cv.route_tiles[peek_idx];
+                let peek_elev = world.worldmap.get_elevation(px.min(mw), py.min(mh));
+                if next_elev.saturating_sub(cur_elev) >= 14
+                    || peek_elev.saturating_sub(cur_elev) >= 14
+                {
+                    step = (step - 1).max(1);
+                }
+            }
+            cv.route_idx = (prev_idx + step).min(last_idx);
             let (tx, ty) = cv.route_tiles[cv.route_idx];
             cv.x = tx as f32;
             cv.y = ty as f32;

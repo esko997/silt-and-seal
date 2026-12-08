@@ -4578,6 +4578,14 @@ body.observatory-mode #auth-wrap:not(.open) {
   font-weight: 700;
   box-shadow: 0 0 8px rgba(76, 245, 255, 0.28);
 }
+#wm-toggle-topo.active,
+#wm-toggle-topo.wm-overlay-on {
+  background: #1c241e;
+  border-color: #d8c89c;
+  color: #f4f0e4;
+  font-weight: 700;
+  box-shadow: 0 0 8px rgba(216, 200, 156, 0.24);
+}
 #wm-toggle-borders.active,
 #wm-toggle-borders.wm-overlay-on {
   background: #2b1d12;

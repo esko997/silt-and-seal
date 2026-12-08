@@ -833,7 +833,11 @@ impl SimModule for WorkplacesV2Module {
                         // Renewable Extractors: bounded by real soil fertility, forest tiles, or herds!
                         WorkplaceKind::FarmPlot => {
                             let fert = avg_local_fertility(&ctx.world.worldmap, ax, ay);
-                            let cap = fert / 20;
+                            let mut cap = fert / 20;
+                            let anchor_elev = ctx.world.worldmap.get_elevation(ax, ay);
+                            if anchor_elev >= 175 && cap > 0 {
+                                cap = ((cap * 85) / 100).max(1);
+                            }
                             let extracted = desired.min(cap);
                             if extracted > 0 {
                                 let inv = ctx.world.region_inventories.entry(wp_region).or_default();
@@ -1313,6 +1317,10 @@ impl SimModule for WorkplacesV2Module {
             let is_winter = ctx.world.season() == Season::StaticCold;
             let mut unheated_winter_regions: BTreeSet<RegionId> = BTreeSet::new();
             for (rid, pop_cnt) in pop_by_region {
+                let anchor_elev = anchor_by_region
+                    .get(&rid)
+                    .map(|&(ax, ay)| ctx.world.worldmap.get_elevation(ax, ay))
+                    .unwrap_or(80);
                 let inv = ctx.world.region_inventories.entry(rid).or_default();
                 let food_need = (pop_cnt / 8).clamp(2, 4);
                 let ate_bread = inv.take_up_to(CommodityKind::Bread, food_need);
@@ -1329,9 +1337,12 @@ impl SimModule for WorkplacesV2Module {
                 }
 
                 if is_winter {
-                    let heat_coal = inv.take_up_to(CommodityKind::Coal, 2);
-                    let heat_wood =
-                        inv.take_up_to(CommodityKind::Timber, 2u32.saturating_sub(heat_coal));
+                    let heat_need: u32 = if anchor_elev >= 165 { 3 } else { 2 };
+                    let heat_coal = inv.take_up_to(CommodityKind::Coal, heat_need);
+                    let heat_wood = inv.take_up_to(
+                        CommodityKind::Timber,
+                        heat_need.saturating_sub(heat_coal),
+                    );
                     let total_heat = heat_coal + heat_wood;
                     if total_heat > 0 {
                         inv.consumed_total = inv.consumed_total.saturating_add(total_heat as u64);
@@ -1341,7 +1352,7 @@ impl SimModule for WorkplacesV2Module {
                             .sunk_consumed
                             .saturating_add(total_heat as u64);
                     }
-                    if total_heat < 2 {
+                    if total_heat < heat_need {
                         unheated_winter_regions.insert(rid);
                         record_stall(
                             inv,

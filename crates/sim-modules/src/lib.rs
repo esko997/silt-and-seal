@@ -8307,4 +8307,695 @@ mod tests {
             "expected Notable blueprint_licensed CitizenMilestone event"
         );
     }
+
+    #[test]
+    fn v25_sculpted_worldmap_has_mountain_ranges_passes_valleys_and_sunken_basin() {
+        let cfg = LegendsConfig {
+            region_count: 8,
+            actor_count: 4,
+            prehistory_years: 120,
+        };
+        let (w, b) = LegendsGenerator::generate("v25_topo_test", 92501, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let wm = &engine.world.worldmap;
+        assert!(wm.is_initialized());
+
+        // 1. NE Ironspine Massif: twin ridges peaking 215..=250 + carved highland basin around (212, 48) (~135..=165)
+        let mut ne_max = 0u8;
+        for y in 12..108u16 {
+            for x in 148..248u16 {
+                let e = wm.get_elevation(x, y);
+                if e > ne_max {
+                    ne_max = e;
+                }
+            }
+        }
+        assert!(
+            (215..=250).contains(&ne_max),
+            "expected NE Ironspine Massif peaks in 215..=250, got {ne_max}"
+        );
+        let ne_basin_elev = wm.get_elevation(212, 48);
+        assert!(
+            (135..=165).contains(&ne_basin_elev),
+            "expected carved NE highland basin at (212,48) in 135..=165, got {ne_basin_elev}"
+        );
+
+        // 2. Central Continental Escarpment & Mesas broken by 3 clean natural mountain passes (x ~ 66, 128, 188)
+        let mut mesa_max = 0u8;
+        for &(mx, my) in &[(96u16, 118u16), (158, 130), (34, 105), (220, 142)] {
+            mesa_max = mesa_max.max(wm.get_elevation(mx, my));
+        }
+        assert!(
+            mesa_max >= 155,
+            "expected Central Escarpment mesas >= 155, got {mesa_max}"
+        );
+        for &px in &[66u16, 128, 188] {
+            let py = (124 + (px as i32 - 128) / 5) as u16;
+            let pass_elev = wm.get_elevation(px, py);
+            assert!(
+                pass_elev <= 90,
+                "expected clean natural pass at ({px},{py}) <= 90, got {pass_elev}"
+            );
+        }
+
+        // 3. SW Timber Foothills (elev 75..=140 away from river channel)
+        let mut sw_foothill_samples = 0usize;
+        for y in 156..204u16 {
+            for x in 20..52u16 {
+                let e = wm.get_elevation(x, y);
+                if (75..=140).contains(&e) {
+                    sw_foothill_samples += 1;
+                }
+            }
+        }
+        assert!(
+            sw_foothill_samples >= 200,
+            "expected broad SW terraced timber foothills (75..=140), got {sw_foothill_samples}"
+        );
+
+        // 4. SE Sunken Oil & Salt Basin (26..=72) ringed by wind-carved rimrocks (135..=178)
+        let se_floor = wm.get_elevation(206, 198);
+        assert!(
+            (26..=72).contains(&se_floor),
+            "expected SE sunken basin depression at (206,198) in 26..=72, got {se_floor}"
+        );
+        let mut rim_max = 0u8;
+        for y in 146..212u16 {
+            for x in 152..220u16 {
+                let dx = x as i32 - 208;
+                let dy = y as i32 - 198;
+                let d2 = dx * dx + dy * dy;
+                if (40 * 40..=54 * 54).contains(&d2) && (dx < 10 || dy < 10) {
+                    rim_max = rim_max.max(wm.get_elevation(x, y));
+                }
+            }
+        }
+        assert!(
+            (135..=210).contains(&rim_max),
+            "expected SE perimeter rimrocks in 135..=210, got {rim_max}"
+        );
+
+        // 5. Carved river channels stay low (<= 42)
+        let mut river_tiles = 0usize;
+        for y in 20..240u16 {
+            for x in 10..246u16 {
+                if wm.get_biome(x, y) == BIOME_RIVER_WATER {
+                    river_tiles += 1;
+                    assert!(
+                        wm.get_elevation(x, y) <= 42,
+                        "expected carved river channel <= 42 at ({x},{y}), got {}",
+                        wm.get_elevation(x, y)
+                    );
+                }
+            }
+        }
+        assert!(river_tiles > 200);
+
+        // 6. Pass-seeking road corridor bends around central mesa ridge toward lower elevation
+        let mesa_peak_elev = wm.get_elevation(100, 118);
+        let mut map_clone = wm.clone();
+        let r0 = *engine.world.graph.regions.keys().next().unwrap();
+        let r1 = *engine.world.graph.regions.keys().nth(1).unwrap();
+        let corr = stamp_road_corridor_between(
+            &mut map_clone,
+            0xBEEF_2501,
+            r0,
+            (100, 94),
+            r1,
+            (100, 152),
+            RouteKind::Road,
+        );
+        assert!(corr.tiles.len() >= 2 && corr.length > 0);
+        let avg_corr_elev: u32 = corr
+            .tiles
+            .iter()
+            .map(|&(tx, ty)| map_clone.get_elevation(tx, ty) as u32)
+            .sum::<u32>()
+            / (corr.tiles.len() as u32);
+        assert!(
+            avg_corr_elev < mesa_peak_elev as u32,
+            "expected pass-seeking corridor avg elevation ({avg_corr_elev}) < mesa peak ({mesa_peak_elev})"
+        );
+
+        // 7. found_city rejects extreme impassable cliff peaks (>230)
+        let actor_a = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .unwrap();
+        let cap_a = engine.world.graph.actor_capital_region(actor_a).unwrap();
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(cap_a)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+        let peak_x = (ax + 34).min(230);
+        let peak_y = (ay + 34).min(230);
+        engine.world.worldmap.set_biome(peak_x, peak_y, BIOME_HIGHLAND_STONE);
+        engine.world.worldmap.set_elevation(peak_x, peak_y, 242);
+
+        let mut city_p = BTreeMap::new();
+        city_p.insert("x".into(), FieldValue::Int(peak_x as i64));
+        city_p.insert("y".into(), FieldValue::Int(peak_y as i64));
+        city_p.insert("name".into(), FieldValue::Text("Needle Peak".into()));
+        engine.submit_order(actor_a, "found_city", city_p);
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "found_city"
+                    && e.payload["reason"]
+                        .as_str()
+                        .is_some_and(|r| r.contains("elevation too extreme for settlement (>230)"))
+            }),
+            "expected found_city on elev 242 cliff peak to be rejected"
+        );
+    }
+
+    #[test]
+    fn v25_hydro_head_scales_watermill_and_dynamo_watts_with_real_elevation_drop() {
+        let cfg = LegendsConfig::default();
+        let (w_flat, b_flat) = LegendsGenerator::generate("v25_hydro_flat", 92502, &cfg);
+        let mut e_flat = SimEngine::new(w_flat, b_flat, default_v1_modules());
+        let (w_gorge, b_gorge) = LegendsGenerator::generate("v25_hydro_gorge", 92502, &cfg);
+        let mut e_gorge = SimEngine::new(w_gorge, b_gorge, default_v1_modules());
+
+        let actor_a = e_flat
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .unwrap();
+        let rid = e_flat.world.graph.actor_capital_region(actor_a).unwrap();
+        let (ax, ay) = e_flat
+            .world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+
+        // Sculpt flat delta topography (drop = 8) on e_flat vs steep highland river gorge (drop = 182) on e_gorge
+        let x0 = ax.saturating_sub(18);
+        let x1 = (ax + 18).min(255);
+        let y0 = ay.saturating_sub(18);
+        let y1 = (ay + 18).min(255);
+        for ty in y0..=y1 {
+            for tx in x0..=x1 {
+                e_flat.world.worldmap.set_biome(tx, ty, BIOME_ALLUVIAL_PLAIN);
+                e_flat.world.worldmap.set_elevation(tx, ty, 50);
+                e_gorge.world.worldmap.set_biome(tx, ty, BIOME_HIGHLAND_STONE);
+                e_gorge.world.worldmap.set_elevation(tx, ty, 120);
+            }
+        }
+        e_flat.world.worldmap.set_biome(ax + 2, ay, BIOME_RIVER_WATER);
+        e_flat.world.worldmap.set_elevation(ax + 2, ay, 42);
+        e_gorge.world.worldmap.set_biome(ax + 2, ay, BIOME_RIVER_WATER);
+        e_gorge.world.worldmap.set_elevation(ax + 2, ay, 28);
+        e_gorge.world.worldmap.set_elevation(ax + 4, ay, 210);
+
+        let mult_flat = tech_v2::local_hydro_head_multiplier(&e_flat.world, rid);
+        let mult_gorge = tech_v2::local_hydro_head_multiplier(&e_gorge.world, rid);
+        assert!(
+            (0.85..=0.92).contains(&mult_flat),
+            "expected flat delta hydro head ~0.88x, got {mult_flat:.3}"
+        );
+        assert!(
+            (mult_gorge - 1.40).abs() < 1e-6,
+            "expected steep gorge hydro head 1.40x, got {mult_gorge:.3}"
+        );
+
+        let deps = &[DEPOSIT_IRON_ORE, DEPOSIT_COPPER_ORE, DEPOSIT_COAL_SEAM];
+        let skills = &[
+            ("wood_carpentry", 40),
+            ("millwrighting", 55),
+            ("metal_smelting", 60),
+            ("kiln_firing", 50),
+        ];
+        grant_test_tech_prereqs(&mut e_flat.world, rid, deps, skills);
+        grant_test_tech_prereqs(&mut e_gorge.world, rid, deps, skills);
+
+        for preset in ["watermill", "hydro_dynamo", "steam_piston"] {
+            let mut p1 = BTreeMap::new();
+            p1.insert("region".into(), FieldValue::Entity(rid));
+            p1.insert("preset".into(), FieldValue::Text(preset.into()));
+            e_flat.submit_order(actor_a, "prototype", p1.clone());
+            e_gorge.submit_order(actor_a, "prototype", p1);
+        }
+        e_flat.step_n(1);
+        e_gorge.step_n(1);
+
+        let flat_wm = e_flat
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.domain == TechDomain::HydroMechanical)
+            .expect("expected flat watermill blueprint");
+        let gorge_wm = e_gorge
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.domain == TechDomain::HydroMechanical)
+            .expect("expected gorge watermill blueprint");
+        assert!(
+            gorge_wm.power_watts > flat_wm.power_watts + 400,
+            "expected gorge watermill ({}W) >> flat watermill ({}W)",
+            gorge_wm.power_watts,
+            flat_wm.power_watts
+        );
+
+        let flat_hd = e_flat
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.domain == TechDomain::ElectricalGrid)
+            .expect("expected flat hydro dynamo blueprint");
+        let gorge_hd = e_gorge
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.domain == TechDomain::ElectricalGrid)
+            .expect("expected gorge hydro dynamo blueprint");
+        assert!(
+            gorge_hd.power_watts > flat_hd.power_watts + 400
+                && gorge_hd.grid_watts > flat_hd.grid_watts + 350,
+            "expected gorge hydro dynamo ({}W/{}W grid) >> flat ({}W/{}W grid)",
+            gorge_hd.power_watts,
+            gorge_hd.grid_watts,
+            flat_hd.power_watts,
+            flat_hd.grid_watts
+        );
+        assert!(
+            e_gorge.world.power_grids[&rid].generated_watts
+                > e_flat.world.power_grids[&rid].generated_watts,
+            "expected gorge power grid watts > flat power grid watts"
+        );
+
+        // Steam power (thermal, non-hydro) must NOT be scaled by hydro head
+        let flat_steam = e_flat
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.domain == TechDomain::SteamPower)
+            .expect("expected flat steam blueprint");
+        let gorge_steam = e_gorge
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|bp| bp.domain == TechDomain::SteamPower)
+            .expect("expected gorge steam blueprint");
+        assert_eq!(
+            flat_steam.power_watts, gorge_steam.power_watts,
+            "expected non-hydro steam blueprint watts unaffected by elevation drop"
+        );
+    }
+
+    #[test]
+    fn v25_high_ground_elevation_grants_skirmish_defense_bonus() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v25_high_ground_test", 92503, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        engine.step_n(1);
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let def_actor = sovereigns[0];
+        let att_actor = sovereigns[1];
+        let def_reg = engine.world.graph.actor_regions(def_actor)[0];
+        let att_reg = engine.world.graph.actor_regions(att_actor)[0];
+
+        let mut r1 = BTreeMap::new();
+        r1.insert("region".into(), FieldValue::Entity(def_reg));
+        r1.insert("target".into(), FieldValue::Entity(att_reg));
+        r1.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(def_actor, "raise_levy", r1);
+
+        let mut r2 = BTreeMap::new();
+        r2.insert("region".into(), FieldValue::Entity(att_reg));
+        r2.insert("target".into(), FieldValue::Entity(def_reg));
+        r2.insert("count".into(), FieldValue::Int(6));
+        engine.submit_order(att_actor, "raise_levy", r2);
+        engine.step_n(1);
+
+        // Equalize gear, supply, morale, and member strength across both levies
+        for lv in &mut engine.world.levies {
+            lv.gear_tier = GearTier::IronPikes;
+            lv.supply_rations = 80;
+            lv.morale = 80;
+            for &pid in &lv.member_person_ids {
+                if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == pid) {
+                    p.aptitudes.strength = 60;
+                }
+            }
+        }
+
+        // Open grassland patch (no river, bridge, or highland stone chokepoint) with pure elevation slope
+        for ty in 74..=86u16 {
+            for tx in 74..=88u16 {
+                engine.world.worldmap.set_biome(tx, ty, BIOME_GRASSLAND_PASTURE);
+                engine.world.worldmap.set_structure(tx, ty, STRUCT_NONE);
+                engine.world.worldmap.set_elevation(tx, ty, 60);
+            }
+        }
+        engine.world.worldmap.set_elevation(80, 80, 185); // +125 elevation advantage -> +22% defense
+
+        {
+            let def_lv = &mut engine.world.levies[0];
+            def_lv.route_tiles = vec![(79, 80), (80, 80)];
+            def_lv.route_idx = 1;
+            def_lv.x = 80.0;
+            def_lv.y = 80.0;
+            def_lv.status = LevyStatus::HoldingChokepoint;
+            def_lv.chokepoint_tile = None;
+        }
+        {
+            let att_lv = &mut engine.world.levies[1];
+            att_lv.route_tiles = vec![(84, 80), (83, 80), (82, 80), (81, 80), (80, 80)];
+            att_lv.route_idx = 1;
+            att_lv.x = 83.0;
+            att_lv.y = 80.0;
+            att_lv.status = LevyStatus::Marching;
+            att_lv.chokepoint_tile = None;
+        }
+
+        engine.step_n(1);
+
+        assert_eq!(engine.world.skirmishes.len(), 1, "expected 1 high-ground skirmish");
+        let sk = &engine.world.skirmishes[0];
+        assert_eq!(
+            sk.winner_actor_id, def_actor,
+            "expected equal defender on high ground to defeat uphill attacker"
+        );
+        assert!(
+            sk.summary.contains("high-ground advantage"),
+            "expected skirmish summary to mention high-ground advantage, got: {}",
+            sk.summary
+        );
+        assert!(
+            engine.bus.history.iter().any(|ev| {
+                ev.kind == EventKind::CitizenMilestone
+                    && ev.payload["kind"] == "chokepoint_skirmish"
+                    && ev.payload["high_ground_advantage"].as_bool() == Some(true)
+                    && ev.payload["high_ground_bonus_pct"].as_u64() == Some(22)
+            }),
+            "expected skirmish event payload to record +22% high-ground advantage"
+        );
+
+        // Also verify steep mountain ascent slows MotorizedEngine levy from 2 tiles/tick to 1 tile/tick
+        let mut flat_route = Vec::new();
+        let mut steep_route = Vec::new();
+        for i in 0..8u16 {
+            let fx = 40 + i;
+            engine.world.worldmap.set_elevation(fx, 40, 50);
+            flat_route.push((fx, 40));
+
+            let sx = 40 + i;
+            engine.world.worldmap.set_elevation(sx, 60, (50 + i * 20).min(240) as u8);
+            steep_route.push((sx, 60));
+        }
+        {
+            let lv0 = &mut engine.world.levies[0];
+            lv0.gear_tier = GearTier::MotorizedEngine;
+            lv0.supply_rations = 90;
+            lv0.status = LevyStatus::Marching;
+            lv0.chokepoint_tile = None;
+            lv0.route_tiles = flat_route;
+            lv0.route_idx = 0;
+            lv0.x = 40.0;
+            lv0.y = 40.0;
+        }
+        {
+            let lv1 = &mut engine.world.levies[1];
+            lv1.gear_tier = GearTier::MotorizedEngine;
+            lv1.supply_rations = 90;
+            lv1.status = LevyStatus::Marching;
+            lv1.chokepoint_tile = None;
+            lv1.route_tiles = steep_route;
+            lv1.route_idx = 0;
+            lv1.x = 40.0;
+            lv1.y = 60.0;
+        }
+        engine.step_n(1);
+        assert_eq!(engine.world.levies[0].route_idx, 2, "expected flat motorized levy to advance 2 tiles");
+        assert_eq!(engine.world.levies[1].route_idx, 1, "expected steep ascent (+20/tile) to slow motorized levy to 1 tile");
+    }
+
+    #[test]
+    fn v25_steep_slope_slows_convoy_and_altitude_increases_winter_heating() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v25_slope_climate_test", 92504, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let low_rid = engine.world.graph.actor_capital_region(actor_a).unwrap();
+        let high_rid = engine.world.graph.actor_capital_region(actor_b).unwrap();
+
+        // Part A: Steep uphill climb (>=14 elev) slows SteamConvoy from 3 tiles/tick to 2 tiles/tick
+        engine.world.levies.clear();
+        engine.world.trade_convoys.clear();
+        let mut flat_tiles = Vec::new();
+        let mut steep_tiles = Vec::new();
+        for i in 0..10u16 {
+            let fx = 30 + i;
+            engine.world.worldmap.set_elevation(fx, 90, 50);
+            flat_tiles.push((fx, 90));
+
+            let sx = 30 + i;
+            engine.world.worldmap.set_elevation(sx, 110, (50 + i * 20).min(240) as u8);
+            steep_tiles.push((sx, 110));
+        }
+        engine.world.trade_convoys.push(TradeConvoy {
+            id: 901,
+            origin_region_id: low_rid,
+            dest_region_id: high_rid,
+            seller_actor_id: actor_a,
+            buyer_actor_id: actor_a,
+            commodity: CommodityKind::Grain,
+            qty: 10,
+            unit_price: 2.0,
+            tariff_paid: 0.0,
+            mode: SupplyMode::SteamConvoy,
+            x: 30.0,
+            y: 90.0,
+            route_tiles: flat_tiles,
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: false,
+            is_bullion_settlement: false,
+        });
+        engine.world.trade_convoys.push(TradeConvoy {
+            id: 902,
+            origin_region_id: low_rid,
+            dest_region_id: high_rid,
+            seller_actor_id: actor_a,
+            buyer_actor_id: actor_a,
+            commodity: CommodityKind::Grain,
+            qty: 10,
+            unit_price: 2.0,
+            tariff_paid: 0.0,
+            mode: SupplyMode::SteamConvoy,
+            x: 30.0,
+            y: 110.0,
+            route_tiles: steep_tiles,
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: false,
+            is_bullion_settlement: false,
+        });
+
+        engine.step_n(1);
+
+        let flat_cv = engine.world.trade_convoys.iter().find(|c| c.id == 901).unwrap();
+        let steep_cv = engine.world.trade_convoys.iter().find(|c| c.id == 902).unwrap();
+        assert_eq!(flat_cv.route_idx, 3, "expected flat SteamConvoy to move 3 tiles/tick");
+        assert_eq!(
+            steep_cv.route_idx, 2,
+            "expected steep uphill SteamConvoy to slow to 2 tiles/tick"
+        );
+
+        // Part B: Altitude microclimate — StaticCold winter heating (3 vs 2) and alpine FarmPlot 85% cap
+        let (lx, ly) = engine
+            .world
+            .worldmap
+            .settlement_anchor(low_rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+        let (hx, hy) = engine
+            .world
+            .worldmap
+            .settlement_anchor(high_rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+
+        // Set identical high soil fertility (210 -> base cap 10, robust to ±5 ecology drift) around both anchors
+        for (ax, ay, elev) in [(lx, ly, 55u8), (hx, hy, 190u8)] {
+            let x0 = ax.saturating_sub(10);
+            let x1 = (ax + 10).min(255);
+            let y0 = ay.saturating_sub(10);
+            let y1 = (ay + 10).min(255);
+            for ty in y0..=y1 {
+                for tx in x0..=x1 {
+                    engine.world.worldmap.set_biome(tx, ty, BIOME_ALLUVIAL_PLAIN);
+                    engine.world.worldmap.set_fertility(tx, ty, 210);
+                    engine.world.worldmap.set_elevation(tx, ty, elev);
+                }
+            }
+        }
+
+        // Isolate heating & farm shift cleanly: pause non-farm workplaces, corridors, and seam auto-extraction
+        engine.world.trade_convoys.clear();
+        engine.world.built_corridors.clear();
+        engine.world.worldmap.corridors.clear();
+        for s in &mut engine.world.worldmap.seams {
+            s.claimed_by_actor = None;
+        }
+        let farm_skill_id = engine
+            .world
+            .skill_registry
+            .find_by_code("grain_farming")
+            .map(|s| s.id)
+            .unwrap_or(1);
+
+        let mut low_farm_id = None;
+        let mut high_farm_id = None;
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id != low_rid && wp.region_id != high_rid {
+                continue;
+            }
+            wp.active_tech_name = None;
+            wp.striking_until_tick = 0;
+            if wp.kind == WorkplaceKind::FarmPlot {
+                if wp.region_id == low_rid && low_farm_id.is_none() {
+                    low_farm_id = Some(wp.id);
+                } else if wp.region_id == high_rid && high_farm_id.is_none() {
+                    high_farm_id = Some(wp.id);
+                } else {
+                    wp.worker_ids.clear();
+                }
+            } else {
+                wp.worker_ids.clear();
+            }
+        }
+
+        // Ensure both regions have a staffed FarmPlot with strong workers (desired >= 10)
+        for (rid, ax, ay, slot) in [
+            (low_rid, lx, ly, &mut low_farm_id),
+            (high_rid, hx, hy, &mut high_farm_id),
+        ] {
+            let fid = if let Some(existing) = *slot {
+                existing
+            } else {
+                let next_id = engine.world.workplaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+                engine.world.workplaces.push(Workplace {
+                    id: next_id,
+                    name: format!("Test Farm {rid}"),
+                    kind: WorkplaceKind::FarmPlot,
+                    region_id: rid,
+                    x: ax,
+                    y: ay,
+                    owner_actor: engine.world.graph.region_controller.get(&rid).copied().flatten(),
+                    primary_skill_id: farm_skill_id,
+                    max_workers: 6,
+                    worker_ids: Vec::new(),
+                    wage_offer: 14,
+                    input_item: None,
+                    input_stock: 0,
+                    output_item: "grain".into(),
+                    output_stock: 0,
+                    output_per_shift: 0,
+                    total_produced: 0,
+                    active_tech_name: None,
+                    recent_log: Vec::new(),
+                    striking_until_tick: 0,
+                });
+                *slot = Some(next_id);
+                next_id
+            };
+            let workers: Vec<u32> = engine
+                .world
+                .people
+                .iter_mut()
+                .filter(|p| p.alive && p.region_id == rid)
+                .take(4)
+                .map(|p| {
+                    p.workplace_id = Some(fid);
+                    p.mood = 40;
+                    p.aptitudes.strength = 85;
+                    p.aptitudes.wit = 85;
+                    p.aptitudes.dexterity = 85;
+                    p.aptitudes.attunement = 85;
+                    p.set_skill_level(farm_skill_id, 85);
+                    p.id
+                })
+                .collect();
+            if let Some(wp) = engine.world.workplaces.iter_mut().find(|w| w.id == fid) {
+                wp.worker_ids = workers;
+            }
+        }
+
+        for rid in [low_rid, high_rid] {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.insert(CommodityKind::Coal, 10);
+            inv.stocks.insert(CommodityKind::Timber, 0);
+            inv.stocks.insert(CommodityKind::Bread, 20);
+            inv.stocks.insert(CommodityKind::Tools, 20);
+        }
+
+        // Advance directly onto tick 96 (96 % 12 == 0 and Season::for_tick(96) == Season::StaticCold)
+        engine.world.tick = 95;
+        engine.step_n(1);
+        assert_eq!(engine.world.season(), Season::StaticCold);
+
+        let low_coal_after = engine.world.region_inventories[&low_rid].get(CommodityKind::Coal);
+        let high_coal_after = engine.world.region_inventories[&high_rid].get(CommodityKind::Coal);
+        assert_eq!(
+            low_coal_after, 8,
+            "expected lowland valley (elev 55) to burn 2 winter heating coal (10 -> 8), got {low_coal_after}"
+        );
+        assert_eq!(
+            high_coal_after, 7,
+            "expected alpine highland (elev 190) to burn 3 winter heating coal (10 -> 7), got {high_coal_after}"
+        );
+
+        let low_farm_out = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| Some(w.id) == low_farm_id)
+            .map(|w| w.output_per_shift)
+            .unwrap();
+        let high_farm_out = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| Some(w.id) == high_farm_id)
+            .map(|w| w.output_per_shift)
+            .unwrap();
+        assert_eq!(low_farm_out, 10, "expected lowland farm cap == 10, got {low_farm_out}");
+        assert_eq!(
+            high_farm_out, 8,
+            "expected alpine highland (elev 190) farm cap scaled by 85% to 8, got {high_farm_out}"
+        );
+    }
 }

@@ -117,34 +117,140 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     let seed = world.seed ^ 0xFA4F_0704_EA47_0002;
     let mut map = ContiguousWorldMap::new_empty(DEFAULT_WORLD_CHUNKS_X, DEFAULT_WORLD_CHUNKS_Y);
 
-    // 1. Base multi-biome geography & elevation
+    // 1. Base multi-biome geography & sculpted far-future Earth heightfield
     for y in 0..MAP_H {
         let yi = y as i32;
         for x in 0..MAP_W {
             let xi = x as i32;
             let elev_n = fbm_2d(seed, xi, yi, 0x1001) as i32;
+            let ridge_raw = fbm_2d(seed, xi * 2, yi * 2, 0x1441) as i32;
+            let ridge_n = 128 - (ridge_raw - 128).abs(); // 0..=128 sharp mountain ridges
             let moist_n = fbm_2d(seed, xi, yi, 0x2002) as i32;
             let detail_n = hash2d(seed, xi, yi, 0x3003);
             let ruin_n = fbm_2d(seed, xi, yi, 0x4004) as i32;
 
-            // NE Iron/Coal highland massif (keep NW as fertile alluvial river delta!)
-            let ne_high = if xi > 136 && yi < 108 {
-                let dx = (xi - 136).min(104);
-                let dy = (108 - yi).min(92);
-                ((dx * dy) / 62).min(126)
-            } else {
-                0
-            };
-            let north_ridge = if yi < 22 && xi > 118 { (22 - yi) * 2 } else { 0 };
-
             // Southern coastal slope (recedes slightly in SE arid basin so SE corner stays dry basin)
             let coast_base = if xi > 154 { 236 } else if xi < 96 { 228 } else { 216 };
             let coast_line = coast_base + ((elev_n - 128) / 14);
-            let south_drop = if yi > 192 && xi <= 154 { (yi - 192) * 2 } else { 0 };
 
-            // Base elevation 15..248
-            let base_elev = (72 + (elev_n - 128) / 2 + ne_high + north_ridge - south_drop)
-                .clamp(14, 246);
+            // Base lowland/plain elevation (~38..100)
+            let mut elev = 68 + ((elev_n - 128) * 3) / 10;
+
+            // A. NE Ironspine Massif: twin dramatic mountain ridges (215..250) with carved highland basin around (212, 48)
+            if xi > 142 && yi < 112 {
+                let mx = ((xi - 142) * 100 / 18).clamp(0, 100);
+                let my = ((112 - yi) * 100 / 18).clamp(0, 100);
+                let ne_mask = (mx * my) / 100;
+
+                // Twin crests: Northern Ironspine Crest & Southern Ironspine Spur
+                let y_crest_n = 22 + (xi - 142) / 6;
+                let y_crest_s = 84 - (xi - 142) / 10;
+                let dn = (yi - y_crest_n).abs();
+                let ds = (yi - y_crest_s).abs();
+                let ridge_n_lift = if dn < 22 { ((22 - dn) * 112) / 22 } else { 0 };
+                let ridge_s_lift = if ds < 20 { ((20 - ds) * 100) / 20 } else { 0 };
+                let ne_lift = (ne_mask * (62 + ridge_n_lift.max(ridge_s_lift) + (ridge_n * 26) / 128)) / 100;
+                elev += ne_lift;
+            }
+            if yi < 18 && xi > 128 {
+                elev += (18 - yi) * 2;
+            }
+
+            // Carved defensible NE highland valley basin around (212, 48) (elev ~135..165)
+            let ne_bdx = xi - 212;
+            let ne_bdy = yi - 48;
+            let ne_bd2 = ne_bdx * ne_bdx + ne_bdy * ne_bdy;
+            if ne_bd2 < 22 * 22 {
+                let basin_floor = (150 + (elev_n - 128) / 10).clamp(136, 164);
+                let w = if ne_bd2 <= 10 * 10 {
+                    256
+                } else {
+                    (((22 * 22 - ne_bd2) * 256) / (22 * 22 - 10 * 10)).clamp(0, 256)
+                };
+                elev = (elev * (256 - w) + basin_floor * w) / 256;
+            }
+
+            // B. Central Continental Escarpment & Mesas broken by 3 clean natural mountain passes (x ~ 66, 128, 188)
+            let spine_y = 124 + (xi - 128) / 5;
+            let spine_dist = (yi - spine_y).abs();
+            let pass_dist = (xi - 66)
+                .abs()
+                .min((xi - 128).abs())
+                .min((xi - 188).abs());
+            if spine_dist < 22 && (10..=246).contains(&xi) {
+                let crown = if spine_dist <= 8 {
+                    100
+                } else {
+                    ((22 - spine_dist) * 100) / 14
+                };
+                let wall = if pass_dist <= 8 {
+                    0
+                } else if pass_dist < 16 {
+                    ((pass_dist - 8) * 100) / 8
+                } else {
+                    100
+                };
+                if wall > 0 {
+                    let mesa_target = (178 + (elev_n - 128) / 5 + (ridge_n - 64) / 3).clamp(155, 215);
+                    let mw = (crown * wall * 256) / 10000;
+                    let blended = (elev * (256 - mw) + mesa_target * mw) / 256;
+                    elev = elev.max(blended);
+                } else {
+                    // Clean natural mountain pass floor (elev ~55..88)
+                    let pass_floor = (70 + (elev_n - 128) / 10).clamp(55, 86);
+                    let pw = (crown * 256) / 100;
+                    elev = (elev * (256 - pw) + pass_floor * pw) / 256;
+                }
+            }
+
+            // C. SW Timber Foothills: terraced rolling foothills (elev 75..140) sloping to river & coast
+            if xi < 116 && yi > 144 && yi < coast_line {
+                let sw_x = ((116 - xi) * 100 / 18).clamp(0, 100);
+                let sw_y_top = ((yi - 144) * 100 / 14).clamp(0, 100);
+                let sw_y_bot = ((coast_line - yi) * 100 / 20).clamp(0, 100);
+                let sw_mask = (sw_x * sw_y_top.min(sw_y_bot)) / 100;
+                let raw_fh = 106 + (elev_n - 128) / 5 + (ridge_n - 64) / 4;
+                let terraced = ((raw_fh / 14) * 14 + (raw_fh % 14) / 3).clamp(76, 138);
+                elev = (elev * (100 - sw_mask) + terraced * sw_mask) / 100;
+            }
+
+            // D. SE Sunken Oil & Salt Basin (elev 26..72) ringed on north/west perimeter by wind-carved rimrocks (135..178)
+            let se_dx = xi - 208;
+            let se_dy = yi - 198;
+            let se_d2 = se_dx * se_dx + se_dy * se_dy;
+            if xi > 158 && yi > 154 && yi < coast_line && se_d2 < 42 * 42 {
+                let bw = if se_d2 <= 28 * 28 {
+                    256
+                } else {
+                    (((42 * 42 - se_d2) * 256) / (42 * 42 - 28 * 28)).clamp(0, 256)
+                };
+                let sunken_floor = (46 + (elev_n - 128) / 7).clamp(26, 70);
+                elev = (elev * (256 - bw) + sunken_floor * bw) / 256;
+            }
+            if se_d2 >= 38 * 38
+                && se_d2 <= 56 * 56
+                && xi <= 228
+                && yi <= 218
+                && (se_dx < 12 || se_dy < 12)
+                && ((xi - 188).abs() > 8 || yi > 162)
+            {
+                let r_err = (se_d2 - 47 * 47).abs();
+                if r_err < 760 {
+                    let rw = ((760 - r_err) * 256) / 760;
+                    let rim_target = (156 + (ridge_n - 64) / 3 + (elev_n - 128) / 10).clamp(136, 178);
+                    let blended = (elev * (256 - rw) + rim_target * rw) / 256;
+                    elev = elev.max(blended);
+                }
+            }
+
+            // Coastal lowland drop
+            if yi >= coast_line {
+                elev = (18 + (elev_n % 14)).clamp(14, 34);
+            } else if yi > 194 && xi <= 154 {
+                elev -= ((yi - 194) * 3) / 2;
+            }
+
+            let base_elev = elev.clamp(14, 250);
 
             // SE arid far-future oil/salvage basin factor
             let se_arid_score = if xi > 136 && yi > 122 && yi < coast_line {
@@ -160,7 +266,7 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
 
             let biome = if yi >= coast_line {
                 BIOME_COASTAL_MARSH
-            } else if base_elev >= 150 {
+            } else if base_elev >= 150 || (xi > 176 && yi < 84 && base_elev >= 132) {
                 BIOME_HIGHLAND_STONE
             } else if se_arid_score > 64 {
                 if ruin_n > 152 {
@@ -301,13 +407,13 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     let mut river_dist = vec![255u8; (MAP_W as usize) * (MAP_H as usize)];
     let mut bfs_queue: VecDeque<(u16, u16)> = VecDeque::new();
 
-    let river_specs: [(i32, i32, i32, u64); 3] = [
-        (46 + ((hash2d(seed, 1, 1, 0x5100) % 14) as i32), 14, 62, 0x5101),
-        (118 + ((hash2d(seed, 2, 2, 0x5200) % 24) as i32), 12, 128, 0x5202),
-        (192 + ((hash2d(seed, 3, 3, 0x5300) % 22) as i32), 16, 178, 0x5303),
+    let river_specs: [(i32, i32, i32, i32, u64); 3] = [
+        (56 + ((hash2d(seed, 1, 1, 0x5100) % 12) as i32), 14, 66, 62, 0x5101),
+        (118 + ((hash2d(seed, 2, 2, 0x5200) % 20) as i32), 12, 128, 128, 0x5202),
+        (184 + ((hash2d(seed, 3, 3, 0x5300) % 12) as i32), 16, 188, 180, 0x5303),
     ];
 
-    for &(start_x, start_y, target_south_x, rsalt) in &river_specs {
+    for &(start_x, start_y, pass_x, target_south_x, rsalt) in &river_specs {
         let mut rx = start_x.clamp(16, MAP_W_I32 - 17);
         let mut ry = start_y.clamp(8, 32);
 
@@ -315,13 +421,14 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             // River width grows from 2 tiles near headwaters to 3 tiles in lower valleys
             let half_lo: i32 = -1;
             let half_hi: i32 = if ry > 84 { 1 } else { 0 };
+            let channel_e = (42 - (ry * 26) / MAP_H_I32).clamp(16, 42) as u8;
             for dx in half_lo..=half_hi {
                 let tx = (rx + dx).clamp(1, MAP_W_I32 - 2) as u16;
                 let ty = ry as u16;
                 let cur_e = map.get_elevation(tx, ty);
                 map.set_biome(tx, ty, BIOME_RIVER_WATER);
                 map.set_water(tx, ty, 245);
-                map.set_elevation(tx, ty, cur_e.min(48));
+                map.set_elevation(tx, ty, cur_e.min(channel_e));
                 map.set_salinity(tx, ty, map.get_salinity(tx, ty).min(18));
                 map.set_vegetation(tx, ty, VEG_NONE);
                 map.set_structure(tx, ty, STRUCT_NONE);
@@ -333,11 +440,16 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
                 }
             }
 
-            // Choose next lateral meander step using downhill slope + gentle noise curve
+            // Choose next lateral meander step using pass steering, downhill slope & gentle noise curve
             let n = value_noise_2d(seed, rx, ry, 24, rsalt) as i32; // 0..1024
-            let drift_toward_mouth = if rx < target_south_x - 16 {
+            let (guide_x, guide_tol) = if (72..=152).contains(&ry) {
+                (pass_x, 4)
+            } else {
+                (target_south_x, 16)
+            };
+            let drift_toward_mouth = if rx < guide_x - guide_tol {
                 1
-            } else if rx > target_south_x + 16 {
+            } else if rx > guide_x + guide_tol {
                 -1
             } else {
                 0
@@ -352,7 +464,9 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
                 0
             };
 
-            let step_x = if n < 340 {
+            let step_x = if (88..=148).contains(&ry) && drift_toward_mouth != 0 {
+                drift_toward_mouth
+            } else if n < 340 {
                 -1
             } else if n > 684 {
                 1
@@ -400,6 +514,23 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             let b = map.get_biome(x, y);
             if b == BIOME_RIVER_WATER {
                 continue;
+            }
+            // Terrace a 4-6 tile canyon/valley apron sloping smoothly into the carved river channel
+            if d <= 6 {
+                let channel_ref = (42 - ((y as i32) * 26) / MAP_H_I32).clamp(16, 42);
+                let cur_e = map.get_elevation(x, y) as i32;
+                if cur_e > channel_ref {
+                    let keep_pct: i32 = match d {
+                        1 => 22,
+                        2 => 38,
+                        3 => 54,
+                        4 => 70,
+                        5 => 84,
+                        _ => 93,
+                    };
+                    let terraced_e = channel_ref + ((cur_e - channel_ref) * keep_pct) / 100;
+                    map.set_elevation(x, y, terraced_e.clamp(16, 250) as u8);
+                }
             }
             let boost_w = (8 - d).saturating_mul(13);
             let boost_f = (8 - d).saturating_mul(11);
@@ -647,7 +778,9 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             let min_sp_sq = min_spacing * min_spacing;
             for gy in (24..=232).step_by(4) {
                 for gx in (24..=232).step_by(4) {
-                    if map.get_biome(gx as u16, gy as u16) == BIOME_RIVER_WATER {
+                    if map.get_biome(gx as u16, gy as u16) == BIOME_RIVER_WATER
+                        || map.get_elevation(gx as u16, gy as u16) > 220
+                    {
                         continue;
                     }
                     // Keep 3x3 town core dry
@@ -2101,7 +2234,7 @@ pub fn found_dynamic_settlement(
     new_rid
 }
 
-/// Trace and stamp a 4-connected road/canal corridor with river bridges directly onto `map`.
+/// Trace and stamp a pass-seeking 4-connected road/canal corridor with river bridges directly onto `map`.
 pub fn stamp_road_corridor_between(
     map: &mut ContiguousWorldMap,
     bend_seed: u64,
@@ -2116,16 +2249,44 @@ pub fn stamp_road_corridor_between(
     let dx = to_xy.0 as i32 - from_xy.0 as i32;
     let dy = to_xy.1 as i32 - from_xy.1 as i32;
     let h = splitmix64(bend_seed);
-    let bend = ((h % 13) as i32) - 6; // -6..+6 tiles lateral curve
-    let (px, py) = if dx.abs() >= dy.abs() {
-        (mid_x, (mid_y + bend).clamp(10, MAP_H_I32 - 11))
+
+    let (px, py) = if map.is_initialized() {
+        let mut best_pt = (
+            mid_x.clamp(10, MAP_W_I32 - 11),
+            mid_y.clamp(10, MAP_H_I32 - 11),
+        );
+        let mut best_cost = i32::MAX;
+        let max_off: i32 = if dx.abs() + dy.abs() > 48 { 28 } else { 14 };
+        let mut off = -max_off;
+        while off <= max_off {
+            let (cx, cy) = if dx.abs() >= dy.abs() {
+                (mid_x.clamp(10, MAP_W_I32 - 11), (mid_y + off).clamp(10, MAP_H_I32 - 11))
+            } else {
+                ((mid_x + off).clamp(10, MAP_W_I32 - 11), mid_y.clamp(10, MAP_H_I32 - 11))
+            };
+            let elev = map.get_elevation(cx as u16, cy as u16) as i32;
+            let summit_pen = if elev > 185 { 240 } else { 0 };
+            let tie = ((h.wrapping_add(off as u64)) & 3) as i32;
+            let cost = elev * 3 + off.abs() * 2 + summit_pen + tie;
+            if cost < best_cost {
+                best_cost = cost;
+                best_pt = (cx, cy);
+            }
+            off += 4;
+        }
+        best_pt
     } else {
-        ((mid_x + bend).clamp(10, MAP_W_I32 - 11), mid_y)
+        let bend = ((h % 13) as i32) - 6; // -6..+6 tiles lateral curve
+        if dx.abs() >= dy.abs() {
+            (mid_x, (mid_y + bend).clamp(10, MAP_H_I32 - 11))
+        } else {
+            ((mid_x + bend).clamp(10, MAP_W_I32 - 11), mid_y)
+        }
     };
 
     let mut full_path: Vec<(u16, u16)> = Vec::new();
-    trace_4connected(from_xy, (px as u16, py as u16), &mut full_path);
-    trace_4connected((px as u16, py as u16), to_xy, &mut full_path);
+    trace_4connected_pass_seeking(map, from_xy, (px as u16, py as u16), &mut full_path);
+    trace_4connected_pass_seeking(map, (px as u16, py as u16), to_xy, &mut full_path);
     full_path.dedup();
 
     let mut waypoints: Vec<(u16, u16)> = Vec::new();
@@ -2899,6 +3060,123 @@ pub fn seed_uninitialized_citizens(world: &mut WorldState) {
     }
 
     recompute_skill_practitioners(world);
+}
+
+/// Trace a deterministic, bounded, loop-free 4-connected path from `start` to `goal` that gently
+/// hugs valleys and mountain passes rather than climbing sheer `elev > 185` summits.
+fn trace_4connected_pass_seeking(
+    map: &ContiguousWorldMap,
+    start: (u16, u16),
+    goal: (u16, u16),
+    out: &mut Vec<(u16, u16)>,
+) {
+    if !map.is_initialized() || start == goal {
+        trace_4connected(start, goal, out);
+        return;
+    }
+
+    let mut x = start.0 as i32;
+    let mut y = start.1 as i32;
+    let gx = goal.0 as i32;
+    let gy = goal.1 as i32;
+    let start_dx = gx - x;
+    let start_dy = gy - y;
+    let start_dist = start_dx.abs() + start_dy.abs();
+    let line_denom = start_dist.max(1);
+    let max_steps = ((start_dist * 3) / 2 + 40) as usize;
+    let mut lateral_dodges: usize = 0;
+
+    let mut visited: BTreeSet<(i32, i32)> = BTreeSet::new();
+    visited.insert((x, y));
+    if out.last().copied() != Some((x as u16, y as u16)) {
+        out.push((x as u16, y as u16));
+    }
+
+    for _ in 0..max_steps {
+        if x == gx && y == gy {
+            return;
+        }
+        let cur_dist = (gx - x).abs() + (gy - y).abs();
+        let cur_elev = map.get_elevation(x as u16, y as u16) as i32;
+
+        // Evaluate orthogonal neighbors; always prefer progress toward goal, allowing bounded
+        // ±1 lateral dodges only when every forward step climbs onto a steep peak (elev > 185).
+        let dirs: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
+        let mut best_forward: Option<(i32, i32, i32, i32)> = None; // (cost, elev, nx, ny)
+        for (ddx, ddy) in dirs {
+            let nx = x + ddx;
+            let ny = y + ddy;
+            if !(0..MAP_W_I32).contains(&nx) || !(0..MAP_H_I32).contains(&ny) {
+                continue;
+            }
+            if visited.contains(&(nx, ny)) {
+                continue;
+            }
+            let ndist = (gx - nx).abs() + (gy - ny).abs();
+            if ndist >= cur_dist {
+                continue;
+            }
+            let nelev = map.get_elevation(nx as u16, ny as u16) as i32;
+            let climb = (nelev - cur_elev).max(0);
+            let summit_pen = if nelev > 185 { 220 } else { 0 };
+            let cross = ((nx - start.0 as i32) * start_dy - (ny - start.1 as i32) * start_dx).abs()
+                / line_denom;
+            let cost = nelev * 2 + climb * 3 + summit_pen + cross * 4;
+            if best_forward
+                .map(|(bc, _, bx, by)| (cost, nx, ny) < (bc, bx, by))
+                .unwrap_or(true)
+            {
+                best_forward = Some((cost, nelev, nx, ny));
+            }
+        }
+
+        let mut chosen = best_forward.map(|(c, _, nx, ny)| (c, nx, ny, false));
+
+        // If every forward step crosses an elev > 185 peak, consider a bounded ±1 lateral dodge
+        let need_dodge = best_forward.map(|(_, e, _, _)| e > 185).unwrap_or(false);
+        if need_dodge && lateral_dodges < 18 && cur_dist > 3 {
+            for (ddx, ddy) in dirs {
+                let nx = x + ddx;
+                let ny = y + ddy;
+                if !(1..(MAP_W_I32 - 1)).contains(&nx) || !(1..(MAP_H_I32 - 1)).contains(&ny) {
+                    continue;
+                }
+                if visited.contains(&(nx, ny)) {
+                    continue;
+                }
+                let ndist = (gx - nx).abs() + (gy - ny).abs();
+                if ndist < cur_dist {
+                    continue;
+                }
+                let nelev = map.get_elevation(nx as u16, ny as u16) as i32;
+                let climb = (nelev - cur_elev).max(0);
+                let summit_pen = if nelev > 185 { 220 } else { 0 };
+                let cost = nelev * 2 + climb * 3 + summit_pen + 45;
+                if chosen
+                    .map(|(bc, bx, by, _)| (cost, nx, ny) < (bc, bx, by))
+                    .unwrap_or(true)
+                {
+                    chosen = Some((cost, nx, ny, true));
+                }
+            }
+        }
+
+        if let Some((_, nx, ny, is_lateral)) = chosen {
+            if is_lateral {
+                lateral_dodges += 1;
+            }
+            x = nx;
+            y = ny;
+            visited.insert((x, y));
+            out.push((x as u16, y as u16));
+        } else {
+            break;
+        }
+    }
+
+    if x != gx || y != gy {
+        trace_4connected((x as u16, y as u16), goal, out);
+    }
 }
 
 /// Trace a 4-connected path from `start` to `goal`, appending each visited tile to `out`.

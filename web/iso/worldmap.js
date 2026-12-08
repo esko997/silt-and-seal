@@ -16,7 +16,7 @@ const TILE_W = 24;
 const TILE_H = 12;
 const HALF_W = TILE_W * 0.5; // 12
 const HALF_H = TILE_H * 0.5; // 6
-const ELEV_SCALE = 18;
+const ELEV_SCALE = 96;
 
 const MIN_ZOOM = 0.18;
 const MAX_ZOOM = 3.0;
@@ -26,9 +26,9 @@ const MAX_CHUNK_CACHE = 64;
 const MAX_CHUNK_BOX = 6;
 
 const CHUNK_CANVAS_W = CHUNK_SIZE * TILE_W + 24; // 408
-const CHUNK_CANVAS_H = CHUNK_SIZE * TILE_H + 68; // 260
+const CHUNK_ORIGIN_Y = Math.ceil(ELEV_SCALE) + 34; // 130
+const CHUNK_CANVAS_H = CHUNK_SIZE * TILE_H + Math.ceil(ELEV_SCALE) + 64; // 352
 const CHUNK_ORIGIN_X = CHUNK_CANVAS_W * 0.5;     // 204
-const CHUNK_ORIGIN_Y = 46;
 
 const BIOME_PALETTES = {
   river:    { name: "River",          top: [34, 134, 148], hi: [74, 194, 206], left: [22, 92, 104], right: [16, 70, 82] },
@@ -175,6 +175,144 @@ function hexToRgb(hex) {
     parseInt(s.slice(2, 4), 16) || 0,
     parseInt(s.slice(4, 6), 16) || 0,
   ];
+}
+
+// Hypsometric elevation stops for [T: TOPO] topographic mode
+const TOPO_STOPS = [
+  [0.00, [24, 118, 114]],  // deep teal-emerald coastal/river valley
+  [0.25, [72, 152, 112]],  // emerald-sage lowland transition
+  [0.45, [156, 174, 108]], // warm sage plains
+  [0.65, [206, 156, 84]],  // ochre foothills
+  [0.82, [142, 138, 140]], // slate-stone highlands
+  [1.00, [244, 240, 228]], // crisp pale ivory summits
+];
+
+function topoColorForElev(elev, isRiver = false) {
+  if (isRiver) return [22, 108, 128];
+  const e = clamp(elev, 0, 1);
+  for (let i = 0; i < TOPO_STOPS.length - 1; i++) {
+    const [e0, c0] = TOPO_STOPS[i];
+    const [e1, c1] = TOPO_STOPS[i + 1];
+    if (e <= e1) {
+      const t = (e - e0) / Math.max(1e-6, e1 - e0);
+      return [
+        c0[0] + (c1[0] - c0[0]) * t,
+        c0[1] + (c1[1] - c0[1]) * t,
+        c0[2] + (c1[2] - c0[2]) * t,
+      ];
+    }
+  }
+  const last = TOPO_STOPS[TOPO_STOPS.length - 1][1];
+  return [last[0], last[1], last[2]];
+}
+
+function computeFacetShade(dzdx, dzdy, grain = 0) {
+  // NW directional sun in isometric (x -> SE, y -> SW, z -> UP):
+  // Rising slopes facing NW (+x, +y) catch bright sunlight; SE lee faces drop into shadow.
+  const gain = 5.4;
+  const gx = dzdx * gain;
+  const gy = dzdy * gain;
+  const invLen = 1 / Math.sqrt(1 + gx * gx + gy * gy);
+  const ndotl = (0.80 * gx + 0.28 * gy + 0.53) * invLen;
+  return clamp(0.46 + (Math.max(0, ndotl) / 0.53) * 0.54 + grain, 0.50, 1.38);
+}
+
+function shadeFacetRgb(r, g, b, shade) {
+  // Subtle warm sunlit kiss on NW faces, cool shadow depth on SE lee faces
+  if (shade >= 1.0) {
+    return [r * shade * 1.02, g * shade * 1.005, b * shade * 0.97];
+  }
+  return [r * shade * 0.96, g * shade * 0.985, b * shade * 1.045];
+}
+
+function emitTriContour(ctx, ax, ay, ah, bx, by, bh, cx, cy, ch, lv) {
+  const lo = Math.min(ah, bh, ch);
+  const hi = Math.max(ah, bh, ch);
+  if (lv <= lo || lv > hi) return;
+  let count = 0;
+  let x0 = 0;
+  let y0 = 0;
+  let x1 = 0;
+  let y1 = 0;
+  const checkEdge = (px, py, ph, qx, qy, qh) => {
+    if ((ph < lv && qh >= lv) || (qh < lv && ph >= lv)) {
+      const denom = qh - ph;
+      if (Math.abs(denom) < 1e-6) return;
+      const t = (lv - ph) / denom;
+      const ix = px + (qx - px) * t;
+      const iy = py + (qy - py) * t;
+      if (count === 0) {
+        x0 = ix;
+        y0 = iy;
+      } else {
+        x1 = ix;
+        y1 = iy;
+      }
+      count++;
+    }
+  };
+  checkEdge(ax, ay, ah, bx, by, bh);
+  checkEdge(bx, by, bh, cx, cy, ch);
+  checkEdge(cx, cy, ch, ax, ay, ah);
+  if (count >= 2) {
+    ctx.moveTo(x0, y0);
+    ctx.lineTo(x1, y1);
+  }
+}
+
+function drawGeologicalCutawayFace(ctx, x0, y0, x1, y1, base0, base1, isSE) {
+  // 3-band SimCity 2000 geological cutaway: topsoil lip -> warm ochre sandstone -> dark basalt bedrock
+  const h0 = Math.max(2, base0 - y0);
+  const h1 = Math.max(2, base1 - y1);
+  const lip0 = Math.min(3.6, h0 * 0.16);
+  const lip1 = Math.min(3.6, h1 * 0.16);
+  const sandEnd0 = y0 + lip0 + (h0 - lip0) * 0.44;
+  const sandEnd1 = y1 + lip1 + (h1 - lip1) * 0.44;
+
+  // Band 1: Topsoil lip
+  ctx.fillStyle = isSE ? rgbCss(64, 50, 36) : rgbCss(92, 74, 52);
+  ctx.beginPath();
+  ctx.moveTo(x0, y0);
+  ctx.lineTo(x1, y1);
+  ctx.lineTo(x1, y1 + lip1);
+  ctx.lineTo(x0, y0 + lip0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Band 2: Warm ochre sandstone
+  ctx.fillStyle = isSE ? rgbCss(96, 70, 44) : rgbCss(136, 100, 64);
+  ctx.beginPath();
+  ctx.moveTo(x0, y0 + lip0);
+  ctx.lineTo(x1, y1 + lip1);
+  ctx.lineTo(x1, sandEnd1);
+  ctx.lineTo(x0, sandEnd0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Band 3: Dark basalt bedrock
+  ctx.fillStyle = isSE ? rgbCss(32, 28, 25) : rgbCss(48, 42, 37);
+  ctx.beginPath();
+  ctx.moveTo(x0, sandEnd0);
+  ctx.lineTo(x1, sandEnd1);
+  ctx.lineTo(x1, base1);
+  ctx.lineTo(x0, base0);
+  ctx.closePath();
+  ctx.fill();
+
+  // Subtle strata seam between sandstone and basalt + crisp base rim
+  ctx.strokeStyle = isSE ? "rgba(22, 16, 12, 0.42)" : "rgba(38, 28, 18, 0.35)";
+  ctx.lineWidth = 0.65;
+  ctx.beginPath();
+  ctx.moveTo(x0, sandEnd0);
+  ctx.lineTo(x1, sandEnd1);
+  ctx.stroke();
+
+  ctx.strokeStyle = "rgba(12, 10, 8, 0.65)";
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(x0, base0);
+  ctx.lineTo(x1, base1);
+  ctx.stroke();
 }
 
 function tileHash(x, y) {
@@ -433,7 +571,7 @@ export class ContiguousWorldViewport {
 
     this.overview = null;
     this.worldState = null;
-    this.overlay = "none"; // "none" | "geology" | "ecology" | "power"
+    this.overlay = "none"; // "none" | "geology" | "ecology" | "power" | "topo"
     this.bordersOverlay = true;
     this.riverOverlay = false;
     this.selectedRegionId = null;
@@ -447,13 +585,17 @@ export class ContiguousWorldViewport {
     this.depositCodeMap = new Map(DEFAULT_DEPOSIT_CODES.map((k, i) => [i, k]));
     this.herdCodeMap = new Map(DEFAULT_HERD_CODES.map((k, i) => [i, k]));
 
-    // Pre-rendered Tier 1 Continent offscreen canvas
+    // Pre-rendered Tier 1 Continent offscreen canvas & 4-corner sloped vertex heightfield
     this._continentCanvas = null;
     this._continentOriginX = 0;
     this._continentOriginY = 0;
     this._continentStep = 4;
     this._continentDirty = true;
     this._lastOverviewTick = -1;
+    this._ovVertexElev = null;
+    this._ovGridW = 64;
+    this._ovGridH = 64;
+    this._topoPeaks = [];
 
     // Tier 2 Chunk LRU cache (max 64 entries)
     this.chunkCache = new Map(); // "cx,cy" -> { cx, cy, tick, overlay, data, canvas, animatedTiles, riverTiles, lastUsed }
@@ -556,9 +698,9 @@ export class ContiguousWorldViewport {
     };
   }
 
-  isoToWorld(ix, iy) {
+  isoToWorld(ix, iy, elevNorm = 0) {
     const a = ix / HALF_W;
-    const b = iy / HALF_H;
+    const b = (iy + elevNorm * ELEV_SCALE) / HALF_H;
     return {
       x: (a + b) * 0.5,
       y: (b - a) * 0.5,
@@ -576,12 +718,45 @@ export class ContiguousWorldViewport {
   screenToWorld(sx, sy) {
     const ix = (sx - this.viewW * 0.5) / this.cam.zoom + this.cam.camX;
     const iy = (sy - this.viewH * 0.5) / this.cam.zoom + this.cam.camY;
-    return this.isoToWorld(ix, iy);
+    if (!this.overview) return this.isoToWorld(ix, iy, 0);
+
+    // Front-to-back heightfield ray-march along constant (wx - wy) so elevated peaks hit-test cleanly
+    const steps = 28;
+    const hMax = 1.05;
+    let prevH = hMax;
+    let prevDiff = -1;
+    for (let i = 0; i <= steps; i++) {
+      const h = hMax * (1 - i / steps);
+      const w = this.isoToWorld(ix, iy, h);
+      if (w.x >= 0 && w.y >= 0 && w.x < WORLD_W && w.y < WORLD_H) {
+        const surf = this._sampleElevation(w.x, w.y);
+        const diff = surf - h;
+        if (diff >= 0) {
+          if (prevDiff >= 0) return w;
+          let lo = h;
+          let hi = prevH;
+          for (let k = 0; k < 4; k++) {
+            const mid = (lo + hi) * 0.5;
+            const wm = this.isoToWorld(ix, iy, mid);
+            const sm =
+              wm.x >= 0 && wm.y >= 0 && wm.x < WORLD_W && wm.y < WORLD_H
+                ? this._sampleElevation(wm.x, wm.y)
+                : 0;
+            if (sm >= mid) lo = mid;
+            else hi = mid;
+          }
+          return this.isoToWorld(ix, iy, (lo + hi) * 0.5);
+        }
+        prevDiff = diff;
+      }
+      prevH = h;
+    }
+    return this.isoToWorld(ix, iy, 0);
   }
 
   computeFitZoom() {
     const diamondW = WORLD_W * TILE_W; // 6144
-    const diamondH = WORLD_H * TILE_H + 96; // 3168
+    const diamondH = WORLD_H * TILE_H + Math.ceil(ELEV_SCALE) + 120;
     const zW = (this.viewW * 0.94) / diamondW;
     const zH = (this.viewH * 0.90) / diamondH;
     return clamp(Math.min(zW, zH), MIN_ZOOM, 0.44);
@@ -686,7 +861,7 @@ export class ContiguousWorldViewport {
   }
 
   setOverlay(mode) {
-    const next = mode === "geology" || mode === "ecology" || mode === "power" ? mode : "none";
+    const next = mode === "geology" || mode === "ecology" || mode === "power" || mode === "topo" ? mode : "none";
     if (this.overlay === next) return this.overlay;
     this.overlay = next;
     this._continentDirty = true;
@@ -898,7 +1073,7 @@ export class ContiguousWorldViewport {
 
     this.cam.targetZoom = nextZoom;
     this.cam.targetCamX = clamp(ix - (anchorX - this.viewW * 0.5) / nextZoom, -3400, 3400);
-    this.cam.targetCamY = clamp(iy - (anchorY - this.viewH * 0.5) / nextZoom, -260, 3420);
+    this.cam.targetCamY = clamp(iy - (anchorY - this.viewH * 0.5) / nextZoom, -340, 3480);
 
     if (nextZoom >= TIER2_ZOOM - 0.05) {
       this._scheduleChunkFetch(95, false);
@@ -909,7 +1084,7 @@ export class ContiguousWorldViewport {
   resetCamera(animate = true) {
     const fitZ = this.computeFitZoom();
     const cx = 0;
-    const cy = WORLD_W * HALF_H;
+    const cy = WORLD_W * HALF_H - ELEV_SCALE * 0.22;
     this.cam.targetCamX = cx;
     this.cam.targetCamY = cy;
     this.cam.targetZoom = fitZ;
@@ -1040,31 +1215,60 @@ export class ContiguousWorldViewport {
     return normalizeHerdSpecies(raw);
   }
 
-  _sampleElevation(wx, wy) {
-    const ix = clamp(Math.floor(wx), 0, WORLD_W - 1);
-    const iy = clamp(Math.floor(wy), 0, WORLD_H - 1);
-    const cx = Math.floor(ix / CHUNK_SIZE);
-    const cy = Math.floor(iy / CHUNK_SIZE);
-    const entry = this.chunkCache.get(`${cx},${cy}`);
-    if (entry && entry.data && Array.isArray(entry.data.elevation)) {
-      const lx = ix - cx * CHUNK_SIZE;
-      const ly = iy - cy * CHUNK_SIZE;
-      const idx = ly * CHUNK_SIZE + lx;
-      const scale = entry.elevScale ?? detectArrayScale(entry.data.elevation);
-      const raw = Number(entry.data.elevation[idx] ?? 0);
-      return clamp(raw * scale, 0, 1);
-    }
+  _sampleOverviewSurfaceElev(wx, wy) {
     const ov = this.overview;
-    if (ov && Array.isArray(ov.elevation)) {
-      const gw = ov.grid_w || 64;
-      const gh = ov.grid_h || 64;
-      const step = ov.step || 4;
+    if (!ov) return 0.25;
+    const gw = this._ovGridW || ov.grid_w || 64;
+    const gh = this._ovGridH || ov.grid_h || 64;
+    const step = this._continentStep || ov.step || 4;
+    const vGrid = this._ovVertexElev;
+    if (vGrid && vGrid.length === (gw + 1) * (gh + 1)) {
+      const gxF = clamp(wx / step, 0, gw - 1e-4);
+      const gyF = clamp(wy / step, 0, gh - 1e-4);
+      const gx = Math.floor(gxF);
+      const gy = Math.floor(gyF);
+      const fx = gxF - gx;
+      const fy = gyF - gy;
+      const stride = gw + 1;
+      const hN = vGrid[gy * stride + gx];
+      const hE = vGrid[gy * stride + gx + 1];
+      const hS = vGrid[(gy + 1) * stride + gx + 1];
+      const hW = vGrid[(gy + 1) * stride + gx];
+      return fx >= fy
+        ? hN + fx * (hE - hN) + fy * (hS - hE)
+        : hN + fy * (hW - hN) + fx * (hS - hW);
+    }
+    if (Array.isArray(ov.elevation)) {
+      const ix = clamp(Math.floor(wx), 0, WORLD_W - 1);
+      const iy = clamp(Math.floor(wy), 0, WORLD_H - 1);
       const gx = clamp(Math.floor(ix / step), 0, gw - 1);
       const gy = clamp(Math.floor(iy / step), 0, gh - 1);
       const scale = this._ovElevScale ?? detectArrayScale(ov.elevation);
-      return clamp(Number(ov.elevation[gy * gw + gx] ?? 0) * scale, 0, 1);
+      const raw = clamp(Number(ov.elevation[gy * gw + gx] ?? 0) * scale, 0, 1);
+      const isRiv = Array.isArray(ov.biome) && this._decodeBiome(ov.biome[gy * gw + gx]) === "river";
+      return isRiv ? raw * 0.55 : raw;
     }
     return 0.25;
+  }
+
+  _sampleElevation(wx, wy) {
+    const ix = clamp(Math.floor(wx), 0, WORLD_W - 1);
+    const iy = clamp(Math.floor(wy), 0, WORLD_H - 1);
+    if (this.cam.zoom >= TIER2_ZOOM) {
+      const cx = Math.floor(ix / CHUNK_SIZE);
+      const cy = Math.floor(iy / CHUNK_SIZE);
+      const entry = this.chunkCache.get(`${cx},${cy}`);
+      if (entry && entry.data && Array.isArray(entry.data.elevation)) {
+        const lx = ix - cx * CHUNK_SIZE;
+        const ly = iy - cy * CHUNK_SIZE;
+        const idx = ly * CHUNK_SIZE + lx;
+        const scale = entry.elevScale ?? detectArrayScale(entry.data.elevation);
+        const raw = clamp(Number(entry.data.elevation[idx] ?? 0) * scale, 0, 1);
+        const isRiv = this._decodeBiome(entry.data.biome?.[idx]) === "river";
+        return isRiv ? raw * 0.55 : raw;
+      }
+    }
+    return this._sampleOverviewSurfaceElev(wx, wy);
   }
 
   _inspectTileAt(wx, wy) {
@@ -1132,8 +1336,77 @@ export class ContiguousWorldViewport {
   }
 
   // ---------------------------------------------------------------------------
-  // Tier 1: Pre-Rendered 64×64 SC2K Isometric Continent Offscreen Canvas
+  // Tier 1: Pre-Rendered 64×64 SC2K 4-Corner Sloped Isometric Continent Canvas
   // ---------------------------------------------------------------------------
+  _computeTopoPeaks(gw, gh, step, elevArr, elevScale, biomeArr) {
+    const getCellE = (gx, gy) => {
+      if (gx < 0 || gy < 0 || gx >= gw || gy >= gh) return -1;
+      return clamp(Number(elevArr[gy * gw + gx] ?? 0) * elevScale, 0, 1);
+    };
+
+    const findMaxima = (radius) => {
+      const cands = [];
+      for (let gy = radius; gy < gh - radius; gy++) {
+        for (let gx = radius; gx < gw - radius; gx++) {
+          const idx = gy * gw + gx;
+          if (this._decodeBiome(biomeArr[idx]) === "river") continue;
+          const e = getCellE(gx, gy);
+          if (e < 0.25) continue;
+          let isMax = true;
+          let strictlyGreater = false;
+          for (let dy = -radius; dy <= radius && isMax; dy++) {
+            for (let dx = -radius; dx <= radius; dx++) {
+              if (dx === 0 && dy === 0) continue;
+              const ne = getCellE(gx + dx, gy + dy);
+              if (ne > e) {
+                isMax = false;
+                break;
+              }
+              if (ne < e) strictlyGreater = true;
+            }
+          }
+          if (isMax && strictlyGreater) {
+            cands.push({ gx, gy, elev: e });
+          }
+        }
+      }
+      cands.sort((a, b) => b.elev - a.elev);
+      return cands;
+    };
+
+    const picked = [];
+    const tryAdd = (cands, minDistSq) => {
+      for (const c of cands) {
+        if (picked.length >= 6) break;
+        let tooClose = false;
+        for (const p of picked) {
+          const dx = c.gx - p.gx;
+          const dy = c.gy - p.gy;
+          if (dx * dx + dy * dy < minDistSq) {
+            tooClose = true;
+            break;
+          }
+        }
+        if (!tooClose) {
+          picked.push({
+            gx: c.gx,
+            gy: c.gy,
+            wx: (c.gx + 0.5) * step,
+            wy: (c.gy + 0.5) * step,
+            elev: c.elev,
+            meters: Math.max(1, Math.round(c.elev * 255)),
+          });
+        }
+      }
+    };
+
+    tryAdd(findMaxima(2), 64);
+    if (picked.length < 4) {
+      tryAdd(findMaxima(1), 49);
+    }
+    return picked;
+  }
+
   _rebuildContinentCanvasIfNeeded() {
     if (!this._continentDirty || !this.overview) return;
     this._continentDirty = false;
@@ -1143,6 +1416,8 @@ export class ContiguousWorldViewport {
     const gh = ov.grid_h || 64;
     const step = ov.step || Math.max(1, Math.round((ov.width || WORLD_W) / gw));
     this._continentStep = step;
+    this._ovGridW = gw;
+    this._ovGridH = gh;
 
     const elevArr = ov.elevation || [];
     const biomeArr = ov.biome || [];
@@ -1156,10 +1431,46 @@ export class ContiguousWorldViewport {
     this._ovElevScale = elevScale;
     this._ovWaterScale = waterScale;
 
+    // Precompute cell elevations (with river valleys recessed to carve genuine gorges)
+    const cellRawElev = new Float32Array(gw * gh);
+    const cellEffElev = new Float32Array(gw * gh);
+    const cellBiome = new Array(gw * gh);
+    for (let i = 0; i < gw * gh; i++) {
+      const bKey = this._decodeBiome(biomeArr[i]);
+      cellBiome[i] = bKey;
+      const e = clamp(Number(elevArr[i] ?? 0) * elevScale, 0, 1);
+      cellRawElev[i] = e;
+      cellEffElev[i] = bKey === "river" ? e * 0.55 : e;
+    }
+
+    // Precompute (gw + 1) × (gh + 1) vertex height grid by averaging 4 clamped neighbor cells
+    const vStride = gw + 1;
+    const vElevGrid = new Float32Array(vStride * (gh + 1));
+    for (let vy = 0; vy <= gh; vy++) {
+      const cy0 = clamp(vy - 1, 0, gh - 1);
+      const cy1 = clamp(vy, 0, gh - 1);
+      for (let vx = 0; vx <= gw; vx++) {
+        const cx0 = clamp(vx - 1, 0, gw - 1);
+        const cx1 = clamp(vx, 0, gw - 1);
+        const avg =
+          (cellEffElev[cy0 * gw + cx0] +
+            cellEffElev[cy0 * gw + cx1] +
+            cellEffElev[cy1 * gw + cx0] +
+            cellEffElev[cy1 * gw + cx1]) *
+          0.25;
+        vElevGrid[vy * vStride + vx] = avg;
+      }
+    }
+    this._ovVertexElev = vElevGrid;
+    this._topoPeaks = this._computeTopoPeaks(gw, gh, step, elevArr, elevScale, biomeArr);
+
+    const elevLift = ELEV_SCALE / step; // exact match with world-iso vertical elevation!
+    const skirtBase = 22;
+    const topPad = Math.ceil(elevLift) + 28;
     const cw = gw * TILE_W + 40;
-    const ch = gh * TILE_H + 92;
+    const ch = gh * TILE_H + topPad + skirtBase + 20;
     const originX = cw * 0.5;
-    const originY = 44;
+    const originY = topPad;
     this._continentOriginX = originX;
     this._continentOriginY = originY;
 
@@ -1172,12 +1483,41 @@ export class ContiguousWorldViewport {
     const ctx = this._continentCanvas.getContext("2d");
     ctx.clearRect(0, 0, cw, ch);
 
-    const elevLift = ELEV_SCALE / step; // matches exact world-iso vertical elevation!
-    const skirtBase = 14;
+    const NORMAL_CONTOURS = [0.35, 0.55, 0.75];
+    const TOPO_MINOR_CONTOURS = [0.10, 0.20, 0.40, 0.60, 0.80];
+    const TOPO_INDEX_CONTOURS = [0.30, 0.50, 0.70, 0.90];
+    const isTopo = this.overlay === "topo";
+    const isNormal = this.overlay === "none";
 
-    const getElev = (gx, gy) => {
-      if (gx < 0 || gy < 0 || gx >= gw || gy >= gh) return 0;
-      return clamp(Number(elevArr[gy * gw + gx] ?? 0) * elevScale, 0, 1);
+    const applyAlpineAndShade = (baseR, baseG, baseB, elev, dzdx, dzdy, isRiver, grain) => {
+      let r = baseR;
+      let g = baseG;
+      let b = baseB;
+      const triSlope = Math.hypot(dzdx, dzdy);
+      if (!isRiver && isNormal) {
+        if (elev > 0.72) {
+          const rockT = clamp((elev - 0.72) / 0.18, 0, 0.78);
+          r = r * (1 - rockT) + 146 * rockT;
+          g = g * (1 - rockT) + 142 * rockT;
+          b = b * (1 - rockT) + 134 * rockT;
+        }
+        if (triSlope > 0.10) {
+          const cliffT = clamp((triSlope - 0.10) / 0.14, 0, 0.72);
+          r = r * (1 - cliffT) + 118 * cliffT;
+          g = g * (1 - cliffT) + 108 * cliffT;
+          b = b * (1 - cliffT) + 96 * cliffT;
+        }
+        if (elev > 0.88) {
+          const alpT = clamp((elev - 0.88) / 0.12, 0, 0.68);
+          r = r * (1 - alpT) + 204 * alpT;
+          g = g * (1 - alpT) + 202 * alpT;
+          b = b * (1 - alpT) + 194 * alpT;
+        }
+      }
+      const shade = isRiver
+        ? clamp(1.0 + (dzdx * 1.1 + dzdy * 0.5) + grain * 0.4, 0.84, 1.16)
+        : computeFacetShade(dzdx, dzdy, grain);
+      return isRiver ? [r * shade, g * shade, b * shade] : shadeFacetRgb(r, g, b, shade);
     };
 
     // Painter's order: (gx + gy) ascending
@@ -1188,118 +1528,187 @@ export class ContiguousWorldViewport {
         const gy = sum - gx;
         const idx = gy * gw + gx;
 
-        const elev = getElev(gx, gy);
+        const elev = cellRawElev[idx];
         const water = clamp(Number(waterArr[idx] ?? 0) * waterScale, 0, 1);
-        const biomeKey = this._decodeBiome(biomeArr[idx]);
+        const biomeKey = cellBiome[idx];
         const isRiver = biomeKey === "river";
         const pal = BIOME_PALETTES[biomeKey] || BIOME_PALETTES.alluvial;
+        const grain = (tileHash(gx, gy) - 0.5) * 0.06;
 
-        // Directional relief shading from NW sun
-        const eW = getElev(gx - 1, gy);
-        const eN = getElev(gx, gy - 1);
-        const slope = (elev - eW) * 0.9 + (elev - eN) * 0.9;
-        const shade = clamp(1.0 + slope * 0.72 + (tileHash(gx, gy) - 0.5) * 0.08, 0.72, 1.26);
-
-        let r = pal.top[0] * shade;
-        let g = pal.top[1] * shade;
-        let b = pal.top[2] * shade;
+        let baseR = pal.top[0];
+        let baseG = pal.top[1];
+        let baseB = pal.top[2];
 
         // Water brightness modulation
         if (isRiver) {
           const depth = clamp((water - 0.35) / 0.65, 0, 1);
-          r = 46 - depth * 22;
-          g = 166 - depth * 48;
-          b = 178 - depth * 36;
+          baseR = 46 - depth * 22;
+          baseG = 166 - depth * 48;
+          baseB = 178 - depth * 36;
         }
 
-        // Subtle faction territory wash
+        // Subtle faction territory wash (muted in topo mode so hypsometric relief stays crisp)
         const owner = ownerArr[idx];
-        if (owner != null && owner > 0 && !isRiver) {
+        if (owner != null && owner > 0 && !isRiver && !isTopo) {
           const fRgb = hexToRgb(this.getActorColor(owner));
           const highlightSelected = this.selectedActorId != null && this.selectedActorId === owner;
           const blend = highlightSelected ? 0.42 : 0.20;
-          r = r * (1 - blend) + fRgb[0] * blend;
-          g = g * (1 - blend) + fRgb[1] * blend;
-          b = b * (1 - blend) + fRgb[2] * blend;
+          baseR = baseR * (1 - blend) + fRgb[0] * blend;
+          baseG = baseG * (1 - blend) + fRgb[1] * blend;
+          baseB = baseB * (1 - blend) + fRgb[2] * blend;
         }
 
         // Overlay adjustments
         const depKey = this._decodeDeposit(depArr[idx]);
-        if (this.overlay === "geology") {
-          r *= 0.48;
-          g *= 0.48;
-          b *= 0.54;
+        if (isTopo) {
+          const tc = topoColorForElev(elev, isRiver);
+          baseR = tc[0];
+          baseG = tc[1];
+          baseB = tc[2];
+        } else if (this.overlay === "geology") {
+          baseR *= 0.48;
+          baseG *= 0.48;
+          baseB *= 0.54;
           if (depKey !== "none" && DEPOSIT_META[depKey]) {
             const dr = DEPOSIT_META[depKey].rgb;
-            r = r * 0.25 + dr[0] * 0.75;
-            g = g * 0.25 + dr[1] * 0.75;
-            b = b * 0.25 + dr[2] * 0.75;
+            baseR = baseR * 0.25 + dr[0] * 0.75;
+            baseG = baseG * 0.25 + dr[1] * 0.75;
+            baseB = baseB * 0.25 + dr[2] * 0.75;
           }
         } else if (this.overlay === "ecology") {
           if (isRiver) {
-            r = 38; g = 188; b = 214;
+            baseR = 38; baseG = 188; baseB = 214;
           } else if (biomeKey === "forest" || biomeKey === "alluvial" || biomeKey === "marsh") {
-            r *= 0.78; g = Math.min(240, g * 1.32); b *= 0.88;
+            baseR *= 0.78; baseG = Math.min(240, baseG * 1.32); baseB *= 0.88;
           } else if (biomeKey === "arid" || biomeKey === "salt" || biomeKey === "ruin") {
-            r *= 0.75; g *= 0.68; b *= 0.62;
+            baseR *= 0.75; baseG *= 0.68; baseB *= 0.62;
           }
         } else if (this.overlay === "power") {
           if (isRiver) {
-            r = 18; g = 62; b = 82;
+            baseR = 18; baseG = 62; baseB = 82;
           } else {
-            r *= 0.44;
-            g *= 0.47;
-            b *= 0.56;
+            baseR *= 0.44;
+            baseG *= 0.47;
+            baseB *= 0.56;
           }
         }
 
+        // 4 corner vertex elevations from shared (gw+1)×(gh+1) vertex height grid
+        const hN = vElevGrid[gy * vStride + gx];
+        const hE = vElevGrid[gy * vStride + gx + 1];
+        const hS = vElevGrid[(gy + 1) * vStride + gx + 1];
+        const hW = vElevGrid[(gy + 1) * vStride + gx];
+
         const ox = originX + (gx - gy) * HALF_W;
-        const oy = originY + (gx + gy) * HALF_H - (isRiver ? elev * elevLift * 0.45 : elev * elevLift);
+        const oyBase = originY + (gx + gy) * HALF_H;
 
-        // Draw terraced earthen cliff skirt on outer edges or sharp elevation drops
-        const eS = gy + 1 < gh ? getElev(gx, gy + 1) : -0.5;
-        const eE = gx + 1 < gw ? getElev(gx + 1, gy) : -0.5;
-        const isEdge = gx === gw - 1 || gy === gh - 1;
-        const dropS = isEdge ? skirtBase + elev * elevLift : Math.max(0, (elev - eS) * elevLift);
-        const dropE = isEdge ? skirtBase + elev * elevLift : Math.max(0, (elev - eE) * elevLift);
+        const pNx = ox;
+        const pNy = oyBase - hN * elevLift;
+        const pEx = ox + HALF_W;
+        const pEy = oyBase + HALF_H - hE * elevLift;
+        const pSx = ox;
+        const pSy = oyBase + TILE_H - hS * elevLift;
+        const pWx = ox - HALF_W;
+        const pWy = oyBase + HALF_H - hW * elevLift;
 
-        if (dropS > 1.0) {
-          ctx.fillStyle = isEdge
-            ? rgbCss(58, 46, 36)
-            : rgbCss(pal.left[0] * 0.82, pal.left[1] * 0.82, pal.left[2] * 0.82);
-          ctx.beginPath();
-          ctx.moveTo(ox - HALF_W, oy + HALF_H);
-          ctx.lineTo(ox, oy + TILE_H);
-          ctx.lineTo(ox, oy + TILE_H + dropS);
-          ctx.lineTo(ox - HALF_W, oy + HALF_H + dropS);
-          ctx.closePath();
-          ctx.fill();
-        }
-        if (dropE > 1.0) {
-          ctx.fillStyle = isEdge
-            ? rgbCss(38, 30, 24)
-            : rgbCss(pal.right[0] * 0.76, pal.right[1] * 0.76, pal.right[2] * 0.76);
-          ctx.beginPath();
-          ctx.moveTo(ox, oy + TILE_H);
-          ctx.lineTo(ox + HALF_W, oy + HALF_H);
-          ctx.lineTo(ox + HALF_W, oy + HALF_H + dropE);
-          ctx.lineTo(ox, oy + TILE_H + dropE);
-          ctx.closePath();
-          ctx.fill();
-        }
+        // Distinct 3D slopes for East-facing triangle (N-E-S) and West-facing triangle (N-S-W)
+        const dzdxE = hE - hN;
+        const dzdyE = hS - hE;
+        const dzdxW = hS - hW;
+        const dzdyW = hW - hN;
 
-        // Top isometric diamond
-        ctx.fillStyle = rgbCss(r, g, b);
+        const colE = applyAlpineAndShade(baseR, baseG, baseB, elev, dzdxE, dzdyE, isRiver, grain);
+        const colW = applyAlpineAndShade(baseR, baseG, baseB, elev, dzdxW, dzdyW, isRiver, grain);
+
+        // Underlay quad prevents any anti-aliased sub-pixel hairline along shared edges or N-S diagonal
+        ctx.fillStyle = rgbCss((colE[0] + colW[0]) * 0.5, (colE[1] + colW[1]) * 0.5, (colE[2] + colW[2]) * 0.5);
         ctx.beginPath();
-        ctx.moveTo(ox, oy);
-        ctx.lineTo(ox + HALF_W + 0.4, oy + HALF_H);
-        ctx.lineTo(ox, oy + TILE_H + 0.4);
-        ctx.lineTo(ox - HALF_W - 0.4, oy + HALF_H);
+        ctx.moveTo(pNx, pNy - 0.3);
+        ctx.lineTo(pEx + 0.35, pEy);
+        ctx.lineTo(pSx, pSy + 0.35);
+        ctx.lineTo(pWx - 0.35, pWy);
         ctx.closePath();
         ctx.fill();
 
-        // Crisp faction territory border strokes between differing owners
-        if (owner != null && owner > 0) {
+        // East-facing facet (N -> E -> S)
+        ctx.fillStyle = rgbCss(colE[0], colE[1], colE[2]);
+        ctx.beginPath();
+        ctx.moveTo(pNx, pNy);
+        ctx.lineTo(pEx, pEy);
+        ctx.lineTo(pSx, pSy);
+        ctx.closePath();
+        ctx.fill();
+
+        // West-facing facet (N -> S -> W)
+        ctx.fillStyle = rgbCss(colW[0], colW[1], colW[2]);
+        ctx.beginPath();
+        ctx.moveTo(pNx, pNy);
+        ctx.lineTo(pSx, pSy);
+        ctx.lineTo(pWx, pWy);
+        ctx.closePath();
+        ctx.fill();
+
+        // Continuous Marching-Triangles contour lines (drawn per cell so foreground peaks occlude valleys behind)
+        if (isNormal) {
+          ctx.strokeStyle = "rgba(20, 16, 12, 0.14)";
+          ctx.lineWidth = 0.7;
+          ctx.beginPath();
+          for (let ci = 0; ci < NORMAL_CONTOURS.length; ci++) {
+            const lv = NORMAL_CONTOURS[ci];
+            emitTriContour(ctx, pNx, pNy, hN, pEx, pEy, hE, pSx, pSy, hS, lv);
+            emitTriContour(ctx, pNx, pNy, hN, pSx, pSy, hS, pWx, pWy, hW, lv);
+          }
+          ctx.stroke();
+        } else if (isTopo) {
+          ctx.strokeStyle = "rgba(18, 14, 10, 0.36)";
+          ctx.lineWidth = 0.65;
+          ctx.beginPath();
+          for (let ci = 0; ci < TOPO_MINOR_CONTOURS.length; ci++) {
+            const lv = TOPO_MINOR_CONTOURS[ci];
+            emitTriContour(ctx, pNx, pNy, hN, pEx, pEy, hE, pSx, pSy, hS, lv);
+            emitTriContour(ctx, pNx, pNy, hN, pSx, pSy, hS, pWx, pWy, hW, lv);
+          }
+          ctx.stroke();
+
+          ctx.strokeStyle = "rgba(16, 11, 8, 0.76)";
+          ctx.lineWidth = 1.25;
+          ctx.beginPath();
+          for (let ci = 0; ci < TOPO_INDEX_CONTOURS.length; ci++) {
+            const lv = TOPO_INDEX_CONTOURS[ci];
+            emitTriContour(ctx, pNx, pNy, hN, pEx, pEy, hE, pSx, pSy, hS, lv);
+            emitTriContour(ctx, pNx, pNy, hN, pSx, pSy, hS, pWx, pWy, hW, lv);
+          }
+          ctx.stroke();
+        }
+
+        // Layered 3-band geological cutaway skirt on outer SW (gy === gh - 1) and SE (gx === gw - 1) edges
+        if (gy === gh - 1) {
+          drawGeologicalCutawayFace(
+            ctx,
+            pWx,
+            pWy,
+            pSx,
+            pSy,
+            oyBase + HALF_H + skirtBase,
+            oyBase + TILE_H + skirtBase,
+            false
+          );
+        }
+        if (gx === gw - 1) {
+          drawGeologicalCutawayFace(
+            ctx,
+            pSx,
+            pSy,
+            pEx,
+            pEy,
+            oyBase + TILE_H + skirtBase,
+            oyBase + HALF_H + skirtBase,
+            true
+          );
+        }
+
+        // Crisp faction territory border strokes hugging the 3D sloped edges
+        if (owner != null && owner > 0 && !isTopo) {
           const fCol = this.getActorColor(owner);
           const oN = gy > 0 ? ownerArr[(gy - 1) * gw + gx] : null;
           const oW = gx > 0 ? ownerArr[gy * gw + (gx - 1)] : null;
@@ -1308,45 +1717,46 @@ export class ContiguousWorldViewport {
             ctx.lineWidth = 1.25;
             ctx.beginPath();
             if (oN !== owner) {
-              ctx.moveTo(ox, oy);
-              ctx.lineTo(ox + HALF_W, oy + HALF_H);
+              ctx.moveTo(pNx, pNy);
+              ctx.lineTo(pEx, pEy);
             }
             if (oW !== owner) {
-              ctx.moveTo(ox, oy);
-              ctx.lineTo(ox - HALF_W, oy + HALF_H);
+              ctx.moveTo(pNx, pNy);
+              ctx.lineTo(pWx, pWy);
             }
             ctx.stroke();
           }
         }
 
-        // Tiny glowing city/infrastructure specks on overview cells with structures
+        // Tiny glowing city/infrastructure specks seated flush on the sloped surface center
         const structKey = this._decodeStructure(structArr[idx]);
         if (structKey !== "none" && !isRiver) {
+          const cyMid = (pNy + pEy + pSy + pWy) * 0.25;
           if (structKey === "paved_road" || structKey === "dirt_path") {
             ctx.fillStyle = structKey === "paved_road" ? "#dfd6c4" : "#c79f68";
-            ctx.fillRect(ox - 1.5, oy + HALF_H - 1, 3, 2);
+            ctx.fillRect(ox - 1.5, cyMid - 1, 3, 2);
           } else if (structKey === "dynamo" || structKey === "power_pole") {
             const pwr = this.overlay === "power";
             ctx.fillStyle = pwr ? "#6cfaff" : "#4ce8e0";
-            ctx.fillRect(ox - (pwr ? 3.2 : 2.4), oy + HALF_H - (pwr ? 2.6 : 2), pwr ? 6.4 : 4.8, pwr ? 4.4 : 3.2);
+            ctx.fillRect(ox - (pwr ? 3.2 : 2.4), cyMid - (pwr ? 2.6 : 2), pwr ? 6.4 : 4.8, pwr ? 4.4 : 3.2);
             ctx.fillStyle = "#ffe678";
-            ctx.fillRect(ox - 1.2, oy + HALF_H - 1.2, 2.4, 1.8);
+            ctx.fillRect(ox - 1.2, cyMid - 1.2, 2.4, 1.8);
           } else if (structKey === "boiler_house") {
             const pwr = this.overlay === "power";
             ctx.fillStyle = pwr ? "#ffb648" : "#e8843c";
-            ctx.fillRect(ox - (pwr ? 3.2 : 2.5), oy + HALF_H - (pwr ? 2.5 : 2), pwr ? 6.4 : 5, pwr ? 4.2 : 3.5);
+            ctx.fillRect(ox - (pwr ? 3.2 : 2.5), cyMid - (pwr ? 2.5 : 2), pwr ? 6.4 : 5, pwr ? 4.2 : 3.5);
             ctx.fillStyle = "#fff2c2";
-            ctx.fillRect(ox - 1.0, oy + HALF_H - 1.4, 2.0, 1.5);
+            ctx.fillRect(ox - 1.0, cyMid - 1.4, 2.0, 1.5);
           } else if (structKey === "barracks") {
             ctx.fillStyle = "#b8443a";
-            ctx.fillRect(ox - 2.8, oy + HALF_H - 2.2, 5.6, 3.8);
+            ctx.fillRect(ox - 2.8, cyMid - 2.2, 5.6, 3.8);
             ctx.fillStyle = "#f2cf78";
-            ctx.fillRect(ox - 1.0, oy + HALF_H - 1.4, 2.0, 1.6);
+            ctx.fillRect(ox - 1.0, cyMid - 1.4, 2.0, 1.6);
           } else {
             ctx.fillStyle = this.overlay === "power" ? "rgba(210, 184, 130, 0.55)" : "#ffe08a";
-            ctx.fillRect(ox - 2.5, oy + HALF_H - 2, 5, 3.5);
+            ctx.fillRect(ox - 2.5, cyMid - 2, 5, 3.5);
             ctx.fillStyle = "#5c3b1a";
-            ctx.fillRect(ox - 2.5, oy + HALF_H + 1.5, 5, 1);
+            ctx.fillRect(ox - 2.5, cyMid + 1.5, 5, 1);
           }
         }
       }
@@ -1357,20 +1767,21 @@ export class ContiguousWorldViewport {
   // Tier 2: Visible Chunk Fetching & 64-Entry LRU Offscreen Rendering
   // ---------------------------------------------------------------------------
   _computeVisibleChunkBox(zoom = this.cam.zoom, camX = this.cam.camX, camY = this.cam.camY) {
+    // Probe bottom corners at elev = 1.0 so tall southern peaks poking into viewport are always included
     const corners = [
-      [0, 0],
-      [this.viewW, 0],
-      [0, this.viewH],
-      [this.viewW, this.viewH],
+      [0, 0, 0],
+      [this.viewW, 0, 0],
+      [0, this.viewH, 1],
+      [this.viewW, this.viewH, 1],
     ];
     let minWx = WORLD_W;
     let maxWx = 0;
     let minWy = WORLD_H;
     let maxWy = 0;
-    for (const [sx, sy] of corners) {
+    for (const [sx, sy, elevProbe] of corners) {
       const ix = (sx - this.viewW * 0.5) / zoom + camX;
       const iy = (sy - this.viewH * 0.5) / zoom + camY;
-      const w = this.isoToWorld(ix, iy);
+      const w = this.isoToWorld(ix, iy, elevProbe);
       if (w.x < minWx) minWx = w.x;
       if (w.x > maxWx) maxWx = w.x;
       if (w.y < minWy) minWy = w.y;
@@ -1383,7 +1794,7 @@ export class ContiguousWorldViewport {
     let cy1 = clamp(Math.floor(maxWy / CHUNK_SIZE), 0, CHUNKS_Y - 1);
 
     // Clamp box size to max 6×6 centered on camera world position
-    const center = this.isoToWorld(camX, camY);
+    const center = this.isoToWorld(camX, camY, 0.35);
     const midCx = clamp(Math.floor(center.x / CHUNK_SIZE), 0, CHUNKS_X - 1);
     const midCy = clamp(Math.floor(center.y / CHUNK_SIZE), 0, CHUNKS_Y - 1);
 
@@ -1582,6 +1993,28 @@ export class ContiguousWorldViewport {
     };
   }
 
+  _getNeighborElev(cx, cy, lx, ly, fallbackElev) {
+    let ncx = cx;
+    let ncy = cy;
+    let nlx = lx;
+    let nly = ly;
+    if (nlx < 0) { ncx--; nlx += CHUNK_SIZE; }
+    else if (nlx >= CHUNK_SIZE) { ncx++; nlx -= CHUNK_SIZE; }
+    if (nly < 0) { ncy--; nly += CHUNK_SIZE; }
+    else if (nly >= CHUNK_SIZE) { ncy++; nly -= CHUNK_SIZE; }
+    const wx = ncx * CHUNK_SIZE + nlx;
+    const wy = ncy * CHUNK_SIZE + nly;
+    if (wx < 0 || wy < 0 || wx >= WORLD_W || wy >= WORLD_H) return 0;
+    const entry = this.chunkCache.get(`${ncx},${ncy}`);
+    if (entry && entry.data && Array.isArray(entry.data.elevation)) {
+      const idx = nly * CHUNK_SIZE + nlx;
+      const raw = clamp(Number(entry.data.elevation[idx] ?? 0) * (entry.elevScale ?? 1 / 255), 0, 1);
+      const isRiv = this._decodeBiome(entry.data.biome?.[idx]) === "river";
+      return isRiv ? raw * 0.55 : raw;
+    }
+    return this.overview ? this._sampleOverviewSurfaceElev(wx + 0.5, wy + 0.5) : fallbackElev;
+  }
+
   _renderChunkOffscreen(entry) {
     const ch = entry.data;
     const canvas = document.createElement("canvas");
@@ -1608,10 +2041,18 @@ export class ContiguousWorldViewport {
 
     const animTiles = [];
     const riverTiles = [];
+    const isTopo = this.overlay === "topo";
 
-    const getLocalElev = (lx, ly) => {
-      if (lx < 0 || ly < 0 || lx >= CHUNK_SIZE || ly >= CHUNK_SIZE) return 0.25;
+    const getLocalRawElev = (lx, ly) => {
       return clamp(Number(elevArr[ly * CHUNK_SIZE + lx] ?? 0) * elevScale, 0, 1);
+    };
+    const getLocalEffElev = (lx, ly, fallback) => {
+      if (lx < 0 || ly < 0 || lx >= CHUNK_SIZE || ly >= CHUNK_SIZE) {
+        return this._getNeighborElev(entry.cx, entry.cy, lx, ly, fallback);
+      }
+      const idx = ly * CHUNK_SIZE + lx;
+      const raw = clamp(Number(elevArr[idx] ?? 0) * elevScale, 0, 1);
+      return this._decodeBiome(biomeArr[idx]) === "river" ? raw * 0.55 : raw;
     };
 
     for (let sum = 0; sum <= (CHUNK_SIZE - 1) * 2; sum++) {
@@ -1623,10 +2064,11 @@ export class ContiguousWorldViewport {
         const wx = entry.cx * CHUNK_SIZE + lx;
         const wy = entry.cy * CHUNK_SIZE + ly;
 
-        const elev = getLocalElev(lx, ly);
+        const elev = getLocalRawElev(lx, ly);
         const water = clamp(Number(waterArr[idx] ?? 0) * waterScale, 0, 1);
         const biomeKey = this._decodeBiome(biomeArr[idx]);
         const isWater = biomeKey === "river";
+        const effElev = isWater ? elev * 0.55 : elev;
         const pal = BIOME_PALETTES[biomeKey] || BIOME_PALETTES.alluvial;
         const structKey = this._decodeStructure(structArr[idx]);
         const vegKey = this._decodeVegetation(vegArr[idx]);
@@ -1636,15 +2078,21 @@ export class ContiguousWorldViewport {
         const sal = clamp(Number(salArr[idx] ?? 0) * salScale, 0, 1);
         const owner = ownerArr[idx];
 
-        const eW = getLocalElev(lx - 1, ly);
-        const eN = getLocalElev(lx, ly - 1);
-        const slope = (elev - eW) * 0.9 + (elev - eN) * 0.9;
-        const grain = (tileHash(wx, wy) - 0.5) * 0.11;
-        const shade = clamp(1.0 + slope * 0.78 + grain, 0.70, 1.28);
+        const effW = getLocalEffElev(lx - 1, ly, effElev);
+        const effN = getLocalEffElev(lx, ly - 1, effElev);
+        const effE = getLocalEffElev(lx + 1, ly, effElev);
+        const effS = getLocalEffElev(lx, ly + 1, effElev);
 
-        let r = pal.top[0] * shade;
-        let g = pal.top[1] * shade;
-        let b = pal.top[2] * shade;
+        const dzdx = (effElev - effW) * 0.65 + (effE - effElev) * 0.35;
+        const dzdy = (effElev - effN) * 0.65 + (effS - effElev) * 0.35;
+        const grain = (tileHash(wx, wy) - 0.5) * 0.09;
+        const shade = isWater
+          ? clamp(1.0 + (dzdx + dzdy) * 0.8 + grain * 0.4, 0.84, 1.16)
+          : computeFacetShade(dzdx * 1.4, dzdy * 1.4, grain);
+
+        let r = pal.top[0];
+        let g = pal.top[1];
+        let b = pal.top[2];
 
         if (isWater) {
           const depth = clamp((water - 0.35) / 0.65, 0, 1);
@@ -1652,9 +2100,31 @@ export class ContiguousWorldViewport {
           g = 164 - depth * 46;
           b = 178 - depth * 36;
           if ((wx + wy) % 3 === 0) {
-            riverTiles.push({ wx, wy, elev: elev * 0.45 });
+            riverTiles.push({ wx, wy, elev: effElev });
           }
         } else {
+          // Alpine & rocky highland blending in natural view
+          if (this.overlay === "none") {
+            const slopeMag = Math.hypot(dzdx, dzdy);
+            if (elev > 0.72) {
+              const rockT = clamp((elev - 0.72) / 0.18, 0, 0.72);
+              r = r * (1 - rockT) + 146 * rockT;
+              g = g * (1 - rockT) + 142 * rockT;
+              b = b * (1 - rockT) + 134 * rockT;
+            }
+            if (slopeMag > 0.07) {
+              const cliffT = clamp((slopeMag - 0.07) / 0.12, 0, 0.65);
+              r = r * (1 - cliffT) + 118 * cliffT;
+              g = g * (1 - cliffT) + 108 * cliffT;
+              b = b * (1 - cliffT) + 96 * cliffT;
+            }
+            if (elev > 0.88) {
+              const alpT = clamp((elev - 0.88) / 0.12, 0, 0.62);
+              r = r * (1 - alpT) + 204 * alpT;
+              g = g * (1 - alpT) + 202 * alpT;
+              b = b * (1 - alpT) + 194 * alpT;
+            }
+          }
           // Subtle fertility & salinity tinting on natural ground
           if (fert > 0.55 && this.overlay === "none") {
             g = Math.min(235, g + (fert - 0.55) * 32);
@@ -1665,7 +2135,7 @@ export class ContiguousWorldViewport {
             g = g * (1 - sf) + 210 * sf;
             b = b * (1 - sf) + 186 * sf;
           }
-          if (owner != null && owner > 0) {
+          if (owner != null && owner > 0 && !isTopo) {
             const fRgb = hexToRgb(this.getActorColor(owner));
             const blend = this.selectedActorId === owner ? 0.28 : 0.10;
             r = r * (1 - blend) + fRgb[0] * blend;
@@ -1674,7 +2144,12 @@ export class ContiguousWorldViewport {
           }
         }
 
-        if (this.overlay === "geology") {
+        if (isTopo) {
+          const tc = topoColorForElev(elev, isWater);
+          r = tc[0];
+          g = tc[1];
+          b = tc[2];
+        } else if (this.overlay === "geology") {
           r *= 0.48;
           g *= 0.48;
           b *= 0.55;
@@ -1703,29 +2178,104 @@ export class ContiguousWorldViewport {
           }
         }
 
-        const elevPx = (isWater ? elev * 0.45 : elev) * ELEV_SCALE;
+        if (isWater) {
+          r *= shade;
+          g *= shade;
+          b *= shade;
+        } else {
+          const shaded = shadeFacetRgb(r, g, b, shade);
+          r = shaded[0];
+          g = shaded[1];
+          b = shaded[2];
+        }
+
+        const elevPx = effElev * ELEV_SCALE;
         const ox = CHUNK_ORIGIN_X + (lx - ly) * HALF_W;
         const oy = CHUNK_ORIGIN_Y + (lx + ly) * HALF_H - elevPx;
 
-        // Elevation cliff skirts
-        const skirtH = Math.max(3, Math.round(elev * 8) + 2);
-        ctx.fillStyle = rgbCss(pal.left[0] * 0.85, pal.left[1] * 0.85, pal.left[2] * 0.85);
-        ctx.beginPath();
-        ctx.moveTo(ox - HALF_W, oy + HALF_H);
-        ctx.lineTo(ox, oy + TILE_H);
-        ctx.lineTo(ox, oy + TILE_H + skirtH);
-        ctx.lineTo(ox - HALF_W, oy + HALF_H + skirtH);
-        ctx.closePath();
-        ctx.fill();
+        // Tall SC2K terraced cliff faces scaled by ELEV_SCALE (recessed river banks & rocky highland cliffs)
+        const isWorldSouthEdge = wy === WORLD_H - 1;
+        const isWorldEastEdge = wx === WORLD_W - 1;
+        const maxSkirt = Math.max(4, CHUNK_CANVAS_H - (oy + TILE_H) - 1);
+        const dropS = isWorldSouthEdge
+          ? Math.min(maxSkirt, elevPx + 18)
+          : Math.min(maxSkirt, Math.max(4, (effElev - effS) * ELEV_SCALE + 3.5));
+        const dropE = isWorldEastEdge
+          ? Math.min(maxSkirt, elevPx + 18)
+          : Math.min(maxSkirt, Math.max(4, (effElev - effE) * ELEV_SCALE + 3.5));
 
-        ctx.fillStyle = rgbCss(pal.right[0] * 0.78, pal.right[1] * 0.78, pal.right[2] * 0.78);
-        ctx.beginPath();
-        ctx.moveTo(ox, oy + TILE_H);
-        ctx.lineTo(ox + HALF_W, oy + HALF_H);
-        ctx.lineTo(ox + HALF_W, oy + HALF_H + skirtH);
-        ctx.lineTo(ox, oy + TILE_H + skirtH);
-        ctx.closePath();
-        ctx.fill();
+        if (isWorldSouthEdge) {
+          drawGeologicalCutawayFace(
+            ctx,
+            ox - HALF_W,
+            oy + HALF_H,
+            ox,
+            oy + TILE_H,
+            oy + HALF_H + dropS,
+            oy + TILE_H + dropS,
+            false
+          );
+        } else {
+          const cliffRockS = clamp((dropS - 6) / 16, 0, 0.68);
+          const lR = pal.left[0] * 0.84 * (1 - cliffRockS) + 106 * cliffRockS;
+          const lG = pal.left[1] * 0.84 * (1 - cliffRockS) + 94 * cliffRockS;
+          const lB = pal.left[2] * 0.84 * (1 - cliffRockS) + 80 * cliffRockS;
+          ctx.fillStyle = rgbCss(lR, lG, lB);
+          ctx.beginPath();
+          ctx.moveTo(ox - HALF_W, oy + HALF_H);
+          ctx.lineTo(ox, oy + TILE_H);
+          ctx.lineTo(ox, oy + TILE_H + dropS);
+          ctx.lineTo(ox - HALF_W, oy + HALF_H + dropS);
+          ctx.closePath();
+          ctx.fill();
+          if (dropS > 9) {
+            // Subtle exposed rock strata band on steep highland cliffs
+            ctx.fillStyle = "rgba(44, 36, 28, 0.28)";
+            ctx.beginPath();
+            ctx.moveTo(ox - HALF_W, oy + HALF_H + dropS * 0.55);
+            ctx.lineTo(ox, oy + TILE_H + dropS * 0.55);
+            ctx.lineTo(ox, oy + TILE_H + dropS);
+            ctx.lineTo(ox - HALF_W, oy + HALF_H + dropS);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+
+        if (isWorldEastEdge) {
+          drawGeologicalCutawayFace(
+            ctx,
+            ox,
+            oy + TILE_H,
+            ox + HALF_W,
+            oy + HALF_H,
+            oy + TILE_H + dropE,
+            oy + HALF_H + dropE,
+            true
+          );
+        } else {
+          const cliffRockE = clamp((dropE - 6) / 16, 0, 0.68);
+          const rR = pal.right[0] * 0.76 * (1 - cliffRockE) + 74 * cliffRockE;
+          const rG = pal.right[1] * 0.76 * (1 - cliffRockE) + 65 * cliffRockE;
+          const rB = pal.right[2] * 0.76 * (1 - cliffRockE) + 56 * cliffRockE;
+          ctx.fillStyle = rgbCss(rR, rG, rB);
+          ctx.beginPath();
+          ctx.moveTo(ox, oy + TILE_H);
+          ctx.lineTo(ox + HALF_W, oy + HALF_H);
+          ctx.lineTo(ox + HALF_W, oy + HALF_H + dropE);
+          ctx.lineTo(ox, oy + TILE_H + dropE);
+          ctx.closePath();
+          ctx.fill();
+          if (dropE > 9) {
+            ctx.fillStyle = "rgba(26, 20, 16, 0.32)";
+            ctx.beginPath();
+            ctx.moveTo(ox, oy + TILE_H + dropE * 0.55);
+            ctx.lineTo(ox + HALF_W, oy + HALF_H + dropE * 0.55);
+            ctx.lineTo(ox + HALF_W, oy + HALF_H + dropE);
+            ctx.lineTo(ox, oy + TILE_H + dropE);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
 
         // Isometric tile diamond
         ctx.fillStyle = rgbCss(r, g, b);
@@ -1741,6 +2291,33 @@ export class ContiguousWorldViewport {
         ctx.strokeStyle = isWater ? "rgba(130, 232, 240, 0.16)" : "rgba(18, 14, 10, 0.18)";
         ctx.lineWidth = 0.6;
         ctx.stroke();
+
+        // Crisp topographic contour step edges in [T: TOPO] mode on Tier 2/3
+        if (isTopo && !isWater) {
+          const band = Math.floor(elev * 10);
+          const bandN = Math.floor(effN * 10);
+          const bandW = Math.floor(effW * 10);
+          if (band !== bandN) {
+            const hiBand = Math.max(band, bandN);
+            const isIdx = hiBand === 3 || hiBand === 5 || hiBand === 7 || hiBand === 9;
+            ctx.strokeStyle = isIdx ? "rgba(16, 11, 8, 0.82)" : "rgba(18, 14, 10, 0.42)";
+            ctx.lineWidth = isIdx ? 1.5 : 0.85;
+            ctx.beginPath();
+            ctx.moveTo(ox, oy);
+            ctx.lineTo(ox + HALF_W, oy + HALF_H);
+            ctx.stroke();
+          }
+          if (band !== bandW) {
+            const hiBand = Math.max(band, bandW);
+            const isIdx = hiBand === 3 || hiBand === 5 || hiBand === 7 || hiBand === 9;
+            ctx.strokeStyle = isIdx ? "rgba(16, 11, 8, 0.82)" : "rgba(18, 14, 10, 0.42)";
+            ctx.lineWidth = isIdx ? 1.5 : 0.85;
+            ctx.beginPath();
+            ctx.moveTo(ox, oy);
+            ctx.lineTo(ox - HALF_W, oy + HALF_H);
+            ctx.stroke();
+          }
+        }
 
         // Auto-tiled roads, canals, and bridges
         if (structKey === "dirt_path" || structKey === "paved_road") {
@@ -1766,7 +2343,7 @@ export class ContiguousWorldViewport {
             vegKey,
             wx,
             wy,
-            this.overlay === "geology" ? 0.55 : this.overlay === "power" ? 0.46 : 1.0
+            this.overlay === "topo" ? 0.42 : this.overlay === "geology" ? 0.55 : this.overlay === "power" ? 0.46 : 1.0
           );
         }
 
@@ -2978,6 +3555,11 @@ export class ContiguousWorldViewport {
 
     // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
+
+    // 8-topo) [T: TOPO] Local Peak Altitude Callouts (`▲ 242m`)
+    if (this.overlay === "topo") {
+      this._drawTopoPeaksLayer(ctx, now, tier);
+    }
 
     // 8a) v2.4 River Hydrology & Effluent Overlay
     if (this.riverOverlay) {
@@ -4597,17 +5179,40 @@ export class ContiguousWorldViewport {
         const rad = Math.max(2, Number(claim.radius ?? 10));
         if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(rad)) continue;
 
-        const elev = this._sampleElevation(cx, cy);
-        const pTop = this.worldToScreen(cx - rad, cy - rad, elev);
-        const pRight = this.worldToScreen(cx + rad, cy - rad, elev);
-        const pBot = this.worldToScreen(cx + rad, cy + rad, elev);
-        const pLeft = this.worldToScreen(cx - rad, cy + rad, elev);
-
-        const minX = Math.min(pTop.x, pRight.x, pBot.x, pLeft.x);
-        const maxX = Math.max(pTop.x, pRight.x, pBot.x, pLeft.x);
-        const minY = Math.min(pTop.y, pRight.y, pBot.y, pLeft.y);
-        const maxY = Math.max(pTop.y, pRight.y, pBot.y, pLeft.y);
+        const worldCorners = [
+          [cx - rad, cy - rad],
+          [cx + rad, cy - rad],
+          [cx + rad, cy + rad],
+          [cx - rad, cy + rad],
+        ];
+        // Sample surface elevation along each edge so territory borders drape flush over 3D mountains
+        const polyPts = [];
+        const segsPerSide = 4;
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (let side = 0; side < 4; side++) {
+          const [ax, ay] = worldCorners[side];
+          const [bx, by] = worldCorners[(side + 1) % 4];
+          for (let sIdx = 0; sIdx < segsPerSide; sIdx++) {
+            const t = sIdx / segsPerSide;
+            const px = clamp(ax + (bx - ax) * t, 0, WORLD_W - 1);
+            const py = clamp(ay + (by - ay) * t, 0, WORLD_H - 1);
+            const pt = this.worldToScreen(px, py, this._sampleElevation(px, py));
+            polyPts.push(pt);
+            if (pt.x < minX) minX = pt.x;
+            if (pt.x > maxX) maxX = pt.x;
+            if (pt.y < minY) minY = pt.y;
+            if (pt.y > maxY) maxY = pt.y;
+          }
+        }
         if (maxX < -60 || minX > this.viewW + 60 || maxY < -60 || minY > this.viewH + 60) continue;
+
+        const pTop = polyPts[0];
+        const pRight = polyPts[segsPerSide];
+        const pBot = polyPts[segsPerSide * 2];
+        const pLeft = polyPts[segsPerSide * 3];
 
         const fCol = claim.actor_id != null ? this.getActorColor(claim.actor_id) : "#e09a3e";
         const fRgb = hexToRgb(fCol);
@@ -4615,10 +5220,10 @@ export class ContiguousWorldViewport {
 
         ctx.save();
         ctx.beginPath();
-        ctx.moveTo(pTop.x, pTop.y);
-        ctx.lineTo(pRight.x, pRight.y);
-        ctx.lineTo(pBot.x, pBot.y);
-        ctx.lineTo(pLeft.x, pLeft.y);
+        for (let i = 0; i < polyPts.length; i++) {
+          if (i === 0) ctx.moveTo(polyPts[i].x, polyPts[i].y);
+          else ctx.lineTo(polyPts[i].x, polyPts[i].y);
+        }
         ctx.closePath();
 
         // Subtle 0.09 faction-tinted territory wash
@@ -4958,6 +5563,59 @@ export class ContiguousWorldViewport {
         r: Math.max(14, 11 * sc),
       });
     }
+  }
+
+  _drawTopoPeaksLayer(ctx, now, tier) {
+    if (!Array.isArray(this._topoPeaks) || !this._topoPeaks.length) return;
+    ctx.save();
+    ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+
+    for (const pk of this._topoPeaks) {
+      const elev = this._sampleElevation(pk.wx, pk.wy);
+      const s = this.worldToScreen(pk.wx, pk.wy, elev);
+      if (s.x < -70 || s.y < -40 || s.x > this.viewW + 70 || s.y > this.viewH + 40) continue;
+
+      // Crisp summit survey triangle anchored right on the 3D peak
+      ctx.fillStyle = "#f4f0e4";
+      ctx.strokeStyle = "#16110c";
+      ctx.lineWidth = 1.25;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - 4.5);
+      ctx.lineTo(s.x + 4, s.y + 2.5);
+      ctx.lineTo(s.x - 4, s.y + 2.5);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+
+      // Vertical cartographic leader stem
+      const pillY = s.y - (tier >= 2 ? 22 : 18);
+      ctx.strokeStyle = "rgba(244, 240, 228, 0.65)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - 4.5);
+      ctx.lineTo(s.x, pillY + 7.5);
+      ctx.stroke();
+
+      // Compact altitude callout pill (`▲ 242m`)
+      const label = `▲ ${pk.meters}m`;
+      const tw = ctx.measureText(label).width;
+      const pw = Math.ceil(tw) + 10;
+      const ph = 15;
+      const bx = Math.round(s.x - pw * 0.5);
+      const by = Math.round(pillY - ph * 0.5);
+
+      ctx.fillStyle = "rgba(18, 16, 13, 0.90)";
+      ctx.fillRect(bx, by, pw, ph);
+      ctx.strokeStyle = pk.elev >= 0.82 ? "#f4f0e4" : "#d8be84";
+      ctx.lineWidth = 1;
+      ctx.strokeRect(bx + 0.5, by + 0.5, pw - 1, ph - 1);
+
+      ctx.fillStyle = pk.elev >= 0.82 ? "#faf6ec" : "#f0dca8";
+      ctx.fillText(label, s.x, by + ph * 0.5 + 0.5);
+    }
+    ctx.restore();
   }
 
   _drawRiverHydrologyOverlay(ctx, now, tier) {
@@ -6425,7 +7083,7 @@ export class ContiguousWorldViewport {
         this._dragDist += Math.hypot(dx, dy);
 
         this.cam.targetCamX = clamp(this.cam.targetCamX - dx / this.cam.zoom, -3400, 3400);
-        this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -260, 3420);
+        this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -340, 3480);
         this.cam.camX = this.cam.targetCamX;
         this.cam.camY = this.cam.targetCamY;
 
@@ -6524,7 +7182,7 @@ export class ContiguousWorldViewport {
         this._dragLastY = t.clientY;
         this._dragDist += Math.hypot(dx, dy);
         this.cam.targetCamX = clamp(this.cam.targetCamX - dx / this.cam.zoom, -3400, 3400);
-        this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -260, 3420);
+        this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -340, 3480);
         this.cam.camX = this.cam.targetCamX;
         this.cam.camY = this.cam.targetCamY;
       } else if (this._activeTouches.size >= 2) {
@@ -6540,7 +7198,7 @@ export class ContiguousWorldViewport {
           const dx = center.x - this._pinchLastCenter.x;
           const dy = center.y - this._pinchLastCenter.y;
           this.cam.targetCamX = clamp(this.cam.targetCamX - dx / this.cam.zoom, -3400, 3400);
-          this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -260, 3420);
+          this.cam.targetCamY = clamp(this.cam.targetCamY - dy / this.cam.zoom, -340, 3480);
         }
         this._pinchLastDist = dist;
         this._pinchLastCenter = center;

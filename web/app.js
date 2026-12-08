@@ -36,7 +36,7 @@ const state = {
   accessMode: null, // "gm" | "spectator" | null
   world: null,
   worldOverview: null, // latest /v1/spectator/worldmap/overview
-  worldOverlay: "none", // "none" | "geology" | "ecology" | "power"
+  worldOverlay: "none", // "none" | "geology" | "ecology" | "power" | "topo"
   worldBordersOverlay: true, // [L: BORDERS] active by default
   worldRiverOverlay: false, // [H: RIVERS] flow & effluent overlay
   worldFeatureCard: null, // pinned seam/herd inspection card in [WORLD 256×256]
@@ -2867,6 +2867,7 @@ function updateWorldHud(camInfo) {
   const geoBtn = $("btn-wm-geology");
   const ecoBtn = $("btn-wm-ecology");
   const pwrBtn = $("btn-wm-power");
+  const topoBtn = $("wm-toggle-topo");
 
   const tier = camInfo?.tier ?? worldViewport?.getTier?.() ?? 1;
   const zoom = camInfo?.zoom ?? worldViewport?.cam?.zoom ?? 0.22;
@@ -2902,6 +2903,11 @@ function updateWorldHud(camInfo) {
     pwrBtn.classList.toggle("wm-overlay-on", overlay === "power");
     pwrBtn.classList.toggle("active", overlay === "power");
     pwrBtn.textContent = overlay === "power" ? "[P: POWER ON]" : "[P: POWER]";
+  }
+  if (topoBtn) {
+    topoBtn.classList.toggle("wm-overlay-on", overlay === "topo");
+    topoBtn.classList.toggle("active", overlay === "topo");
+    topoBtn.textContent = overlay === "topo" ? "[T: TOPO ON]" : "[T: TOPO]";
   }
   syncWorldLayerButtons();
   renderWorldLegend();
@@ -2943,6 +2949,17 @@ function renderWorldLegend() {
         <span><i class="wm-swatch" style="background:#4cf2f0"></i>Dynamo Turbine Hall</span>
         <span><i class="wm-swatch" style="background:#ff9d3b"></i>Steam Boiler House</span>
         <span><i class="wm-swatch" style="background:#e0a84b"></i>Cartwright &amp; Freight Carts</span>
+      </div>`;
+  } else if (ov === "topo") {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="wm-leg-head">▲ TOPOGRAPHIC RELIEF · CONTOURS 0.10 (INDEX 0.30/0.50/0.70/0.90)</div>
+      <div class="wm-leg-items">
+        <span><i class="wm-swatch" style="background:#1c7a72"></i>River / Coastal Valley</span>
+        <span><i class="wm-swatch" style="background:#8eae6e"></i>Sage Plains</span>
+        <span><i class="wm-swatch" style="background:#ce9c54"></i>Ochre Foothills</span>
+        <span><i class="wm-swatch" style="background:#8e8a8c"></i>Slate Highlands</span>
+        <span><i class="wm-swatch" style="background:#f4f0e4"></i>Alpine Summits</span>
       </div>`;
   } else if (state.worldRiverOverlay) {
     el.classList.remove("hidden");
@@ -3186,7 +3203,7 @@ function ensureWorldViewport() {
         if (!state.worldFeatureCard) renderWorldHoverCard(null);
         if (bar) {
           bar.textContent =
-            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [L] Borders · [H] Rivers · [R] Full World.";
+            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [T] Topo · [L] Borders · [H] Rivers · [R] Full World.";
         }
         return;
       }
@@ -3354,6 +3371,7 @@ function ensureWorldViewport() {
       if (bar && info.tile) {
         const t = info.tile;
         const bits = [`(${t.x}, ${t.y})`, t.biome || "Basin"];
+        if (Number.isFinite(t.elevation)) bits.push(`▲ ${Math.round(t.elevation * 255)}m`);
         if (t.structure) bits.push(`Structure: ${t.structure}`);
         if (t.deposit) bits.push(`Deposit: ${t.deposit}`);
         if (t.vegetation) bits.push(`Flora: ${t.vegetation}`);
@@ -7824,6 +7842,8 @@ window.addEventListener("keydown", (ev) => {
       vp.toggleOverlay("ecology");
     } else if (ev.key === "p" || ev.key === "P") {
       vp.toggleOverlay("power");
+    } else if (ev.key === "t" || ev.key === "T") {
+      vp.toggleOverlay("topo");
     } else if (ev.key === "l" || ev.key === "L") {
       toggleWorldBordersOverlay();
     } else if (ev.key === "h" || ev.key === "H") {
@@ -7969,6 +7989,9 @@ if ($("btn-wm-ecology")) {
 }
 if ($("btn-wm-power")) {
   $("btn-wm-power").onclick = () => ensureWorldViewport()?.toggleOverlay("power");
+}
+if ($("wm-toggle-topo")) {
+  $("wm-toggle-topo").onclick = () => ensureWorldViewport()?.toggleOverlay("topo");
 }
 if ($("wm-toggle-borders")) {
   $("wm-toggle-borders").onclick = () => toggleWorldBordersOverlay();

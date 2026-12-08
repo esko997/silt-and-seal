@@ -494,6 +494,114 @@ pub fn has_river_access(world: &WorldState, rid: RegionId) -> bool {
     false
 }
 
+/// Real topographic hydro head multiplier derived from elevation drop within radius 18 (step 2)
+/// around `rid`'s settlement anchor (`0.85x` flat deltas up to `1.40x` steep highland river gorges).
+pub fn local_hydro_head_multiplier(world: &WorldState, rid: RegionId) -> f64 {
+    if !world.worldmap.is_initialized() {
+        return 1.0;
+    }
+    let Some(anchor) = world.worldmap.settlement_anchor(rid) else {
+        return 1.0;
+    };
+    let ax = anchor.x as i32;
+    let ay = anchor.y as i32;
+    let max_x = world.worldmap.width.saturating_sub(1) as i32;
+    let max_y = world.worldmap.height.saturating_sub(1) as i32;
+    let x0 = (ax - 18).clamp(0, max_x);
+    let x1 = (ax + 18).clamp(0, max_x);
+    let y0 = (ay - 18).clamp(0, max_y);
+    let y1 = (ay + 18).clamp(0, max_y);
+
+    let mut max_elev: u8 = 0;
+    let mut min_elev: u8 = u8::MAX;
+    let mut min_river_elev: Option<u8> = None;
+
+    let mut ty = y0;
+    while ty <= y1 {
+        let mut tx = x0;
+        while tx <= x1 {
+            let ux = tx as u16;
+            let uy = ty as u16;
+            let e = world.worldmap.get_elevation(ux, uy);
+            if e > max_elev {
+                max_elev = e;
+            }
+            if e < min_elev {
+                min_elev = e;
+            }
+            if world.worldmap.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                min_river_elev = Some(min_river_elev.map_or(e, |prev| prev.min(e)));
+            }
+            tx += 2;
+        }
+        ty += 2;
+    }
+
+    if min_elev == u8::MAX {
+        return 1.0;
+    }
+    let min_river_or_low_elev = min_river_elev.unwrap_or(min_elev);
+    let drop = max_elev.saturating_sub(min_river_or_low_elev);
+    (0.85 + (drop as f64 / 150.0) * 0.55).clamp(0.85, 1.40)
+}
+
+fn is_hydro_driven_blueprint(domain: TechDomain, couplers: &[Coupler]) -> bool {
+    if domain == TechDomain::HydroMechanical {
+        return true;
+    }
+    if domain != TechDomain::ElectricalGrid {
+        return false;
+    }
+    let mut has_water_torque = false;
+    let mut has_dynamo = false;
+    let mut has_thermal_or_fuel = false;
+    for c in couplers {
+        match c {
+            Coupler::PressureToTorque { fluid, .. } => {
+                let fl = fluid.trim().to_ascii_lowercase();
+                if matches!(fl.as_str(), "water" | "river" | "hydro") {
+                    has_water_torque = true;
+                } else {
+                    has_thermal_or_fuel = true;
+                }
+            }
+            Coupler::TorqueToCurrent { .. } => {
+                has_dynamo = true;
+            }
+            Coupler::HeatVessel { .. } | Coupler::DistillRefine { .. } => {
+                has_thermal_or_fuel = true;
+            }
+            _ => {}
+        }
+    }
+    has_water_torque && has_dynamo && !has_thermal_or_fuel
+}
+
+fn scale_hydro_watts(
+    world: &WorldState,
+    rid: RegionId,
+    domain: TechDomain,
+    couplers: &[Coupler],
+    power_watts: u32,
+    grid_watts: u32,
+) -> (u32, u32) {
+    if !is_hydro_driven_blueprint(domain, couplers) {
+        return (power_watts, grid_watts);
+    }
+    let mult = local_hydro_head_multiplier(world, rid);
+    let scaled_power = if power_watts > 0 {
+        ((power_watts as f64) * mult).round().max(1.0) as u32
+    } else {
+        0
+    };
+    let scaled_grid = if grid_watts > 0 {
+        ((grid_watts as f64) * mult).round().max(1.0) as u32
+    } else {
+        0
+    };
+    (scaled_power, scaled_grid)
+}
+
 fn is_stampable_tile(map: &ContiguousWorldMap, x: u16, y: u16) -> bool {
     if x < 2 || y < 2 || x + 2 >= map.width || y + 2 >= map.height {
         return false;
@@ -1117,6 +1225,18 @@ pub fn adopt_blueprint_in_region(
     };
 
     let eval = evaluate_blueprint(&bp_couplers);
+    let (local_power, local_grid) = if is_hydro_driven_blueprint(bp_domain, &bp_couplers) {
+        scale_hydro_watts(
+            world,
+            rid,
+            bp_domain,
+            &bp_couplers,
+            eval.power_watts,
+            eval.grid_watts,
+        )
+    } else {
+        (bp_power, bp_grid)
+    };
     consume_blueprint_materials(world, rid, &eval.required_materials);
     let title_noun = world
         .skill_registry
@@ -1129,15 +1249,15 @@ pub fn adopt_blueprint_in_region(
         tick,
         rid,
         &bp_name,
-        bp_power,
+        local_power,
         &eval.target_workplaces,
         2,
     );
 
-    let stamped_pos = stamp_domain_structure(world, rid, actor_id, bp_domain, bp_grid);
-    if bp_grid > 0 {
+    let stamped_pos = stamp_domain_structure(world, rid, actor_id, bp_domain, local_grid);
+    if local_grid > 0 {
         let conductor = conductor_from_couplers(&bp_couplers);
-        build_or_update_power_grid(world, rid, actor_id, conductor, bp_grid, stamped_pos);
+        build_or_update_power_grid(world, rid, actor_id, conductor, local_grid, stamped_pos);
     }
 
     train_local_technicians(
@@ -1237,20 +1357,29 @@ pub fn install_blueprint_in_region(
         tick,
     );
 
+    let (eff_power_watts, eff_grid_watts) = scale_hydro_watts(
+        world,
+        rid,
+        eval.domain,
+        couplers,
+        eval.power_watts,
+        eval.grid_watts,
+    );
+
     let (_upgraded_cnt, workers) = upgrade_region_workplaces(
         world,
         tick,
         rid,
         &eval.emergent_name,
-        eval.power_watts,
+        eff_power_watts,
         &eval.target_workplaces,
         1,
     );
 
-    let stamped_pos = stamp_domain_structure(world, rid, actor_id, eval.domain, eval.grid_watts);
-    if eval.grid_watts > 0 {
+    let stamped_pos = stamp_domain_structure(world, rid, actor_id, eval.domain, eff_grid_watts);
+    if eff_grid_watts > 0 {
         let conductor = conductor_from_couplers(couplers);
-        build_or_update_power_grid(world, rid, actor_id, conductor, eval.grid_watts, stamped_pos);
+        build_or_update_power_grid(world, rid, actor_id, conductor, eff_grid_watts, stamped_pos);
     }
 
     train_local_technicians(
@@ -1278,8 +1407,8 @@ pub fn install_blueprint_in_region(
         discovered_tick: tick,
         minted_skill_id,
         minted_skill_name: eval.skill_name.clone(),
-        power_watts: eval.power_watts,
-        grid_watts: eval.grid_watts,
+        power_watts: eff_power_watts,
+        grid_watts: eff_grid_watts,
         efficiency_pct: eval.efficiency_pct,
         reliability_pct: eval.reliability_pct,
         rolling_factor_x10: eval.rolling_factor_x10,
@@ -2120,6 +2249,18 @@ impl SimModule for TechV2Module {
                 };
 
                 let eval = evaluate_blueprint(&bp_couplers);
+                let (local_power, local_grid) = if is_hydro_driven_blueprint(bp_domain, &bp_couplers) {
+                    scale_hydro_watts(
+                        ctx.world,
+                        dest_rid,
+                        bp_domain,
+                        &bp_couplers,
+                        eval.power_watts,
+                        eval.grid_watts,
+                    )
+                } else {
+                    (bp_power, bp_grid)
+                };
                 let title_noun = ctx
                     .world
                     .skill_registry
@@ -2132,21 +2273,26 @@ impl SimModule for TechV2Module {
                     ctx.tick,
                     dest_rid,
                     &bp_name,
-                    bp_power,
+                    local_power,
                     &eval.target_workplaces,
                     1,
                 );
 
-                let stamped_pos =
-                    stamp_domain_structure(ctx.world, dest_rid, Some(to_actor), bp_domain, bp_grid);
-                if bp_grid > 0 {
+                let stamped_pos = stamp_domain_structure(
+                    ctx.world,
+                    dest_rid,
+                    Some(to_actor),
+                    bp_domain,
+                    local_grid,
+                );
+                if local_grid > 0 {
                     let conductor = conductor_from_couplers(&bp_couplers);
                     build_or_update_power_grid(
                         ctx.world,
                         dest_rid,
                         Some(to_actor),
                         conductor,
-                        bp_grid,
+                        local_grid,
                         stamped_pos,
                     );
                 }

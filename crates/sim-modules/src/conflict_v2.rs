@@ -1579,8 +1579,8 @@ impl SimModule for ConflictV2Module {
                 }
             }
 
-            // Compute movement steps (1-2 tiles/tick depending on gear & supply)
-            let steps: usize = {
+            // Compute movement steps (1-2 tiles/tick depending on gear, supply & mountain slope)
+            let base_steps: usize = {
                 let lv = &ctx.world.levies[li];
                 if lv.supply_rations < 20 {
                     if tick % 2 == 0 { 1 } else { 0 }
@@ -1594,6 +1594,44 @@ impl SimModule for ConflictV2Module {
                     }
                 }
             };
+            let ascent_climb: u8 = if ctx.world.worldmap.is_initialized()
+                && !ctx.world.levies[li].route_tiles.is_empty()
+            {
+                let lv = &ctx.world.levies[li];
+                let last_idx = lv.route_tiles.len().saturating_sub(1);
+                let cur_idx = lv.route_idx.min(last_idx);
+                let peek_idx = match lv.status {
+                    LevyStatus::Returning => cur_idx.saturating_sub(1),
+                    LevyStatus::Marching => (cur_idx + 1).min(last_idx),
+                    _ => cur_idx,
+                };
+                if peek_idx != cur_idx {
+                    let mw = ctx.world.worldmap.width.saturating_sub(1);
+                    let mh = ctx.world.worldmap.height.saturating_sub(1);
+                    let (cx, cy) = lv.route_tiles[cur_idx];
+                    let (nx, ny) = lv.route_tiles[peek_idx];
+                    let cur_elev = ctx.world.worldmap.get_elevation(cx.min(mw), cy.min(mh));
+                    let next_elev = ctx.world.worldmap.get_elevation(nx.min(mw), ny.min(mh));
+                    next_elev.saturating_sub(cur_elev)
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+            let steps: usize = if ascent_climb >= 24 {
+                if base_steps > 1 {
+                    (base_steps - 1).max(1)
+                } else if base_steps == 1 && tick % 2 == 0 {
+                    0
+                } else {
+                    base_steps
+                }
+            } else if ascent_climb >= 14 && base_steps > 1 {
+                (base_steps - 1).max(1)
+            } else {
+                base_steps
+            };
 
             let mut auto_demobilize = false;
             {
@@ -1601,7 +1639,11 @@ impl SimModule for ConflictV2Module {
                 if !lv.route_tiles.is_empty() {
                     match lv.status {
                         LevyStatus::Returning => {
-                            let step_back = steps.max(1);
+                            let step_back = if ascent_climb >= 24 && steps == 0 {
+                                0
+                            } else {
+                                steps.max(1)
+                            };
                             lv.route_idx = lv.route_idx.saturating_sub(step_back);
                             let (tx, ty) = lv.route_tiles[lv.route_idx];
                             lv.x = quantize_coord(tx as f32, max_x);
@@ -2113,7 +2155,7 @@ impl SimModule for ConflictV2Module {
                 continue;
             }
 
-            // Determine defender (HoldingChokepoint takes defender role) vs attacker
+            // Determine defender (HoldingChokepoint takes defender role; otherwise higher ground defends) vs attacker
             let (att_idx, def_idx) = if ctx.world.levies[i].status == LevyStatus::HoldingChokepoint
                 && ctx.world.levies[j].status != LevyStatus::HoldingChokepoint
             {
@@ -2122,6 +2164,22 @@ impl SimModule for ConflictV2Module {
                 && ctx.world.levies[i].status != LevyStatus::HoldingChokepoint
             {
                 (i, j)
+            } else if ctx.world.worldmap.is_initialized() {
+                let mw = ctx.world.worldmap.width.saturating_sub(1);
+                let mh = ctx.world.worldmap.height.saturating_sub(1);
+                let ei = ctx.world.worldmap.get_elevation(
+                    (ctx.world.levies[i].x.round().max(0.0) as u16).min(mw),
+                    (ctx.world.levies[i].y.round().max(0.0) as u16).min(mh),
+                );
+                let ej = ctx.world.worldmap.get_elevation(
+                    (ctx.world.levies[j].x.round().max(0.0) as u16).min(mw),
+                    (ctx.world.levies[j].y.round().max(0.0) as u16).min(mh),
+                );
+                if ei >= ej.saturating_add(16) {
+                    (j, i)
+                } else {
+                    (i, j)
+                }
             } else {
                 (i, j)
             };
@@ -2153,6 +2211,22 @@ impl SimModule for ConflictV2Module {
                 ctx.world.levies[def_idx].chokepoint_tile,
             );
 
+            let (att_elev, def_elev) = if ctx.world.worldmap.is_initialized() {
+                let mw = ctx.world.worldmap.width.saturating_sub(1);
+                let mh = ctx.world.worldmap.height.saturating_sub(1);
+                (
+                    ctx.world.worldmap.get_elevation(att_pos.0.min(mw), att_pos.1.min(mh)),
+                    ctx.world.worldmap.get_elevation(def_pos.0.min(mw), def_pos.1.min(mh)),
+                )
+            } else {
+                (0, 0)
+            };
+            let high_ground_bonus: f64 = if def_elev >= att_elev.saturating_add(16) {
+                ((def_elev - att_elev) as f64 / 200.0).clamp(0.08, 0.22)
+            } else {
+                0.0
+            };
+
             let att_power = compute_levy_strength(
                 ctx.world,
                 &ctx.world.levies[att_idx].member_person_ids,
@@ -2167,10 +2241,15 @@ impl SimModule for ConflictV2Module {
                 ctx.world.levies[def_idx].supply_rations,
                 ctx.world.levies[def_idx].morale,
             );
-            let def_power = if is_chokepoint {
+            let chokepoint_power = if is_chokepoint {
                 (def_base * 125) / 100
             } else {
                 def_base
+            };
+            let def_power = if high_ground_bonus > 0.0 {
+                ((chokepoint_power as f64) * (1.0 + high_ground_bonus)).round() as u32
+            } else {
+                chokepoint_power
             };
 
             let att_wins = att_power > def_power;
@@ -2283,10 +2362,14 @@ impl SimModule for ConflictV2Module {
             }
 
             let sk_id = self.alloc_skirmish_id(ctx.world);
-            let bonus_note = if is_chokepoint {
-                " (+25% chokepoint defense)"
-            } else {
-                ""
+            let high_ground_pct = (high_ground_bonus * 100.0).round() as u32;
+            let bonus_note = match (is_chokepoint, high_ground_bonus > 0.0) {
+                (true, true) => format!(
+                    " (+25% chokepoint defense, +{high_ground_pct}% high-ground advantage)"
+                ),
+                (true, false) => " (+25% chokepoint defense)".to_string(),
+                (false, true) => format!(" (+{high_ground_pct}% high-ground advantage)"),
+                (false, false) => String::new(),
             };
             let summary = format!(
                 "{winner_name} ({att_champ} vs {def_champ}) defeated {loser_name} at {terrain_note} ({mx},{my}){bonus_note}; casualties {cas_att}/{cas_def}"
@@ -2332,6 +2415,10 @@ impl SimModule for ConflictV2Module {
                     "winner_actor_id": winner_actor.0,
                     "casualties_attacker": cas_att,
                     "casualties_defender": cas_def,
+                    "high_ground_advantage": high_ground_bonus > 0.0,
+                    "high_ground_bonus_pct": high_ground_pct,
+                    "attacker_elevation": att_elev,
+                    "defender_elevation": def_elev,
                     "summary": summary,
                 }),
                 ChronicleTier::Historic,

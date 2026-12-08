@@ -3016,6 +3016,15 @@ impl SimModule for WorldmapV2Module {
                     });
                 }
 
+                let tile_elev = ctx.world.worldmap.get_elevation(tx, ty);
+                if tile_elev > 230 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "elevation too extreme for settlement (>230) at ({tx},{ty}) (elev={tile_elev})"
+                        ),
+                    });
+                }
+
                 let too_close_settlement = ctx.world.worldmap.settlements.iter().any(|s| {
                     let dx = s.x as i32 - tx as i32;
                     let dy = s.y as i32 - ty as i32;
