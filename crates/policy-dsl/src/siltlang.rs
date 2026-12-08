@@ -44,6 +44,11 @@ pub enum Collection {
     Clearing,   // @clearing
     Futures,    // @futures
     Convoys,    // @convoy
+    Land,       // @land
+    Pioneers,   // @pioneer
+    Rivers,     // @river
+    Credits,    // @credit
+    Households, // @house
 }
 
 impl Collection {
@@ -81,6 +86,11 @@ impl Collection {
             "clearing" | "clear" | "trade" | "clearinghouse" => Some(Self::Clearing),
             "futures" | "future" | "spec" | "contracts" => Some(Self::Futures),
             "convoy" | "convoys" | "caravan" | "caravans" => Some(Self::Convoys),
+            "land" | "claim" | "claims" | "dispute" | "disputes" => Some(Self::Land),
+            "pioneer" | "pioneers" | "settler" | "settlers" => Some(Self::Pioneers),
+            "river" | "rivers" | "hydro" | "hydrology" => Some(Self::Rivers),
+            "credit" | "credits" | "loan" | "loans" => Some(Self::Credits),
+            "house" | "houses" | "household" | "households" | "wages" => Some(Self::Households),
             _ => None,
         }
     }
@@ -117,6 +127,11 @@ impl Collection {
             Self::Clearing => "@clearing",
             Self::Futures => "@futures",
             Self::Convoys => "@convoy",
+            Self::Land => "@land",
+            Self::Pioneers => "@pioneer",
+            Self::Rivers => "@river",
+            Self::Credits => "@credit",
+            Self::Households => "@house",
         }
     }
 }
@@ -836,6 +851,19 @@ pub fn canonical_metric(raw: &str) -> String {
         "pop" | "people.count" => "people.count".into(),
         "sick" | "people.sick" => "people.sick".into(),
         "mood" | "avg_mood" | "people.avg_mood" => "people.avg_mood".into(),
+        "coal" | "stocks.coal" => "stocks.coal".into(),
+        "iron" | "iron_ingot" | "stocks.iron_ingot" => "stocks.iron_ingot".into(),
+        "copper" | "copper_ore" | "stocks.copper_ore" => "stocks.copper_ore".into(),
+        "oil" | "crude_oil" | "stocks.crude_oil" => "stocks.crude_oil".into(),
+        "grain" | "stocks.grain" => "stocks.grain".into(),
+        "tools" | "stocks.tools" => "stocks.tools".into(),
+        "fx" | "currency.fx" => "currency.fx".into(),
+        "clearing" | "clearing_net" | "trade.clearing_net" => "trade.clearing_net".into(),
+        "disputes" | "border_dispute" | "border_disputes" | "frontier.border_disputes" => {
+            "frontier.border_disputes".into()
+        }
+        "effluent" | "river_effluent" | "river.effluent" => "river.effluent".into(),
+        "strikes" | "house.strikes" => "house.strikes".into(),
         other => other.to_string(),
     }
 }
@@ -879,6 +907,11 @@ fn canonical_policy_action(name: &str) -> String {
         "inspect" | "inspect_couriers" => "inspect_couriers".into(),
         "repair" | "repair_infra" => "repair_infra".into(),
         "sub" | "subsidize" => "subsidize".into(),
+        "prospect" => "prospect".into(),
+        "mint" | "mint_coin" => "mint_coin".into(),
+        "export_floor" => "export_floor".into(),
+        "settle_clearing" => "settle_clearing".into(),
+        "levy" | "raise_levy" => "raise_levy".into(),
         "alert" => "alert".into(),
         other => other.to_string(),
     }
@@ -1477,6 +1510,14 @@ impl SiltParser {
                     | "set_ration"
                     | "prospect"
                     | "claim_seam"
+                    | "claim_land"
+                    | "land_rights"
+                    | "found_city"
+                    | "found_fob"
+                    | "extend_credit"
+                    | "call_loan"
+                    | "settle_clearing"
+                    | "license_blueprint"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1615,13 +1656,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid, ideol, levy, supply, scout, contact, goods, clearing, futures, convoy)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid, ideol, levy, supply, scout, contact, goods, clearing, futures, convoy, land, pioneer, river, credit, house)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid, @ideol, @levy, @supply, @scout, @contact, @goods, @clearing, @futures, @convoy)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid, @ideol, @levy, @supply, @scout, @contact, @goods, @clearing, @futures, @convoy, @land, @pioneer, @river, @credit, @house)"
                 ),
             });
         };
@@ -2110,7 +2151,12 @@ fn compile_selector_to_policy(
         | Collection::Goods
         | Collection::Clearing
         | Collection::Futures
-        | Collection::Convoys => {
+        | Collection::Convoys
+        | Collection::Land
+        | Collection::Pioneers
+        | Collection::Rivers
+        | Collection::Credits
+        | Collection::Households => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -3932,6 +3978,446 @@ mod tests {
                 assert_eq!(actions[0].args[0].value, ValueLit::Int(14));
             }
             other => panic!("expected bare claim_seam(14), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_v24a_land_pioneer_river_and_founding_actions() {
+        let prog = concat!(
+            "@land{id,actor,name,x,y,radius,contested,rival}; ",
+            "@claims[own]{id,name}; ",
+            "@disputes[!own]{id,rival}; ",
+            "@pioneer{id,actor,kind,name,from,x,y,tx,ty,settlers,timber,stone,tools,food}; ",
+            "@settlers[own]{id,kind}; ",
+            "@river{region,river,pos_pct,flow,effluent,draw,pathogen,tenure}; ",
+            "@hydrology[own]{region,flow,tenure}; ",
+            "! claim_land(128, 128, 16, \"Midland Fork\"); ",
+            "claim_land(128, 128, 16, \"Midland Fork\"); ",
+            "! land_rights(e1, freehold); ",
+            "@r[own] ! land_rights(crown_lease); ",
+            "land_rights(e1, guild_charter); ",
+            "! found_city(128, 128, \"Bridgeport\", e1); ",
+            "found_city(128, 128, \"Bridgeport\", e1); ",
+            "! found_fob(140, 120, \"Ironwatch\"); ",
+            "found_fob(140, 120, \"Ironwatch\")"
+        );
+        let stmts = parse_siltlang(prog)
+            .expect("v2.4a @land/@pioneer/@river and founding/land actions should parse");
+        assert_eq!(stmts.len(), 16);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Land);
+                assert_eq!(selector.collection.tag(), "@land");
+                assert_eq!(
+                    fields,
+                    &["id", "actor", "name", "x", "y", "radius", "contested", "rival"]
+                );
+            }
+            other => panic!("expected @land Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Land);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+            }
+            other => panic!("expected @claims[own] Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Land);
+                assert_eq!(
+                    selector.filter,
+                    Some(FilterExpr::Not(Box::new(FilterExpr::Own)))
+                );
+            }
+            other => panic!("expected @disputes[!own] Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Pioneers);
+                assert_eq!(selector.collection.tag(), "@pioneer");
+                assert_eq!(
+                    fields,
+                    &[
+                        "id", "actor", "kind", "name", "from", "x", "y", "tx", "ty", "settlers",
+                        "timber", "stone", "tools", "food"
+                    ]
+                );
+            }
+            other => panic!("expected @pioneer Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Pioneers);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+            }
+            other => panic!("expected @settlers[own] Query, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Rivers);
+                assert_eq!(selector.collection.tag(), "@river");
+                assert_eq!(
+                    fields,
+                    &["region", "river", "pos_pct", "flow", "effluent", "draw", "pathogen", "tenure"]
+                );
+            }
+            other => panic!("expected @river Query, got {other:?}"),
+        }
+        match &stmts[6] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Rivers);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+            }
+            other => panic!("expected @hydrology[own] Query, got {other:?}"),
+        }
+        // ! claim_land and bare claim_land
+        for idx in [7, 8] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, "claim_land");
+                    assert_eq!(actions[0].args.len(), 4);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Int(128));
+                    assert_eq!(actions[0].args[1].value, ValueLit::Int(128));
+                    assert_eq!(actions[0].args[2].value, ValueLit::Int(16));
+                    assert_eq!(actions[0].args[3].value, ValueLit::Str("Midland Fork".into()));
+                }
+                other => panic!("expected claim_land Action at {idx}, got {other:?}"),
+            }
+        }
+        // ! land_rights(e1, freehold)
+        match &stmts[9] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "land_rights");
+                assert_eq!(actions[0].args.len(), 2);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("e1".into()));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("freehold".into()));
+            }
+            other => panic!("expected ! land_rights Action, got {other:?}"),
+        }
+        // @r[own] ! land_rights(crown_lease)
+        match &stmts[10] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(actions[0].name, "land_rights");
+                assert_eq!(actions[0].args.len(), 1);
+                assert_eq!(actions[0].args[0].value, ValueLit::Ident("crown_lease".into()));
+            }
+            other => panic!("expected targeted land_rights Action, got {other:?}"),
+        }
+        // bare land_rights(e1, guild_charter)
+        match &stmts[11] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "land_rights");
+                assert_eq!(actions[0].args.len(), 2);
+            }
+            other => panic!("expected bare land_rights Action, got {other:?}"),
+        }
+        // ! found_city and bare found_city
+        for idx in [12, 13] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, "found_city");
+                    assert_eq!(actions[0].args.len(), 4);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Int(128));
+                    assert_eq!(actions[0].args[1].value, ValueLit::Int(128));
+                    assert_eq!(actions[0].args[2].value, ValueLit::Str("Bridgeport".into()));
+                    assert_eq!(actions[0].args[3].value, ValueLit::Ident("e1".into()));
+                }
+                other => panic!("expected found_city Action at {idx}, got {other:?}"),
+            }
+        }
+        // ! found_fob and bare found_fob
+        for idx in [14, 15] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, "found_fob");
+                    assert_eq!(actions[0].args.len(), 3);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Int(140));
+                    assert_eq!(actions[0].args[1].value, ValueLit::Int(120));
+                    assert_eq!(actions[0].args[2].value, ValueLit::Str("Ironwatch".into()));
+                }
+                other => panic!("expected found_fob Action at {idx}, got {other:?}"),
+            }
+        }
+
+        // Standing policies cannot target @land, @pioneer, or @river
+        for bad in [
+            "p:bad_land @land[own] -> audit",
+            "p:bad_pioneer @pioneer[own] -> audit",
+            "p:bad_river @river[own] -> audit",
+        ] {
+            let err = parse_siltlang_stmt(bad).expect_err("query-only collections cannot be policy targets");
+            assert!(
+                err.message.contains("standing policies cannot target"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_v24b_credit_house_and_settlement_actions() {
+        let prog = concat!(
+            "@credit{id,creditor,debtor,principal,limit,rate,due,frozen,defaulted}; ",
+            "@loans[own]; ",
+            "@credits[!own]; ",
+            "@house{region,avg_wage,wages,spending,tax,savings,strikes,drain_out,drain_in}; ",
+            "@households[own]; ",
+            "@wages[!own]; ",
+            "! extend_credit(e84, 500, 0.05); ",
+            "extend_credit(e84, 500, 0.05); ",
+            "! extend_credit(debtor=e84, limit=750, rate=0.04); ",
+            "! call_loan(e84); ",
+            "call_loan(e84); ",
+            "! settle_clearing(e84); ",
+            "settle_clearing(e84)"
+        );
+        let stmts = parse_siltlang(prog).expect("parse v2.4b credit/house/settlement program");
+        assert_eq!(stmts.len(), 13);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Credits);
+                assert_eq!(selector.collection.tag(), "@credit");
+                assert_eq!(
+                    fields,
+                    &[
+                        "id",
+                        "creditor",
+                        "debtor",
+                        "principal",
+                        "limit",
+                        "rate",
+                        "due",
+                        "frozen",
+                        "defaulted"
+                    ]
+                );
+            }
+            other => panic!("expected @credit Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Credits);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+            }
+            other => panic!("expected @loans[own] Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Credits);
+                assert_eq!(
+                    selector.filter,
+                    Some(FilterExpr::Not(Box::new(FilterExpr::Own)))
+                );
+            }
+            other => panic!("expected @credits[!own] Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Households);
+                assert_eq!(selector.collection.tag(), "@house");
+                assert_eq!(
+                    fields,
+                    &[
+                        "region",
+                        "avg_wage",
+                        "wages",
+                        "spending",
+                        "tax",
+                        "savings",
+                        "strikes",
+                        "drain_out",
+                        "drain_in"
+                    ]
+                );
+            }
+            other => panic!("expected @house Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Households);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+            }
+            other => panic!("expected @households[own] Query, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Households);
+                assert_eq!(
+                    selector.filter,
+                    Some(FilterExpr::Not(Box::new(FilterExpr::Own)))
+                );
+            }
+            other => panic!("expected @wages[!own] Query, got {other:?}"),
+        }
+
+        // ! extend_credit and bare extend_credit
+        for idx in [6, 7] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, "extend_credit");
+                    assert_eq!(actions[0].args.len(), 3);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Ident("e84".into()));
+                    assert_eq!(actions[0].args[1].value, ValueLit::Int(500));
+                    assert_eq!(actions[0].args[2].value, ValueLit::Float(0.05));
+                }
+                other => panic!("expected extend_credit Action at {idx}, got {other:?}"),
+            }
+        }
+        // keyword extend_credit
+        match &stmts[8] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "extend_credit");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].name.as_deref(), Some("debtor"));
+                assert_eq!(actions[0].args[1].name.as_deref(), Some("limit"));
+                assert_eq!(actions[0].args[2].name.as_deref(), Some("rate"));
+            }
+            other => panic!("expected keyword extend_credit Action, got {other:?}"),
+        }
+        // ! call_loan and bare call_loan
+        for idx in [9, 10] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, "call_loan");
+                    assert_eq!(actions[0].args.len(), 1);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Ident("e84".into()));
+                }
+                other => panic!("expected call_loan Action at {idx}, got {other:?}"),
+            }
+        }
+        // ! settle_clearing and bare settle_clearing
+        for idx in [11, 12] {
+            match &stmts[idx] {
+                SiltStmt::Action { selector, actions } => {
+                    assert_eq!(selector.collection, Collection::Currency);
+                    assert_eq!(actions[0].name, "settle_clearing");
+                    assert_eq!(actions[0].args.len(), 1);
+                    assert_eq!(actions[0].args[0].value, ValueLit::Ident("e84".into()));
+                }
+                other => panic!("expected settle_clearing Action at {idx}, got {other:?}"),
+            }
+        }
+
+        // Standing policies cannot target @credit or @house
+        for bad in [
+            "p:bad_credit @credit[own] -> audit",
+            "p:bad_house @house[own] -> audit",
+        ] {
+            let err = parse_siltlang_stmt(bad)
+                .expect_err("query-only collections cannot be policy targets");
+            assert!(
+                err.message.contains("standing policies cannot target"),
+                "unexpected error for `{bad}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_v24c_economic_frontier_policies_and_license_blueprint() {
+        // 1. All 11 metric aliases resolve to canonical ledger keys
+        assert_eq!(canonical_metric("coal"), "stocks.coal");
+        assert_eq!(canonical_metric("iron"), "stocks.iron_ingot");
+        assert_eq!(canonical_metric("iron_ingot"), "stocks.iron_ingot");
+        assert_eq!(canonical_metric("copper"), "stocks.copper_ore");
+        assert_eq!(canonical_metric("copper_ore"), "stocks.copper_ore");
+        assert_eq!(canonical_metric("oil"), "stocks.crude_oil");
+        assert_eq!(canonical_metric("crude_oil"), "stocks.crude_oil");
+        assert_eq!(canonical_metric("grain"), "stocks.grain");
+        assert_eq!(canonical_metric("tools"), "stocks.tools");
+        assert_eq!(canonical_metric("fx"), "currency.fx");
+        assert_eq!(canonical_metric("clearing"), "trade.clearing_net");
+        assert_eq!(canonical_metric("clearing_net"), "trade.clearing_net");
+        assert_eq!(canonical_metric("disputes"), "frontier.border_disputes");
+        assert_eq!(canonical_metric("border_dispute"), "frontier.border_disputes");
+        assert_eq!(canonical_metric("border_disputes"), "frontier.border_disputes");
+        assert_eq!(canonical_metric("effluent"), "river.effluent");
+        assert_eq!(canonical_metric("river_effluent"), "river.effluent");
+        assert_eq!(canonical_metric("strikes"), "house.strikes");
+
+        // 2. Standing policies & FSMs with new economic/frontier metrics and actions
+        let prog = concat!(
+            "p:econ_guard prio=22 cd=12 @r[own & (coal<10 | fx<0.8 | clearing<-50)] -> prospect(), mint_coin(), export_floor(coal, 15), settle_clearing(); ",
+            "p:frontier_levy @r[own & (disputes>0 | effluent>40 | strikes>0)] -> raise_levy(); ",
+            "fsm:resource_watch @r[own] init=CALM :: CALM: coal<8 & tools<12 -> prospect(), export_floor(grain, 20) => PROSPECT :: PROSPECT: disputes>0 -> levy() => ALERT; ",
+            "! license_blueprint(1, e84, 150); ",
+            "license_blueprint(blueprint_id=2, to_actor=e85, price=225)"
+        );
+        let stmts = parse_siltlang(prog).expect("v24c program should parse");
+        assert_eq!(stmts.len(), 5);
+
+        match &stmts[0] {
+            SiltStmt::PolicySet { ast, canonical } => {
+                assert_eq!(ast.name, "econ_guard");
+                let names: Vec<&str> = ast.actions.iter().map(|a| a.name.as_str()).collect();
+                assert_eq!(
+                    names,
+                    vec!["prospect", "mint_coin", "export_floor", "settle_clearing"]
+                );
+                assert_eq!(ast.actions[2].args.len(), 2);
+                assert_eq!(ast.actions[2].args[0].value, ValueLit::Ident("coal".into()));
+                assert_eq!(ast.actions[2].args[1].value, ValueLit::Int(15));
+                let reparsed = parse_policy(canonical).expect("econ_guard should round-trip");
+                assert_eq!(&reparsed, ast);
+            }
+            other => panic!("expected PolicySet for econ_guard, got {other:?}"),
+        }
+
+        match &stmts[1] {
+            SiltStmt::PolicySet { ast, canonical } => {
+                assert_eq!(ast.name, "frontier_levy");
+                assert_eq!(ast.actions.len(), 1);
+                assert_eq!(ast.actions[0].name, "raise_levy");
+                let reparsed = parse_policy(canonical).expect("frontier_levy should round-trip");
+                assert_eq!(&reparsed, ast);
+            }
+            other => panic!("expected PolicySet for frontier_levy, got {other:?}"),
+        }
+
+        match &stmts[2] {
+            SiltStmt::FsmSet(fsm) => {
+                assert_eq!(fsm.name, "resource_watch");
+                assert_eq!(fsm.init_state, "CALM");
+                assert_eq!(fsm.transitions.len(), 2);
+                assert_eq!(fsm.transitions[0].actions[0].name, "prospect");
+                assert_eq!(fsm.transitions[0].actions[1].name, "export_floor");
+                assert_eq!(fsm.transitions[1].actions[0].name, "raise_levy");
+            }
+            other => panic!("expected FsmSet for resource_watch, got {other:?}"),
+        }
+
+        match &stmts[3] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "license_blueprint");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].value, ValueLit::Int(1));
+                assert_eq!(actions[0].args[1].value, ValueLit::Ident("e84".into()));
+                assert_eq!(actions[0].args[2].value, ValueLit::Int(150));
+            }
+            other => panic!("expected ! license_blueprint Action, got {other:?}"),
+        }
+
+        match &stmts[4] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "license_blueprint");
+                assert_eq!(actions[0].args.len(), 3);
+                assert_eq!(actions[0].args[0].name.as_deref(), Some("blueprint_id"));
+                assert_eq!(actions[0].args[1].name.as_deref(), Some("to_actor"));
+                assert_eq!(actions[0].args[2].name.as_deref(), Some("price"));
+            }
+            other => panic!("expected bare license_blueprint Action, got {other:?}"),
         }
     }
 }

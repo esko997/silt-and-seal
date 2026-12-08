@@ -565,8 +565,8 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
         min_ry = min_ry.min(ry);
         max_ry = max_ry.max(ry);
     }
-    let span_x = (max_rx - min_rx).max(1);
-    let span_y = (max_ry - min_ry).max(1);
+    let span_x = max_rx.saturating_sub(min_rx).max(1);
+    let span_y = max_ry.saturating_sub(min_ry).max(1);
 
     // Precompute deterministic preferred coordinates:
     // - When >= 2 sovereigns exist, isolate each sovereign in its own corner quadrant:
@@ -1107,6 +1107,7 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             total_produced: 0,
             active_tech_name: None,
             recent_log: Vec::new(),
+            striking_until_tick: 0,
         });
         next_wp_id += 1;
     }
@@ -1126,6 +1127,978 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
         self_set.insert(aid);
         world.known_actors_by_actor.insert(aid, self_set);
     }
+
+    // 12. Initialize per-region LandTenure by biome/corner and stamp initial home LandClaims.
+    world.region_tenure.clear();
+    world.land_claims.clear();
+    world.border_disputes.clear();
+    world.pioneer_convoys.clear();
+    world.river_hydrology.clear();
+    world.region_river_metrics.clear();
+    world.transit_tolls_collected.clear();
+    world.smuggling_incidents = 0;
+
+    let mut next_claim_id = 1u32;
+    for anchor in &world.worldmap.settlements {
+        let tenure = default_tenure_for_location(anchor.biome, anchor.x, anchor.y);
+        world.region_tenure.insert(anchor.region_id, tenure);
+        if let Some(aid) = anchor.controller_actor {
+            world.land_claims.push(LandClaim {
+                id: next_claim_id,
+                actor_id: aid,
+                name: format!("{} Charter", anchor.name),
+                x: anchor.x,
+                y: anchor.y,
+                radius: 18,
+                claimed_tick: 0,
+                is_contested: false,
+                contested_by: None,
+            });
+            next_claim_id += 1;
+        }
+    }
+}
+
+fn default_tenure_for_location(biome: u8, x: u16, y: u16) -> LandTenure {
+    match biome {
+        BIOME_ALLUVIAL_PLAIN | BIOME_COASTAL_MARSH | BIOME_RIVER_WATER => LandTenure::Commons,
+        BIOME_HIGHLAND_STONE => LandTenure::CrownLease,
+        BIOME_HARDWOOD_FOREST => LandTenure::GuildCharter,
+        BIOME_ARID_OIL_BASIN | BIOME_ANCIENT_RUIN_FIELD => LandTenure::Freehold,
+        _ => match (x >= MAP_W / 2, y >= MAP_H / 2) {
+            (false, false) => LandTenure::Commons,
+            (true, false) => LandTenure::CrownLease,
+            (false, true) => LandTenure::GuildCharter,
+            (true, true) => LandTenure::Freehold,
+        },
+    }
+}
+
+/// Dynamically found a new frontier settlement (City, ForwardBase, or Boomtown) from a
+/// physically arrived pioneer convoy with conserved materials and living settlers.
+#[allow(clippy::too_many_arguments)]
+pub fn found_dynamic_settlement(
+    world: &mut WorldState,
+    actor_id: ActorId,
+    name: String,
+    x: u16,
+    y: u16,
+    kind: PioneerKind,
+    settler_ids: Vec<u32>,
+    timber: u32,
+    stone: u32,
+    tools: u32,
+    food: u32,
+) -> RegionId {
+    let map_initialized = world.worldmap.is_initialized();
+    let map_w = if world.worldmap.width > 0 {
+        world.worldmap.width
+    } else {
+        MAP_W
+    };
+    let map_h = if world.worldmap.height > 0 {
+        world.worldmap.height
+    } else {
+        MAP_H
+    };
+    let max_x = map_w.saturating_sub(5).max(4);
+    let max_y = map_h.saturating_sub(5).max(4);
+    let mut sx = x.clamp(4, max_x);
+    let mut sy = y.clamp(4, max_y);
+
+    // Snap off river water onto the nearest dry tile if needed
+    if map_initialized && world.worldmap.get_biome(sx, sy) == BIOME_RIVER_WATER {
+        let mut snapped: Option<(u16, u16)> = None;
+        'ring_search: for r in 1..=16i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let nx = sx as i32 + dx;
+                    let ny = sy as i32 + dy;
+                    if nx < 4 || ny < 4 || nx > max_x as i32 || ny > max_y as i32 {
+                        continue;
+                    }
+                    let ux = nx as u16;
+                    let uy = ny as u16;
+                    if world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER {
+                        snapped = Some((ux, uy));
+                        break 'ring_search;
+                    }
+                }
+            }
+        }
+        if let Some((fx, fy)) = snapped {
+            sx = fx;
+            sy = fy;
+        }
+    }
+
+    let biome_u8 = if map_initialized {
+        world.worldmap.get_biome(sx, sy)
+    } else {
+        BIOME_GRASSLAND_PASTURE
+    };
+    let tile_w = if map_initialized {
+        world.worldmap.get_water(sx, sy)
+    } else {
+        110
+    };
+    let tile_f = if map_initialized {
+        world.worldmap.get_fertility(sx, sy)
+    } else {
+        120
+    };
+    let tile_s = if map_initialized {
+        world.worldmap.get_salinity(sx, sy)
+    } else {
+        35
+    };
+    let biome_tag = match biome_u8 {
+        BIOME_ALLUVIAL_PLAIN => "sluice_valley",
+        BIOME_COASTAL_MARSH => "spore_fen",
+        BIOME_ARID_OIL_BASIN => "dried_sea",
+        BIOME_ANCIENT_RUIN_FIELD => "glass_badlands",
+        _ => "alkali_steppe",
+    }
+    .to_string();
+    let basin_id = (((sx as u32 / 86) + (sy as u32 / 86)) % 3) + 1;
+
+    let new_rid = world.graph.alloc_id();
+    let site_id = world.graph.alloc_id();
+    let archive_id = world.graph.alloc_id();
+    let tick = world.tick;
+    let settler_set: BTreeSet<u32> = settler_ids.into_iter().collect();
+
+    let clean_name = if name.trim().is_empty() {
+        format!("Frontier Hold {}", new_rid.0)
+    } else {
+        name.trim().to_string()
+    };
+
+    // 1. Register Region, Site, Archive, and administrative defaults in EntityGraph & WorldState
+    world.graph.regions.insert(
+        new_rid,
+        crate::graph::Region {
+            id: new_rid,
+            name: clean_name.clone(),
+            basin_id,
+            biome_tag,
+            coords: (sx as i32 * 2, sy as i32 * 2),
+            site_ids: vec![site_id],
+            scars: Vec::new(),
+        },
+    );
+    world.graph.sites.insert(
+        site_id,
+        crate::graph::Site {
+            id: site_id,
+            region_id: new_rid,
+            name: format!("{clean_name} Hold"),
+            site_kind: SiteKind::Settlement,
+            tier: 1,
+            integrity: 0.90,
+            biography: vec![ProvenanceEvent {
+                tick,
+                actor: Some(actor_id),
+                action: "founded".into(),
+                detail: format!("Founded as {} at ({sx},{sy})", kind.label()),
+            }],
+        },
+    );
+    let charter_key = format!("frontier_charter_{}", new_rid.0);
+    let mut archive_entries = BTreeMap::new();
+    archive_entries.insert(
+        charter_key.clone(),
+        ArchiveEntry {
+            entry_id: charter_key,
+            kind: EntryKind::Charter,
+            tags: vec!["founding".into(), "frontier".into(), kind.code().into()],
+            title: format!("Founding Charter of {clean_name}"),
+            body: format!(
+                "region={clean_name} kind={} coords=({sx},{sy}) founder={} settlers={}",
+                kind.code(),
+                actor_id,
+                settler_set.len()
+            ),
+            authored_tick: tick,
+            last_recopied_tick: tick,
+            clarity: 1.0,
+            provenance: EntryProvenance::Authored,
+            biography: vec![ProvenanceEvent {
+                tick,
+                actor: Some(actor_id),
+                action: "chartered".into(),
+                detail: format!("Frontier charter inscribed at {clean_name}"),
+            }],
+        },
+    );
+    world.graph.archives.insert(
+        archive_id,
+        crate::graph::Archive {
+            id: archive_id,
+            site_id,
+            region_id: new_rid,
+            capacity_slots: 8,
+            entries: archive_entries,
+        },
+    );
+    world.graph.region_controller.insert(new_rid, Some(actor_id));
+    world.graph.site_controller.insert(site_id, Some(actor_id));
+    world.region_rations.insert(new_rid, 1.0);
+    world.region_taxes.insert(new_rid, 0.20);
+    world.region_literacy.insert(new_rid, 0.35);
+    world.report_intervals.insert(new_rid, 12);
+
+    let tenure = match kind {
+        PioneerKind::ForwardBase => LandTenure::CrownLease,
+        PioneerKind::Boomtown => LandTenure::Freehold,
+        PioneerKind::City => world
+            .graph
+            .actor_capital_region(actor_id)
+            .and_then(|cap_rid| world.region_tenure.get(&cap_rid).copied())
+            .unwrap_or_else(|| default_tenure_for_location(biome_u8, sx, sy)),
+    };
+    world.region_tenure.insert(new_rid, tenure);
+    world
+        .markets
+        .insert(site_id, SiteMarket::default_for(site_id, new_rid));
+
+    // 2. Add SettlementAnchor, stamp frontier structures + radius-14 territory, and create LandClaim
+    let anchor_radius: u8 = match kind {
+        PioneerKind::City => 8,
+        PioneerKind::ForwardBase | PioneerKind::Boomtown => 6,
+    };
+    world.worldmap.settlements.push(SettlementAnchor {
+        region_id: new_rid,
+        name: clean_name.clone(),
+        x: sx,
+        y: sy,
+        radius: anchor_radius,
+        biome: biome_u8,
+        controller_actor: Some(actor_id),
+    });
+
+    let owner_u16 = actor_id.0 as u16;
+    let reg_u16 = new_rid.0 as u16;
+    let mut farm_pos = (sx, sy);
+    let mut bazaar_pos = (sx, sy);
+    let mut workshop_pos = (sx, sy);
+
+    if map_initialized {
+        // Claim initial radius-14 territory tiles (preserving rival towns outside core)
+        for dy in -14..=14i32 {
+            for dx in -14..=14i32 {
+                let d2 = dx * dx + dy * dy;
+                if d2 > 14 * 14 {
+                    continue;
+                }
+                let tx = sx as i32 + dx;
+                let ty = sy as i32 + dy;
+                if tx < 0 || ty < 0 || tx >= map_w as i32 || ty >= map_h as i32 {
+                    continue;
+                }
+                let ux = tx as u16;
+                let uy = ty as u16;
+                let cur_owner = world.worldmap.get_owner_actor(ux, uy);
+                if cur_owner == 0 || cur_owner == owner_u16 || d2 <= 16 {
+                    world.worldmap.set_owner_actor(ux, uy, owner_u16);
+                    world.worldmap.set_controller_region(ux, uy, reg_u16);
+                }
+            }
+        }
+
+        let stamp_tile = |map: &mut ContiguousWorldMap,
+                          dx: i32,
+                          dy: i32,
+                          st: u8,
+                          veg: Option<u8>|
+         -> Option<(u16, u16)> {
+            let tx = sx as i32 + dx;
+            let ty = sy as i32 + dy;
+            if tx < 2 || ty < 2 || tx >= map_w as i32 - 2 || ty >= map_h as i32 - 2 {
+                return None;
+            }
+            let ux = tx as u16;
+            let uy = ty as u16;
+            if map.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                if st == STRUCT_PAVED_ROAD || st == STRUCT_DIRT_PATH {
+                    map.set_structure(ux, uy, STRUCT_BRIDGE);
+                }
+                return None;
+            }
+            map.set_structure(ux, uy, st);
+            map.set_owner_actor(ux, uy, owner_u16);
+            map.set_controller_region(ux, uy, reg_u16);
+            if let Some(v) = veg {
+                map.set_vegetation(ux, uy, v);
+            }
+            Some((ux, uy))
+        };
+
+        stamp_tile(&mut world.worldmap, 0, 0, STRUCT_SETTLEMENT_HALL, Some(VEG_NONE));
+        for d in -2..=2i32 {
+            if d != 0 {
+                stamp_tile(&mut world.worldmap, d, 0, STRUCT_PAVED_ROAD, Some(VEG_NONE));
+                stamp_tile(&mut world.worldmap, 0, d, STRUCT_PAVED_ROAD, Some(VEG_NONE));
+            }
+        }
+        stamp_tile(&mut world.worldmap, -1, -1, STRUCT_GRANARY, Some(VEG_NONE));
+        if let Some(pos) = stamp_tile(&mut world.worldmap, 1, 1, STRUCT_BAZAAR, Some(VEG_NONE)) {
+            bazaar_pos = pos;
+        }
+        if let Some(pos) = stamp_tile(&mut world.worldmap, -1, 1, STRUCT_WORKSHOP, Some(VEG_NONE)) {
+            workshop_pos = pos;
+        }
+        if kind == PioneerKind::ForwardBase {
+            stamp_tile(&mut world.worldmap, 1, -1, STRUCT_BARRACKS, Some(VEG_NONE));
+        } else {
+            stamp_tile(&mut world.worldmap, 1, -1, STRUCT_HOUSE, Some(VEG_NONE));
+        }
+        stamp_tile(&mut world.worldmap, -2, -1, STRUCT_HOUSE, Some(VEG_NONE));
+        stamp_tile(&mut world.worldmap, 2, -1, STRUCT_HOUSE, Some(VEG_NONE));
+
+        let mut picked_farm = false;
+        for &(fdx, fdy) in &[(-1, 2), (1, 2), (-2, 2), (2, 2)] {
+            if let Some((fx, fy)) =
+                stamp_tile(&mut world.worldmap, fdx, fdy, STRUCT_FARM_PLOT, Some(VEG_GRAIN_CROP))
+            {
+                let cur_f = world.worldmap.get_fertility(fx, fy);
+                world.worldmap.set_fertility(fx, fy, cur_f.max(150));
+                if !picked_farm {
+                    farm_pos = (fx, fy);
+                    picked_farm = true;
+                }
+            }
+        }
+    }
+
+    let next_claim_id = world
+        .land_claims
+        .iter()
+        .map(|c| c.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    world.land_claims.push(LandClaim {
+        id: next_claim_id,
+        actor_id,
+        name: format!("{clean_name} Claim"),
+        x: sx,
+        y: sy,
+        radius: 16,
+        claimed_tick: tick,
+        is_contested: false,
+        contested_by: None,
+    });
+
+    // 3. Initialize 16x16 DistrictGrid and 32x32 BiosphereGrid for the new region
+    let charter = match kind {
+        PioneerKind::Boomtown => UrbanCharter::OrganicSprawl,
+        PioneerKind::City | PioneerKind::ForwardBase => UrbanCharter::PlannedGrid,
+    };
+    let mut grid = DistrictGrid::new(new_rid, charter);
+    grid.set_cell(DistrictCell::completed(
+        7,
+        7,
+        DistrictTileKind::Hold,
+        BuilderOrigin::SovereignDecree,
+        None,
+    ));
+    for dx in 5..=9u8 {
+        if dx != 7 {
+            grid.set_cell(DistrictCell::completed(
+                dx,
+                7,
+                DistrictTileKind::Road,
+                BuilderOrigin::SovereignDecree,
+                Some(Profession::Salvagers),
+            ));
+        }
+    }
+    for dy in 5..=9u8 {
+        if dy != 7 {
+            grid.set_cell(DistrictCell::completed(
+                7,
+                dy,
+                DistrictTileKind::Road,
+                BuilderOrigin::SovereignDecree,
+                Some(Profession::Salvagers),
+            ));
+        }
+    }
+    grid.set_cell(DistrictCell::completed(
+        6,
+        6,
+        DistrictTileKind::Granary,
+        BuilderOrigin::SovereignDecree,
+        Some(Profession::Farmers),
+    ));
+    grid.set_cell(DistrictCell::completed(
+        8,
+        8,
+        DistrictTileKind::Bazaar,
+        BuilderOrigin::CivilianEnterprise,
+        Some(Profession::Salvagers),
+    ));
+    grid.set_cell(DistrictCell::completed(
+        6,
+        8,
+        DistrictTileKind::Workshop,
+        BuilderOrigin::CivilianEnterprise,
+        Some(Profession::Salvagers),
+    ));
+    grid.set_cell(DistrictCell::completed(
+        8,
+        6,
+        DistrictTileKind::Tenement,
+        BuilderOrigin::CivilianEnterprise,
+        Some(Profession::Farmers),
+    ));
+    grid.set_cell(DistrictCell::completed(
+        6,
+        9,
+        DistrictTileKind::FarmTerrace,
+        BuilderOrigin::CivilianEnterprise,
+        Some(Profession::Farmers),
+    ));
+    grid.set_cell(DistrictCell::completed(
+        8,
+        9,
+        DistrictTileKind::FarmTerrace,
+        BuilderOrigin::CivilianEnterprise,
+        Some(Profession::Farmers),
+    ));
+    world.districts.insert(new_rid, grid);
+
+    let mut bio = BiosphereGrid::new(new_rid);
+    for by in 0..32u8 {
+        for bx in 0..32u8 {
+            let is_canal_band = by == 20 || by == 21;
+            let dist_canal = (by as i16 - 20).abs() as u8;
+            let w = if is_canal_band {
+                220
+            } else {
+                tile_w.max(90).saturating_sub(dist_canal.saturating_mul(5))
+            };
+            let s = tile_s.saturating_sub(if dist_canal <= 2 { 15 } else { 0 });
+            let o = tile_f.clamp(55, 165);
+            let (org, biomass) = if is_canal_band {
+                (OrganismKind::None, 0)
+            } else if (by == 18 || by == 19 || by == 22 || by == 23) && (10..=20).contains(&bx) {
+                (OrganismKind::GrainCrop, 110)
+            } else if dist_canal == 2 && (bx % 4 == 0) {
+                (OrganismKind::SaltReed, 95)
+            } else {
+                (OrganismKind::None, 0)
+            };
+            let cell = bio.get_mut(bx, by);
+            cell.water = w;
+            cell.salt = s;
+            cell.organic = o;
+            cell.organism = org;
+            cell.biomass = biomass;
+        }
+    }
+    world.biospheres.insert(new_rid, bio);
+
+    // 4. Initialize RegionInventory with STRICTLY ONLY physically delivered cargo (zero thin-air goods!)
+    let mut inv = RegionInventory::default();
+    let bread_delivered = food / 2;
+    let grain_delivered = food.saturating_sub(bread_delivered);
+    inv.add(CommodityKind::Bread, bread_delivered);
+    inv.add(CommodityKind::Grain, grain_delivered);
+    inv.add(CommodityKind::Timber, timber);
+    inv.add(CommodityKind::Stone, stone);
+    inv.add(CommodityKind::Tools, tools);
+    world.region_inventories.insert(new_rid, inv);
+
+    // 5. Initialize RegionIdeologyState
+    let base_profile = world
+        .graph
+        .actor_capital_region(actor_id)
+        .and_then(|cap_rid| world.region_ideologies.get(&cap_rid))
+        .map(|st| st.profile)
+        .unwrap_or_default();
+    let dominant_ethos = base_profile.dominant_ethos();
+    world.region_ideologies.insert(
+        new_rid,
+        RegionIdeologyState {
+            region_id: new_rid,
+            profile: base_profile,
+            dominant_ethos,
+            drift_summary: format!("Newly founded {} frontier", kind.label()),
+            war_weariness: 0,
+            tension_score: 8,
+        },
+    );
+
+    // 6. Spawn starter Workplaces (strictly specialized to real nearby seams/forests)
+    if world.skill_registry.skills.is_empty() {
+        world.skill_registry.seed_base_crafts();
+    }
+    let mut has_iron = false;
+    let mut has_coal = false;
+    let mut has_copper = false;
+    let mut has_oil = false;
+    for seam in &world.worldmap.seams {
+        let dx = seam.x as i32 - sx as i32;
+        let dy = seam.y as i32 - sy as i32;
+        if dx * dx + dy * dy <= 44 * 44 {
+            match seam.kind {
+                DEPOSIT_IRON_ORE => has_iron = true,
+                DEPOSIT_COAL_SEAM => has_coal = true,
+                DEPOSIT_COPPER_ORE => has_copper = true,
+                DEPOSIT_CRUDE_OIL_SEEP => has_oil = true,
+                _ => {}
+            }
+        }
+    }
+
+    let mut has_nearby_forest = false;
+    if map_initialized {
+        let fx0 = (sx as i32 - 24).clamp(0, map_w as i32 - 1);
+        let fx1 = (sx as i32 + 24).clamp(0, map_w as i32 - 1);
+        let fy0 = (sy as i32 - 24).clamp(0, map_h as i32 - 1);
+        let fy1 = (sy as i32 + 24).clamp(0, map_h as i32 - 1);
+        'frontier_forest: for fy in (fy0..=fy1).step_by(2) {
+            for fx in (fx0..=fx1).step_by(2) {
+                let ux = fx as u16;
+                let uy = fy as u16;
+                if world.worldmap.get_biome(ux, uy) == BIOME_HARDWOOD_FOREST
+                    || world.worldmap.get_vegetation(ux, uy) == VEG_HARDWOOD_TIMBER
+                {
+                    has_nearby_forest = true;
+                    break 'frontier_forest;
+                }
+            }
+        }
+    }
+
+    let mut starter_specs: Vec<(WorkplaceKind, Option<String>, Option<String>, u16, u16)> = vec![
+        (WorkplaceKind::FarmPlot, None, None, farm_pos.0, farm_pos.1),
+        (WorkplaceKind::Bazaar, None, None, bazaar_pos.0, bazaar_pos.1),
+        (
+            WorkplaceKind::Workshop,
+            None,
+            None,
+            workshop_pos.0,
+            workshop_pos.1,
+        ),
+    ];
+
+    if has_iron {
+        let (mx, my) = if map_initialized {
+            place_extractor_tile(
+                &mut world.worldmap,
+                sx as i32,
+                sy as i32,
+                reg_u16,
+                owner_u16,
+                Some(DEPOSIT_IRON_ORE),
+                false,
+                STRUCT_MINE_SHAFT,
+            )
+            .unwrap_or((sx, sy))
+        } else {
+            (sx, sy)
+        };
+        starter_specs.push((
+            WorkplaceKind::MineShaft,
+            Some(format!("{clean_name} Iron Mine")),
+            Some("iron_ore".to_string()),
+            mx,
+            my,
+        ));
+    }
+    if has_coal {
+        let (mx, my) = if map_initialized {
+            place_extractor_tile(
+                &mut world.worldmap,
+                sx as i32,
+                sy as i32,
+                reg_u16,
+                owner_u16,
+                Some(DEPOSIT_COAL_SEAM),
+                false,
+                STRUCT_MINE_SHAFT,
+            )
+            .unwrap_or((sx, sy))
+        } else {
+            (sx, sy)
+        };
+        starter_specs.push((
+            WorkplaceKind::MineShaft,
+            Some(format!("{clean_name} Coal Colliery")),
+            Some("coal".to_string()),
+            mx,
+            my,
+        ));
+    }
+    if has_copper {
+        let (mx, my) = if map_initialized {
+            place_extractor_tile(
+                &mut world.worldmap,
+                sx as i32,
+                sy as i32,
+                reg_u16,
+                owner_u16,
+                Some(DEPOSIT_COPPER_ORE),
+                false,
+                STRUCT_MINE_SHAFT,
+            )
+            .unwrap_or((sx, sy))
+        } else {
+            (sx, sy)
+        };
+        starter_specs.push((
+            WorkplaceKind::MineShaft,
+            Some(format!("{clean_name} Copper Mine")),
+            Some("copper_ore".to_string()),
+            mx,
+            my,
+        ));
+    }
+    if has_oil {
+        let (ox, oy) = if map_initialized {
+            place_extractor_tile(
+                &mut world.worldmap,
+                sx as i32,
+                sy as i32,
+                reg_u16,
+                owner_u16,
+                Some(DEPOSIT_CRUDE_OIL_SEEP),
+                false,
+                STRUCT_OIL_DERRICK,
+            )
+            .unwrap_or((sx, sy))
+        } else {
+            (sx, sy)
+        };
+        starter_specs.push((
+            WorkplaceKind::OilDerrick,
+            Some(format!("{clean_name} Oil Derrick")),
+            Some("crude_oil".to_string()),
+            ox,
+            oy,
+        ));
+    }
+    if has_nearby_forest {
+        let (lx, ly) = if map_initialized {
+            place_extractor_tile(
+                &mut world.worldmap,
+                sx as i32,
+                sy as i32,
+                reg_u16,
+                owner_u16,
+                None,
+                true,
+                STRUCT_SAWMILL,
+            )
+            .unwrap_or((sx, sy))
+        } else {
+            (sx, sy)
+        };
+        starter_specs.push((WorkplaceKind::Sawmill, None, None, lx, ly));
+    }
+    if kind == PioneerKind::City && has_iron {
+        let (fx, fy) = if map_initialized {
+            place_extractor_tile(
+                &mut world.worldmap,
+                sx as i32,
+                sy as i32,
+                reg_u16,
+                owner_u16,
+                None,
+                false,
+                STRUCT_FOUNDRY,
+            )
+            .unwrap_or((sx, sy))
+        } else {
+            (sx, sy)
+        };
+        starter_specs.push((
+            WorkplaceKind::Foundry,
+            Some(format!("{clean_name} Iron Foundry")),
+            Some("iron_ingot".to_string()),
+            fx,
+            fy,
+        ));
+    }
+
+    let new_wp_start_idx = world.workplaces.len();
+    let mut next_wp_id = world
+        .workplaces
+        .iter()
+        .map(|w| w.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    for (wp_kind, custom_name, custom_output, wx, wy) in starter_specs {
+        let primary_skill_id = world
+            .skill_registry
+            .find_by_code(wp_kind.primary_skill_code())
+            .map(|s| s.id)
+            .unwrap_or(1);
+        let (input_opt, default_output_str) = wp_kind.io_recipe();
+        let output_item = custom_output.unwrap_or_else(|| default_output_str.to_string());
+        let wp_name = custom_name.unwrap_or_else(|| format!("{clean_name} {}", wp_kind.label()));
+        let max_workers: u8 = match wp_kind {
+            WorkplaceKind::FarmPlot => 7,
+            WorkplaceKind::Foundry
+            | WorkplaceKind::Workshop
+            | WorkplaceKind::MineShaft
+            | WorkplaceKind::Bazaar => 6,
+            _ => 5,
+        };
+        let wage_offer: u16 = match wp_kind {
+            WorkplaceKind::Foundry => 16,
+            WorkplaceKind::Workshop | WorkplaceKind::MineShaft => 15,
+            _ => 14,
+        };
+        let inv_ref = world.region_inventories.get(&new_rid);
+        let init_input_stock = input_opt
+            .and_then(CommodityKind::parse)
+            .and_then(|c| inv_ref.map(|inv| inv.get(c).min(80)))
+            .unwrap_or(0);
+        let init_output_stock = CommodityKind::parse(&output_item)
+            .and_then(|c| inv_ref.map(|inv| inv.get(c).min(200)))
+            .unwrap_or(0);
+        world.workplaces.push(Workplace {
+            id: next_wp_id,
+            name: wp_name,
+            kind: wp_kind,
+            region_id: new_rid,
+            x: wx,
+            y: wy,
+            owner_actor: Some(actor_id),
+            primary_skill_id,
+            max_workers,
+            worker_ids: Vec::new(),
+            wage_offer,
+            input_item: input_opt.map(|s| s.to_string()),
+            input_stock: init_input_stock,
+            output_item,
+            output_stock: init_output_stock,
+            output_per_shift: 0,
+            total_produced: 0,
+            active_tech_name: None,
+            recent_log: Vec::new(),
+            striking_until_tick: 0,
+        });
+        next_wp_id = next_wp_id.saturating_add(1);
+    }
+
+    // 7. Relocate living settlers from their old workplaces into the new frontier town
+    for wp in &mut world.workplaces[..new_wp_start_idx] {
+        wp.worker_ids.retain(|id| !settler_set.contains(id));
+    }
+
+    let mut relocated_count: i64 = 0;
+    let mut cohort_counts: BTreeMap<(Profession, String), i64> = BTreeMap::new();
+
+    for p in &mut world.people {
+        if !p.alive || !settler_set.contains(&p.id) {
+            continue;
+        }
+        p.region_id = new_rid;
+        p.home_wx = sx;
+        p.home_wy = sy;
+        p.world_x = sx as f32;
+        p.world_y = sy as f32;
+        p.x = 16;
+        p.y = 16;
+        p.home_x = 16;
+        p.home_y = 16;
+        p.work_x = 16;
+        p.work_y = 16;
+        p.target_x = 16;
+        p.target_y = 16;
+        p.fsm_state = HumanFsmState::RestingHome;
+        p.workplace_id = None;
+        p.log_event(tick, format!("Settled {} {}", kind.label(), clean_name));
+
+        // Assign across the new town's starter workplaces (role preference first, then least-filled)
+        let new_wps = &mut world.workplaces[new_wp_start_idx..];
+        let prefs = role_preferred_workplace_kinds(p.role);
+        let mut chosen_rel_idx: Option<usize> = None;
+        for &pref_kind in prefs {
+            if let Some(pos) = new_wps
+                .iter()
+                .position(|wp| wp.kind == pref_kind && wp.worker_ids.len() < wp.max_workers as usize)
+            {
+                chosen_rel_idx = Some(pos);
+                break;
+            }
+        }
+        if chosen_rel_idx.is_none() {
+            chosen_rel_idx = new_wps
+                .iter()
+                .enumerate()
+                .filter(|(_, wp)| wp.worker_ids.len() < wp.max_workers as usize)
+                .min_by_key(|(_, wp)| (wp.worker_ids.len(), wp.id))
+                .map(|(i, _)| i);
+        }
+        if let Some(rel_idx) = chosen_rel_idx {
+            let wp = &mut new_wps[rel_idx];
+            if !wp.worker_ids.contains(&p.id) {
+                wp.worker_ids.push(p.id);
+            }
+            p.workplace_id = Some(wp.id);
+            p.activity_label = format!("{} at {}", wp.kind.work_verb(), wp.name);
+        } else {
+            p.activity_label = format!("Settling {clean_name}");
+        }
+
+        relocated_count += 1;
+        *cohort_counts
+            .entry((p.role.profession(), p.creed.clone()))
+            .or_insert(0) += 1;
+    }
+
+    let cohorts: Vec<PopCohort> = cohort_counts
+        .into_iter()
+        .map(|((profession, creed), size)| PopCohort {
+            site_id,
+            region_id: new_rid,
+            profession,
+            creed,
+            size,
+            wealth: 18.0,
+            literacy: 0.35,
+            health: 0.85,
+            need_survival: 0.80,
+            need_everyday: 0.60,
+            need_status: 0.40,
+            militancy: 0.08,
+        })
+        .collect();
+    world.pops.insert(site_id, cohorts);
+    recompute_skill_practitioners(world);
+
+    // 8. Register initial truth metrics and grant immediate discovery + ledger visibility to actor_id
+    let salinity_f = (tile_s as f64 / 255.0).clamp(0.05, 0.90);
+    let water_table_f = (tile_w as f64 / 255.0).clamp(0.25, 0.95);
+    let yield_ratio = (tile_f as f64 / 160.0).clamp(0.45, 1.25);
+    let garrison = if kind == PioneerKind::ForwardBase {
+        40i64
+    } else {
+        15i64
+    };
+
+    world
+        .truth
+        .set_measured(new_rid, "stocks.food", FieldValue::Int(food as i64));
+    world.truth.set_measured(
+        new_rid,
+        "stocks.water",
+        FieldValue::Int((tile_w as i64).max(60)),
+    );
+    world
+        .truth
+        .set_measured(new_rid, "stocks.salvage", FieldValue::Int(0));
+    world
+        .truth
+        .set_measured(new_rid, "stocks.spores", FieldValue::Int(0));
+    world.truth.set_measured(
+        new_rid,
+        "reported_food_days",
+        FieldValue::Int((food as f64 / 6.0).floor() as i64),
+    );
+    world
+        .truth
+        .set_measured(new_rid, "garrison_strength", FieldValue::Int(garrison));
+    world
+        .truth
+        .set_measured(new_rid, "unrest", FieldValue::Float(0.08));
+    world
+        .truth
+        .set_measured(new_rid, "eco.salinity", FieldValue::Float(salinity_f));
+    world
+        .truth
+        .set_hidden(new_rid, "eco.salinity", FieldValue::Float(salinity_f));
+    world
+        .truth
+        .set_hidden(new_rid, "eco.water_table", FieldValue::Float(water_table_f));
+    world
+        .truth
+        .set_measured(new_rid, "eco.yield_ratio", FieldValue::Float(yield_ratio));
+    world
+        .truth
+        .set_measured(new_rid, "pop.total", FieldValue::Int(relocated_count));
+
+    world.record_region_discovery(actor_id, new_rid);
+    let ledger = world
+        .ledgers
+        .entry(actor_id)
+        .or_insert_with(|| crate::truth::EpistemicLedger::new(actor_id));
+    if let Some(tdata) = world.truth.entities.get(&new_rid) {
+        for (k, v) in &tdata.measured {
+            ledger.upsert_field(
+                new_rid,
+                EntityKind::Region,
+                k.clone(),
+                BeliefRecord {
+                    value: v.clone(),
+                    observed_tick: tick,
+                    received_tick: tick,
+                    source: InfoSource::DirectCapital,
+                    audit_status: AuditStatus::Official,
+                    deception_trace: None,
+                },
+            );
+        }
+    }
+
+    // 9. Connect the new frontier town to the actor's nearest existing owned settlement
+    let nearest_own: Option<(RegionId, String, u16, u16)> = world
+        .worldmap
+        .settlements
+        .iter()
+        .filter(|s| s.region_id != new_rid && s.controller_actor == Some(actor_id))
+        .min_by_key(|s| {
+            let dx = s.x as i32 - sx as i32;
+            let dy = s.y as i32 - sy as i32;
+            (dx * dx + dy * dy, s.region_id)
+        })
+        .map(|s| (s.region_id, s.name.clone(), s.x, s.y));
+
+    if let Some((peer_rid, peer_name, px, py)) = nearest_own {
+        if map_initialized {
+            let bend_seed = world.seed ^ new_rid.0.wrapping_mul(0xA11C_E001) ^ peer_rid.0;
+            stamp_road_corridor(
+                &mut world.worldmap,
+                bend_seed,
+                peer_rid,
+                new_rid,
+                RouteKind::Road,
+            );
+        }
+        world.built_corridors.insert((peer_rid, new_rid));
+        world.built_corridors.insert((new_rid, peer_rid));
+
+        if world.graph.route_between(peer_rid, new_rid).is_none() {
+            let route_id = world.graph.alloc_id();
+            let dist = (((px as i32 - sx as i32).abs() + (py as i32 - sy as i32).abs()) as u32)
+                .max(1);
+            let base_travel_ticks = (dist / 24).clamp(2, 6);
+            world.graph.routes.insert(
+                route_id,
+                crate::graph::Route {
+                    id: route_id,
+                    name: format!("{peer_name}–{clean_name} Frontier Road"),
+                    from_region: peer_rid,
+                    to_region: new_rid,
+                    route_kind: RouteKind::Road,
+                    base_travel_ticks,
+                },
+            );
+        }
+    }
+
+    new_rid
 }
 
 /// Trace and stamp a 4-connected road/canal corridor with river bridges directly onto `map`.
@@ -1268,6 +2241,7 @@ fn is_protected_civic_building(s: u8) -> bool {
             | STRUCT_APOTHECARY
             | STRUCT_FOUNDRY
             | STRUCT_SCRIBE_HALL
+            | STRUCT_BARRACKS
     )
 }
 

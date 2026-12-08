@@ -1404,6 +1404,7 @@ impl SimModule for PeopleV1 {
                         sociability: ctx.rng.gen_range(40..=90),
                         skill: ctx.rng.gen_range(15..=40),
                         coin: 18,
+                        coin_savings: 12.0,
                         carrying: None,
                         infection_strain: 0,
                         infection_stage: InfectionStage::Healthy,

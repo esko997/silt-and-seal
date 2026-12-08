@@ -289,4 +289,126 @@ mod tests {
         assert!(!rep.valid);
         assert!(rep.errors[0].contains("disallowed in Policy DSL v1"));
     }
+
+    #[test]
+    fn evaluates_economic_frontier_actions_and_metrics() {
+        use protocol::{
+            ActionSpec, EntityKind, MetricDescriptor, MetricVisibility, ModuleSchema, TickPhase,
+        };
+
+        let mut reg = PolicySchemaRegistry::with_core_defaults();
+        reg.register_module_schema(&ModuleSchema {
+            id: "policy.v1".into(),
+            slot: Some("policy".into()),
+            phase: TickPhase::EpistemicAndComms,
+            depends_on: vec![],
+            metrics: [
+                "stocks.coal",
+                "stocks.iron_ingot",
+                "stocks.copper_ore",
+                "stocks.crude_oil",
+                "stocks.grain",
+                "stocks.tools",
+                "currency.fx",
+                "trade.clearing_net",
+                "frontier.border_disputes",
+                "river.effluent",
+                "house.strikes",
+            ]
+            .into_iter()
+            .map(|k| MetricDescriptor {
+                key: k.into(),
+                entity_kind: EntityKind::Region,
+                visibility: MetricVisibility::Measured,
+                unit: "val".into(),
+                policy_readable: true,
+            })
+            .collect(),
+            symptoms: vec![],
+            order_verbs: vec![],
+            policy_predicates: vec![],
+            policy_actions: vec![
+                ActionSpec {
+                    name: "prospect".into(),
+                    arity: 0,
+                    summary: "prospect".into(),
+                },
+                ActionSpec {
+                    name: "mint_coin".into(),
+                    arity: 0,
+                    summary: "mint_coin".into(),
+                },
+                ActionSpec {
+                    name: "export_floor".into(),
+                    arity: 2,
+                    summary: "export_floor".into(),
+                },
+                ActionSpec {
+                    name: "settle_clearing".into(),
+                    arity: 0,
+                    summary: "settle_clearing".into(),
+                },
+                ActionSpec {
+                    name: "raise_levy".into(),
+                    arity: 0,
+                    summary: "raise_levy".into(),
+                },
+            ],
+        });
+
+        let src = r#"
+            POLICY econ_frontier PRIORITY 20 COOLDOWN 6
+              SCOPE own.regions
+              WHERE stocks.coal < 10 AND frontier.border_disputes > 0
+              DO prospect(), mint_coin(), export_floor("coal", 15), settle_clearing(), raise_levy()
+        "#;
+        let ast = parse_policy(src).expect("economic/frontier policy should parse");
+        let rep = reg.validate(&ast);
+        assert!(rep.valid, "unexpected validation errors: {:?}", rep.errors);
+        assert!(rep.warnings.is_empty(), "unexpected warnings: {:?}", rep.warnings);
+
+        let r1 = EntityId(10);
+        let mut metrics = BTreeMap::new();
+        metrics.insert((r1, "stocks.coal".into()), FieldValue::Int(4));
+        metrics.insert((r1, "frontier.border_disputes".into()), FieldValue::Int(1));
+
+        let ctx = MockCtx {
+            actor: EntityId(100),
+            tick: 12,
+            regions: vec![r1],
+            metrics,
+            symptoms: BTreeMap::new(),
+        };
+        let mut cd = PolicyCooldowns::default();
+        let compiled = vec![CompiledPolicy {
+            source: src.to_string(),
+            ast,
+            created_tick: 0,
+        }];
+        let res = PolicyVm::evaluate_actor(&compiled, &mut cd, 8, 7, &ctx);
+        assert_eq!(res.actions.len(), 5);
+        assert_eq!(
+            res.actions[0].as_economic_frontier(),
+            Some(EconomicPolicyAction::Prospect)
+        );
+        assert_eq!(
+            res.actions[1].as_economic_frontier(),
+            Some(EconomicPolicyAction::MintCoin)
+        );
+        assert_eq!(
+            res.actions[2].as_economic_frontier(),
+            Some(EconomicPolicyAction::SetExportFloor {
+                commodity: "coal".into(),
+                min_stock: 15,
+            })
+        );
+        assert_eq!(
+            res.actions[3].as_economic_frontier(),
+            Some(EconomicPolicyAction::SettleClearing)
+        );
+        assert_eq!(
+            res.actions[4].as_economic_frontier(),
+            Some(EconomicPolicyAction::RaiseLevy)
+        );
+    }
 }

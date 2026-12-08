@@ -4158,6 +4158,7 @@ pub async fn get_economy_overview(
                 "y": cv.y,
                 "is_state_caravan": cv.is_state_caravan,
                 "intercepted": cv.intercepted,
+                "is_bullion_settlement": cv.is_bullion_settlement,
             })
         })
         .collect();
@@ -4246,6 +4247,62 @@ pub async fn get_economy_overview(
         })
         .collect();
 
+    let transit_tolls: Vec<serde_json::Value> = w
+        .transit_tolls_collected
+        .iter()
+        .map(|(&aid, &total_tolls)| {
+            serde_json::json!({
+                "actor_id": aid,
+                "actor_name": resolve_actor_name(w, aid),
+                "total_tolls": total_tolls,
+            })
+        })
+        .collect();
+
+    let bilateral_credits: Vec<serde_json::Value> = w
+        .bilateral_credits
+        .iter()
+        .map(|bc| {
+            serde_json::json!({
+                "id": bc.id,
+                "creditor_actor_id": bc.creditor_actor_id,
+                "creditor_name": resolve_actor_name(w, bc.creditor_actor_id),
+                "debtor_actor_id": bc.debtor_actor_id,
+                "debtor_name": resolve_actor_name(w, bc.debtor_actor_id),
+                "principal": bc.principal,
+                "credit_limit": bc.credit_limit,
+                "interest_rate_per_season": bc.interest_rate_per_season,
+                "issued_tick": bc.issued_tick,
+                "due_tick": bc.due_tick,
+                "frozen": bc.frozen,
+                "defaulted": bc.defaulted,
+            })
+        })
+        .collect();
+
+    let household_economies: Vec<serde_json::Value> = w
+        .household_economies
+        .iter()
+        .map(|(&rid, he)| {
+            serde_json::json!({
+                "region_id": rid,
+                "region_name": resolve_region_name(w, rid),
+                "avg_wage": he.avg_wage,
+                "total_wages_paid": he.total_wages_paid,
+                "bazaar_spending": he.bazaar_spending,
+                "tax_collected": he.tax_collected,
+                "avg_savings": he.avg_savings,
+                "striking_workplaces": he.striking_workplaces,
+                "brain_drain_out": he.brain_drain_out,
+                "brain_drain_in": he.brain_drain_in,
+            })
+        })
+        .collect();
+
+    let reserve_currency_name = w
+        .reserve_currency_actor
+        .map(|aid| resolve_actor_name(w, aid));
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "conservation": conservation,
@@ -4255,6 +4312,15 @@ pub async fn get_economy_overview(
         "futures": futures,
         "minting_ledger": minting_ledger,
         "trade_policies": trade_policies,
+        "transit_tolls": transit_tolls,
+        "smuggling_incidents": w.smuggling_incidents,
+        "reserve_currency_actor": w.reserve_currency_actor.map(|a| a.0),
+        "reserve_currency_name": reserve_currency_name,
+        "bullion_settlements_total": w.bullion_settlements_total,
+        "strikes_total": w.strikes_total,
+        "brain_drain_total": w.brain_drain_total,
+        "bilateral_credits": bilateral_credits,
+        "household_economies": household_economies,
     })))
 }
 
@@ -6089,7 +6155,128 @@ pub async fn get_worldmap_overview(
                 "y": cv.y,
                 "route_tiles": route_tiles,
                 "intercepted": cv.intercepted,
+                "is_bullion_settlement": cv.is_bullion_settlement,
             })
+        })
+        .collect();
+
+    let land_claims: Vec<serde_json::Value> = w
+        .land_claims
+        .iter()
+        .map(|lc| {
+            serde_json::json!({
+                "id": lc.id,
+                "actor_id": lc.actor_id,
+                "actor_name": resolve_actor_name(w, lc.actor_id),
+                "name": lc.name,
+                "x": lc.x,
+                "y": lc.y,
+                "radius": lc.radius,
+                "claimed_tick": lc.claimed_tick,
+                "is_contested": lc.is_contested,
+                "contested_by": lc.contested_by,
+            })
+        })
+        .collect();
+
+    let border_disputes: Vec<serde_json::Value> = w
+        .border_disputes
+        .iter()
+        .map(|bd| {
+            serde_json::json!({
+                "id": bd.id,
+                "claim_a_id": bd.claim_a_id,
+                "claim_b_id": bd.claim_b_id,
+                "actor_a": bd.actor_a,
+                "actor_b": bd.actor_b,
+                "actor_a_name": resolve_actor_name(w, bd.actor_a),
+                "actor_b_name": resolve_actor_name(w, bd.actor_b),
+                "x": bd.x,
+                "y": bd.y,
+                "overlap_tiles": bd.overlap_tiles,
+                "opened_tick": bd.opened_tick,
+                "tension_bonus": bd.tension_bonus,
+            })
+        })
+        .collect();
+
+    let pioneer_convoys: Vec<serde_json::Value> = w
+        .pioneer_convoys
+        .iter()
+        .map(|pc| {
+            let route_tiles: Vec<[u16; 2]> =
+                pc.route_tiles.iter().map(|&(tx, ty)| [tx, ty]).collect();
+            serde_json::json!({
+                "id": pc.id,
+                "actor_id": pc.actor_id,
+                "actor_name": resolve_actor_name(w, pc.actor_id),
+                "origin_region_id": pc.origin_region_id,
+                "kind": pc.kind.code(),
+                "target_name": pc.target_name,
+                "target_x": pc.target_x,
+                "target_y": pc.target_y,
+                "x": pc.x,
+                "y": pc.y,
+                "settlers": pc.settler_person_ids.len(),
+                "timber": pc.timber,
+                "stone": pc.stone,
+                "tools": pc.tools,
+                "food": pc.food,
+                "route_tiles": route_tiles,
+                "route_idx": pc.route_idx,
+            })
+        })
+        .collect();
+
+    let river_hydrology: Vec<serde_json::Value> = w
+        .river_hydrology
+        .iter()
+        .map(|rh| {
+            serde_json::json!({
+                "river_id": rh.river_id,
+                "name": rh.name,
+                "length_tiles": rh.length_tiles,
+                "headwater_flow": rh.headwater_flow,
+                "avg_effluent": rh.avg_effluent,
+                "avg_salinity": rh.avg_salinity,
+                "affected_regions": rh.affected_regions,
+            })
+        })
+        .collect();
+
+    let region_river_metrics: Vec<serde_json::Value> = w
+        .region_river_metrics
+        .values()
+        .map(|rm| {
+            serde_json::json!({
+                "region_id": rm.region_id,
+                "region_name": resolve_region_name(w, rm.region_id),
+                "river_id": rm.river_id,
+                "river_name": rm.river_name,
+                "river_pos_pct": rm.river_pos_pct,
+                "water_flow": rm.water_flow,
+                "effluent": rm.effluent,
+                "upstream_draw": rm.upstream_draw,
+                "pathogen_inflow": rm.pathogen_inflow,
+            })
+        })
+        .collect();
+
+    let region_tenure: std::collections::BTreeMap<RegionId, serde_json::Value> = w
+        .graph
+        .regions
+        .keys()
+        .chain(w.region_tenure.keys())
+        .copied()
+        .map(|rid| {
+            let tenure = w.region_tenure.get(&rid).copied().unwrap_or_default();
+            (
+                rid,
+                serde_json::json!({
+                    "code": tenure.code(),
+                    "label": tenure.label(),
+                }),
+            )
         })
         .collect();
 
@@ -6123,6 +6310,12 @@ pub async fn get_worldmap_overview(
         "scouts": scouts,
         "first_contacts": first_contacts,
         "trade_convoys": trade_convoys,
+        "land_claims": land_claims,
+        "border_disputes": border_disputes,
+        "pioneer_convoys": pioneer_convoys,
+        "river_hydrology": river_hydrology,
+        "region_river_metrics": region_river_metrics,
+        "region_tenure": region_tenure,
         "stats": {
             "total_tiles": total_tiles,
             "developed_tiles": developed_tiles,
@@ -6468,6 +6661,7 @@ pub async fn get_worldmap_chunks(
                 "y": cv.y,
                 "route_tiles": route_tiles,
                 "intercepted": cv.intercepted,
+                "is_bullion_settlement": cv.is_bullion_settlement,
             })
         })
         .collect();
@@ -8479,6 +8673,13 @@ mod tests {
                 "futures",
                 "minting_ledger",
                 "trade_policies",
+                "reserve_currency_actor",
+                "reserve_currency_name",
+                "bullion_settlements_total",
+                "strikes_total",
+                "brain_drain_total",
+                "bilateral_credits",
+                "household_economies",
             ] {
                 assert!(
                     econ_json.get(ekey).is_some(),

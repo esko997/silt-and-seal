@@ -434,6 +434,8 @@ export class ContiguousWorldViewport {
     this.overview = null;
     this.worldState = null;
     this.overlay = "none"; // "none" | "geology" | "ecology" | "power"
+    this.bordersOverlay = true;
+    this.riverOverlay = false;
     this.selectedRegionId = null;
     this.selectedPersonId = null;
     this.selectedWorkplaceId = null;
@@ -516,6 +518,8 @@ export class ContiguousWorldViewport {
     this._hitSkirmishes = [];
     this._hitScouts = [];
     this._hitFirstContacts = [];
+    this._hitBorderDisputes = [];
+    this._hitPioneers = [];
 
     // Pointer / drag / touch pinch state
     this._dragging = false;
@@ -537,6 +541,9 @@ export class ContiguousWorldViewport {
 
     this._bindEvents();
     this.resize();
+    if (typeof window !== "undefined") {
+      window.WorldMapRenderer = this;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -840,7 +847,21 @@ export class ContiguousWorldViewport {
   }
 
   toggleOverlay(mode) {
+    if (mode === "borders") return this.toggleBordersOverlay();
+    if (mode === "river" || mode === "rivers") return this.toggleRiverOverlay();
     return this.setOverlay(this.overlay === mode ? "none" : mode);
+  }
+
+  toggleBordersOverlay(force) {
+    this.bordersOverlay = typeof force === "boolean" ? force : !this.bordersOverlay;
+    this._emitCameraChange(true);
+    return this.bordersOverlay;
+  }
+
+  toggleRiverOverlay(force) {
+    this.riverOverlay = typeof force === "boolean" ? force : !this.riverOverlay;
+    this._emitCameraChange(true);
+    return this.riverOverlay;
   }
 
   flyTo(worldX, worldY, zoom = 1.35, highlightLabel = "") {
@@ -951,6 +972,9 @@ export class ContiguousWorldViewport {
       this._chunkAbort = null;
     }
     this._unbindEvents();
+    if (typeof window !== "undefined" && window.WorldMapRenderer === this) {
+      delete window.WorldMapRenderer;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -2860,6 +2884,8 @@ export class ContiguousWorldViewport {
     this._hitSkirmishes = [];
     this._hitScouts = [];
     this._hitFirstContacts = [];
+    this._hitBorderDisputes = [];
+    this._hitPioneers = [];
 
     // Smoothly interpolate living citizen commute positions & track facing vector
     if (Array.isArray(this.visiblePeople) && this.visiblePeople.length) {
@@ -2914,6 +2940,11 @@ export class ContiguousWorldViewport {
       this._drawWorkplacesLayer(ctx, now, tier);
     }
 
+    // 3b) v2.4 Political Borders: Sovereign Land Claims & Contested Border Disputes
+    if (this.bordersOverlay) {
+      this._drawLandClaimsAndDisputesLayer(ctx, now, tier);
+    }
+
     // 4) Mineral Seam Gems (subtle always, vivid & labeled in geology overlay)
     this._drawSeamsLayer(ctx, now, tier);
 
@@ -2942,11 +2973,22 @@ export class ContiguousWorldViewport {
     // 7d) v2.2 Live Commodity Trade Convoys moving along blazed corridors (ALL 3 zoom tiers!)
     this._drawTradeConvoysLayer(ctx, now, tier);
 
+    // 7e) v2.4 Frontier Pioneer Convoys (Settler Wagons & Expansion Trails)
+    this._drawPioneerConvoysLayer(ctx, now, tier);
+
     // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
 
+    // 8a) v2.4 River Hydrology & Effluent Overlay
+    if (this.riverOverlay) {
+      this._drawRiverHydrologyOverlay(ctx, now, tier);
+    }
+
     // 8b) Floating Hover Card for Mineral Seams (owner, richness/DEPLETED, deep-shaft depth)
     this._drawHoveredSeamTooltip(ctx);
+
+    // 8c) Floating Hover Tooltip for Contested Border Disputes & Pioneer Convoys
+    this._drawHoveredDisputeTooltip(ctx);
 
     // 9) Fly-To Golden Target Reticle
     if (this._reticle) {
@@ -4179,10 +4221,11 @@ export class ContiguousWorldViewport {
     const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
     const dashOff = -(now * 0.024) % 18;
 
-    // Pass 1: Dashed emerald/amber trade routes along route_tiles
+    // Pass 1: Dashed emerald/amber trade routes along route_tiles (gleaming gold for bullion settlements)
     for (const cv of convoys) {
       if (!cv || !Array.isArray(cv.route_tiles) || cv.route_tiles.length < 2) continue;
       const isHovered = this.hoverHit?.kind === "trade_convoy" && this.hoverHit.convoy?.id === cv.id;
+      const isBullion = Boolean(cv.is_bullion_settlement);
       ctx.save();
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
@@ -4201,18 +4244,22 @@ export class ContiguousWorldViewport {
       if (validCount >= 2) {
         // Subtle obsidian shadow backing
         ctx.strokeStyle = "rgba(10, 14, 10, 0.68)";
-        ctx.lineWidth = tier === 1 ? 3.2 : Math.max(3.0, 3.2 * z);
+        ctx.lineWidth = tier === 1 ? (isBullion ? 3.8 : 3.2) : Math.max(3.0, (isBullion ? 3.8 : 3.2) * z);
         ctx.stroke();
 
-        // Emerald trade corridor dash
-        ctx.strokeStyle = isHovered ? "rgba(92, 245, 168, 0.96)" : "rgba(62, 214, 142, 0.82)";
-        ctx.lineWidth = tier === 1 ? 2.0 : Math.max(1.9, 2.0 * z);
+        // Trade corridor dash (gleaming gold for bullion settlements, emerald for commodity convoys)
+        ctx.strokeStyle = isBullion
+          ? (isHovered ? "rgba(255, 232, 128, 0.98)" : "rgba(245, 208, 90, 0.90)")
+          : (isHovered ? "rgba(92, 245, 168, 0.96)" : "rgba(62, 214, 142, 0.82)");
+        ctx.lineWidth = tier === 1 ? (isBullion ? 2.4 : 2.0) : Math.max(1.9, (isBullion ? 2.4 : 2.0) * z);
         ctx.setLineDash([6, 5]);
         ctx.lineDashOffset = dashOff;
         ctx.stroke();
 
-        // Interleaved warm amber gold accent dash
-        ctx.strokeStyle = isHovered ? "#ffe985" : "rgba(240, 196, 81, 0.82)";
+        // Interleaved warm accent dash
+        ctx.strokeStyle = isBullion
+          ? (isHovered ? "#ffffff" : "rgba(255, 244, 184, 0.92)")
+          : (isHovered ? "#ffe985" : "rgba(240, 196, 81, 0.82)");
         ctx.lineWidth = tier === 1 ? 1.15 : Math.max(1.1, 1.15 * z);
         ctx.setLineDash([3, 8]);
         ctx.lineDashOffset = dashOff + 3;
@@ -4221,8 +4268,8 @@ export class ContiguousWorldViewport {
 
         // Destination diamond pip
         if (lastPt && lastPt.x > -30 && lastPt.x < this.viewW + 30 && lastPt.y > -30 && lastPt.y < this.viewH + 30) {
-          const dr = isHovered ? 4.2 : 3.0;
-          ctx.fillStyle = "#5be391";
+          const dr = isHovered ? 4.5 : isBullion ? 3.8 : 3.0;
+          ctx.fillStyle = isBullion ? "#f5d05a" : "#5be391";
           ctx.beginPath();
           ctx.moveTo(lastPt.x, lastPt.y - dr);
           ctx.lineTo(lastPt.x + dr, lastPt.y);
@@ -4246,6 +4293,7 @@ export class ContiguousWorldViewport {
       const factionCol = sellerId != null ? this.getActorColor(sellerId) : "#52b2a5";
       const cargo = tradeCommodityMeta(cv.commodity || cv.commodity_label);
       const mode = String(cv.mode || "freight_carts").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const isBullion = Boolean(cv.is_bullion_settlement);
       const isHovered = this.hoverHit?.kind === "trade_convoy" && this.hoverHit.convoy?.id === cv.id;
       const sc = tier === 1 ? 0.94 : clamp(z * 0.88, 0.94, 1.85);
       const idSeed = Number(cv.id ?? 0) * 1.37;
@@ -4261,13 +4309,15 @@ export class ContiguousWorldViewport {
       ctx.ellipse(s.x, s.y + 1.8 * sc, 6.4 * sc, 2.6 * sc, 0, 0, Math.PI * 2);
       ctx.fill();
 
-      // Hovered golden halo or intercepted crimson warning ring
-      if (cv.intercepted || isHovered) {
+      // Hovered halo, bullion gold aura, or intercepted crimson warning ring
+      if (cv.intercepted || isHovered || isBullion) {
         const ringCol = cv.intercepted
           ? `rgba(255, 68, 68, ${(0.6 + pulse * 0.4).toFixed(3)})`
-          : `rgba(92, 245, 168, ${(0.65 + pulse * 0.35).toFixed(3)})`;
+          : isBullion
+            ? `rgba(245, 208, 90, ${(0.62 + pulse * 0.36).toFixed(3)})`
+            : `rgba(92, 245, 168, ${(0.65 + pulse * 0.35).toFixed(3)})`;
         ctx.strokeStyle = ringCol;
-        ctx.lineWidth = isHovered ? 1.8 : 1.5;
+        ctx.lineWidth = isHovered ? 1.9 : isBullion ? 1.6 : 1.5;
         ctx.beginPath();
         ctx.ellipse(s.x, s.y + 0.8 * sc, (8.6 + pulse * 2.6) * sc, (4.4 + pulse * 1.3) * sc, 0, 0, Math.PI * 2);
         ctx.stroke();
@@ -4406,13 +4456,47 @@ export class ContiguousWorldViewport {
       const pipY = sy - (mode.includes("steam") ? 11.4 : 9.4) * sc;
       ctx.fillStyle = "#0e0b08";
       ctx.fillRect(sx - 3.6, pipY - 3.6, 7.2, 7.2);
-      ctx.fillStyle = cargo.fill;
+      ctx.fillStyle = isBullion ? "#f5d05a" : cargo.fill;
       ctx.fillRect(sx - 2.6, pipY - 2.6, 5.2, 5.2);
-      ctx.fillStyle = cargo.hi;
-      if (cargo.dual) {
+      ctx.fillStyle = isBullion ? "#fff7c2" : cargo.hi;
+      if (!isBullion && cargo.dual) {
         ctx.fillRect(sx, pipY - 2.6, 2.6, 5.2);
       } else {
         ctx.fillRect(sx - 2.2, pipY - 2.2, 2.4, 2.0);
+      }
+
+      // Gleaming gold crown / bullion settlement pip above interstate bullion convoys
+      if (isBullion) {
+        const crY = pipY - 6.8;
+        ctx.fillStyle = "#120e08";
+        ctx.beginPath();
+        ctx.moveTo(sx - 5.2, crY + 2.6);
+        ctx.lineTo(sx - 5.6, crY - 2.4);
+        ctx.lineTo(sx - 2.2, crY + 0.2);
+        ctx.lineTo(sx, crY - 3.6);
+        ctx.lineTo(sx + 2.2, crY + 0.2);
+        ctx.lineTo(sx + 5.6, crY - 2.4);
+        ctx.lineTo(sx + 5.2, crY + 2.6);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = "#f5d05a";
+        ctx.beginPath();
+        ctx.moveTo(sx - 4.2, crY + 1.8);
+        ctx.lineTo(sx - 4.4, crY - 1.5);
+        ctx.lineTo(sx - 2.0, crY + 0.6);
+        ctx.lineTo(sx, crY - 2.5);
+        ctx.lineTo(sx + 2.0, crY + 0.6);
+        ctx.lineTo(sx + 4.4, crY - 1.5);
+        ctx.lineTo(sx + 4.2, crY + 1.8);
+        ctx.closePath();
+        ctx.fill();
+
+        // Specular gold glints on crown tips
+        ctx.fillStyle = pulse > 0.5 ? "#ffffff" : "#fff4b8";
+        ctx.fillRect(sx - 0.7, crY - 2.7, 1.4, 1.4);
+        ctx.fillRect(sx - 4.4, crY - 1.7, 1.1, 1.1);
+        ctx.fillRect(sx + 3.3, crY - 1.7, 1.1, 1.1);
       }
 
       if (cv.intercepted) {
@@ -4424,37 +4508,45 @@ export class ContiguousWorldViewport {
         ctx.fillRect(cx0 - 2.6, cy0 - 2.6, 5.2, 5.2);
       }
 
-      // Compact badge on hover OR Tier 2/3 (`📦 14 Copper`)
+      // Compact badge on hover OR Tier 2/3 (`📦 14 Copper` or `👑 BULLION · 12 Alloy`)
       let bx = Math.round(sx - 9 * sc);
-      let by = Math.round(pipY - 5);
+      let by = Math.round(pipY - (isBullion ? 11 : 5));
       let bw = Math.round(18 * sc);
       let bh = Math.round(14 * sc);
 
-      if (isHovered || tier >= 2) {
+      if (isHovered || tier >= 2 || isBullion) {
         const qtyStr = fmtCompact(cv.qty ?? 0);
         const commName = String(cv.commodity_label || cargo.short || cv.commodity || "Cargo").trim();
         const shortComm = commName.length > 14 ? `${commName.slice(0, 13)}…` : commName;
-        const badgeText = `📦 ${qtyStr} ${shortComm}`;
+        const badgeText = isBullion
+          ? (isHovered || tier >= 2 ? `👑 BULLION · ${qtyStr} ${shortComm}` : "👑 BULLION")
+          : `📦 ${qtyStr} ${shortComm}`;
         ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
         const tw = ctx.measureText(badgeText).width;
         bw = tw + 16;
         bh = 15;
         bx = Math.round(sx - bw * 0.5);
-        by = Math.round(pipY - bh - 5);
+        by = Math.round(pipY - bh - (isBullion ? 12 : 5));
 
-        ctx.fillStyle = isHovered ? "rgba(22, 34, 24, 0.96)" : "rgba(14, 16, 12, 0.90)";
+        ctx.fillStyle = isBullion
+          ? (isHovered ? "rgba(46, 35, 10, 0.97)" : "rgba(30, 22, 7, 0.92)")
+          : (isHovered ? "rgba(22, 34, 24, 0.96)" : "rgba(14, 16, 12, 0.90)");
         ctx.fillRect(bx, by, bw, bh);
-        ctx.strokeStyle = cv.intercepted ? "#ff574a" : isHovered ? "#ffe078" : "#52c48c";
-        ctx.lineWidth = isHovered ? 1.4 : 1.0;
+        ctx.strokeStyle = cv.intercepted
+          ? "#ff574a"
+          : isBullion
+            ? (isHovered ? "#fff2a6" : "#f5d05a")
+            : (isHovered ? "#ffe078" : "#52c48c");
+        ctx.lineWidth = isHovered ? 1.4 : isBullion ? 1.2 : 1.0;
         ctx.strokeRect(bx, by, bw, bh);
 
-        // Seller faction tick on left edge + commodity color swatch on right
+        // Seller faction tick on left edge + bullion gold / commodity swatch on right
         ctx.fillStyle = factionCol;
         ctx.fillRect(bx + 1, by + 1, 3, bh - 2);
-        ctx.fillStyle = cargo.fill;
+        ctx.fillStyle = isBullion ? "#f5d05a" : cargo.fill;
         ctx.fillRect(bx + bw - 5, by + 3, 3, bh - 6);
 
-        ctx.fillStyle = cv.intercepted ? "#ffcbc4" : "#e8f7df";
+        ctx.fillStyle = cv.intercepted ? "#ffcbc4" : isBullion ? "#fff3b8" : "#e8f7df";
         ctx.textAlign = "left";
         ctx.textBaseline = "middle";
         ctx.fillText(badgeText, bx + 6, by + bh * 0.5 + 0.5);
@@ -4465,7 +4557,9 @@ export class ContiguousWorldViewport {
       this._hitTradeConvoys.push({
         kind: "trade_convoy",
         convoy: cv,
-        color: cargo.accent || cargo.fill,
+        isBullion,
+        bullionLabel: isBullion ? "BULLION" : null,
+        color: isBullion ? "#f5d05a" : (cargo.accent || cargo.fill),
         bx,
         by,
         bw,
@@ -4474,6 +4568,553 @@ export class ContiguousWorldViewport {
         sy: s.y - 3 * sc,
         r: Math.max(13, 10.5 * sc),
       });
+    }
+  }
+
+  _resolveActorDisplayName(actorId, explicitName = null) {
+    if (explicitName && String(explicitName).trim()) return String(explicitName).trim();
+    if (actorId == null) return "Unknown";
+    const actors = this.worldState?.actors;
+    if (Array.isArray(actors)) {
+      const a = actors.find((x) => x && Number(x.id) === Number(actorId));
+      if (a?.name) return String(a.name);
+    }
+    return `e${actorId}`;
+  }
+
+  _drawLandClaimsAndDisputesLayer(ctx, now, tier) {
+    const claims = this.overview?.land_claims;
+    const disputes = this.overview?.border_disputes;
+    const z = this.cam.zoom;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.0065);
+
+    // 1. Sovereign Land Claims: crisp isometric diamonds with subtle faction tint & dashed borders
+    if (Array.isArray(claims) && claims.length) {
+      for (const claim of claims) {
+        if (!claim || claim.x == null || claim.y == null) continue;
+        const cx = Number(claim.x);
+        const cy = Number(claim.y);
+        const rad = Math.max(2, Number(claim.radius ?? 10));
+        if (!Number.isFinite(cx) || !Number.isFinite(cy) || !Number.isFinite(rad)) continue;
+
+        const elev = this._sampleElevation(cx, cy);
+        const pTop = this.worldToScreen(cx - rad, cy - rad, elev);
+        const pRight = this.worldToScreen(cx + rad, cy - rad, elev);
+        const pBot = this.worldToScreen(cx + rad, cy + rad, elev);
+        const pLeft = this.worldToScreen(cx - rad, cy + rad, elev);
+
+        const minX = Math.min(pTop.x, pRight.x, pBot.x, pLeft.x);
+        const maxX = Math.max(pTop.x, pRight.x, pBot.x, pLeft.x);
+        const minY = Math.min(pTop.y, pRight.y, pBot.y, pLeft.y);
+        const maxY = Math.max(pTop.y, pRight.y, pBot.y, pLeft.y);
+        if (maxX < -60 || minX > this.viewW + 60 || maxY < -60 || minY > this.viewH + 60) continue;
+
+        const fCol = claim.actor_id != null ? this.getActorColor(claim.actor_id) : "#e09a3e";
+        const fRgb = hexToRgb(fCol);
+        const isContested = Boolean(claim.is_contested);
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.moveTo(pTop.x, pTop.y);
+        ctx.lineTo(pRight.x, pRight.y);
+        ctx.lineTo(pBot.x, pBot.y);
+        ctx.lineTo(pLeft.x, pLeft.y);
+        ctx.closePath();
+
+        // Subtle 0.09 faction-tinted territory wash
+        ctx.fillStyle = rgbCss(fRgb[0], fRgb[1], fRgb[2], 0.09);
+        ctx.fill();
+
+        // Crisp dashed border (brighter crimson dash when contested)
+        ctx.lineJoin = "round";
+        if (isContested) {
+          ctx.strokeStyle = `rgba(255, 72, 88, ${(0.76 + pulse * 0.24).toFixed(3)})`;
+          ctx.lineWidth = 1.6;
+          ctx.setLineDash([5, 3]);
+        } else {
+          ctx.strokeStyle = fCol;
+          ctx.lineWidth = 1.2;
+          ctx.setLineDash([6, 4]);
+        }
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Tiny boundary corner stakes at Tier 2+ for crisp SC2K survey-marker feel
+        if (tier >= 2) {
+          ctx.fillStyle = isContested ? "#ff5a68" : fCol;
+          for (const pt of [pTop, pRight, pBot, pLeft]) {
+            ctx.fillRect(pt.x - 1.5, pt.y - 1.5, 3, 3);
+          }
+        }
+        ctx.restore();
+      }
+    }
+
+    // 2. Contested Border Disputes: pulsing crimson cross-hatch beacons (`⚔ DISPUTE`)
+    if (Array.isArray(disputes) && disputes.length) {
+      for (const dispute of disputes) {
+        if (!dispute || dispute.x == null || dispute.y == null) continue;
+        const dx = Number(dispute.x);
+        const dy = Number(dispute.y);
+        const elev = this._sampleElevation(dx, dy);
+        const s = this.worldToScreen(dx + 0.5, dy + 0.5, elev);
+        if (s.x < -90 || s.y < -60 || s.x > this.viewW + 90 || s.y > this.viewH + 60) continue;
+
+        const isHovered =
+          this.hoverHit?.kind === "border_dispute" && this.hoverHit.dispute?.id === dispute.id;
+        const dPulse = 0.5 + 0.5 * Math.sin(now * 0.0075 + Number(dispute.id ?? 0) * 1.13);
+        const dr = clamp(tier === 1 ? 12 : 12 * z + 4, 11, 24);
+        const hr = dr * 0.56;
+
+        ctx.save();
+
+        // Cross-hatched pulsing crimson warning diamond
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y - hr);
+        ctx.lineTo(s.x + dr, s.y);
+        ctx.lineTo(s.x, s.y + hr);
+        ctx.lineTo(s.x - dr, s.y);
+        ctx.closePath();
+
+        ctx.fillStyle = `rgba(220, 38, 38, ${(0.16 + dPulse * 0.16).toFixed(3)})`;
+        ctx.fill();
+
+        // Clipped diagonal cross-hatch lines inside the diamond
+        ctx.save();
+        ctx.clip();
+        ctx.strokeStyle = `rgba(255, 92, 102, ${(0.55 + dPulse * 0.35).toFixed(3)})`;
+        ctx.lineWidth = 1.0;
+        const step = 4.5;
+        ctx.beginPath();
+        for (let off = -dr - hr; off <= dr + hr; off += step) {
+          ctx.moveTo(s.x + off - hr, s.y - hr);
+          ctx.lineTo(s.x + off + hr, s.y + hr);
+          ctx.moveTo(s.x + off + hr, s.y - hr);
+          ctx.lineTo(s.x + off - hr, s.y + hr);
+        }
+        ctx.stroke();
+        ctx.restore();
+
+        // Crisp pulsing crimson diamond border
+        ctx.strokeStyle = isHovered
+          ? "#ffb4ba"
+          : `rgba(255, 75, 92, ${(0.72 + dPulse * 0.28).toFixed(3)})`;
+        ctx.lineWidth = isHovered ? 2.0 : 1.45;
+        ctx.stroke();
+
+        // Expanding radar pulse ring
+        const pRad = dr + 3 + dPulse * 6;
+        ctx.strokeStyle = `rgba(255, 75, 92, ${((1 - dPulse) * 0.55).toFixed(3)})`;
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y - pRad * 0.56);
+        ctx.lineTo(s.x + pRad, s.y);
+        ctx.lineTo(s.x, s.y + pRad * 0.56);
+        ctx.lineTo(s.x - pRad, s.y);
+        ctx.closePath();
+        ctx.stroke();
+
+        // Floating `⚔ DISPUTE` warning beacon tag
+        const label = "⚔ DISPUTE";
+        ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(label).width;
+        const bw = Math.ceil(tw + 10);
+        const bh = 15;
+        const bx = Math.round(s.x - bw * 0.5);
+        const by = Math.round(s.y - hr - bh - 5);
+
+        ctx.fillStyle = isHovered ? "rgba(68, 14, 18, 0.97)" : "rgba(38, 10, 14, 0.93)";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = isHovered ? "#ffb4ba" : "#ff4b5c";
+        ctx.lineWidth = isHovered ? 1.5 : 1.1;
+        ctx.strokeRect(bx, by, bw, bh);
+
+        ctx.fillStyle = "#ffe0e3";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(label, s.x, by + bh * 0.5 + 0.5);
+
+        ctx.restore();
+
+        const nameA = this._resolveActorDisplayName(dispute.actor_a, dispute.actor_a_name);
+        const nameB = this._resolveActorDisplayName(dispute.actor_b, dispute.actor_b_name);
+        const overlap = Math.max(0, Math.round(Number(dispute.overlap_tiles ?? 0)));
+        this._hitBorderDisputes.push({
+          kind: "border_dispute",
+          dispute,
+          tooltip: `Border Dispute: ${nameA} vs ${nameB} · ${overlap} tiles`,
+          bx,
+          by,
+          bw,
+          bh,
+          sx: s.x,
+          sy: s.y,
+          r: Math.max(15, dr + 4),
+        });
+      }
+    }
+  }
+
+  _drawPioneerConvoysLayer(ctx, now, tier) {
+    const pioneers = this.overview?.pioneer_convoys;
+    if (!Array.isArray(pioneers) || !pioneers.length) return;
+
+    const z = this.cam.zoom;
+    const t = now * 0.001;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
+    const dashOff = -(now * 0.022) % 16;
+
+    for (const pc of pioneers) {
+      if (!pc || pc.x == null || pc.y == null) continue;
+      const px0 = Number(pc.x);
+      const py0 = Number(pc.y);
+      const tx0 = Number(pc.target_x ?? px0);
+      const ty0 = Number(pc.target_y ?? py0);
+      const fCol = pc.actor_id != null ? this.getActorColor(pc.actor_id) : "#e8b44c";
+      const isHovered = this.hoverHit?.kind === "pioneer_convoy" && this.hoverHit.pioneer?.id === pc.id;
+
+      // 1. Dashed settler trail to (target_x, target_y)
+      const sCur = this.worldToScreen(px0 + 0.5, py0 + 0.5, this._sampleElevation(px0, py0));
+      const sDst = this.worldToScreen(tx0 + 0.5, ty0 + 0.5, this._sampleElevation(tx0, ty0));
+
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      if (Array.isArray(pc.route_tiles) && pc.route_tiles.length >= 2) {
+        const startIdx = clamp(Number(pc.route_idx ?? 0), 0, pc.route_tiles.length - 1);
+        ctx.moveTo(sCur.x, sCur.y);
+        for (let i = startIdx; i < pc.route_tiles.length; i++) {
+          const pt = this._extractTileXY(pc.route_tiles[i]);
+          if (!pt) continue;
+          const sp = this.worldToScreen(pt.x + 0.5, pt.y + 0.5, this._sampleElevation(pt.x, pt.y));
+          ctx.lineTo(sp.x, sp.y);
+        }
+        ctx.lineTo(sDst.x, sDst.y);
+      } else {
+        ctx.moveTo(sCur.x, sCur.y);
+        ctx.lineTo(sDst.x, sDst.y);
+      }
+
+      // Dark backing + faction-tinted dashed settler trail
+      ctx.strokeStyle = "rgba(12, 10, 8, 0.72)";
+      ctx.lineWidth = tier === 1 ? 3.0 : Math.max(2.6, 3.0 * z);
+      ctx.stroke();
+
+      ctx.strokeStyle = isHovered ? "#fff0a8" : fCol;
+      ctx.lineWidth = tier === 1 ? 1.8 : Math.max(1.6, 1.8 * z);
+      ctx.setLineDash([5, 4]);
+      ctx.lineDashOffset = dashOff;
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Target settlement stake diamond at (target_x, target_y)
+      if (sDst.x > -30 && sDst.x < this.viewW + 30 && sDst.y > -30 && sDst.y < this.viewH + 30) {
+        const sr = isHovered ? 5.2 : 4.0;
+        ctx.strokeStyle = fCol;
+        ctx.fillStyle = "rgba(14, 12, 9, 0.88)";
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.moveTo(sDst.x, sDst.y - sr * 0.65);
+        ctx.lineTo(sDst.x + sr, sDst.y);
+        ctx.lineTo(sDst.x, sDst.y + sr * 0.65);
+        ctx.lineTo(sDst.x - sr, sDst.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+
+      if (sCur.x < -100 || sCur.y < -70 || sCur.x > this.viewW + 100 || sCur.y > this.viewH + 70) {
+        continue;
+      }
+
+      // 2. Distinct pixel settler wagon + waving faction flag sprite
+      const sc = tier === 1 ? 1.0 : clamp(z * 0.92, 0.98, 1.9);
+      const idSeed = Number(pc.id ?? 0) * 1.73;
+      const bob = Math.abs(Math.sin(t * 4.8 + idSeed)) * 1.2 * sc;
+      const sx = sCur.x;
+      const sy = sCur.y - bob;
+
+      ctx.save();
+
+      // Ground shadow
+      ctx.fillStyle = "rgba(8, 6, 4, 0.55)";
+      ctx.beginPath();
+      ctx.ellipse(sCur.x, sCur.y + 1.8 * sc, 7.2 * sc, 2.8 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Subtle faction halo ring
+      ctx.strokeStyle = isHovered
+        ? `rgba(255, 224, 120, ${(0.75 + pulse * 0.25).toFixed(3)})`
+        : fCol;
+      ctx.globalAlpha = isHovered ? 0.95 : 0.62;
+      ctx.lineWidth = isHovered ? 1.8 : 1.2;
+      ctx.beginPath();
+      ctx.ellipse(sCur.x, sCur.y + 0.9 * sc, (8.4 + pulse * 1.8) * sc, (4.2 + pulse * 0.9) * sc, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
+
+      // Dark pixel outline for covered settler wagon
+      ctx.fillStyle = "#120e0a";
+      ctx.fillRect(sx - 6.8 * sc, sy - 8.2 * sc, 13.6 * sc, 8.2 * sc);
+
+      // Arched canvas pioneer wagon hood (warm parchment with faction-tinted band)
+      ctx.fillStyle = "#efe2c4";
+      ctx.fillRect(sx - 5.8 * sc, sy - 7.5 * sc, 10.6 * sc, 4.4 * sc);
+      ctx.fillStyle = "#d4c29a";
+      ctx.fillRect(sx - 5.4 * sc, sy - 4.4 * sc, 9.8 * sc, 1.3 * sc);
+      // Ribbing lines on canvas cover
+      ctx.fillStyle = "rgba(84, 62, 36, 0.45)";
+      ctx.fillRect(sx - 2.6 * sc, sy - 7.4 * sc, 0.9 * sc, 4.2 * sc);
+      ctx.fillRect(sx + 1.0 * sc, sy - 7.4 * sc, 0.9 * sc, 4.2 * sc);
+
+      // Timber wagon chassis + faction heraldry trim
+      ctx.fillStyle = "#7c4e24";
+      ctx.fillRect(sx - 6.0 * sc, sy - 3.2 * sc, 12.0 * sc, 2.8 * sc);
+      ctx.fillStyle = fCol;
+      ctx.fillRect(sx - 5.6 * sc, sy - 2.4 * sc, 11.2 * sc, 1.2 * sc);
+
+      // Spoked wooden wagon wheels
+      for (const wx0 of [-3.6 * sc, 3.4 * sc]) {
+        ctx.fillStyle = "#120e0a";
+        ctx.beginPath();
+        ctx.arc(sx + wx0, sy + 0.3 * sc, 2.0 * sc, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.strokeStyle = "#e0a958";
+        ctx.lineWidth = Math.max(0.9, 1.0 * sc);
+        ctx.beginPath();
+        ctx.arc(sx + wx0, sy + 0.3 * sc, 1.5 * sc, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Tall faction pioneer flag mounted at front of wagon
+      const poleX = sx + 5.0 * sc;
+      const poleTop = sy - 14.2 * sc;
+      ctx.fillStyle = "#e6d2a4";
+      ctx.fillRect(poleX - 0.5 * sc, poleTop, 1.1 * sc, 11.4 * sc);
+      const wave = Math.sin(t * 5.2 + idSeed) * 1.1 * sc;
+      ctx.fillStyle = "#120e0a";
+      ctx.beginPath();
+      ctx.moveTo(poleX + 0.4 * sc, poleTop - 0.5 * sc);
+      ctx.lineTo(poleX + 7.4 * sc, poleTop + 1.6 * sc + wave);
+      ctx.lineTo(poleX + 0.4 * sc, poleTop + 4.8 * sc);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = fCol;
+      ctx.beginPath();
+      ctx.moveTo(poleX + 0.8 * sc, poleTop + 0.3 * sc);
+      ctx.lineTo(poleX + 6.4 * sc, poleTop + 1.8 * sc + wave);
+      ctx.lineTo(poleX + 0.8 * sc, poleTop + 4.0 * sc);
+      ctx.closePath();
+      ctx.fill();
+
+      // 3. Crisp tiny tag (`CITY`, `FOB`, or `BOOM` + `target_name`)
+      const rawKind = String(pc.kind || "city").toLowerCase();
+      const kindTag = rawKind.includes("fob") || rawKind.includes("base")
+        ? "FOB"
+        : rawKind.includes("boom")
+          ? "BOOM"
+          : "CITY";
+      const rawName = String(pc.target_name || "").trim();
+      const shortName = rawName.length > 14 ? `${rawName.slice(0, 13)}…` : rawName;
+      const tagText = shortName ? `${kindTag} ${shortName}` : kindTag;
+
+      ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(tagText).width;
+      const bw = Math.ceil(tw + 12);
+      const bh = 14;
+      const bx = Math.round(sx - bw * 0.5);
+      const by = Math.round(poleTop - bh - 4);
+
+      ctx.fillStyle = isHovered ? "rgba(32, 24, 12, 0.96)" : "rgba(15, 13, 10, 0.92)";
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = isHovered ? "#ffe078" : fCol;
+      ctx.lineWidth = isHovered ? 1.4 : 1.0;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      // Left faction color tick
+      ctx.fillStyle = fCol;
+      ctx.fillRect(bx + 1, by + 1, 3, bh - 2);
+
+      ctx.fillStyle = "#f7ecd4";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tagText, bx + 6, by + bh * 0.5 + 0.5);
+
+      ctx.restore();
+
+      this._hitPioneers.push({
+        kind: "pioneer_convoy",
+        pioneer: pc,
+        kindTag,
+        color: fCol,
+        bx,
+        by,
+        bw,
+        bh,
+        sx: sCur.x,
+        sy: sCur.y - 4 * sc,
+        r: Math.max(14, 11 * sc),
+      });
+    }
+  }
+
+  _drawRiverHydrologyOverlay(ctx, now, tier) {
+    const metrics = this.overview?.region_river_metrics;
+    const settlements = this.overview?.settlements;
+    if (!Array.isArray(metrics) || !metrics.length || !Array.isArray(settlements)) return;
+
+    const byRegion = new Map();
+    for (const st of settlements) {
+      if (st && st.region_id != null && st.x != null && st.y != null) {
+        byRegion.set(Number(st.region_id), st);
+      }
+    }
+
+    for (const rm of metrics) {
+      if (!rm || rm.region_id == null) continue;
+      const st = byRegion.get(Number(rm.region_id));
+      if (!st) continue;
+
+      const elev = this._sampleElevation(st.x, st.y);
+      const s = this.worldToScreen(st.x, st.y, elev);
+      if (s.x < -140 || s.y < -60 || s.x > this.viewW + 140 || s.y > this.viewH + 60) continue;
+
+      const riverId = rm.river_id ?? 0;
+      const flowNum = Number(rm.water_flow ?? 0);
+      const flowStr = Number.isFinite(flowNum) ? flowNum.toFixed(2) : "0.00";
+      const effNum = Number(rm.effluent ?? 0);
+      const effVal = Number.isFinite(effNum) ? effNum : 0;
+      const effPct = Math.round(effVal * 100);
+
+      // Emerald when clean (< 0.15), amber when stressed (0.15..0.30), crimson when heavily polluted (>= 0.30)
+      let toneColor = "#34d399";
+      let bgColor = "rgba(8, 28, 22, 0.92)";
+      let textColor = "#d1fae5";
+      if (effVal >= 0.30) {
+        toneColor = "#f87171";
+        bgColor = "rgba(38, 12, 14, 0.93)";
+        textColor = "#fee2e2";
+      } else if (effVal >= 0.15) {
+        toneColor = "#fbbf24";
+        bgColor = "rgba(36, 26, 8, 0.93)";
+        textColor = "#fef3c7";
+      }
+
+      const label = `R${riverId} FLOW ${flowStr} · EFF ${effPct}%`;
+
+      ctx.save();
+      ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(label).width;
+      const bw = Math.ceil(tw + 16);
+      const bh = 16;
+      // Place beside/just below settlement anchor so it never covers the settlement banner above
+      const offsetY = tier === 1 ? 10 : tier === 2 ? 14 : 18;
+      const bx = Math.round(s.x - bw * 0.5);
+      const by = Math.round(s.y + offsetY);
+
+      ctx.fillStyle = bgColor;
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = toneColor;
+      ctx.lineWidth = 1.15;
+      ctx.strokeRect(bx, by, bw, bh);
+
+      // Left colored hydrology bar + tiny droplet dot
+      ctx.fillStyle = toneColor;
+      ctx.fillRect(bx + 1, by + 1, 3, bh - 2);
+      ctx.beginPath();
+      ctx.arc(bx + 8.5, by + bh * 0.5, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = textColor;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, bx + 13, by + bh * 0.5 + 0.5);
+      ctx.restore();
+    }
+  }
+
+  _drawHoveredDisputeTooltip(ctx) {
+    const hit = this.hoverHit;
+    if (!hit) return;
+
+    if (hit.kind === "border_dispute" && hit.dispute) {
+      const bd = hit.dispute;
+      const nameA = this._resolveActorDisplayName(bd.actor_a, bd.actor_a_name);
+      const nameB = this._resolveActorDisplayName(bd.actor_b, bd.actor_b_name);
+      const overlap = Math.max(0, Math.round(Number(bd.overlap_tiles ?? 0)));
+      const line1 = `Border Dispute: ${nameA} vs ${nameB} · ${overlap} tiles`;
+      const tension = Number(bd.tension_bonus ?? 0);
+      const line2 = `(${Math.round(bd.x ?? 0)}, ${Math.round(bd.y ?? 0)})${tension ? ` · Tension +${tension}` : ""}${bd.opened_tick != null ? ` · Since T${bd.opened_tick}` : ""}`;
+
+      const s = this.worldToScreen(Number(bd.x) + 0.5, Number(bd.y) + 0.5, this._sampleElevation(bd.x, bd.y));
+      ctx.save();
+      ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+      const w1 = ctx.measureText(line1).width;
+      ctx.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
+      const w2 = ctx.measureText(line2).width;
+      const boxW = Math.ceil(Math.max(w1, w2) + 22);
+      const boxH = 38;
+      const bx = Math.round(clamp(s.x + 14, 8, this.viewW - boxW - 8));
+      const by = Math.round(clamp(s.y - boxH - 14, 8, this.viewH - boxH - 8));
+
+      ctx.fillStyle = "rgba(28, 10, 12, 0.96)";
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeStyle = "#ff4b5c";
+      ctx.lineWidth = 1.3;
+      ctx.strokeRect(bx, by, boxW, boxH);
+      ctx.fillStyle = "#ff4b5c";
+      ctx.fillRect(bx + 1, by + 1, 3, boxH - 2);
+
+      ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = "#ffe2e5";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(line1, bx + 10, by + 13);
+
+      ctx.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = "#d99ea5";
+      ctx.fillText(line2, bx + 10, by + 28);
+      ctx.restore();
+      return;
+    }
+
+    if (hit.kind === "pioneer_convoy" && hit.pioneer) {
+      const pc = hit.pioneer;
+      const actorName = this._resolveActorDisplayName(pc.actor_id, pc.actor_name);
+      const line1 = `${hit.kindTag || "CITY"} Pioneer: ${pc.target_name || "Frontier"} (${actorName})`;
+      const line2 = `${pc.settlers ?? 0} settlers · Timber ${pc.timber ?? 0} · Stone ${pc.stone ?? 0} · Tools ${pc.tools ?? 0} · Food ${pc.food ?? 0}`;
+
+      const s = this.worldToScreen(Number(pc.x) + 0.5, Number(pc.y) + 0.5, this._sampleElevation(pc.x, pc.y));
+      ctx.save();
+      ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+      const w1 = ctx.measureText(line1).width;
+      ctx.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
+      const w2 = ctx.measureText(line2).width;
+      const boxW = Math.ceil(Math.max(w1, w2) + 22);
+      const boxH = 38;
+      const bx = Math.round(clamp(s.x + 14, 8, this.viewW - boxW - 8));
+      const by = Math.round(clamp(s.y - boxH - 14, 8, this.viewH - boxH - 8));
+
+      ctx.fillStyle = "rgba(16, 13, 10, 0.96)";
+      ctx.fillRect(bx, by, boxW, boxH);
+      ctx.strokeStyle = hit.color || "#e09a3e";
+      ctx.lineWidth = 1.25;
+      ctx.strokeRect(bx, by, boxW, boxH);
+      ctx.fillStyle = hit.color || "#e09a3e";
+      ctx.fillRect(bx + 1, by + 1, 3, boxH - 2);
+
+      ctx.font = '700 10px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = "#f7ecd4";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(line1, bx + 10, by + 13);
+
+      ctx.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
+      ctx.fillStyle = "#c9bfa8";
+      ctx.fillText(line2, bx + 10, by + 28);
+      ctx.restore();
     }
   }
 
@@ -5650,6 +6291,28 @@ export class ContiguousWorldViewport {
       }
     }
 
+    // 2b-iii. v2.4 Frontier Pioneer Convoys
+    for (let i = this._hitPioneers.length - 1; i >= 0; i--) {
+      const h = this._hitPioneers[i];
+      if (
+        (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) ||
+        (mx - h.sx) * (mx - h.sx) + (my - h.sy) * (my - h.sy) <= h.r * h.r
+      ) {
+        return h;
+      }
+    }
+
+    // 2b-iv. v2.4 Contested Border Disputes
+    for (let i = this._hitBorderDisputes.length - 1; i >= 0; i--) {
+      const h = this._hitBorderDisputes[i];
+      if (
+        (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) ||
+        (mx - h.sx) * (mx - h.sx) + (my - h.sy) * (my - h.sy) <= h.r * h.r
+      ) {
+        return h;
+      }
+    }
+
     // 2c. v2.1 Exploration layer: First Contact Beacons & Active Scout Parties
     for (let i = this._hitFirstContacts.length - 1; i >= 0; i--) {
       const h = this._hitFirstContacts[i];
@@ -5716,6 +6379,8 @@ export class ContiguousWorldViewport {
       tier: this.getTier(),
       zoom: this.cam.zoom,
       overlay: this.overlay,
+      bordersOverlay: this.bordersOverlay,
+      riverOverlay: this.riverOverlay,
       hoverX: this.hoverWorld.valid ? this.hoverWorld.x : Math.round(clamp(this.isoToWorld(this.cam.camX, this.cam.camY).x, 0, WORLD_W - 1)),
       hoverY: this.hoverWorld.valid ? this.hoverWorld.y : Math.round(clamp(this.isoToWorld(this.cam.camX, this.cam.camY).y, 0, WORLD_H - 1)),
       immediate,
@@ -6085,13 +6750,52 @@ export class ContiguousWorldViewport {
 
     if (hit.kind === "trade_convoy" && hit.convoy) {
       const cv = hit.convoy;
+      const isBullion = Boolean(cv.is_bullion_settlement);
       this.selectedFeature = {
         kind: "trade_convoy",
         convoy: cv,
-        title: `${cv.commodity_label || cv.commodity || "Cargo"} Convoy #${cv.id ?? ""}`.trim(),
-        color: cv.intercepted ? "#ff4d45" : hit.color || "#52c48c",
+        isBullion,
+        title: isBullion
+          ? `👑 BULLION · ${cv.commodity_label || cv.commodity || "Settlement"} #${cv.id ?? ""}`.trim()
+          : `${cv.commodity_label || cv.commodity || "Cargo"} Convoy #${cv.id ?? ""}`.trim(),
+        subtitle: isBullion ? "Interstate Bullion Settlement Convoy" : undefined,
+        color: cv.intercepted ? "#ff4d45" : isBullion ? "#f5d05a" : hit.color || "#52c48c",
         x: cv.x,
         y: cv.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "border_dispute" && hit.dispute) {
+      const bd = hit.dispute;
+      const nameA = this._resolveActorDisplayName(bd.actor_a, bd.actor_a_name);
+      const nameB = this._resolveActorDisplayName(bd.actor_b, bd.actor_b_name);
+      const overlap = Math.max(0, Math.round(Number(bd.overlap_tiles ?? 0)));
+      this.selectedFeature = {
+        kind: "border_dispute",
+        dispute: bd,
+        title: `⚔ Border Dispute: ${nameA} vs ${nameB}`,
+        subtitle: `${overlap} overlap tiles${bd.tension_bonus ? ` · Tension +${bd.tension_bonus}` : ""}`,
+        color: "#ff4b5c",
+        x: bd.x,
+        y: bd.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "pioneer_convoy" && hit.pioneer) {
+      const pc = hit.pioneer;
+      const actorName = this._resolveActorDisplayName(pc.actor_id, pc.actor_name);
+      this.selectedFeature = {
+        kind: "pioneer_convoy",
+        pioneer: pc,
+        title: `${hit.kindTag || "CITY"} Pioneer · ${pc.target_name || "Frontier"}`,
+        subtitle: `${actorName} · ${pc.settlers ?? 0} settlers → (${Math.round(pc.target_x ?? pc.x)}, ${Math.round(pc.target_y ?? pc.y)})`,
+        color: hit.color || "#e09a3e",
+        x: pc.x,
+        y: pc.y,
       };
       this.onSelectFeature(this.selectedFeature);
     }

@@ -906,6 +906,11 @@ enum RowRef {
     Clearing(String),
     Future(usize),
     Convoy(usize),
+    LandClaim(usize),
+    Pioneer(usize),
+    River(RegionId),
+    Credit(usize),
+    Household(RegionId),
 }
 
 fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
@@ -972,6 +977,11 @@ impl RowRef {
             RowRef::Clearing(_) => EntityId(0),
             RowRef::Future(idx) => EntityId((*idx as u64) + 1),
             RowRef::Convoy(idx) => EntityId((*idx as u64) + 1),
+            RowRef::LandClaim(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Pioneer(idx) => EntityId((*idx as u64) + 1),
+            RowRef::River(rid) => *rid,
+            RowRef::Credit(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Household(rid) => *rid,
         }
     }
 
@@ -1046,6 +1056,23 @@ impl RowRef {
                 .get(*idx)
                 .map(|c| c.origin_region_id)
                 .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::LandClaim(idx) => w
+                .land_claims
+                .get(*idx)
+                .map(|c| c.actor_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Pioneer(idx) => w
+                .pioneer_convoys
+                .get(*idx)
+                .map(|c| c.origin_region_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::River(rid) => *rid,
+            RowRef::Credit(idx) => w
+                .bilateral_credits
+                .get(*idx)
+                .map(|c| c.creditor_actor_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Household(rid) => *rid,
         }
     }
 }
@@ -1296,6 +1323,56 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             })
             .map(|(idx, _)| RowRef::Convoy(idx))
             .collect(),
+        Collection::Land => w
+            .land_claims
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.actor_id == aid
+                    || w.actor_knows_actor(aid, c.actor_id)
+                    || c.contested_by == Some(aid)
+            })
+            .map(|(idx, _)| RowRef::LandClaim(idx))
+            .collect(),
+        Collection::Pioneers => w
+            .pioneer_convoys
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.actor_id == aid || w.actor_knows_actor(aid, c.actor_id))
+            .map(|(idx, _)| RowRef::Pioneer(idx))
+            .collect(),
+        Collection::Rivers => w
+            .region_river_metrics
+            .keys()
+            .copied()
+            .filter(|&rid| {
+                w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
+                    || w.actor_knows_region(aid, rid)
+            })
+            .map(RowRef::River)
+            .collect(),
+        Collection::Credits => w
+            .bilateral_credits
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.creditor_actor_id == aid
+                    || c.debtor_actor_id == aid
+                    || w.actor_knows_actor(aid, c.creditor_actor_id)
+                    || w.actor_knows_actor(aid, c.debtor_actor_id)
+            })
+            .map(|(idx, _)| RowRef::Credit(idx))
+            .collect(),
+        Collection::Households => w
+            .household_economies
+            .keys()
+            .copied()
+            .filter(|&rid| {
+                w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
+                    || w.actor_knows_region(aid, rid)
+            })
+            .map(RowRef::Household)
+            .collect(),
     }
 }
 
@@ -1389,6 +1466,27 @@ fn eval_filter(
                 .get(*idx)
                 .map(|c| target.0 == c.id as u64)
                 .unwrap_or(false),
+            RowRef::LandClaim(idx) => w
+                .land_claims
+                .get(*idx)
+                .map(|c| target.0 == c.id as u64)
+                .unwrap_or(false),
+            RowRef::Pioneer(idx) => w
+                .pioneer_convoys
+                .get(*idx)
+                .map(|c| target.0 == c.id as u64)
+                .unwrap_or(false),
+            RowRef::River(rid) => {
+                *rid == *target || w.graph.region_primary_site(*rid) == Some(*target)
+            }
+            RowRef::Credit(idx) => w
+                .bilateral_credits
+                .get(*idx)
+                .map(|c| target.0 == c.id as u64)
+                .unwrap_or(false),
+            RowRef::Household(rid) => {
+                *rid == *target || w.graph.region_primary_site(*rid) == Some(*target)
+            }
             RowRef::Entity(id) => {
                 *id == *target
                     || (matches!(
@@ -1556,6 +1654,42 @@ fn eval_filter(
                     .get(*idx)
                     .map(|c| c.seller_actor_id == aid || c.buyer_actor_id == aid)
                     .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Land => match row {
+                RowRef::LandClaim(idx) => w
+                    .land_claims
+                    .get(*idx)
+                    .map(|c| c.actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Pioneers => match row {
+                RowRef::Pioneer(idx) => w
+                    .pioneer_convoys
+                    .get(*idx)
+                    .map(|c| c.actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Rivers => match row {
+                RowRef::River(rid) => {
+                    w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
+                }
+                _ => false,
+            },
+            Collection::Credits => match row {
+                RowRef::Credit(idx) => w
+                    .bilateral_credits
+                    .get(*idx)
+                    .map(|c| c.creditor_actor_id == aid || c.debtor_actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Households => match row {
+                RowRef::Household(rid) => {
+                    w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
+                }
                 _ => false,
             },
         },
@@ -1861,6 +1995,64 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "mode",
             "state",
         ],
+        Collection::Land => &[
+            "id",
+            "actor",
+            "name",
+            "x",
+            "y",
+            "radius",
+            "contested",
+            "rival",
+        ],
+        Collection::Pioneers => &[
+            "id",
+            "actor",
+            "kind",
+            "name",
+            "from",
+            "x",
+            "y",
+            "tx",
+            "ty",
+            "settlers",
+            "timber",
+            "stone",
+            "tools",
+            "food",
+        ],
+        Collection::Rivers => &[
+            "region",
+            "river",
+            "pos_pct",
+            "flow",
+            "effluent",
+            "draw",
+            "pathogen",
+            "tenure",
+        ],
+        Collection::Credits => &[
+            "id",
+            "creditor",
+            "debtor",
+            "principal",
+            "limit",
+            "rate",
+            "due",
+            "frozen",
+            "defaulted",
+        ],
+        Collection::Households => &[
+            "region",
+            "avg_wage",
+            "wages",
+            "spending",
+            "tax",
+            "savings",
+            "strikes",
+            "drain_out",
+            "drain_in",
+        ],
     }
 }
 
@@ -1883,6 +2075,14 @@ fn get_field_value(
                 "name" => Some(FieldValue::Text(reg.name.clone())),
                 "basin" | "basin_id" => Some(FieldValue::Int(reg.basin_id as i64)),
                 "biome" => Some(FieldValue::Text(reg.biome_tag.clone())),
+                "tenure" | "land_tenure" | "rights" => Some(FieldValue::Text(
+                    w.region_tenure
+                        .get(&eid)
+                        .copied()
+                        .unwrap_or_default()
+                        .code()
+                        .to_string(),
+                )),
                 "coords" => Some(FieldValue::Text(format!("{},{}", reg.coords.0, reg.coords.1))),
                 "ctrl" | "controller" | "owner" => w
                     .graph
@@ -2559,6 +2759,10 @@ fn get_field_value(
                     Some(FieldValue::Int(wp.primary_skill_id as i64))
                 }
                 "tech" | "active_tech" => wp.active_tech_name.clone().map(FieldValue::Text),
+                "striking" | "on_strike" => Some(FieldValue::Bool(wp.striking_until_tick > w.tick)),
+                "striking_until" | "striking_until_tick" => {
+                    Some(FieldValue::Int(wp.striking_until_tick as i64))
+                }
                 _ => None,
             }
         }
@@ -2938,10 +3142,193 @@ fn get_field_value(
                 }
                 "is_state_caravan" => Some(FieldValue::Bool(c.is_state_caravan)),
                 "intercepted" => Some(FieldValue::Bool(c.intercepted)),
+                "bullion" | "is_bullion_settlement" => {
+                    Some(FieldValue::Bool(c.is_bullion_settlement))
+                }
                 "x" => Some(FieldValue::Float(c.x as f64)),
                 "y" => Some(FieldValue::Float(c.y as f64)),
                 "tariff" | "tariff_paid" => Some(FieldValue::Float(c.tariff_paid)),
                 "price" | "unit_price" => Some(FieldValue::Float(c.unit_price)),
+                _ => None,
+            }
+        }
+        Collection::Land => {
+            let RowRef::LandClaim(idx) = row else {
+                return None;
+            };
+            let c = w.land_claims.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(c.id as i64)),
+                "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(c.actor_id)),
+                "actor_name" => w
+                    .graph
+                    .actors
+                    .get(&c.actor_id)
+                    .map(|a| FieldValue::Text(a.name.clone())),
+                "name" => Some(FieldValue::Text(c.name.clone())),
+                "x" => Some(FieldValue::Int(c.x as i64)),
+                "y" => Some(FieldValue::Int(c.y as i64)),
+                "radius" | "r" => Some(FieldValue::Int(c.radius as i64)),
+                "contested" | "is_contested" => Some(FieldValue::Bool(c.is_contested)),
+                "rival" | "contested_by" => c.contested_by.map(FieldValue::Entity),
+                "tick" | "claimed_tick" => Some(FieldValue::Int(c.claimed_tick as i64)),
+                "disputes" | "dispute_count" => {
+                    let count = w
+                        .border_disputes
+                        .iter()
+                        .filter(|d| d.claim_a_id == c.id || d.claim_b_id == c.id)
+                        .count();
+                    Some(FieldValue::Int(count as i64))
+                }
+                _ => None,
+            }
+        }
+        Collection::Pioneers => {
+            let RowRef::Pioneer(idx) = row else {
+                return None;
+            };
+            let c = w.pioneer_convoys.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(c.id as i64)),
+                "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(c.actor_id)),
+                "kind" | "type" => Some(FieldValue::Text(c.kind.code().to_string())),
+                "kind_label" => Some(FieldValue::Text(c.kind.label().to_string())),
+                "name" | "target_name" => Some(FieldValue::Text(c.target_name.clone())),
+                "from" | "origin" | "origin_region" | "origin_region_id" => {
+                    Some(FieldValue::Entity(c.origin_region_id))
+                }
+                "x" => Some(FieldValue::Float(c.x as f64)),
+                "y" => Some(FieldValue::Float(c.y as f64)),
+                "tx" | "target_x" => Some(FieldValue::Int(c.target_x as i64)),
+                "ty" | "target_y" => Some(FieldValue::Int(c.target_y as i64)),
+                "settlers" | "settler_count" | "pop" => {
+                    Some(FieldValue::Int(c.settler_person_ids.len() as i64))
+                }
+                "timber" => Some(FieldValue::Int(c.timber as i64)),
+                "stone" => Some(FieldValue::Int(c.stone as i64)),
+                "tools" => Some(FieldValue::Int(c.tools as i64)),
+                "food" => Some(FieldValue::Int(c.food as i64)),
+                "intercepted" => Some(FieldValue::Bool(c.intercepted)),
+                "state" | "status" => {
+                    let st = if c.intercepted {
+                        "intercepted"
+                    } else {
+                        "en_route"
+                    };
+                    Some(FieldValue::Text(st.to_string()))
+                }
+                _ => None,
+            }
+        }
+        Collection::Rivers => {
+            let RowRef::River(rid) = row else {
+                return None;
+            };
+            let rm = w.region_river_metrics.get(rid)?;
+            match f.as_str() {
+                "region" | "region_id" | "id" => Some(FieldValue::Entity(*rid)),
+                "region_name" => w
+                    .graph
+                    .regions
+                    .get(rid)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "river" | "river_name" | "name" => Some(FieldValue::Text(rm.river_name.clone())),
+                "river_id" => Some(FieldValue::Int(rm.river_id as i64)),
+                "pos_pct" | "river_pos_pct" | "pos" => {
+                    Some(FieldValue::Int(rm.river_pos_pct as i64))
+                }
+                "flow" | "water_flow" => Some(FieldValue::Float(rm.water_flow)),
+                "effluent" | "pollution" => Some(FieldValue::Float(rm.effluent)),
+                "draw" | "upstream_draw" => Some(FieldValue::Float(rm.upstream_draw)),
+                "pathogen" | "pathogen_inflow" | "pathogens" => {
+                    Some(FieldValue::Float(rm.pathogen_inflow))
+                }
+                "tenure" | "land_tenure" | "rights" => Some(FieldValue::Text(
+                    w.region_tenure
+                        .get(rid)
+                        .copied()
+                        .unwrap_or_default()
+                        .code()
+                        .to_string(),
+                )),
+                "ctrl" | "controller" | "owner" => w
+                    .graph
+                    .region_controller
+                    .get(rid)
+                    .copied()
+                    .flatten()
+                    .map(FieldValue::Entity),
+                _ => None,
+            }
+        }
+        Collection::Credits => {
+            let RowRef::Credit(idx) = row else {
+                return None;
+            };
+            let c = w.bilateral_credits.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(c.id as i64)),
+                "creditor" | "creditor_actor" | "creditor_actor_id" => {
+                    Some(FieldValue::Entity(c.creditor_actor_id))
+                }
+                "creditor_name" => w
+                    .graph
+                    .actors
+                    .get(&c.creditor_actor_id)
+                    .map(|a| FieldValue::Text(a.name.clone())),
+                "debtor" | "debtor_actor" | "debtor_actor_id" => {
+                    Some(FieldValue::Entity(c.debtor_actor_id))
+                }
+                "debtor_name" => w
+                    .graph
+                    .actors
+                    .get(&c.debtor_actor_id)
+                    .map(|a| FieldValue::Text(a.name.clone())),
+                "principal" | "balance" | "owed" => Some(FieldValue::Float(c.principal)),
+                "limit" | "credit_limit" => Some(FieldValue::Float(c.credit_limit)),
+                "rate" | "interest" | "interest_rate" | "interest_rate_per_season" => {
+                    Some(FieldValue::Float(c.interest_rate_per_season))
+                }
+                "issued" | "issued_tick" => Some(FieldValue::Int(c.issued_tick as i64)),
+                "due" | "due_tick" => Some(FieldValue::Int(c.due_tick as i64)),
+                "frozen" => Some(FieldValue::Bool(c.frozen)),
+                "defaulted" => Some(FieldValue::Bool(c.defaulted)),
+                _ => None,
+            }
+        }
+        Collection::Households => {
+            let RowRef::Household(rid) = row else {
+                return None;
+            };
+            let h = w.household_economies.get(rid)?;
+            match f.as_str() {
+                "region" | "region_id" | "id" => Some(FieldValue::Entity(*rid)),
+                "region_name" | "name" => w
+                    .graph
+                    .regions
+                    .get(rid)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "avg_wage" | "wage" => Some(FieldValue::Float(h.avg_wage)),
+                "wages" | "total_wages_paid" | "wages_paid" => {
+                    Some(FieldValue::Float(h.total_wages_paid))
+                }
+                "spending" | "bazaar_spending" | "bazaar" => {
+                    Some(FieldValue::Float(h.bazaar_spending))
+                }
+                "tax" | "tax_collected" => Some(FieldValue::Float(h.tax_collected)),
+                "savings" | "avg_savings" => Some(FieldValue::Float(h.avg_savings)),
+                "strikes" | "striking_workplaces" => {
+                    Some(FieldValue::Int(h.striking_workplaces as i64))
+                }
+                "drain_out" | "brain_drain_out" => Some(FieldValue::Int(h.brain_drain_out as i64)),
+                "drain_in" | "brain_drain_in" => Some(FieldValue::Int(h.brain_drain_in as i64)),
+                "ctrl" | "controller" | "owner" => w
+                    .graph
+                    .region_controller
+                    .get(rid)
+                    .copied()
+                    .flatten()
+                    .map(FieldValue::Entity),
                 _ => None,
             }
         }
@@ -2962,7 +3349,8 @@ fn format_field_cell(
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
             | "kin" | "input" | "input_item" | "tech" | "active_tech" | "codex"
             | "codex_archive_id" | "target" | "target_region" | "target_region_id"
-            | "discoveries" | "claimed_by" | "claimed_by_actor" | "claimed_region" => "-".into(),
+            | "discoveries" | "claimed_by" | "claimed_by_actor" | "claimed_region" | "rival"
+            | "contested_by" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -3054,6 +3442,13 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .get(eid.0.saturating_sub(1) as usize)
             .or_else(|| w.trade_convoys.iter().find(|c| c.id as u64 == eid.0))
             .map(|c| c.origin_region_id),
+        Collection::Pioneers => w
+            .pioneer_convoys
+            .get(eid.0.saturating_sub(1) as usize)
+            .or_else(|| w.pioneer_convoys.iter().find(|c| c.id as u64 == eid.0))
+            .map(|c| c.origin_region_id),
+        Collection::Rivers => Some(eid),
+        Collection::Households => Some(eid),
         _ => None,
     }
 }
@@ -5108,8 +5503,614 @@ fn build_order_from_action(
             params.insert("seam_id".into(), FieldValue::Int(seam_id));
             Ok(("claim_seam".into(), params))
         }
+        "claim_land" => {
+            let extract_i64 = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            let mut x = named_arg(&["x", "tx", "target_x"]).and_then(extract_i64);
+            let mut y = named_arg(&["y", "ty", "target_y"]).and_then(extract_i64);
+            let mut radius = named_arg(&["radius", "r", "size"]).and_then(extract_i64);
+            let mut name = named_arg(&["name", "label", "title"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if x.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(v) = extract_i64(&a.value) {
+                        x = Some(v);
+                        idx += 1;
+                    }
+                }
+            }
+            if y.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(v) = extract_i64(&a.value) {
+                        y = Some(v);
+                        idx += 1;
+                    }
+                }
+            }
+            if radius.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(v) = extract_i64(&a.value) {
+                        radius = Some(v);
+                        idx += 1;
+                    }
+                }
+            }
+            if name.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            name = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+
+            let x_val = x.ok_or_else(|| {
+                "claim_land requires x and y coordinates, e.g. `! claim_land(128, 128, 16, \"Midland Fork\")` or `! claim_land(x=128, y=128, radius=16)`"
+                    .to_string()
+            })?;
+            let y_val = y.ok_or_else(|| {
+                "claim_land requires x and y coordinates, e.g. `! claim_land(128, 128, 16, \"Midland Fork\")`"
+                    .to_string()
+            })?;
+            if x_val < 0 || y_val < 0 {
+                return Err("claim_land coordinates x and y must be non-negative".to_string());
+            }
+            if let Some(r) = radius {
+                if r <= 0 {
+                    return Err("claim_land radius must be positive".to_string());
+                }
+            }
+
+            params.insert("x".into(), FieldValue::Int(x_val));
+            params.insert("y".into(), FieldValue::Int(y_val));
+            if let Some(r) = radius {
+                params.insert("radius".into(), FieldValue::Int(r));
+            }
+            if let Some(n) = name {
+                params.insert("name".into(), FieldValue::Text(n));
+            }
+            Ok(("claim_land".into(), params))
+        }
+        "land_rights" => {
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s)
+                        if s.starts_with('e') || s.starts_with('E') =>
+                    {
+                        parse_entity_str(s)
+                    }
+                    _ => None,
+                }
+            };
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "target", "id"]).and_then(extract_entity);
+            let mut tenure_raw = named_arg(&["tenure", "rights", "mode", "regime"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if region.is_none() {
+                if let Some(first) = pos.first() {
+                    if let Some(r) = extract_explicit_entity(&first.value) {
+                        region = Some(r);
+                        idx = 1;
+                    } else if sel_region.is_none()
+                        && (pos.len() >= 2 || tenure_raw.is_some())
+                    {
+                        if let Some(r) = extract_entity(&first.value) {
+                            region = Some(r);
+                            idx = 1;
+                        }
+                    }
+                }
+            }
+            if region.is_none() {
+                region = sel_region;
+            }
+            if tenure_raw.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            tenure_raw = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+
+            let raw_t = tenure_raw.ok_or_else(|| {
+                "land_rights requires a tenure (commons|freehold|guild_charter|crown_lease), e.g. `! land_rights(e1, freehold)` or `@r[own] ! land_rights(crown_lease)`"
+                    .to_string()
+            })?;
+            let parsed = LandTenure::parse(&raw_t).ok_or_else(|| {
+                format!(
+                    "unknown land_rights tenure '{raw_t}' (expected commons, freehold, guild_charter, or crown_lease)"
+                )
+            })?;
+            if let Some(rid) = region {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            params.insert("tenure".into(), FieldValue::Text(parsed.code().to_string()));
+            Ok(("land_rights".into(), params))
+        }
+        verb @ ("found_city" | "found_fob") => {
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s)
+                        if s.starts_with('e') || s.starts_with('E') =>
+                    {
+                        parse_entity_str(s)
+                    }
+                    _ => None,
+                }
+            };
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_i64 = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut from = named_arg(&["from", "origin", "region"]).and_then(extract_entity);
+            let mut x = named_arg(&["x", "tx", "target_x"]).and_then(extract_i64);
+            let mut y = named_arg(&["y", "ty", "target_y"]).and_then(extract_i64);
+            let mut name = named_arg(&["name", "label", "title"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+
+            // Tolerate (from, x, y, name) if arg 0 is an explicit Entity (e.g. e1)
+            if from.is_none() {
+                if let Some(first) = pos.first() {
+                    if let Some(r) = extract_explicit_entity(&first.value) {
+                        from = Some(r);
+                        idx = 1;
+                    }
+                }
+            }
+            if x.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(v) = extract_i64(&a.value) {
+                        x = Some(v);
+                        idx += 1;
+                    }
+                }
+            }
+            if y.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(v) = extract_i64(&a.value) {
+                        y = Some(v);
+                        idx += 1;
+                    }
+                }
+            }
+            while idx < pos.len() {
+                let val = &pos[idx].value;
+                if from.is_none() {
+                    if let Some(r) = extract_explicit_entity(val) {
+                        from = Some(r);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                if name.is_none() {
+                    if let Some(s) = val.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            name = Some(trimmed.to_string());
+                            idx += 1;
+                            continue;
+                        }
+                    }
+                }
+                if from.is_none() {
+                    if let Some(r) = extract_entity(val) {
+                        from = Some(r);
+                        idx += 1;
+                        continue;
+                    }
+                }
+                idx += 1;
+            }
+            if from.is_none() {
+                from = sel_region;
+            }
+
+            let x_val = x.ok_or_else(|| {
+                format!(
+                    "{verb} requires x and y coordinates, e.g. `! {verb}(128, 128, \"Bridgeport\", e1)` or `! {verb}(x=128, y=128)`"
+                )
+            })?;
+            let y_val = y.ok_or_else(|| {
+                format!(
+                    "{verb} requires x and y coordinates, e.g. `! {verb}(128, 128, \"Bridgeport\")`"
+                )
+            })?;
+            if x_val < 0 || y_val < 0 {
+                return Err(format!("{verb} coordinates x and y must be non-negative"));
+            }
+
+            params.insert("x".into(), FieldValue::Int(x_val));
+            params.insert("y".into(), FieldValue::Int(y_val));
+            if let Some(n) = name {
+                params.insert("name".into(), FieldValue::Text(n));
+            }
+            if let Some(r) = from {
+                params.insert("from".into(), FieldValue::Entity(r));
+            }
+            Ok((verb.to_string(), params))
+        }
+        "extend_credit" => {
+            let extract_actor = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+                    }
+                    _ => None,
+                }
+            };
+            let extract_explicit_actor = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+                    }
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_debtor = if col == Collection::Credits {
+                w.bilateral_credits
+                    .get(eid.0.saturating_sub(1) as usize)
+                    .or_else(|| w.bilateral_credits.iter().find(|c| c.id as u64 == eid.0))
+                    .map(|c| c.debtor_actor_id)
+            } else {
+                None
+            };
+            let mut debtor = named_arg(&["debtor", "actor", "target", "partner", "to"])
+                .and_then(extract_actor);
+            let mut limit = named_arg(&["limit", "credit_limit", "amount", "amt", "max"])
+                .and_then(|v| v.as_f64());
+            let mut rate = named_arg(&["rate", "interest", "interest_rate"])
+                .and_then(|v| v.as_f64());
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if debtor.is_none() {
+                if let Some(sd) = sel_debtor {
+                    if let Some(a) = pos.get(idx) {
+                        if let Some(d) = extract_explicit_actor(&a.value) {
+                            debtor = Some(d);
+                            idx += 1;
+                        } else {
+                            debtor = Some(sd);
+                        }
+                    } else {
+                        debtor = Some(sd);
+                    }
+                } else if let Some(a) = pos.get(idx) {
+                    if let Some(d) = extract_actor(&a.value) {
+                        debtor = Some(d);
+                        idx += 1;
+                    }
+                }
+            }
+            if limit.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(v) = a.value.as_f64() {
+                        limit = Some(v);
+                        idx += 1;
+                    }
+                }
+            }
+            if rate.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    rate = a.value.as_f64();
+                }
+            }
+
+            let debtor_id = debtor.ok_or_else(|| {
+                "extend_credit requires a debtor actor id or name, e.g. `! extend_credit(e84, 500, 0.05)` or `! extend_credit(debtor=e84, limit=500)`"
+                    .to_string()
+            })?;
+            let limit_val = limit.ok_or_else(|| {
+                "extend_credit requires a positive credit limit, e.g. `! extend_credit(e84, 500, 0.05)`"
+                    .to_string()
+            })?;
+            if !limit_val.is_finite() || limit_val <= 0.0 {
+                return Err("extend_credit limit must be a positive finite number".to_string());
+            }
+            if let Some(r) = rate {
+                if !r.is_finite() || r < 0.0 {
+                    return Err("extend_credit rate must be a non-negative finite number".to_string());
+                }
+            }
+
+            params.insert("debtor".into(), FieldValue::Entity(debtor_id));
+            params.insert("limit".into(), FieldValue::Float(limit_val));
+            if let Some(r) = rate {
+                params.insert("rate".into(), FieldValue::Float(r));
+            }
+            Ok(("extend_credit".into(), params))
+        }
+        "call_loan" => {
+            let extract_actor = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+                    }
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let debtor_id = named_arg(&["debtor", "actor", "target", "partner"])
+                .and_then(extract_actor)
+                .or_else(|| pos.first().and_then(|a| extract_actor(&a.value)))
+                .or_else(|| {
+                    if col == Collection::Credits {
+                        w.bilateral_credits
+                            .get(eid.0.saturating_sub(1) as usize)
+                            .or_else(|| w.bilateral_credits.iter().find(|c| c.id as u64 == eid.0))
+                            .map(|c| c.debtor_actor_id)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    "call_loan requires a debtor actor id or name, e.g. `! call_loan(e84)` or `! call_loan(debtor=e84)`"
+                        .to_string()
+                })?;
+
+            params.insert("debtor".into(), FieldValue::Entity(debtor_id));
+            Ok(("call_loan".into(), params))
+        }
+        "settle_clearing" => {
+            let extract_actor = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+                    }
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let partner_id = named_arg(&["partner", "actor", "target", "counterparty", "debtor"])
+                .and_then(extract_actor)
+                .or_else(|| pos.first().and_then(|a| extract_actor(&a.value)))
+                .ok_or_else(|| {
+                    "settle_clearing requires a partner actor id or name, e.g. `! settle_clearing(e84)` or `! settle_clearing(partner=e84)`"
+                        .to_string()
+                })?;
+
+            params.insert("partner".into(), FieldValue::Entity(partner_id));
+            Ok(("settle_clearing".into(), params))
+        }
+        "license_blueprint" | "license" => {
+            let extract_actor = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+                    }
+                    _ => None,
+                }
+            };
+            let extract_explicit_actor = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+                    }
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_bp_id = if col == Collection::Techs {
+                w.tech_blueprints
+                    .get(eid.0.saturating_sub(1) as usize)
+                    .or_else(|| w.tech_blueprints.iter().find(|bp| bp.id as u64 == eid.0))
+                    .map(|bp| bp.id)
+            } else {
+                None
+            };
+
+            let mut blueprint_id =
+                named_arg(&["bp_id", "blueprint_id", "blueprint", "bp", "id"])
+                    .and_then(extract_blueprint_id);
+            let mut to_actor =
+                named_arg(&["to", "to_actor", "target", "actor", "buyer", "partner"])
+                    .and_then(extract_actor);
+            let mut price =
+                named_arg(&["price", "fee", "cost", "amount"]).and_then(|v| v.as_f64());
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+
+            if blueprint_id.is_none() {
+                if let Some(sel_id) = sel_bp_id {
+                    if pos.len() >= 2
+                        && extract_blueprint_id(&pos[0].value).is_some()
+                        && extract_explicit_actor(&pos[1].value).is_some()
+                    {
+                        blueprint_id = extract_blueprint_id(&pos[0].value);
+                        idx = 1;
+                    } else {
+                        blueprint_id = Some(sel_id);
+                    }
+                } else if let Some(first) = pos.get(idx) {
+                    if let Some(bid) = extract_blueprint_id(&first.value) {
+                        blueprint_id = Some(bid);
+                        idx += 1;
+                    }
+                }
+            }
+
+            if to_actor.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(actor) = extract_actor(&a.value) {
+                        to_actor = Some(actor);
+                        idx += 1;
+                    }
+                }
+            }
+
+            if price.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    price = a.value.as_f64();
+                }
+            }
+
+            let bp_id = blueprint_id.ok_or_else(|| {
+                "license_blueprint requires a blueprint id, e.g. `! license_blueprint(1, e91, 200)` or `@tech[id=1] ! license_blueprint(e91, 200)`"
+                    .to_string()
+            })?;
+            let recipient = to_actor.ok_or_else(|| {
+                "license_blueprint requires a recipient actor id or name, e.g. `! license_blueprint(1, e91, 200)` or `! license_blueprint(bp_id=1, to=e91, price=200)`"
+                    .to_string()
+            })?;
+            if let Some(p) = price {
+                if !p.is_finite() || p < 0.0 {
+                    return Err(
+                        "license_blueprint price must be a non-negative finite number".to_string(),
+                    );
+                }
+            }
+
+            params.insert("blueprint_id".into(), FieldValue::Int(bp_id as i64));
+            params.insert("to_actor".into(), FieldValue::Entity(recipient));
+            if let Some(p) = price {
+                params.insert("price".into(), FieldValue::Float(p));
+            }
+            Ok(("license_blueprint".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner))"
         )),
     }
 }
@@ -6958,6 +7959,7 @@ mod tests {
             route_idx: 0,
             is_state_caravan: true,
             intercepted: false,
+            is_bullion_settlement: false,
         });
         rt.engine.world.trade_convoys.push(TradeConvoy {
             id: 102,
@@ -6976,6 +7978,7 @@ mod tests {
             route_idx: 0,
             is_state_caravan: false,
             intercepted: true,
+            is_bullion_settlement: false,
         });
         if unknown_aid != known_aid {
             rt.engine.world.trade_convoys.push(TradeConvoy {
@@ -6995,6 +7998,7 @@ mod tests {
                 route_idx: 0,
                 is_state_caravan: false,
                 intercepted: false,
+                is_bullion_settlement: false,
             });
         }
 
@@ -7161,5 +8165,1017 @@ mod tests {
         for co in claim_orders {
             assert_eq!(co.params.get("seam_id"), Some(&FieldValue::Int(14)));
         }
+    }
+
+    #[test]
+    fn siltlang_v24a_land_claims_tenure_pioneers_and_rivers() {
+        let (state, bundle) =
+            AppState::bootstrap("v24a_siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let actors: Vec<ActorId> = bundle.actors.values().map(|a| a.actor_id).collect();
+        let aid = actors[0];
+        let known_aid = actors[1];
+        let unknown_aid = actors.get(2).copied().unwrap_or(known_aid);
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 40;
+
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        let other_rid = rt.engine.world.graph.actor_regions(known_aid)[0];
+        let third_rid = rt.engine.world.graph.actor_regions(unknown_aid)[0];
+
+        // Configure epistemic visibility: aid knows known_aid & other_rid, but not unknown_aid & third_rid
+        rt.engine.world.record_first_contact(
+            aid,
+            known_aid,
+            0,
+            64,
+            64,
+            other_rid,
+            "Known neighbor".into(),
+        );
+        rt.engine.world.record_region_discovery(aid, other_rid);
+        if unknown_aid != known_aid {
+            if let Some(known) = rt.engine.world.known_actors_by_actor.get_mut(&aid) {
+                known.remove(&unknown_aid);
+            }
+            if let Some(known_regs) = rt.engine.world.known_regions_by_actor.get_mut(&aid) {
+                known_regs.remove(&third_rid);
+            }
+        }
+
+        // Seed land claims & border dispute
+        rt.engine.world.land_claims.push(LandClaim {
+            id: 201,
+            actor_id: aid,
+            name: "Midland Fork".into(),
+            x: 128,
+            y: 128,
+            radius: 16,
+            claimed_tick: 10,
+            is_contested: true,
+            contested_by: Some(known_aid),
+        });
+        rt.engine.world.land_claims.push(LandClaim {
+            id: 202,
+            actor_id: known_aid,
+            name: "Red Terrace".into(),
+            x: 138,
+            y: 130,
+            radius: 14,
+            claimed_tick: 12,
+            is_contested: true,
+            contested_by: Some(aid),
+        });
+        if unknown_aid != known_aid {
+            rt.engine.world.land_claims.push(LandClaim {
+                id: 203,
+                actor_id: unknown_aid,
+                name: "Hidden Reach".into(),
+                x: 220,
+                y: 220,
+                radius: 12,
+                claimed_tick: 15,
+                is_contested: false,
+                contested_by: None,
+            });
+            // Overlapping claim by an uncontacted actor contesting aid MUST still be visible
+            rt.engine.world.land_claims.push(LandClaim {
+                id: 204,
+                actor_id: unknown_aid,
+                name: "Border Encroachment".into(),
+                x: 132,
+                y: 126,
+                radius: 10,
+                claimed_tick: 16,
+                is_contested: true,
+                contested_by: Some(aid),
+            });
+        }
+        rt.engine.world.border_disputes.push(BorderDispute {
+            id: 1,
+            claim_a_id: 201,
+            claim_b_id: 202,
+            actor_a: aid,
+            actor_b: known_aid,
+            x: 133,
+            y: 129,
+            overlap_tiles: 42,
+            opened_tick: 12,
+            tension_bonus: 18,
+        });
+
+        // Seed region tenure
+        rt.engine
+            .world
+            .region_tenure
+            .insert(own_rid, LandTenure::Freehold);
+        rt.engine
+            .world
+            .region_tenure
+            .insert(other_rid, LandTenure::GuildCharter);
+
+        // Seed pioneer convoys (own, known foreign, unknown foreign)
+        rt.engine.world.pioneer_convoys.push(PioneerConvoy {
+            id: 301,
+            actor_id: aid,
+            origin_region_id: own_rid,
+            kind: PioneerKind::City,
+            target_name: "Bridgeport".into(),
+            target_x: 128,
+            target_y: 128,
+            x: 90.0,
+            y: 95.0,
+            settler_person_ids: vec![1, 2, 3, 4],
+            timber: 30,
+            stone: 20,
+            tools: 10,
+            food: 40,
+            route_tiles: vec![(90, 95), (128, 128)],
+            route_idx: 0,
+            intercepted: false,
+        });
+        rt.engine.world.pioneer_convoys.push(PioneerConvoy {
+            id: 302,
+            actor_id: known_aid,
+            origin_region_id: other_rid,
+            kind: PioneerKind::ForwardBase,
+            target_name: "Ironwatch".into(),
+            target_x: 140,
+            target_y: 120,
+            x: 110.0,
+            y: 115.0,
+            settler_person_ids: vec![10, 11],
+            timber: 18,
+            stone: 15,
+            tools: 6,
+            food: 25,
+            route_tiles: vec![(110, 115), (140, 120)],
+            route_idx: 0,
+            intercepted: false,
+        });
+        if unknown_aid != known_aid {
+            rt.engine.world.pioneer_convoys.push(PioneerConvoy {
+                id: 303,
+                actor_id: unknown_aid,
+                origin_region_id: third_rid,
+                kind: PioneerKind::Boomtown,
+                target_name: "Fog Camp".into(),
+                target_x: 210,
+                target_y: 210,
+                x: 200.0,
+                y: 200.0,
+                settler_person_ids: vec![20],
+                timber: 10,
+                stone: 5,
+                tools: 2,
+                food: 12,
+                route_tiles: vec![(200, 200)],
+                route_idx: 0,
+                intercepted: false,
+            });
+        }
+
+        // Seed river metrics (own, discovered foreign, undiscovered foreign)
+        rt.engine.world.region_river_metrics.insert(
+            own_rid,
+            RegionRiverMetrics {
+                region_id: own_rid,
+                river_id: 1,
+                river_name: "Silt Reach".into(),
+                river_pos_pct: 25,
+                water_flow: 1.15,
+                effluent: 0.12,
+                upstream_draw: 0.05,
+                pathogen_inflow: 0.02,
+            },
+        );
+        rt.engine.world.region_river_metrics.insert(
+            other_rid,
+            RegionRiverMetrics {
+                region_id: other_rid,
+                river_id: 1,
+                river_name: "Silt Reach".into(),
+                river_pos_pct: 70,
+                water_flow: 0.85,
+                effluent: 0.38,
+                upstream_draw: 0.25,
+                pathogen_inflow: 0.14,
+            },
+        );
+        if unknown_aid != known_aid {
+            rt.engine.world.region_river_metrics.insert(
+                third_rid,
+                RegionRiverMetrics {
+                    region_id: third_rid,
+                    river_id: 2,
+                    river_name: "Fog Basin".into(),
+                    river_pos_pct: 50,
+                    water_flow: 1.00,
+                    effluent: 0.0,
+                    upstream_draw: 0.0,
+                    pathogen_inflow: 0.0,
+                },
+            );
+        }
+
+        // 1. @land queries + epistemic fog + [own]/[!own] + tick/disputes
+        let land_out =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@land").unwrap()).expect("@land");
+        assert_eq!(
+            land_out.lines().next().unwrap_or(""),
+            "id\tactor\tname\tx\ty\tradius\tcontested\trival"
+        );
+        assert!(land_out.contains(&format!(
+            "201\t{aid}\tMidland Fork\t128\t128\t16\ttrue\t{known_aid}"
+        )));
+        assert!(land_out.contains(&format!(
+            "202\t{known_aid}\tRed Terrace\t138\t130\t14\ttrue\t{aid}"
+        )));
+        if unknown_aid != known_aid {
+            assert!(
+                !land_out.contains("Hidden Reach"),
+                "uncontested claim of unknown actor must be hidden:\n{land_out}"
+            );
+            assert!(
+                land_out.contains("Border Encroachment"),
+                "claim contesting actor must be visible even across fog:\n{land_out}"
+            );
+        }
+
+        let land_own = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@land[own]{id,name,tick,disputes}").unwrap(),
+        )
+        .expect("@land[own]");
+        assert!(land_own.contains("201\tMidland Fork\t10\t1"));
+        assert!(!land_own.contains("Red Terrace"));
+
+        let land_foreign = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@land[!own]{id,name}").unwrap(),
+        )
+        .expect("@land[!own]");
+        assert!(land_foreign.contains("202\tRed Terrace"));
+        assert!(!land_foreign.contains("Midland Fork"));
+
+        // 2. @pioneer queries + epistemic fog + [own]/[!own]
+        let pio_out =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@pioneer").unwrap()).expect("@pioneer");
+        assert_eq!(
+            pio_out.lines().next().unwrap_or(""),
+            "id\tactor\tkind\tname\tfrom\tx\ty\ttx\tty\tsettlers\ttimber\tstone\ttools\tfood"
+        );
+        assert!(pio_out.contains(&format!(
+            "301\t{aid}\tcity\tBridgeport\t{own_rid}\t90.00\t95.00\t128\t128\t4\t30\t20\t10\t40"
+        )));
+        assert!(pio_out.contains("302\t"));
+        assert!(pio_out.contains("\tfob\tIronwatch\t"));
+        if unknown_aid != known_aid {
+            assert!(
+                !pio_out.contains("Fog Camp"),
+                "unknown actor pioneer must be hidden:\n{pio_out}"
+            );
+        }
+
+        let pio_own = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@pioneer[own]{id,kind,name}").unwrap(),
+        )
+        .expect("@pioneer[own]");
+        assert!(pio_own.contains("301\tcity\tBridgeport"));
+        assert!(!pio_own.contains("Ironwatch"));
+
+        let pio_foreign = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@pioneer[!own]{id,kind,name}").unwrap(),
+        )
+        .expect("@pioneer[!own]");
+        assert!(pio_foreign.contains("302\tfob\tIronwatch"));
+        assert!(!pio_foreign.contains("Bridgeport"));
+
+        // 3. @river queries + epistemic fog + [own]/[!own] + @r.tenure
+        let river_out =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@river").unwrap()).expect("@river");
+        assert_eq!(
+            river_out.lines().next().unwrap_or(""),
+            "region\triver\tpos_pct\tflow\teffluent\tdraw\tpathogen\ttenure"
+        );
+        assert!(river_out.contains(&format!(
+            "{own_rid}\tSilt Reach\t25\t1.15\t0.12\t0.05\t0.02\tfreehold"
+        )));
+        assert!(river_out.contains(&format!(
+            "{other_rid}\tSilt Reach\t70\t0.85\t0.38\t0.25\t0.14\tguild_charter"
+        )));
+        if unknown_aid != known_aid {
+            assert!(
+                !river_out.contains("Fog Basin"),
+                "undiscovered region river metrics must be hidden:\n{river_out}"
+            );
+        }
+
+        let river_own = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@river[own]{region,tenure}").unwrap(),
+        )
+        .expect("@river[own]");
+        assert!(river_own.contains(&format!("{own_rid}\tfreehold")));
+        assert!(!river_own.contains(&format!("{other_rid}\tguild_charter")));
+
+        let river_foreign = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@river[!own]{region,tenure}").unwrap(),
+        )
+        .expect("@river[!own]");
+        assert!(river_foreign.contains(&format!("{other_rid}\tguild_charter")));
+        assert!(!river_foreign.contains(&format!("{own_rid}\tfreehold")));
+
+        let reg_tenure = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt(&format!("@r[id={own_rid}]{{id,tenure}}")).unwrap(),
+        )
+        .expect("@r tenure query");
+        assert!(reg_tenure.contains(&format!("{own_rid}\tfreehold")));
+
+        // 4. All 4 new order verbs: claim_land, land_rights, found_city, found_fob
+        let prog = format!(
+            concat!(
+                "! claim_land(128, 128, 16, \"Midland Fork\"); ",
+                "! claim_land(x=130, y=132, radius=12, name=\"Salt Ridge\"); ",
+                "@r[id={own_rid}] ! land_rights(freehold); ",
+                "! land_rights({own_rid}, guild_charter); ",
+                "! land_rights(region={own_rid}, tenure=crown_lease); ",
+                "! found_city(128, 128, \"Bridgeport\", {own_rid}); ",
+                "! found_city({own_rid}, 126, 124, \"Eastford\"); ",
+                "! found_city(x=120, y=122, name=\"New Weir\", from={own_rid}); ",
+                "! found_fob(140, 120, \"Ironwatch\"); ",
+                "! found_fob({own_rid}, 144, 118, \"Redoubt\"); ",
+                "! found_fob(x=150, y=110, name=\"Outpost Nine\", from={own_rid})"
+            ),
+            own_rid = own_rid,
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse v2.4a stmt");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec v2.4a stmt");
+            assert!(
+                out.contains("queued"),
+                "expected queued order for `{raw}`, got: {out}"
+            );
+        }
+
+        let claim_land_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "claim_land")
+            .collect();
+        assert_eq!(claim_land_orders.len(), 2);
+        assert_eq!(claim_land_orders[0].params.get("x"), Some(&FieldValue::Int(128)));
+        assert_eq!(claim_land_orders[0].params.get("y"), Some(&FieldValue::Int(128)));
+        assert_eq!(claim_land_orders[0].params.get("radius"), Some(&FieldValue::Int(16)));
+        assert_eq!(
+            claim_land_orders[0].params.get("name"),
+            Some(&FieldValue::Text("Midland Fork".into()))
+        );
+        assert_eq!(claim_land_orders[1].params.get("x"), Some(&FieldValue::Int(130)));
+        assert_eq!(claim_land_orders[1].params.get("y"), Some(&FieldValue::Int(132)));
+        assert_eq!(claim_land_orders[1].params.get("radius"), Some(&FieldValue::Int(12)));
+        assert_eq!(
+            claim_land_orders[1].params.get("name"),
+            Some(&FieldValue::Text("Salt Ridge".into()))
+        );
+
+        let lr_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "land_rights")
+            .collect();
+        assert_eq!(lr_orders.len(), 3);
+        assert_eq!(lr_orders[0].params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(
+            lr_orders[0].params.get("tenure"),
+            Some(&FieldValue::Text("freehold".into()))
+        );
+        assert_eq!(lr_orders[1].params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(
+            lr_orders[1].params.get("tenure"),
+            Some(&FieldValue::Text("guild_charter".into()))
+        );
+        assert_eq!(lr_orders[2].params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(
+            lr_orders[2].params.get("tenure"),
+            Some(&FieldValue::Text("crown_lease".into()))
+        );
+
+        let city_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "found_city")
+            .collect();
+        assert_eq!(city_orders.len(), 3);
+        assert_eq!(city_orders[0].params.get("x"), Some(&FieldValue::Int(128)));
+        assert_eq!(city_orders[0].params.get("y"), Some(&FieldValue::Int(128)));
+        assert_eq!(
+            city_orders[0].params.get("name"),
+            Some(&FieldValue::Text("Bridgeport".into()))
+        );
+        assert_eq!(city_orders[0].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+
+        assert_eq!(city_orders[1].params.get("x"), Some(&FieldValue::Int(126)));
+        assert_eq!(city_orders[1].params.get("y"), Some(&FieldValue::Int(124)));
+        assert_eq!(
+            city_orders[1].params.get("name"),
+            Some(&FieldValue::Text("Eastford".into()))
+        );
+        assert_eq!(city_orders[1].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+
+        assert_eq!(city_orders[2].params.get("x"), Some(&FieldValue::Int(120)));
+        assert_eq!(city_orders[2].params.get("y"), Some(&FieldValue::Int(122)));
+        assert_eq!(
+            city_orders[2].params.get("name"),
+            Some(&FieldValue::Text("New Weir".into()))
+        );
+        assert_eq!(city_orders[2].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+
+        let fob_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "found_fob")
+            .collect();
+        assert_eq!(fob_orders.len(), 3);
+        assert_eq!(fob_orders[0].params.get("x"), Some(&FieldValue::Int(140)));
+        assert_eq!(fob_orders[0].params.get("y"), Some(&FieldValue::Int(120)));
+        assert_eq!(
+            fob_orders[0].params.get("name"),
+            Some(&FieldValue::Text("Ironwatch".into()))
+        );
+        assert!(fob_orders[0].params.get("from").is_none());
+
+        assert_eq!(fob_orders[1].params.get("x"), Some(&FieldValue::Int(144)));
+        assert_eq!(fob_orders[1].params.get("y"), Some(&FieldValue::Int(118)));
+        assert_eq!(
+            fob_orders[1].params.get("name"),
+            Some(&FieldValue::Text("Redoubt".into()))
+        );
+        assert_eq!(fob_orders[1].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+
+        assert_eq!(fob_orders[2].params.get("x"), Some(&FieldValue::Int(150)));
+        assert_eq!(fob_orders[2].params.get("y"), Some(&FieldValue::Int(110)));
+        assert_eq!(
+            fob_orders[2].params.get("name"),
+            Some(&FieldValue::Text("Outpost Nine".into()))
+        );
+        assert_eq!(fob_orders[2].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+    }
+
+    #[test]
+    fn siltlang_v24b_credit_households_and_bullion_settlement() {
+        let (state, bundle) =
+            AppState::bootstrap("v24b_siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let actors: Vec<ActorId> = bundle.actors.values().map(|a| a.actor_id).collect();
+        let aid = actors[0];
+        let known_aid = actors[1];
+        let unknown_aid = actors.get(2).copied().unwrap_or(known_aid);
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 40;
+        rt.engine.world.tick = 10;
+
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        let other_rid = rt.engine.world.graph.actor_regions(known_aid)[0];
+        let third_rid = rt.engine.world.graph.actor_regions(unknown_aid)[0];
+
+        // Configure epistemic visibility: aid knows known_aid & other_rid, not unknown_aid & third_rid
+        rt.engine.world.record_first_contact(
+            aid,
+            known_aid,
+            0,
+            64,
+            64,
+            other_rid,
+            "Known trading partner".into(),
+        );
+        rt.engine.world.record_region_discovery(aid, other_rid);
+        if unknown_aid != known_aid {
+            if let Some(known) = rt.engine.world.known_actors_by_actor.get_mut(&aid) {
+                known.remove(&unknown_aid);
+            }
+            if let Some(known_regs) = rt.engine.world.known_regions_by_actor.get_mut(&aid) {
+                known_regs.remove(&third_rid);
+            }
+        }
+
+        // Seed bilateral credits: own, known foreign third-party, and (if 3+ actors) fully unknown foreign
+        rt.engine.world.bilateral_credits.push(BilateralCreditLine {
+            id: 401,
+            creditor_actor_id: aid,
+            debtor_actor_id: known_aid,
+            principal: 120.0,
+            interest_rate_per_season: 0.05,
+            credit_limit: 500.0,
+            issued_tick: 4,
+            due_tick: 40,
+            frozen: false,
+            defaulted: false,
+        });
+        rt.engine.world.bilateral_credits.push(BilateralCreditLine {
+            id: 402,
+            creditor_actor_id: known_aid,
+            debtor_actor_id: unknown_aid,
+            principal: 80.0,
+            interest_rate_per_season: 0.08,
+            credit_limit: 250.0,
+            issued_tick: 6,
+            due_tick: 42,
+            frozen: true,
+            defaulted: false,
+        });
+        if unknown_aid != known_aid {
+            rt.engine.world.bilateral_credits.push(BilateralCreditLine {
+                id: 403,
+                creditor_actor_id: unknown_aid,
+                debtor_actor_id: unknown_aid,
+                principal: 300.0,
+                interest_rate_per_season: 0.12,
+                credit_limit: 600.0,
+                issued_tick: 2,
+                due_tick: 38,
+                frozen: false,
+                defaulted: true,
+            });
+        }
+
+        // Seed household economies: own, discovered foreign, and undiscovered foreign
+        rt.engine.world.household_economies.insert(
+            own_rid,
+            HouseholdEconomySummary {
+                region_id: own_rid,
+                avg_wage: 14.5,
+                total_wages_paid: 290.0,
+                bazaar_spending: 210.25,
+                tax_collected: 32.5,
+                avg_savings: 48.0,
+                striking_workplaces: 1,
+                brain_drain_out: 0,
+                brain_drain_in: 3,
+            },
+        );
+        rt.engine.world.household_economies.insert(
+            other_rid,
+            HouseholdEconomySummary {
+                region_id: other_rid,
+                avg_wage: 9.0,
+                total_wages_paid: 140.0,
+                bazaar_spending: 115.0,
+                tax_collected: 18.0,
+                avg_savings: 12.5,
+                striking_workplaces: 2,
+                brain_drain_out: 4,
+                brain_drain_in: 0,
+            },
+        );
+        if unknown_aid != known_aid {
+            rt.engine.world.household_economies.insert(
+                third_rid,
+                HouseholdEconomySummary {
+                    region_id: third_rid,
+                    avg_wage: 22.0,
+                    total_wages_paid: 999.0,
+                    bazaar_spending: 888.0,
+                    tax_collected: 77.0,
+                    avg_savings: 100.0,
+                    striking_workplaces: 0,
+                    brain_drain_out: 0,
+                    brain_drain_in: 0,
+                },
+            );
+        }
+
+        // Seed bullion settlement convoy vs regular convoy
+        rt.engine.world.trade_convoys.push(TradeConvoy {
+            id: 501,
+            origin_region_id: own_rid,
+            dest_region_id: other_rid,
+            seller_actor_id: aid,
+            buyer_actor_id: known_aid,
+            commodity: CommodityKind::SalvageAlloy,
+            qty: 12,
+            unit_price: 10.0,
+            tariff_paid: 0.0,
+            mode: SupplyMode::FreightCarts,
+            x: 50.0,
+            y: 50.0,
+            route_tiles: vec![(50, 50), (51, 50)],
+            route_idx: 0,
+            is_state_caravan: true,
+            intercepted: false,
+            is_bullion_settlement: true,
+        });
+        rt.engine.world.trade_convoys.push(TradeConvoy {
+            id: 502,
+            origin_region_id: own_rid,
+            dest_region_id: other_rid,
+            seller_actor_id: aid,
+            buyer_actor_id: known_aid,
+            commodity: CommodityKind::Grain,
+            qty: 20,
+            unit_price: 2.0,
+            tariff_paid: 0.5,
+            mode: SupplyMode::PackBearers,
+            x: 52.0,
+            y: 52.0,
+            route_tiles: vec![(52, 52)],
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: false,
+            is_bullion_settlement: false,
+        });
+
+        // Mark one workplace striking (striking_until_tick > world.tick) and one calm
+        assert!(
+            rt.engine.world.workplaces.len() >= 2,
+            "bootstrap should provide at least 2 workplaces"
+        );
+        let strike_wp_id = rt.engine.world.workplaces[0].id;
+        let calm_wp_id = rt.engine.world.workplaces[1].id;
+        rt.engine.world.workplaces[0].striking_until_tick = 25;
+        rt.engine.world.workplaces[1].striking_until_tick = 5;
+
+        // 1. @credit queries + epistemic visibility + [own]/[!own]
+        let credit_out =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@credit").unwrap()).expect("@credit");
+        assert_eq!(
+            credit_out.lines().next().unwrap_or(""),
+            "id\tcreditor\tdebtor\tprincipal\tlimit\trate\tdue\tfrozen\tdefaulted"
+        );
+        assert!(credit_out.contains(&format!(
+            "401\t{aid}\t{known_aid}\t120.00\t500.00\t0.05\t40\tfalse\tfalse"
+        )));
+        assert!(credit_out.contains(&format!(
+            "402\t{known_aid}\t{unknown_aid}\t80.00\t250.00\t0.08\t42\ttrue\tfalse"
+        )));
+        if unknown_aid != known_aid {
+            assert!(
+                !credit_out.contains("403\t"),
+                "unknown bilateral credit line must be hidden:\n{credit_out}"
+            );
+        }
+
+        let credit_own = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@loans[own]{id,principal,limit}").unwrap(),
+        )
+        .expect("@loans[own]");
+        assert!(credit_own.contains("401\t120.00\t500.00"));
+        assert!(!credit_own.contains("402\t"));
+
+        let credit_foreign = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@credit[!own]{id,frozen}").unwrap(),
+        )
+        .expect("@credit[!own]");
+        assert!(credit_foreign.contains("402\ttrue"));
+        assert!(!credit_foreign.contains("401\t"));
+
+        // 2. @house queries + epistemic visibility + [own]/[!own]
+        let house_out =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@house").unwrap()).expect("@house");
+        assert_eq!(
+            house_out.lines().next().unwrap_or(""),
+            "region\tavg_wage\twages\tspending\ttax\tsavings\tstrikes\tdrain_out\tdrain_in"
+        );
+        assert!(house_out.contains(&format!(
+            "{own_rid}\t14.50\t290.00\t210.25\t32.50\t48.00\t1\t0\t3"
+        )));
+        assert!(house_out.contains(&format!(
+            "{other_rid}\t9.00\t140.00\t115.00\t18.00\t12.50\t2\t4\t0"
+        )));
+        if unknown_aid != known_aid {
+            assert!(
+                !house_out.contains("999.00"),
+                "undiscovered region household economy must be hidden:\n{house_out}"
+            );
+        }
+
+        let house_own = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@house[own]{region,avg_wage,strikes}").unwrap(),
+        )
+        .expect("@house[own]");
+        assert!(house_own.contains(&format!("{own_rid}\t14.50\t1")));
+        assert!(!house_own.contains(&format!("{other_rid}\t")));
+
+        let house_foreign = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@wages[!own]{region,drain_out}").unwrap(),
+        )
+        .expect("@wages[!own]");
+        assert!(house_foreign.contains(&format!("{other_rid}\t4")));
+        assert!(!house_foreign.contains(&format!("{own_rid}\t")));
+
+        // 3. @convoy.bullion and @work.striking fields
+        let convoy_bullion = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@convoy{id,bullion}").unwrap(),
+        )
+        .expect("@convoy bullion");
+        assert!(convoy_bullion.contains("501\ttrue"));
+        assert!(convoy_bullion.contains("502\tfalse"));
+
+        let work_strike = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt(&format!("@work[id={strike_wp_id}]{{id,striking}}")).unwrap(),
+        )
+        .expect("@work striking");
+        assert!(work_strike.contains(&format!("{strike_wp_id}\ttrue")));
+
+        let work_calm = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt(&format!("@work[id={calm_wp_id}]{{id,striking}}")).unwrap(),
+        )
+        .expect("@work calm");
+        assert!(work_calm.contains(&format!("{calm_wp_id}\tfalse")));
+
+        // 4. All 3 new order verbs: extend_credit, call_loan, settle_clearing (positional + keyword)
+        let prog = format!(
+            concat!(
+                "! extend_credit({known_aid}, 500, 0.05); ",
+                "! extend_credit(debtor={known_aid}, limit=750); ",
+                "! call_loan({known_aid}); ",
+                "! call_loan(debtor={known_aid}); ",
+                "! settle_clearing({known_aid}); ",
+                "! settle_clearing(partner={known_aid})"
+            ),
+            known_aid = known_aid,
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse v2.4b stmt");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec v2.4b stmt");
+            assert!(
+                out.contains("queued"),
+                "expected queued order for `{raw}`, got: {out}"
+            );
+        }
+
+        let ext_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "extend_credit")
+            .collect();
+        assert_eq!(ext_orders.len(), 2);
+        assert_eq!(
+            ext_orders[0].params.get("debtor"),
+            Some(&FieldValue::Entity(known_aid))
+        );
+        assert_eq!(ext_orders[0].params.get("limit"), Some(&FieldValue::Float(500.0)));
+        assert_eq!(ext_orders[0].params.get("rate"), Some(&FieldValue::Float(0.05)));
+        assert_eq!(
+            ext_orders[1].params.get("debtor"),
+            Some(&FieldValue::Entity(known_aid))
+        );
+        assert_eq!(ext_orders[1].params.get("limit"), Some(&FieldValue::Float(750.0)));
+        assert!(ext_orders[1].params.get("rate").is_none());
+
+        let call_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "call_loan")
+            .collect();
+        assert_eq!(call_orders.len(), 2);
+        for co in call_orders {
+            assert_eq!(co.params.get("debtor"), Some(&FieldValue::Entity(known_aid)));
+        }
+
+        let settle_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "settle_clearing")
+            .collect();
+        assert_eq!(settle_orders.len(), 2);
+        for so in settle_orders {
+            assert_eq!(so.params.get("partner"), Some(&FieldValue::Entity(known_aid)));
+        }
+    }
+
+    #[test]
+    fn siltlang_v24c_economic_policy_and_license_blueprint() {
+        let (state, bundle) =
+            AppState::bootstrap("v24c_siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let actors: Vec<ActorId> = bundle.actors.values().map(|a| a.actor_id).collect();
+        let aid = actors[0];
+        let other_aid = actors[1];
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 40;
+
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        let other_rid = rt.engine.world.graph.actor_regions(other_aid)[0];
+
+        // 1. Economic standing policy: `p:coal_guard @r[own & coal < 30] -> prospect`
+        rt.engine
+            .world
+            .region_inventories
+            .entry(own_rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Coal, 8);
+
+        let pol_stmt = parse_siltlang_stmt("p:coal_guard @r[own & coal < 30] -> prospect")
+            .expect("parse p:coal_guard");
+        let pol_out = exec_stmt(&mut rt, aid, pol_stmt).expect("exec p:coal_guard");
+        assert!(
+            pol_out.contains("policy 'coal_guard' installed"),
+            "expected coal_guard installed, got: {pol_out}"
+        );
+        let pols = rt.engine.world.policies.get(&aid).expect("policy stored");
+        assert!(
+            pols.iter().any(|p| p.ast.name == "coal_guard"
+                && p.ast.actions.iter().any(|a| a.name == "prospect")),
+            "expected coal_guard policy with prospect action"
+        );
+
+        // Step 1 tick: PolicyV1 publishes stocks.coal into actor ledger & Phase 7 fires coal_guard
+        rt.engine.step_n(1);
+        assert!(
+            rt.engine.world.policy_traces.iter().any(|t| {
+                t.actor_id == aid && t.rule_name == "coal_guard" && t.outcome == "fired"
+            }),
+            "expected coal_guard policy to fire when stocks.coal < 30"
+        );
+        assert!(
+            rt.engine.world.pending_orders.iter().any(|o| {
+                o.actor_id == aid
+                    && o.verb == "prospect"
+                    && o.params.get("region") == Some(&FieldValue::Entity(own_rid))
+            }),
+            "expected coal_guard to enqueue a prospect order for {own_rid}"
+        );
+
+        // 2. Seed first contact, licensee coin, and owned blueprint #1 for license_blueprint
+        rt.engine.world.record_first_contact(
+            aid,
+            other_aid,
+            1,
+            64,
+            64,
+            other_rid,
+            "Licensing contact".into(),
+        );
+        rt.engine.world.record_region_discovery(aid, other_rid);
+        rt.engine
+            .world
+            .currencies
+            .entry(other_aid)
+            .or_insert_with(|| CurrencyState::new(other_aid, format!("C{}", other_aid.0)))
+            .treasury_coin = 800.0;
+        rt.engine.world.tech_blueprints.clear();
+        rt.engine.world.tech_blueprints.push(TechBlueprint {
+            id: 1,
+            code: "edge_tool:iron".into(),
+            name: "Tempered Iron Edge".into(),
+            domain: TechDomain::Toolcraft,
+            couplers: vec![Coupler::EdgeTool {
+                mat: MaterialKind::Iron,
+            }],
+            inventor_person_id: None,
+            inventor_name: "Master Smith".into(),
+            origin_region_id: own_rid,
+            origin_actor_id: Some(aid),
+            discovered_tick: 1,
+            minted_skill_id: 0,
+            minted_skill_name: "Iron Toolcraft".into(),
+            power_watts: 0,
+            grid_watts: 0,
+            efficiency_pct: 80,
+            reliability_pct: 90,
+            rolling_factor_x10: 10,
+            adopted_workplaces: 1,
+            codex_archive_id: None,
+            known_by_actors: vec![aid],
+        });
+
+        // 3. Exercise positional, alias, keyword, and @tech selector forms of license_blueprint
+        let prog = format!(
+            concat!(
+                "! license_blueprint(1, {other_aid}, 200); ",
+                "! license(1, {other_aid}); ",
+                "! license_blueprint(bp_id=1, to={other_aid}, price=180); ",
+                "! license_blueprint(blueprint_id=1, to_actor={other_aid}); ",
+                "! license_blueprint(id=1, target={other_aid}, price=250); ",
+                "@tech[id=1] ! license_blueprint({other_aid}, 200)"
+            ),
+            other_aid = other_aid,
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse v24c license stmt");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec v24c license stmt");
+            assert!(
+                out.contains("license_blueprint") && out.contains("queued"),
+                "expected queued license_blueprint for `{raw}`, got: {out}"
+            );
+        }
+
+        let lic_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "license_blueprint")
+            .collect();
+        assert_eq!(lic_orders.len(), 6, "expected 6 queued license_blueprint orders");
+        assert_eq!(lic_orders[0].params.get("blueprint_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            lic_orders[0].params.get("to_actor"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert_eq!(lic_orders[0].params.get("price"), Some(&FieldValue::Float(200.0)));
+
+        assert_eq!(lic_orders[1].params.get("blueprint_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            lic_orders[1].params.get("to_actor"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert!(lic_orders[1].params.get("price").is_none());
+
+        assert_eq!(lic_orders[2].params.get("blueprint_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            lic_orders[2].params.get("to_actor"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert_eq!(lic_orders[2].params.get("price"), Some(&FieldValue::Float(180.0)));
+
+        assert_eq!(lic_orders[3].params.get("blueprint_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            lic_orders[3].params.get("to_actor"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert!(lic_orders[3].params.get("price").is_none());
+
+        assert_eq!(lic_orders[4].params.get("blueprint_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            lic_orders[4].params.get("to_actor"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert_eq!(lic_orders[4].params.get("price"), Some(&FieldValue::Float(250.0)));
+
+        assert_eq!(lic_orders[5].params.get("blueprint_id"), Some(&FieldValue::Int(1)));
+        assert_eq!(
+            lic_orders[5].params.get("to_actor"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert_eq!(lic_orders[5].params.get("price"), Some(&FieldValue::Float(200.0)));
+
+        // 4. Execute the @tech[id=1] license_blueprint order end-to-end through TechV2Module
+        let last_lic = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .rfind(|o| o.verb == "license_blueprint")
+            .cloned()
+            .expect("last license_blueprint order");
+        rt.engine
+            .world
+            .pending_orders
+            .retain(|o| o.verb != "license_blueprint");
+        rt.engine.world.pending_orders.push(last_lic);
+        rt.engine.step_n(1);
+
+        assert!(
+            rt.engine.world.tech_blueprints[0]
+                .known_by_actors
+                .contains(&other_aid),
+            "expected licensee {other_aid} to receive blueprint #1"
+        );
+        assert!(
+            rt.engine.bus.history.iter().any(|ev| {
+                ev.payload.get("kind").and_then(|v| v.as_str()) == Some("blueprint_licensed")
+                    && ev.payload.get("blueprint_id").and_then(|v| v.as_u64()) == Some(1)
+            }),
+            "expected blueprint_licensed chronicle event after stepping license_blueprint order"
+        );
     }
 }

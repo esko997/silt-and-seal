@@ -370,23 +370,24 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.token,
                 [
                     "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @goods[own]{region,commodity,stock,spot,trend}; @convoy[own]{id,commodity,qty,from,to,mode}; @clearing{pair,net_a,fx_ab,shipments}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @goods[own]{region,commodity,stock,spot,trend}; @convoy[own]{id,commodity,qty,from,to,mode}; @clearing{pair,net_a,fx_ab,shipments}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}; @land[own]{id,name,x,y,radius,contested}; @river[own]{region,river,flow,effluent,tenure}; @credit[own]{creditor,debtor,principal,limit,frozen}",
                 ],
             )
             if len(brief_x) > 5200:
                 brief_x = brief_x[:5200] + "\n...[snapshot truncated for brevity]..."
-            v23_hint = (
-                "V2.3 HINTS: `! prospect(eN)` deepens depleted/low local seams (Tools+Timber+40 coin); "
-                "`! claim_seam(seam_id)` claims scouted unclaimed central wilderness seams for ore extraction; "
-                "`! mint_coin(region, metal, amt)` mints coin when treasury is low and physical metal is stocked; "
-                "`! future(buy|sell, region, commodity, qty, 36)` hedges/trades seasonal price spreads.\n"
+            v24_hint = (
+                "V2.4 HINTS: `! claim_land(x, y, radius?, \"Name\")` stakes territory (overlaps spark disputes); "
+                "`! found_city(x, y, \"Name\", from?)` / `! found_fob(x, y, \"Name\", from?)` sends settlers when crowded or near rich seams/bridges; "
+                "`! land_rights(eN, commons|freehold|guild_charter|crown_lease)` sets tenure.\n"
+                "FINANCE & AUTOMATION: `! extend_credit(eA, limit, rate)` / `! call_loan(eA)` / `! settle_clearing(eA)` manage credit & bullion; "
+                "`! license_blueprint(bp_id, eA, price)` sells tech; install economic `p:`/`fsm:` triggers (e.g. `p:coal_guard @r[own] coal < 30 -> prospect`) alongside `! prospect`, `! claim_seam`, `! mint_coin`, `! future`.\n"
             )
             boot_brief = (
                 f"WAKE TRIGGER:\n{wake_note}\n\n"
                 f"=== silt status ===\n{status_out}\n\n"
                 f"=== silt x v2 snapshot ===\n{brief_x}\n\n"
                 f"=== silt archive list ===\n{archive_out}\n\n"
-                f"{v23_hint}"
+                f"{v24_hint}"
             )
         else:
             _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
@@ -401,20 +402,16 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
     steward_hint = (
-        "\nSTEWARD V2.3 ORDERS (Exploration, Closed Physical Economy, Living Earth, Guilds, Physical Tech & Levies):\n"
-        "Inspect `@bio[own]`, `@work[own]`, `@goods[own]`, `@convoy[own]`, `@clearing`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam{id,name,kind,x,y,richness}` for geology and `@futures{id,region,commodity,side,qty,strike,maturity,pnl}` for open forwards). "
-        "Wilderness exploration, seams & corridors: your realm starts isolated with `@r[!own]` empty — send scouts with `! scout(eN, center)` / `! scout(eN, se)` / `! scout(eN, x, y)` to find mineral seams and make First Contact, `! claim_seam(seam_id)` on scouted unclaimed central seams to extract ore, `! prospect(eN)` to deepen depleted/low local seams, and `! build_corridor(e_own, e_discovered)` to blaze roads/bridges. "
-        "Closed economy, minting, trade & futures (zero thin-air goods; boilers/engines burn coal/refined_fuel and `! prototype` consumes real warehouse stock): "
-        "`! mint_coin(region, salvage_alloy|copper_wire|copper_ore|iron_ingot, amt)` (mint metal-backed coin when treasury is low & lift FX), "
-        "`! ship_good(from_eN, to_eM, commodity, qty)` or shorthand `! ship_good(to_eM, commodity, qty)` (dispatch commodity convoy along corridors), "
-        "`! tariff_good(commodity, rate)`, `! embargo(eActor, commodity|all)`, `! export_floor(eN, commodity, min_stock)`, "
-        "and `! future(buy|sell, region, commodity, qty, 36)` (hedge/trade seasonal price spreads). "
+        "\nSTEWARD V2.4 ORDERS (Frontier Claims, Rivers, Credit, Closed Physical Economy, Living Earth, Guilds, Physical Tech & Levies):\n"
+        "Inspect `@bio[own]`, `@work[own]`, `@goods[own]`, `@convoy[own]`, `@clearing`, `@land[own]`, `@river[own]`, `@credit[own]`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam`, `@pioneer`, `@house[own]`, and `@futures` as needed). "
+        "Wilderness, frontier & borders: send scouts with `! scout(eN, center|se|x,y)` to find seams and make First Contact, `! claim_seam(seam_id)` on central seams, `! prospect(eN)` on depleted seams, `! build_corridor(e_own, e_discovered)` for roads/bridges, `! claim_land(x, y, radius?, \"Name\")` to stake territory, `! found_city`/`! found_fob(x, y, \"Name\", from?)` when crowded or near rich seams/bridges, and `! land_rights(eN, commons|freehold|guild_charter|crown_lease)` for tenure. "
+        "Closed economy, credit, minting & futures (zero thin-air goods): "
+        "`! mint_coin(region, salvage_alloy|copper_wire|copper_ore|iron_ingot, amt)`, `! extend_credit(eA, limit, rate)`, `! call_loan(eA)`, `! settle_clearing(eA)`, "
+        "`! ship_good(from_eN, to_eM, commodity, qty)`, `! tariff_good(commodity, rate)`, `! embargo(eActor, commodity|all)`, `! export_floor(eN, commodity, min_stock)`, `! future(buy|sell, region, commodity, qty, 36)`, and economic `p:`/`fsm:` triggers (`coal`, `iron`, `copper`, `oil`, `grain`, `tools`, `fx`, `clearing_net`, `disputes`, `effluent`, `strikes` -> `prospect`, `mint_coin`, `export_floor`, `settle_clearing`, `raise_levy`). "
         "Grounded orders: `! plant_reeds(eN)`, `! healers(eN)`, `! quarantine(eN)`, `! festival(eN)`, "
-        "`@r[id=eN] ! repair(2)` (on `sym:sluice_groan`), `! settle(eN)` (100 coin frontier charter), "
-        "`! found_guild(code, Name, eN, wit|dexterity|strength|attunement|presence)` (mint a custom skill guild), "
-        "`! prototype(eN, freight_cart|watermill|hydro_dynamo|steam_piston|steam_dynamo|combustion_engine|electric_motor|blast_furnace)` "
-        "(or custom coupler chains like `heat_vessel:coal:iron, pressure_to_torque:steam:iron`), "
-        "`! adopt_blueprint(bp_id, eN)`, and when diplomacy fails `! raise_levy(eN, count, target_eM)` / `! demobilize(id)`.\n"
+        "`@r[id=eN] ! repair(2)`, `! settle(eN)`, `! found_guild(code, Name, eN, wit|dexterity|strength|attunement|presence)`, "
+        "`! prototype(eN, freight_cart|watermill|hydro_dynamo|steam_piston|steam_dynamo|combustion_engine|electric_motor|blast_furnace)`, "
+        "`! adopt_blueprint(bp_id, eN)`, `! license_blueprint(bp_id, to_actor, price)`, and when diplomacy fails `! raise_levy(eN, count, target_eM)` / `! demobilize(id)`.\n"
         if use_siltlang and not is_exile
         else ""
     )

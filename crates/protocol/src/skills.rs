@@ -298,4 +298,6 @@ pub struct Workplace {
     pub total_produced: u64,
     pub active_tech_name: Option<String>,
     pub recent_log: Vec<String>,
+    #[serde(default)]
+    pub striking_until_tick: u64,
 }

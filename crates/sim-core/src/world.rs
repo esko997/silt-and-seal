@@ -276,6 +276,48 @@ pub struct WorldState {
     /// Global closed-loop physical conservation counters.
     #[serde(default)]
     pub global_conservation: ConservationCounters,
+    /// Sovereign territorial land claims stamped on the contiguous 256x256 world map.
+    #[serde(default)]
+    pub land_claims: Vec<LandClaim>,
+    /// Active border disputes where rival sovereign land claims overlap.
+    #[serde(default)]
+    pub border_disputes: Vec<BorderDispute>,
+    /// Regional land tenure governance mode per Region.
+    #[serde(default)]
+    pub region_tenure: BTreeMap<RegionId, LandTenure>,
+    /// Active pioneer convoys marching to found new frontier settlements.
+    #[serde(default)]
+    pub pioneer_convoys: Vec<PioneerConvoy>,
+    /// Per-river watershed hydrology summaries.
+    #[serde(default)]
+    pub river_hydrology: Vec<RiverHydrologyState>,
+    /// Per-region hydrological metrics along local river corridors.
+    #[serde(default)]
+    pub region_river_metrics: BTreeMap<RegionId, RegionRiverMetrics>,
+    /// Cumulative transit tolls collected per sovereign actor.
+    #[serde(default)]
+    pub transit_tolls_collected: BTreeMap<ActorId, f64>,
+    /// Cumulative border/embargo smuggling incidents recorded across the world.
+    #[serde(default)]
+    pub smuggling_incidents: u64,
+    /// Active and settled sovereign bilateral credit lines between actors.
+    #[serde(default)]
+    pub bilateral_credits: Vec<BilateralCreditLine>,
+    /// Sovereign actor whose currency currently serves as global reserve currency, if any.
+    #[serde(default)]
+    pub reserve_currency_actor: Option<ActorId>,
+    /// Per-region household wage, spending, tax, savings, strike, and brain-drain summaries.
+    #[serde(default)]
+    pub household_economies: BTreeMap<RegionId, HouseholdEconomySummary>,
+    /// Cumulative bullion-backed international settlement convoys completed.
+    #[serde(default)]
+    pub bullion_settlements_total: u64,
+    /// Cumulative workplace strike events triggered across the world.
+    #[serde(default)]
+    pub strikes_total: u64,
+    /// Cumulative skilled-worker brain-drain migrations across regions.
+    #[serde(default)]
+    pub brain_drain_total: u64,
 }
 
 impl WorldState {
@@ -343,6 +385,20 @@ impl WorldState {
             futures_contracts: Vec::new(),
             minting_ledger: Vec::new(),
             global_conservation: ConservationCounters::default(),
+            land_claims: Vec::new(),
+            border_disputes: Vec::new(),
+            region_tenure: BTreeMap::new(),
+            pioneer_convoys: Vec::new(),
+            river_hydrology: Vec::new(),
+            region_river_metrics: BTreeMap::new(),
+            transit_tolls_collected: BTreeMap::new(),
+            smuggling_incidents: 0,
+            bilateral_credits: Vec::new(),
+            reserve_currency_actor: None,
+            household_economies: BTreeMap::new(),
+            bullion_settlements_total: 0,
+            strikes_total: 0,
+            brain_drain_total: 0,
         }
     }
 
@@ -553,6 +609,84 @@ impl WorldState {
         hasher.update(self.global_conservation.sunk_consumed.to_le_bytes());
         hasher.update(self.global_conservation.minted_metal.to_le_bytes());
         hasher.update(self.global_conservation.in_transit.to_le_bytes());
+        hasher.update((self.land_claims.len() as u64).to_le_bytes());
+        for lc in &self.land_claims {
+            hasher.update((lc.id as u64).to_le_bytes());
+            hasher.update(lc.actor_id.0.to_le_bytes());
+            hasher.update((lc.x as u64).to_le_bytes());
+            hasher.update((lc.y as u64).to_le_bytes());
+            hasher.update([lc.radius, lc.is_contested as u8]);
+            hasher.update(lc.contested_by.map(|a| a.0).unwrap_or(0).to_le_bytes());
+        }
+        hasher.update((self.border_disputes.len() as u64).to_le_bytes());
+        for bd in &self.border_disputes {
+            hasher.update((bd.id as u64).to_le_bytes());
+            hasher.update((bd.overlap_tiles as u64).to_le_bytes());
+            hasher.update((bd.tension_bonus as i64).to_le_bytes());
+        }
+        hasher.update((self.region_tenure.len() as u64).to_le_bytes());
+        for (&rid, tenure) in &self.region_tenure {
+            hasher.update(rid.0.to_le_bytes());
+            hasher.update(tenure.code().as_bytes());
+        }
+        hasher.update((self.pioneer_convoys.len() as u64).to_le_bytes());
+        for pc in &self.pioneer_convoys {
+            let qx = (pc.x * 16.0).round() as i64;
+            let qy = (pc.y * 16.0).round() as i64;
+            hasher.update((pc.id as u64).to_le_bytes());
+            hasher.update(qx.to_le_bytes());
+            hasher.update(qy.to_le_bytes());
+            hasher.update((pc.settler_person_ids.len() as u64).to_le_bytes());
+            hasher.update((pc.timber as u64).to_le_bytes());
+            hasher.update((pc.stone as u64).to_le_bytes());
+            hasher.update((pc.tools as u64).to_le_bytes());
+            hasher.update((pc.food as u64).to_le_bytes());
+        }
+        hasher.update((self.river_hydrology.len() as u64).to_le_bytes());
+        for rh in &self.river_hydrology {
+            hasher.update([rh.river_id]);
+            hasher.update((rh.length_tiles as u64).to_le_bytes());
+            hasher.update(((rh.headwater_flow * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((rh.avg_effluent * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((rh.avg_salinity * 1000.0).round() as i64).to_le_bytes());
+        }
+        hasher.update((self.region_river_metrics.len() as u64).to_le_bytes());
+        for (&rid, rm) in &self.region_river_metrics {
+            hasher.update(rid.0.to_le_bytes());
+            hasher.update([rm.river_id, rm.river_pos_pct]);
+            hasher.update(((rm.water_flow * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((rm.effluent * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((rm.upstream_draw * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((rm.pathogen_inflow * 1000.0).round() as i64).to_le_bytes());
+        }
+        hasher.update((self.transit_tolls_collected.len() as u64).to_le_bytes());
+        for (&aid, &tolls) in &self.transit_tolls_collected {
+            hasher.update(aid.0.to_le_bytes());
+            hasher.update(((tolls * 1000.0).round() as i64).to_le_bytes());
+        }
+        hasher.update(self.smuggling_incidents.to_le_bytes());
+        hasher.update((self.bilateral_credits.len() as u64).to_le_bytes());
+        for bc in &self.bilateral_credits {
+            hasher.update((bc.id as u64).to_le_bytes());
+            hasher.update(bc.creditor_actor_id.0.to_le_bytes());
+            hasher.update(bc.debtor_actor_id.0.to_le_bytes());
+            hasher.update(((bc.principal * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((bc.interest_rate_per_season * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((bc.credit_limit * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(bc.issued_tick.to_le_bytes());
+            hasher.update(bc.due_tick.to_le_bytes());
+            hasher.update([bc.frozen as u8, bc.defaulted as u8]);
+        }
+        hasher.update([self.reserve_currency_actor.is_some() as u8]);
+        hasher.update(
+            self.reserve_currency_actor
+                .map(|a| a.0)
+                .unwrap_or(0)
+                .to_le_bytes(),
+        );
+        hasher.update(self.bullion_settlements_total.to_le_bytes());
+        hasher.update(self.strikes_total.to_le_bytes());
+        hasher.update(self.brain_drain_total.to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

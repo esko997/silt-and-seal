@@ -37,6 +37,8 @@ const state = {
   world: null,
   worldOverview: null, // latest /v1/spectator/worldmap/overview
   worldOverlay: "none", // "none" | "geology" | "ecology" | "power"
+  worldBordersOverlay: true, // [L: BORDERS] active by default
+  worldRiverOverlay: false, // [H: RIVERS] flow & effluent overlay
   worldFeatureCard: null, // pinned seam/herd inspection card in [WORLD 256×256]
   worldOverviewLastFetchMs: 0,
   worldOverviewLastTick: -1,
@@ -998,6 +1000,7 @@ async function fetchWorldOverview(force = false) {
       state.worldOverviewLastFetchMs = performance.now();
       state.worldOverviewLastTick = Number(ov.tick ?? currentTick);
       worldViewport?.setOverview(ov, state.world);
+      if (state.activeTab === "war") renderWarTab();
     }
     return ov;
   } catch {
@@ -1568,6 +1571,9 @@ function switchTab(name) {
   } else if (name === "war") {
     if (!state.conflictOverview) {
       fetchConflictOverview(true);
+    }
+    if (!state.worldOverview) {
+      fetchWorldOverview(true);
     }
     renderWarTab();
   } else if (name === "mint") {
@@ -2779,6 +2785,82 @@ function activeDfGrid() {
   return state.zoomedRegionId != null ? state.asciiSite : state.asciiMap;
 }
 
+function readViewportOverlayFlag(vp, propNames, fallback) {
+  if (vp) {
+    for (const key of propNames) {
+      if (typeof vp[key] === "boolean") return vp[key];
+    }
+  }
+  return Boolean(fallback);
+}
+
+function syncWorldLayerButtons() {
+  const bordersBtn = $("wm-toggle-borders");
+  const riversBtn = $("wm-toggle-rivers");
+  const vp = worldViewport;
+  const bordersOn = readViewportOverlayFlag(
+    vp,
+    ["showBordersOverlay", "showBorders", "bordersOverlay", "showLandClaims"],
+    state.worldBordersOverlay
+  );
+  const riversOn = readViewportOverlayFlag(
+    vp,
+    ["showRiverOverlay", "showRivers", "riverOverlay", "showHydrology"],
+    state.worldRiverOverlay
+  );
+  state.worldBordersOverlay = bordersOn;
+  state.worldRiverOverlay = riversOn;
+
+  if (bordersBtn) {
+    bordersBtn.classList.toggle("active", bordersOn);
+    bordersBtn.classList.toggle("wm-overlay-on", bordersOn);
+    bordersBtn.textContent = bordersOn ? "[L: BORDERS ON]" : "[L: BORDERS]";
+  }
+  if (riversBtn) {
+    riversBtn.classList.toggle("active", riversOn);
+    riversBtn.classList.toggle("wm-overlay-on", riversOn);
+    riversBtn.textContent = riversOn ? "[H: RIVERS ON]" : "[H: RIVERS]";
+  }
+}
+
+function toggleWorldBordersOverlay() {
+  const vp = ensureWorldViewport();
+  if (vp && typeof vp.toggleBordersOverlay === "function") {
+    const res = vp.toggleBordersOverlay();
+    state.worldBordersOverlay =
+      typeof res === "boolean"
+        ? res
+        : readViewportOverlayFlag(
+            vp,
+            ["showBordersOverlay", "showBorders", "bordersOverlay", "showLandClaims"],
+            !state.worldBordersOverlay
+          );
+  } else {
+    state.worldBordersOverlay = !state.worldBordersOverlay;
+  }
+  syncWorldLayerButtons();
+  renderWorldLegend();
+}
+
+function toggleWorldRiversOverlay() {
+  const vp = ensureWorldViewport();
+  if (vp && typeof vp.toggleRiverOverlay === "function") {
+    const res = vp.toggleRiverOverlay();
+    state.worldRiverOverlay =
+      typeof res === "boolean"
+        ? res
+        : readViewportOverlayFlag(
+            vp,
+            ["showRiverOverlay", "showRivers", "riverOverlay", "showHydrology"],
+            !state.worldRiverOverlay
+          );
+  } else {
+    state.worldRiverOverlay = !state.worldRiverOverlay;
+  }
+  syncWorldLayerButtons();
+  renderWorldLegend();
+}
+
 function updateWorldHud(camInfo) {
   const tierEl = $("wm-tier-pill");
   const coordsEl = $("wm-coords");
@@ -2821,6 +2903,7 @@ function updateWorldHud(camInfo) {
     pwrBtn.classList.toggle("active", overlay === "power");
     pwrBtn.textContent = overlay === "power" ? "[P: POWER ON]" : "[P: POWER]";
   }
+  syncWorldLayerButtons();
   renderWorldLegend();
 }
 
@@ -2860,6 +2943,15 @@ function renderWorldLegend() {
         <span><i class="wm-swatch" style="background:#4cf2f0"></i>Dynamo Turbine Hall</span>
         <span><i class="wm-swatch" style="background:#ff9d3b"></i>Steam Boiler House</span>
         <span><i class="wm-swatch" style="background:#e0a84b"></i>Cartwright &amp; Freight Carts</span>
+      </div>`;
+  } else if (state.worldRiverOverlay) {
+    el.classList.remove("hidden");
+    el.innerHTML = `
+      <div class="wm-leg-head">💧 RIVER HYDROLOGY · FLOW &amp; EFFLUENT</div>
+      <div class="wm-leg-items">
+        <span><i class="wm-swatch" style="background:#4ec7f0"></i>Clean Headwater Flow</span>
+        <span><i class="wm-swatch" style="background:#c9a64b"></i>Downstream Draw / Silt</span>
+        <span><i class="wm-swatch" style="background:#a665e8"></i>Industrial Effluent Plume</span>
       </div>`;
   } else {
     el.classList.add("hidden");
@@ -3094,7 +3186,7 @@ function ensureWorldViewport() {
         if (!state.worldFeatureCard) renderWorldHoverCard(null);
         if (bar) {
           bar.textContent =
-            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [R] Full World.";
+            "Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [L] Borders · [H] Rivers · [R] Full World.";
         }
         return;
       }
@@ -6509,14 +6601,38 @@ function renderMintTab() {
     econSectionsHtml = consHtml + clearingCardHtml + warehousesCardHtml + mintFuturesCardHtml;
   }
 
+  const creditsCount = Array.isArray(econ?.bilateral_credits) ? econ.bilateral_credits.length : 0;
+  const householdsCount = Array.isArray(econ?.household_economies) ? econ.household_economies.length : 0;
+
   el.innerHTML = `
     ${mintHint}
+    <div class="card">
+      <div class="card-head-row">
+        <h3>🏛 Reserve Currency, Bullion &amp; Macro Pulse</h3>
+        <span class="rail-count">${econ ? `T${fmtInt(econ.tick ?? curTick)}` : "awaiting economy"}</span>
+      </div>
+      <div class="mint-macro-strip" id="mint-macro-strip"></div>
+    </div>
     <div class="card">
       <div class="card-head-row">
         <h3><span class="tip-term" data-tip="fx_rate">Sovereign &amp; Syndicate Mints</span></h3>
         <span class="rail-count">${currencies.length} mint${currencies.length === 1 ? "" : "s"}</span>
       </div>
       <div class="mint-list">${mintRowsHtml}</div>
+    </div>
+    <div class="card">
+      <div class="card-head-row">
+        <h3>🤝 Bilateral Sovereign Credit Lines</h3>
+        <span class="rail-count">${creditsCount} line${creditsCount === 1 ? "" : "s"}</span>
+      </div>
+      <div class="mint-credit-list" id="mint-credit-list"></div>
+    </div>
+    <div class="card">
+      <div class="card-head-row">
+        <h3>🏠 Household Coin Velocity, Wages &amp; Labor</h3>
+        <span class="rail-count">${householdsCount} region${householdsCount === 1 ? "" : "s"}</span>
+      </div>
+      <div class="mint-households-list" id="mint-households-list"></div>
     </div>
     ${econSectionsHtml}
     <div class="card">
@@ -6556,6 +6672,131 @@ function renderMintTab() {
       </div>
     </div>
   `;
+
+  // Populate v2.4 [MINT] macro strip, bilateral credit lines & household coin velocity
+  const macroEl = $("mint-macro-strip");
+  if (macroEl) {
+    if (econ && typeof econ === "object") {
+      const reserveName = econ.reserve_currency_name || "None";
+      const hasReserve = Boolean(econ.reserve_currency_name);
+      const reserveCol =
+        econ.reserve_currency_actor != null ? actorColor(econ.reserve_currency_actor) : "#f0c451";
+      const bullionTotal = Number(econ.bullion_settlements_total ?? 0);
+      const tollsRaw = econ.transit_tolls;
+      const tollsTotal = Array.isArray(tollsRaw)
+        ? tollsRaw.reduce((acc, item) => acc + Number(item?.total_tolls ?? item?.tolls ?? 0), 0)
+        : tollsRaw && typeof tollsRaw === "object"
+        ? Object.values(tollsRaw).reduce((acc, v) => acc + Number(v ?? 0), 0)
+        : Number(tollsRaw ?? 0);
+      const smuggling = Number(econ.smuggling_incidents ?? 0);
+      const strikesTotal = Number(econ.strikes_total ?? 0);
+      const brainDrainTotal = Number(econ.brain_drain_total ?? 0);
+
+      macroEl.innerHTML = `
+        <div class="macro-pill ${hasReserve ? "macro-pill-reserve" : ""}" title="Reserve Currency Hegemon">
+          <span class="macro-pill-lbl">Reserve Hegemon</span>
+          <strong class="macro-pill-val" ${hasReserve ? `style="color:${esc(reserveCol)}"` : ""}>${hasReserve ? "★ " : ""}${esc(reserveName)}</strong>
+        </div>
+        <div class="macro-pill" title="Physical Bullion Clearing Settlements">
+          <span class="macro-pill-lbl">Bullion Settled</span>
+          <strong class="macro-pill-val" style="color:#ffe27a">${fmtInt(bullionTotal)}</strong>
+        </div>
+        <div class="macro-pill" title="Total Transit Tolls Collected Across Borders">
+          <span class="macro-pill-lbl">Transit Tolls</span>
+          <strong class="macro-pill-val">${fmtEconQty(tollsTotal)}c</strong>
+        </div>
+        <div class="macro-pill ${smuggling > 0 ? "macro-pill-warn" : ""}" title="Cross-Border Smuggling Incidents">
+          <span class="macro-pill-lbl">Smuggling</span>
+          <strong class="macro-pill-val ${smuggling > 0 ? "sem-warn" : ""}">${fmtInt(smuggling)}</strong>
+        </div>
+        <div class="macro-pill ${strikesTotal > 0 ? "macro-pill-crit" : ""}" title="Total Workplace Wage Strikes">
+          <span class="macro-pill-lbl">Strikes</span>
+          <strong class="macro-pill-val ${strikesTotal > 0 ? "sem-crit" : "sem-ok"}">${fmtInt(strikesTotal)}</strong>
+        </div>
+        <div class="macro-pill ${brainDrainTotal > 0 ? "macro-pill-warn" : ""}" title="Master Artisan Brain Drain Migrations">
+          <span class="macro-pill-lbl">Brain Drain</span>
+          <strong class="macro-pill-val ${brainDrainTotal > 0 ? "sem-warn" : ""}">${fmtInt(brainDrainTotal)}</strong>
+        </div>
+      `;
+    } else {
+      macroEl.innerHTML = `<div class="empty-hint">Awaiting reserve currency, bullion &amp; labor telemetry…</div>`;
+    }
+  }
+
+  const creditEl = $("mint-credit-list");
+  if (creditEl) {
+    const credits = Array.isArray(econ?.bilateral_credits) ? econ.bilateral_credits : [];
+    creditEl.innerHTML = credits.length
+      ? credits.map((bc) => {
+          const credCol = bc.creditor_actor_id != null ? actorColor(bc.creditor_actor_id) : "var(--ochre)";
+          const debtCol = bc.debtor_actor_id != null ? actorColor(bc.debtor_actor_id) : "var(--copper)";
+          const credName = bc.creditor_name || actorShortName(bc.creditor_actor_id);
+          const debtName = bc.debtor_name || actorShortName(bc.debtor_actor_id);
+          const principal = Number(bc.principal ?? 0);
+          const limit = Number(bc.credit_limit ?? 0);
+          const ratePct = (Number(bc.interest_rate_per_season ?? 0) * 100).toFixed(1);
+          const frozen = Boolean(bc.frozen);
+          const defaulted = Boolean(bc.defaulted);
+          const utilPct = limit > 0 ? Math.min(100, Math.round((principal / limit) * 100)) : 0;
+          return `
+            <div class="credit-line-card ${defaulted ? "credit-defaulted" : frozen ? "credit-frozen" : ""}">
+              <div class="credit-line-head">
+                <span class="credit-line-pair">
+                  <strong style="color:${esc(credCol)}">${esc(credName)}</strong>
+                  <span class="credit-arrow">→</span>
+                  <strong style="color:${esc(debtCol)}">${esc(debtName)}</strong>
+                </span>
+                <span class="credit-pills">
+                  ${defaulted ? `<span class="credit-status-pill csp-default">DEFAULTED</span>` : ""}
+                  ${frozen ? `<span class="credit-status-pill csp-frozen">FROZEN</span>` : ""}
+                  ${!frozen && !defaulted ? `<span class="credit-status-pill csp-active">${ratePct}%/s</span>` : ""}
+                </span>
+              </div>
+              <div class="credit-line-meta">
+                <span>Principal <b>${fmtEconQty(principal)}c</b> / Limit <b>${fmtEconQty(limit)}c</b> (${utilPct}%)</span>
+                <span>Rate <b>${ratePct}%</b>${bc.due_tick != null ? ` · Due T${fmtInt(bc.due_tick)}` : ""}</span>
+              </div>
+            </div>`;
+        }).join("")
+      : `<div class="empty-hint">No bilateral sovereign credit lines extended yet (use <code>! extend_credit</code>).</div>`;
+  }
+
+  const hhEl = $("mint-households-list");
+  if (hhEl) {
+    const households = Array.isArray(econ?.household_economies) ? econ.household_economies : [];
+    hhEl.innerHTML = households.length
+      ? households.map((he) => {
+          const rName = he.region_name || (he.region_id != null ? regionName(he.region_id) : "Region");
+          const avgWage = Number(he.avg_wage ?? 0);
+          const bazaar = Number(he.bazaar_spending ?? 0);
+          const tax = Number(he.tax_collected ?? 0);
+          const savings = Number(he.avg_savings ?? 0);
+          const striking = Number(he.striking_workplaces ?? 0);
+          const drainOut = Number(he.brain_drain_out ?? 0);
+          const drainIn = Number(he.brain_drain_in ?? 0);
+          const drainCls = drainOut > drainIn ? "sem-crit" : drainIn > drainOut ? "sem-ok" : "";
+          return `
+            <div class="household-econ-row ${striking > 0 ? "is-striking" : ""}">
+              <div class="hh-row-head">
+                <span class="hh-row-title">
+                  <strong>${esc(rName)}</strong>
+                  ${striking > 0 ? `<span class="strike-badge">STRIKE${striking > 1 ? ` ×${fmtInt(striking)}` : ""}</span>` : ""}
+                </span>
+                <span class="hh-row-right">
+                  <span class="hh-drain ${drainCls}" title="Master artisans lost / gained via brain drain">drain −${fmtInt(drainOut)}/+${fmtInt(drainIn)}</span>
+                  ${regionById(he.region_id) ? `<button type="button" class="jump-link" data-jump-region="${he.region_id}">[→ Town]</button>` : ""}
+                </span>
+              </div>
+              <div class="hh-row-metrics">
+                <span>Wage <b>${avgWage.toFixed(1)}c</b></span>
+                <span>Bazaar <b>${fmtEconQty(bazaar)}c</b></span>
+                <span>Tax <b>${fmtEconQty(tax)}c</b></span>
+                <span>Savings <b>${savings.toFixed(1)}c</b></span>
+              </div>
+            </div>`;
+        }).join("")
+      : `<div class="empty-hint">Awaiting household coin velocity, wages &amp; strike telemetry…</div>`;
+  }
 
   for (const th of el.querySelectorAll("th[data-mint-sort]")) {
     th.onclick = () => {
@@ -7248,8 +7489,23 @@ function renderWarTab() {
     "Track mobilized citizen levies, physical supply convoys along basin roads, chokepoint skirmishes, and how trade, ecology & crises drift each settlement's ideology."
   );
 
+  const overview = state.worldOverview;
+  const borderDisputes = Array.isArray(overview?.border_disputes)
+    ? overview.border_disputes
+    : Array.isArray(conflict?.border_disputes)
+    ? conflict.border_disputes
+    : [];
+  const landClaims = Array.isArray(overview?.land_claims) ? overview.land_claims : [];
+
   el.innerHTML = `
     ${warHint}
+    <div class="card war-section">
+      <div class="card-head-row">
+        <h3>⚑ Active Border Disputes &amp; Land Claims</h3>
+        <span class="rail-count">${borderDisputes.length} dispute${borderDisputes.length === 1 ? "" : "s"} · ${landClaims.length} claim${landClaims.length === 1 ? "" : "s"}</span>
+      </div>
+      <div class="war-disputes-list" id="war-disputes-list"></div>
+    </div>
     <div class="card war-section">
       <div class="card-head-row">
         <h3>⚔ Active Citizen Levies &amp; Supply Trains</h3>
@@ -7273,6 +7529,46 @@ function renderWarTab() {
       <div class="war-ideologies-list">${ideologiesHtml}</div>
     </div>
   `;
+
+  const disputesEl = $("war-disputes-list");
+  if (disputesEl) {
+    if (borderDisputes.length) {
+      disputesEl.innerHTML = borderDisputes.map((bd) => {
+        const nameA = bd.actor_a_name || actorShortName(bd.actor_a);
+        const nameB = bd.actor_b_name || actorShortName(bd.actor_b);
+        const colA = bd.actor_a != null ? actorColor(bd.actor_a) : "#e2584f";
+        const colB = bd.actor_b != null ? actorColor(bd.actor_b) : "#f0c451";
+        const overlap = Number(bd.overlap_tiles ?? 0);
+        const tension = Number(bd.tension_bonus ?? 0);
+        const dx = Number(bd.x ?? 128);
+        const dy = Number(bd.y ?? 128);
+        return `
+          <article class="border-dispute-card">
+            <div class="border-dispute-head">
+              <span class="border-dispute-pair">
+                <strong style="color:${esc(colA)}">${esc(nameA)}</strong>
+                <span class="border-dispute-vs">vs</span>
+                <strong style="color:${esc(colB)}">${esc(nameB)}</strong>
+              </span>
+              <button type="button" class="jump-link war-fly-btn"
+                data-war-x="${dx}"
+                data-war-y="${dy}"
+                data-war-zoom="1.45"
+                data-war-label="${esc(`⚑ ${nameA} vs ${nameB} Dispute`)}">[JUMP]</button>
+            </div>
+            <div class="border-dispute-meta">
+              <span class="dispute-overlap-pill">◈ ${fmtInt(overlap)} overlap tile${overlap === 1 ? "" : "s"}</span>
+              ${tension > 0 ? `<span class="dispute-tension-pill">+${Math.round(tension)} tension</span>` : ""}
+              <span>(${Math.round(dx)}, ${Math.round(dy)})${bd.opened_tick != null ? ` · T${fmtInt(bd.opened_tick)}` : ""}</span>
+            </div>
+          </article>`;
+      }).join("");
+    } else if (landClaims.length) {
+      disputesEl.innerHTML = `<div class="empty-hint">${fmtInt(landClaims.length)} territorial land claim${landClaims.length === 1 ? "" : "s"} staked across the basin — no overlapping border disputes yet.</div>`;
+    } else {
+      disputesEl.innerHTML = `<div class="empty-hint">No active border disputes or territorial claims yet (use <code>! claim_land</code>).</div>`;
+    }
+  }
 
   for (const btn of el.querySelectorAll(".war-fly-btn[data-war-x]")) {
     btn.onclick = () => {
@@ -7528,6 +7824,10 @@ window.addEventListener("keydown", (ev) => {
       vp.toggleOverlay("ecology");
     } else if (ev.key === "p" || ev.key === "P") {
       vp.toggleOverlay("power");
+    } else if (ev.key === "l" || ev.key === "L") {
+      toggleWorldBordersOverlay();
+    } else if (ev.key === "h" || ev.key === "H") {
+      toggleWorldRiversOverlay();
     } else if (ev.key === "r" || ev.key === "R") {
       vp.resetCamera(true);
     } else if (ev.key === "+" || ev.key === "=") {
@@ -7670,6 +7970,13 @@ if ($("btn-wm-ecology")) {
 if ($("btn-wm-power")) {
   $("btn-wm-power").onclick = () => ensureWorldViewport()?.toggleOverlay("power");
 }
+if ($("wm-toggle-borders")) {
+  $("wm-toggle-borders").onclick = () => toggleWorldBordersOverlay();
+}
+if ($("wm-toggle-rivers")) {
+  $("wm-toggle-rivers").onclick = () => toggleWorldRiversOverlay();
+}
+syncWorldLayerButtons();
 if ($("btn-wm-zoom-in")) {
   $("btn-wm-zoom-in").onclick = () => ensureWorldViewport()?.zoomBy(1.45);
 }

@@ -8,6 +8,7 @@ pub mod epistemic_v1;
 pub mod logistics_v1;
 pub mod nonstate_v1;
 pub mod people_v1;
+pub mod policy_v1;
 pub mod politics_v1;
 pub mod pops_v1;
 pub mod tech_v2;
@@ -36,6 +37,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(politics_v1::PoliticsV1::default()),
         Box::new(archives_v1::ArchivesV1::default()),
         Box::new(epistemic_v1::EpistemicV1::default()),
+        Box::new(policy_v1::PolicyV1::default()),
     ]
 }
 
@@ -2334,20 +2336,38 @@ mod tests {
             }
         }
 
-        // v2.1: Only intra-faction home-corner corridors are pre-built at Tick 0 (no inter-faction roads!)
-        assert!(
-            wm.corridors.len() >= 4 && wm.corridors.len() < w.graph.routes.len(),
-            "expected >=4 intra-faction corridors and strictly fewer than total routes ({} vs {})",
-            wm.corridors.len(),
-            w.graph.routes.len()
-        );
+        // v2.1 / v2.4: Only intra-faction home-corner corridors are pre-built at Tick 0 (no inter-faction roads!)
+        let has_multi_town_factions = w
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .any(|a| w.graph.actor_regions(a.id).len() >= 2);
+        if has_multi_town_factions {
+            assert!(
+                wm.corridors.len() >= 4 && wm.corridors.len() < w.graph.routes.len(),
+                "expected >=4 intra-faction corridors and strictly fewer than total routes ({} vs {})",
+                wm.corridors.len(),
+                w.graph.routes.len()
+            );
+            assert!(road_or_bridge_tiles > 200, "expected stamped road corridors");
+        } else {
+            assert!(
+                wm.corridors.is_empty(),
+                "expected 0 pre-built inter-faction corridors in single-capital world, got {}",
+                wm.corridors.len()
+            );
+            assert!(
+                road_or_bridge_tiles >= 40,
+                "expected local settlement roads stamped ({road_or_bridge_tiles})"
+            );
+        }
         assert!(wm.corridors.iter().all(|c| {
             let oa = w.graph.region_controller.get(&c.from_region).copied().flatten();
             let ob = w.graph.region_controller.get(&c.to_region).copied().flatten();
             !c.tiles.is_empty() && c.length > 0 && oa.is_some() && oa == ob
         }));
         assert_eq!(w.built_corridors.len(), wm.corridors.len() * 2);
-        assert!(road_or_bridge_tiles > 200, "expected stamped road corridors");
 
         assert!(
             (24..=32).contains(&wm.herds.len()),
@@ -3501,6 +3521,7 @@ mod tests {
                 total_produced: 20,
                 active_tech_name: None,
                 recent_log: Vec::new(),
+                striking_until_tick: 0,
             });
         }
         grant_test_tech_prereqs(
@@ -3567,6 +3588,7 @@ mod tests {
                 total_produced: 4,
                 active_tech_name: None,
                 recent_log: Vec::new(),
+                striking_until_tick: 0,
             });
         }
         let max_x = e1.world.worldmap.width.saturating_sub(1) as i32;
@@ -4034,6 +4056,7 @@ mod tests {
                 total_produced: 16,
                 active_tech_name: None,
                 recent_log: Vec::new(),
+                striking_until_tick: 0,
             });
         }
         // Drain reg_b Workshop/Foundry stock so levy_b gets Improvised (100%)
@@ -4681,6 +4704,7 @@ mod tests {
                 total_produced: 0,
                 active_tech_name: None,
                 recent_log: Vec::new(),
+                striking_until_tick: 0,
             });
             mine_idx = Some(engine.world.workplaces.len() - 1);
         }
@@ -4715,6 +4739,7 @@ mod tests {
                 total_produced: 0,
                 active_tech_name: None,
                 recent_log: Vec::new(),
+                striking_until_tick: 0,
             });
             foundry_idx = Some(engine.world.workplaces.len() - 1);
         }
@@ -6208,5 +6233,2078 @@ mod tests {
         assert!(!stored_b.entries.contains_key("rival_reg"));
         assert!(!stored_b.entries.contains_key("rival_arc"));
         assert!(!stored_b.entries.contains_key("rival_site"));
+    }
+
+    #[test]
+    fn v24a_land_claim_overlapping_border_dispute_and_levy_seizure() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24a_land_claim", 92401, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let cap_a = engine.world.graph.actor_capital_region(actor_a).unwrap();
+        let cap_b = engine.world.graph.actor_capital_region(actor_b).unwrap();
+
+        // Give both actors coin and first contact so central wilderness claims are reachable
+        if let Some(c) = engine.world.currencies.get_mut(&actor_a) {
+            c.treasury_coin = 300.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&actor_b) {
+            c.treasury_coin = 300.0;
+        }
+        engine.world.record_first_contact(
+            actor_a,
+            actor_b,
+            0,
+            128,
+            124,
+            cap_b,
+            "Frontier claim contact".into(),
+        );
+        // Clear any existing overlapping claims near center
+        engine.world.land_claims.retain(|c| {
+            let dx = c.x as i32 - 128;
+            let dy = c.y as i32 - 124;
+            dx * dx + dy * dy > 45 * 45
+        });
+        engine.world.border_disputes.clear();
+
+        // 1. Actor A claims (124, 124) radius 16
+        let mut claim_a = BTreeMap::new();
+        claim_a.insert("x".into(), FieldValue::Int(124));
+        claim_a.insert("y".into(), FieldValue::Int(124));
+        claim_a.insert("radius".into(), FieldValue::Int(16));
+        claim_a.insert("name".into(), FieldValue::Text("Ironfork Claim".into()));
+        engine.submit_order(actor_a, "claim_land", claim_a);
+        engine.step_n(1);
+
+        let ca_id = engine
+            .world
+            .land_claims
+            .iter()
+            .find(|c| c.actor_id == actor_a && c.name == "Ironfork Claim")
+            .map(|c| c.id)
+            .expect("expected Ironfork Claim to be created");
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "land_claimed"
+            }),
+            "expected Notable land_claimed milestone"
+        );
+
+        // 2. Actor B claims overlapping (136, 124) radius 16 -> opens BorderDispute!
+        let mut claim_b = BTreeMap::new();
+        claim_b.insert("x".into(), FieldValue::Int(136));
+        claim_b.insert("y".into(), FieldValue::Int(124));
+        claim_b.insert("radius".into(), FieldValue::Int(16));
+        claim_b.insert("name".into(), FieldValue::Text("Ashridge Claim".into()));
+        engine.submit_order(actor_b, "claim_land", claim_b);
+        engine.step_n(1);
+
+        let dispute = engine
+            .world
+            .border_disputes
+            .iter()
+            .find(|d| {
+                (d.actor_a == actor_a && d.actor_b == actor_b)
+                    || (d.actor_a == actor_b && d.actor_b == actor_a)
+            })
+            .cloned()
+            .expect("expected overlapping rival claims to open a BorderDispute");
+        assert!(dispute.overlap_tiles > 0);
+        assert_eq!(dispute.tension_bonus, 18);
+
+        let ca = engine.world.land_claims.iter().find(|c| c.id == ca_id).unwrap();
+        assert!(ca.is_contested);
+        assert_eq!(ca.contested_by, Some(actor_b));
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "border_dispute_opened"
+            }),
+            "expected Notable border_dispute_opened milestone"
+        );
+
+        // Verify tension_score reflects border dispute (+18)
+        let cur_tick = engine.world.tick;
+        conflict_v2::update_ideologies(&mut engine.world, cur_tick);
+        assert!(
+            engine.world.region_ideologies[&cap_a].tension_score >= 18,
+            "expected active border dispute to raise regional tension"
+        );
+
+        // 3. Actor B raises a levy and marches within 8 tiles of (124, 124) -> seizes Ironfork Claim!
+        let mut levy_p = BTreeMap::new();
+        levy_p.insert("region".into(), FieldValue::Entity(cap_b));
+        levy_p.insert("count".into(), FieldValue::Int(4));
+        engine.submit_order(actor_b, "raise_levy", levy_p);
+        engine.step_n(1);
+
+        let levy = engine
+            .world
+            .levies
+            .iter_mut()
+            .find(|lv| lv.actor_id == actor_b && lv.status != LevyStatus::Demobilized)
+            .expect("expected active levy for actor_b");
+        levy.x = 126.0;
+        levy.y = 124.0;
+        levy.status = LevyStatus::HoldingChokepoint;
+        levy.route_tiles = vec![(126, 124)];
+        levy.route_idx = 0;
+
+        engine.step_n(1);
+
+        let seized = engine.world.land_claims.iter().find(|c| c.id == ca_id).unwrap();
+        assert_eq!(
+            seized.actor_id, actor_b,
+            "expected rival levy within 8 tiles to seize Ironfork Claim"
+        );
+        assert!(!seized.is_contested);
+        assert_eq!(seized.contested_by, None);
+        assert!(
+            engine
+                .world
+                .border_disputes
+                .iter()
+                .all(|d| d.claim_a_id != ca_id && d.claim_b_id != ca_id),
+            "expected border dispute resolved after claim seizure"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "claim_seized"
+            }),
+            "expected Notable claim_seized milestone"
+        );
+    }
+
+    #[test]
+    fn v24a_land_rights_tenure_updates_ideology_and_output() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24a_land_rights", 92402, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_a = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_a = engine.world.graph.actor_capital_region(actor_a).unwrap();
+
+        // Step 1 tick to seed initial region_ideologies
+        engine.step_n(1);
+        let prof_before = engine.world.region_ideologies[&cap_a].profile;
+
+        // 1. Enact GuildCharter -> commons_vs_guild +12, ecology_vs_industry +6
+        let mut p_guild = BTreeMap::new();
+        p_guild.insert("region".into(), FieldValue::Entity(cap_a));
+        p_guild.insert("tenure".into(), FieldValue::Text("guild_charter".into()));
+        engine.submit_order(actor_a, "land_rights", p_guild);
+        engine.step_n(1);
+
+        assert_eq!(
+            engine.world.region_tenure.get(&cap_a).copied(),
+            Some(LandTenure::GuildCharter)
+        );
+        let prof_guild = engine.world.region_ideologies[&cap_a].profile;
+        assert_eq!(
+            prof_guild.commons_vs_guild,
+            (prof_before.commons_vs_guild as i32 + 12).clamp(-100, 100) as i8
+        );
+        assert_eq!(
+            prof_guild.ecology_vs_industry,
+            (prof_before.ecology_vs_industry as i32 + 6).clamp(-100, 100) as i8
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "land_rights_enacted"
+            }),
+            "expected Notable land_rights_enacted milestone"
+        );
+
+        // 2. Enact Commons -> commons_vs_guild -10, ecology_vs_industry -6
+        let mut p_comm = BTreeMap::new();
+        p_comm.insert("region".into(), FieldValue::Entity(cap_a));
+        p_comm.insert("tenure".into(), FieldValue::Text("commons".into()));
+        engine.submit_order(actor_a, "land_rights", p_comm);
+        engine.step_n(1);
+
+        assert_eq!(
+            engine.world.region_tenure.get(&cap_a).copied(),
+            Some(LandTenure::Commons)
+        );
+        let prof_comm = engine.world.region_ideologies[&cap_a].profile;
+        assert_eq!(
+            prof_comm.commons_vs_guild,
+            (prof_guild.commons_vs_guild as i32 - 10).clamp(-100, 100) as i8
+        );
+        assert_eq!(
+            prof_comm.ecology_vs_industry,
+            (prof_guild.ecology_vs_industry as i32 - 6).clamp(-100, 100) as i8
+        );
+
+        // 3. Verify GuildCharter grants +1 processor throughput vs Freehold on an identical Bakery
+        let setup_bakery_engine = |tenure: LandTenure| -> (SimEngine, u32) {
+            let (w_i, b_i) = LegendsGenerator::generate("v24a_tenure_out", 92402, &cfg);
+            let mut eng = SimEngine::new(w_i, b_i, default_v1_modules());
+            let rid = eng
+                .world
+                .workplaces
+                .iter()
+                .find(|wp| wp.kind == WorkplaceKind::Bakery)
+                .map(|wp| wp.region_id)
+                .expect("expected a region with a Bakery");
+            let bakery_id = eng
+                .world
+                .workplaces
+                .iter()
+                .find(|wp| wp.region_id == rid && wp.kind == WorkplaceKind::Bakery)
+                .unwrap()
+                .id;
+            eng.world.worldmap.corridors.clear();
+            eng.world.built_corridors.clear();
+            eng.world.trade_convoys.clear();
+            for wp in &mut eng.world.workplaces {
+                if wp.region_id == rid && wp.id != bakery_id {
+                    wp.worker_ids.clear();
+                }
+            }
+            let pid = eng
+                .world
+                .people
+                .iter()
+                .find(|p| p.alive && p.region_id == rid)
+                .unwrap()
+                .id;
+            for p in &mut eng.world.people {
+                if p.region_id == rid {
+                    p.workplace_id = if p.id == pid { Some(bakery_id) } else { None };
+                }
+            }
+            if let Some(wp) = eng.world.workplaces.iter_mut().find(|w| w.id == bakery_id) {
+                wp.worker_ids = vec![pid];
+                wp.wage_offer = 45;
+            }
+            let inv = eng.world.region_inventories.entry(rid).or_default();
+            inv.stocks.clear();
+            inv.add(CommodityKind::Grain, 80);
+            eng.world.region_tenure.insert(rid, tenure);
+            eng.step_n(12);
+            (eng, bakery_id)
+        };
+
+        let (e_free, b_id) = setup_bakery_engine(LandTenure::Freehold);
+        let (e_guild, _) = setup_bakery_engine(LandTenure::GuildCharter);
+        let prod_free = e_free
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == b_id)
+            .unwrap()
+            .total_produced;
+        let prod_guild = e_guild
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == b_id)
+            .unwrap()
+            .total_produced;
+        assert_eq!(
+            prod_guild,
+            prod_free + 1,
+            "expected GuildCharter to grant +1 Bakery shift output over Freehold ({prod_free} vs {prod_guild})"
+        );
+    }
+
+    #[test]
+    fn v24a_found_city_and_fob_pioneer_convoy_strictly_conserves_people_and_goods() {
+        let cfg = LegendsConfig {
+            region_count: 8,
+            actor_count: 4,
+            prehistory_years: 250,
+        };
+        let (w, b) = LegendsGenerator::generate("v24a_pioneers", 92403, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_a = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_a = engine.world.graph.actor_capital_region(actor_a).unwrap();
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(cap_a)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+
+        // Deterministically find two valid dry sites >= 26 tiles from all settlements and each other, within 100 tiles of cap_a
+        let mut sites: Vec<(u16, u16)> = Vec::new();
+        for sy in (24..=232).step_by(4) {
+            for sx in (24..=232).step_by(4) {
+                let dx = sx as i32 - ax as i32;
+                let dy = sy as i32 - ay as i32;
+                let d2 = dx * dx + dy * dy;
+                if !(30 * 30..=96 * 96).contains(&d2) {
+                    continue;
+                }
+                if engine.world.worldmap.get_biome(sx, sy) == BIOME_RIVER_WATER {
+                    continue;
+                }
+                let far_existing = engine.world.worldmap.settlements.iter().all(|s| {
+                    let sdx = s.x as i32 - sx as i32;
+                    let sdy = s.y as i32 - sy as i32;
+                    sdx * sdx + sdy * sdy >= 28 * 28
+                });
+                let far_picked = sites.iter().all(|&(px, py)| {
+                    let pdx = px as i32 - sx as i32;
+                    let pdy = py as i32 - sy as i32;
+                    pdx * pdx + pdy * pdy >= 28 * 28
+                });
+                if far_existing && far_picked {
+                    sites.push((sx, sy));
+                    if sites.len() == 2 {
+                        break;
+                    }
+                }
+            }
+            if sites.len() == 2 {
+                break;
+            }
+        }
+        assert_eq!(sites.len(), 2, "expected 2 valid pioneer founding sites near capital");
+        let (city_x, city_y) = sites[0];
+        let (fob_x, fob_y) = sites[1];
+
+        // Stockpile construction materials, food, and coin in cap_a
+        {
+            let inv = engine.world.region_inventories.entry(cap_a).or_default();
+            inv.stocks.insert(CommodityKind::Timber, 60);
+            inv.stocks.insert(CommodityKind::Stone, 60);
+            inv.stocks.insert(CommodityKind::Tools, 30);
+            inv.stocks.insert(CommodityKind::Bread, 60);
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&actor_a) {
+            c.treasury_coin = 500.0;
+        }
+
+        // Step 1 tick so dispatch runs on tick 2 (away from tick-12 production shifts)
+        engine.step_n(1);
+
+        let regions_before = engine.world.graph.regions.len();
+        let in_transit_before = engine.world.global_conservation.in_transit;
+        let (t_before, s_before, tl_before, f_before) = {
+            let inv = &engine.world.region_inventories[&cap_a];
+            (
+                inv.get(CommodityKind::Timber),
+                inv.get(CommodityKind::Stone),
+                inv.get(CommodityKind::Tools),
+                inv.get(CommodityKind::Bread) + inv.get(CommodityKind::Grain),
+            )
+        };
+
+        // 1. Dispatch City pioneer convoy
+        let mut city_p = BTreeMap::new();
+        city_p.insert("x".into(), FieldValue::Int(city_x as i64));
+        city_p.insert("y".into(), FieldValue::Int(city_y as i64));
+        city_p.insert("name".into(), FieldValue::Text("New Siltport".into()));
+        city_p.insert("from".into(), FieldValue::Entity(cap_a));
+        engine.submit_order(actor_a, "found_city", city_p);
+        engine.step_n(1);
+
+        let city_cv = engine
+            .world
+            .pioneer_convoys
+            .iter()
+            .find(|c| c.target_name == "New Siltport")
+            .cloned()
+            .expect("expected New Siltport PioneerConvoy dispatched");
+        assert_eq!(city_cv.kind, PioneerKind::City);
+        assert_eq!(city_cv.settler_person_ids.len(), 10);
+        assert_eq!((city_cv.timber, city_cv.stone, city_cv.tools, city_cv.food), (12, 8, 4, 16));
+        assert_eq!(
+            engine.world.global_conservation.in_transit,
+            in_transit_before + 40,
+            "expected physical pioneer cargo added to global_conservation.in_transit"
+        );
+        {
+            let inv = &engine.world.region_inventories[&cap_a];
+            assert_eq!(inv.get(CommodityKind::Timber), t_before - 12);
+            assert_eq!(inv.get(CommodityKind::Stone), s_before - 8);
+            assert_eq!(inv.get(CommodityKind::Tools), tl_before - 4);
+            assert_eq!(
+                inv.get(CommodityKind::Bread) + inv.get(CommodityKind::Grain),
+                f_before - 16
+            );
+        }
+
+        // Step until New Siltport pioneer convoy arrives
+        for _ in 0..120 {
+            if !engine
+                .world
+                .pioneer_convoys
+                .iter()
+                .any(|c| c.target_name == "New Siltport")
+            {
+                break;
+            }
+            engine.step_n(1);
+        }
+        assert_eq!(engine.world.graph.regions.len(), regions_before + 1);
+        let new_city_rid = engine
+            .world
+            .graph
+            .regions
+            .values()
+            .find(|r| r.name == "New Siltport")
+            .map(|r| r.id)
+            .expect("expected New Siltport region created on arrival");
+        let city_citizens: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == new_city_rid)
+            .map(|p| p.id)
+            .collect();
+        assert!(
+            city_citizens.len() >= 8
+                && city_citizens
+                    .iter()
+                    .all(|pid| city_cv.settler_person_ids.contains(pid)),
+            "expected ONLY real pioneer settlers relocated to New Siltport (got {:?})",
+            city_citizens
+        );
+        assert!(
+            engine.world.region_inventories[&new_city_rid].get(CommodityKind::Timber) > 0,
+            "expected conserved timber delivered to New Siltport"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "city_founded"
+            }),
+            "expected Historic city_founded milestone"
+        );
+
+        // Top up cap_a stocks & coin before dispatching the second (FOB) expedition
+        {
+            let inv = engine.world.region_inventories.entry(cap_a).or_default();
+            inv.stocks.insert(CommodityKind::Timber, 40);
+            inv.stocks.insert(CommodityKind::Stone, 40);
+            inv.stocks.insert(CommodityKind::Tools, 20);
+            inv.stocks.insert(CommodityKind::Bread, 40);
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&actor_a) {
+            c.treasury_coin = 300.0;
+        }
+
+        // 2. Dispatch Forward Operating Base (FOB) pioneer convoy
+        let mut fob_p = BTreeMap::new();
+        fob_p.insert("x".into(), FieldValue::Int(fob_x as i64));
+        fob_p.insert("y".into(), FieldValue::Int(fob_y as i64));
+        fob_p.insert("name".into(), FieldValue::Text("Bastion North".into()));
+        fob_p.insert("from".into(), FieldValue::Entity(cap_a));
+        engine.submit_order(actor_a, "found_fob", fob_p);
+        engine.step_n(1);
+
+        let fob_cv = engine
+            .world
+            .pioneer_convoys
+            .iter()
+            .find(|c| c.target_name == "Bastion North")
+            .cloned()
+            .expect("expected Bastion North FOB PioneerConvoy dispatched");
+        assert_eq!(fob_cv.kind, PioneerKind::ForwardBase);
+        assert_eq!(fob_cv.settler_person_ids.len(), 6);
+        assert_eq!((fob_cv.timber, fob_cv.stone, fob_cv.tools, fob_cv.food), (8, 8, 3, 12));
+
+        for _ in 0..120 {
+            if !engine
+                .world
+                .pioneer_convoys
+                .iter()
+                .any(|c| c.target_name == "Bastion North")
+            {
+                break;
+            }
+            engine.step_n(1);
+        }
+        assert_eq!(engine.world.graph.regions.len(), regions_before + 2);
+        let new_fob_rid = engine
+            .world
+            .graph
+            .regions
+            .values()
+            .find(|r| r.name == "Bastion North")
+            .map(|r| r.id)
+            .expect("expected Bastion North region created on arrival");
+        assert_eq!(
+            engine.world.region_tenure.get(&new_fob_rid).copied(),
+            Some(LandTenure::CrownLease)
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "fob_founded"
+            }),
+            "expected Historic fob_founded milestone"
+        );
+        let fob_citizens: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == new_fob_rid)
+            .map(|p| p.id)
+            .collect();
+        assert!(
+            fob_citizens.len() >= 4
+                && fob_citizens
+                    .iter()
+                    .all(|pid| fob_cv.settler_person_ids.contains(pid)),
+            "FOB founding must strictly conserve real pioneer settlers (got {:?})",
+            fob_citizens
+        );
+    }
+
+    #[test]
+    fn v24a_connected_river_hydrology_propagates_upstream_effluent_downstream() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24a_hydrology", 92404, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        // Tick 1 seeds connected continental river hydrology
+        engine.step_n(1);
+        assert_eq!(
+            engine.world.river_hydrology.len(),
+            3,
+            "expected 3 continental rivers in river_hydrology"
+        );
+
+        let river = engine
+            .world
+            .river_hydrology
+            .iter()
+            .find(|r| r.affected_regions.len() >= 2)
+            .cloned()
+            .expect("expected at least one river connecting upstream and downstream settlements");
+        let up_rid = river.affected_regions[0];
+        let down_rid = *river.affected_regions.last().unwrap();
+        assert_ne!(up_rid, down_rid);
+        assert!(
+            engine.world.region_river_metrics[&up_rid].river_pos_pct
+                < engine.world.region_river_metrics[&down_rid].river_pos_pct,
+            "expected upstream settlement to have lower north-south river_pos_pct than downstream"
+        );
+
+        // Advance to tick 23, then seed heavy upstream foundries & symptomatic pathogen carriers
+        engine.step_n(22);
+
+        let up_anchor = engine
+            .world
+            .worldmap
+            .settlement_anchor(up_rid)
+            .cloned()
+            .unwrap();
+        let up_workers: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == up_rid)
+            .take(8)
+            .map(|p| p.id)
+            .collect();
+        assert!(up_workers.len() >= 8);
+
+        let mut next_wp_id = engine
+            .world
+            .workplaces
+            .iter()
+            .map(|w| w.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for k in 0..3usize {
+            engine.world.workplaces.push(Workplace {
+                id: next_wp_id,
+                name: format!("Upstream Foundry #{k}"),
+                kind: WorkplaceKind::Foundry,
+                region_id: up_rid,
+                x: up_anchor.x,
+                y: up_anchor.y,
+                owner_actor: up_anchor.controller_actor,
+                primary_skill_id: 1,
+                max_workers: 4,
+                worker_ids: vec![up_workers[k]],
+                wage_offer: 20,
+                input_item: Some("iron_ore".into()),
+                input_stock: 10,
+                output_item: "iron_ingot".into(),
+                output_stock: 0,
+                output_per_shift: 2,
+                total_produced: 0,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+                striking_until_tick: 0,
+            });
+            next_wp_id += 1;
+        }
+
+        let strain_id = engine
+            .world
+            .pathogen_strains
+            .keys()
+            .next()
+            .copied()
+            .unwrap_or_else(|| {
+                let id = 1u16;
+                engine.world.pathogen_strains.insert(
+                    id,
+                    PathogenStrain {
+                        id,
+                        name: "Silt-Ague".into(),
+                        parent_strain: None,
+                        born_tick: 0,
+                        origin_region: up_rid,
+                        waterborne: 70,
+                        airborne: 30,
+                        severity: 25,
+                        incubation_ticks: 4,
+                        shedding_ticks: 10,
+                        salt_hardy: false,
+                        total_cases: 6,
+                        active_cases: 6,
+                    },
+                );
+                id
+            });
+        for &pid in &up_workers {
+            if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == pid) {
+                p.infection_stage = InfectionStage::Symptomatic;
+                p.infection_strain = strain_id;
+                p.infection_timer = 20;
+            }
+        }
+        if let Some(bio) = engine.world.biospheres.get_mut(&down_rid) {
+            for cell in &mut bio.cells {
+                cell.pathogen_id = 0;
+                cell.pathogen_load = 0;
+            }
+        }
+
+        // Tick 24 runs refresh_river_hydrology and propagates upstream effluent & pathogens downstream
+        engine.step_n(1);
+
+        let up_m = &engine.world.region_river_metrics[&up_rid];
+        let down_m = &engine.world.region_river_metrics[&down_rid];
+        assert!(
+            down_m.effluent > 0.22 && down_m.effluent > up_m.effluent,
+            "expected upstream Foundry effluent to flow downstream (up={:.2}, down={:.2})",
+            up_m.effluent,
+            down_m.effluent
+        );
+        assert!(
+            down_m.water_flow <= up_m.water_flow,
+            "expected downstream water_flow ({:.2}) <= upstream ({:.2})",
+            down_m.water_flow,
+            up_m.water_flow
+        );
+        assert!(
+            down_m.pathogen_inflow > 0.15,
+            "expected upstream sick citizens to drive downstream pathogen_inflow > 0.15 (got {:.2})",
+            down_m.pathogen_inflow
+        );
+        assert!(
+            engine.world.biospheres[&down_rid]
+                .cells
+                .iter()
+                .any(|c| c.pathogen_load > 0),
+            "expected downstream BiosphereGrid canal to receive seeded pathogen load from river inflow"
+        );
+    }
+
+    #[test]
+    fn v24a_four_corners_single_capital_world_gen_and_transit_tolls() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24a_tolls", 92405, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(sovereigns.len(), 4, "expected 4 corner sovereigns");
+        assert!(
+            !engine.world.land_claims.is_empty(),
+            "expected initial home LandClaims seeded by worldmap_gen"
+        );
+        assert_eq!(
+            engine.world.region_tenure.len(),
+            engine.world.graph.regions.len(),
+            "expected every region seeded with initial LandTenure"
+        );
+
+        let seller = sovereigns[0];
+        let buyer = sovereigns[1];
+        let third = sovereigns[2];
+        let seller_cap = engine.world.graph.actor_capital_region(seller).unwrap();
+        let buyer_cap = engine.world.graph.actor_capital_region(buyer).unwrap();
+
+        // Establish contact & corridor between seller_cap and buyer_cap
+        engine.world.record_first_contact(
+            seller,
+            buyer,
+            0,
+            128,
+            44,
+            buyer_cap,
+            "Transit toll contact".into(),
+        );
+        engine.world.record_region_discovery(seller, buyer_cap);
+        engine.world.record_region_discovery(buyer, seller_cap);
+        let corr = sim_core::stamp_road_corridor(
+            &mut engine.world.worldmap,
+            92405,
+            seller_cap,
+            buyer_cap,
+            RouteKind::Road,
+        )
+        .expect("expected stamped corridor");
+        engine.world.built_corridors.insert((seller_cap, buyer_cap));
+        engine.world.built_corridors.insert((buyer_cap, seller_cap));
+
+        // Stamp a third-party owned river bridge in the middle of the corridor
+        assert!(corr.tiles.len() >= 10);
+        let mid_idx = corr.tiles.len() / 2;
+        let third_u16 = third.0 as u16;
+        let lo = mid_idx.saturating_sub(3);
+        let hi = (mid_idx + 3).min(corr.tiles.len() - 1);
+        for &(tx, ty) in &corr.tiles[lo..=hi] {
+            engine.world.worldmap.set_owner_actor(tx, ty, third_u16);
+        }
+        let (bx, by) = corr.tiles[mid_idx];
+        engine.world.worldmap.set_structure(bx, by, STRUCT_BRIDGE);
+        engine.world.worldmap.set_owner_actor(bx, by, third_u16);
+
+        // Zero taxes & armies and pin treasuries so only trade + transit tolls move coin
+        for rid in engine.world.graph.regions.keys().copied().collect::<Vec<_>>() {
+            engine.world.region_taxes.insert(rid, 0.0);
+        }
+        for army in engine.world.graph.armies.values_mut() {
+            army.active = false;
+        }
+        engine.world.trade_convoys.clear();
+        engine.world.global_conservation.in_transit = 0;
+
+        if let Some(c) = engine.world.currencies.get_mut(&seller) {
+            c.treasury_coin = 200.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&buyer) {
+            c.treasury_coin = 200.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&third) {
+            c.treasury_coin = 100.0;
+        }
+        engine
+            .world
+            .region_inventories
+            .entry(seller_cap)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::SalvageAlloy, 60);
+
+        let mut ship_p = BTreeMap::new();
+        ship_p.insert("from".into(), FieldValue::Entity(seller_cap));
+        ship_p.insert("to".into(), FieldValue::Entity(buyer_cap));
+        ship_p.insert("commodity".into(), FieldValue::Text("salvage_alloy".into()));
+        ship_p.insert("qty".into(), FieldValue::Int(10));
+        engine.submit_order(seller, "ship_good", ship_p);
+
+        // Step until state caravan arrives (stopping before next % 12 auto-dispatch skews coin sum)
+        for _ in 0..220 {
+            engine.step_n(1);
+            if engine
+                .world
+                .trade_convoys
+                .iter()
+                .all(|c| !(c.is_state_caravan && c.seller_actor_id == seller && c.buyer_actor_id == buyer))
+            {
+                break;
+            }
+        }
+
+        let collected = engine
+            .world
+            .transit_tolls_collected
+            .get(&third)
+            .copied()
+            .unwrap_or(0.0);
+        assert!(
+            collected > 0.0,
+            "expected third-party bridge/territory owner to collect transit tolls (got {collected:.2})"
+        );
+        assert!(
+            engine.world.currencies[&third].treasury_coin >= 100.0 + collected - 0.05,
+            "expected third-party treasury credited with transit toll"
+        );
+
+        // Part B: High-tariff smuggling (> 15% tariff) spawns smuggler convoy & increments smuggling_incidents
+        let smuggle_comm = CommodityKind::all()
+            .iter()
+            .copied()
+            .find(|&c| {
+                c.base_price() >= 3.0 && ((seller_cap.0 + buyer_cap.0 + c as u64) % 4 == 0)
+            })
+            .expect("expected a commodity matching deterministic smuggling hash");
+
+        // Isolate corridors so only seller_cap <-> buyer_cap trades
+        engine.world.worldmap.corridors.retain(|c| {
+            (c.from_region == seller_cap && c.to_region == buyer_cap)
+                || (c.from_region == buyer_cap && c.to_region == seller_cap)
+        });
+        engine.world.built_corridors.clear();
+        engine.world.built_corridors.insert((seller_cap, buyer_cap));
+        engine.world.built_corridors.insert((buyer_cap, seller_cap));
+        engine.world.trade_convoys.clear();
+
+        let mut tariff_p = BTreeMap::new();
+        tariff_p.insert("commodity".into(), FieldValue::Text(smuggle_comm.code().into()));
+        tariff_p.insert("rate".into(), FieldValue::Float(0.35));
+        engine.submit_order(buyer, "tariff_good", tariff_p);
+
+        if let Some(c) = engine.world.currencies.get_mut(&buyer) {
+            c.treasury_coin = 300.0;
+        }
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id == seller_cap {
+                wp.worker_ids.clear();
+            }
+        }
+        {
+            let inv = engine.world.region_inventories.entry(seller_cap).or_default();
+            inv.stocks.clear();
+            inv.stocks.insert(smuggle_comm, 80);
+        }
+        {
+            let inv = engine.world.region_inventories.entry(buyer_cap).or_default();
+            inv.stocks.clear();
+        }
+
+        let rem = 12 - (engine.world.tick % 12);
+        engine.step_n(rem);
+
+        assert!(
+            engine.world.smuggling_incidents > 0,
+            "expected high tariff (>15%) to trigger deterministic smuggling_incidents"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Minor
+                    && e.payload["kind"] == "smuggling_caravan"
+            }),
+            "expected Minor smuggling_caravan milestone event"
+        );
+    }
+
+    #[test]
+    fn v24b_clearing_house_bullion_settlement_convoy_reduces_net_balance() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24b_bullion", 92411, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 sovereigns");
+        let creditor = sovereigns[0];
+        let debtor = sovereigns[1];
+        let cred_cap = engine.world.graph.actor_capital_region(creditor).unwrap();
+        let debt_cap = engine.world.graph.actor_capital_region(debtor).unwrap();
+
+        engine.world.record_first_contact(
+            creditor,
+            debtor,
+            0,
+            128,
+            64,
+            debt_cap,
+            "Bullion clearing contact".into(),
+        );
+        engine.world.record_region_discovery(creditor, debt_cap);
+        engine.world.record_region_discovery(debtor, cred_cap);
+        sim_core::stamp_road_corridor(
+            &mut engine.world.worldmap,
+            92411,
+            debt_cap,
+            cred_cap,
+            RouteKind::Road,
+        );
+        engine.world.built_corridors.insert((debt_cap, cred_cap));
+        engine.world.built_corridors.insert((cred_cap, debt_cap));
+
+        engine.world.trade_convoys.clear();
+        engine.world.global_conservation.in_transit = 0;
+
+        // Seed a 300-coin clearing-house trade imbalance owed by debtor to creditor
+        let (actor_a, actor_b, pair_key) = if creditor <= debtor {
+            (creditor, debtor, format!("{}:{}", creditor.0, debtor.0))
+        } else {
+            (debtor, creditor, format!("{}:{}", debtor.0, creditor.0))
+        };
+        let (region_a, region_b, gross_a_to_b, gross_b_to_a, net_balance_a) =
+            if creditor == actor_a {
+                (cred_cap, debt_cap, 300.0, 0.0, 300.0)
+            } else {
+                (debt_cap, cred_cap, 0.0, 300.0, -300.0)
+            };
+        engine.world.clearing_houses.insert(
+            pair_key.clone(),
+            ClearingHouseRecord {
+                pair_key: pair_key.clone(),
+                actor_a,
+                actor_b,
+                region_a,
+                region_b,
+                gross_a_to_b,
+                gross_b_to_a,
+                net_balance_a,
+                fx_a_per_b: 1.0,
+                total_shipments: 1,
+                total_tariffs: 0.0,
+                last_settlement_tick: 0,
+            },
+        );
+        engine.world.bilateral_credits.push(BilateralCreditLine {
+            id: 1,
+            creditor_actor_id: creditor,
+            debtor_actor_id: debtor,
+            principal: 100.0,
+            interest_rate_per_season: 0.06,
+            credit_limit: 500.0,
+            issued_tick: 0,
+            due_tick: 180,
+            frozen: false,
+            defaulted: false,
+        });
+
+        // Stock debtor capital with SalvageAlloy bullion (25 coin/unit -> 12 units clears 300 coin)
+        for &rid in &[debt_cap, cred_cap] {
+            engine
+                .world
+                .region_inventories
+                .entry(rid)
+                .or_default()
+                .stocks
+                .clear();
+        }
+        engine
+            .world
+            .region_inventories
+            .entry(debt_cap)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::SalvageAlloy, 20);
+        // Prevent unrelated autonomous commercial convoys from distorting the clearing balance during transit
+        engine
+            .world
+            .trade_policies
+            .entry(creditor)
+            .or_default()
+            .embargo_all
+            .insert(debtor);
+        if let Some(c) = engine.world.currencies.get_mut(&creditor) {
+            c.treasury_coin = 0.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&debtor) {
+            c.treasury_coin = 0.0;
+        }
+
+        let mut settle_p = BTreeMap::new();
+        settle_p.insert("partner".into(), FieldValue::Entity(creditor));
+        engine.submit_order(debtor, "settle_clearing", settle_p);
+        engine.step_n(1);
+
+        let bullion_cv = engine
+            .world
+            .trade_convoys
+            .iter()
+            .find(|c| {
+                c.is_bullion_settlement
+                    && c.seller_actor_id == debtor
+                    && c.buyer_actor_id == creditor
+            })
+            .cloned()
+            .expect("expected physical bullion settlement convoy dispatched by settle_clearing");
+        assert_eq!(bullion_cv.commodity, CommodityKind::SalvageAlloy);
+        assert_eq!(bullion_cv.qty, 12);
+        assert!(
+            engine.world.global_conservation.in_transit >= 12,
+            "expected global_conservation.in_transit incremented for bullion convoy"
+        );
+
+        let convoy_id = bullion_cv.id;
+        for _ in 0..240 {
+            if !engine.world.trade_convoys.iter().any(|c| c.id == convoy_id) {
+                break;
+            }
+            engine.step_n(1);
+        }
+        assert!(
+            !engine.world.trade_convoys.iter().any(|c| c.id == convoy_id),
+            "expected bullion settlement convoy to arrive at creditor capital"
+        );
+        assert!(
+            engine.world.bullion_settlements_total >= 1,
+            "expected bullion_settlements_total >= 1"
+        );
+        assert!(
+            engine.world.clearing_houses[&pair_key].net_balance_a.abs() < 1.0,
+            "expected clearing house net_balance_a reduced to ~0 after 300-coin bullion arrival (got {:.2})",
+            engine.world.clearing_houses[&pair_key].net_balance_a
+        );
+        assert!(
+            engine.world.bilateral_credits[0].principal < 1.0,
+            "expected matching bilateral credit principal reduced by bullion settlement"
+        );
+        assert!(
+            engine.world.region_inventories[&cred_cap].imported_total >= 12,
+            "expected creditor warehouse to receive physical SalvageAlloy bullion"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "bullion_settled"
+            }),
+            "expected Notable bullion_settled milestone event"
+        );
+
+        // Verify Reserve Currency Hegemony crowns strong sovereign on 24-tick FX refresh
+        if let Some(c) = engine.world.currencies.get_mut(&creditor) {
+            c.purity = 1.0;
+            c.salvage_reserves = 2400.0;
+            c.money_supply = 1200.0;
+        }
+        let rem = 24 - (engine.world.tick % 24);
+        engine.step_n(rem);
+        assert_eq!(
+            engine.world.reserve_currency_actor,
+            Some(creditor),
+            "expected strong sovereign currency (fx >= 1.25, purity >= 0.90) crowned reserve_currency_actor"
+        );
+    }
+
+    #[test]
+    fn v24b_bilateral_credit_extend_call_loan_default_and_collateral_freeze() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24b_credit", 92412, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 sovereigns");
+        let creditor = sovereigns[0];
+        let debtor = sovereigns[1];
+        let cred_cap = engine.world.graph.actor_capital_region(creditor).unwrap();
+        let debt_cap = engine.world.graph.actor_capital_region(debtor).unwrap();
+
+        engine.world.record_first_contact(
+            creditor,
+            debtor,
+            0,
+            128,
+            64,
+            debt_cap,
+            "Sovereign credit contact".into(),
+        );
+        engine.world.record_region_discovery(creditor, debt_cap);
+        engine.world.record_region_discovery(debtor, cred_cap);
+        sim_core::stamp_road_corridor(
+            &mut engine.world.worldmap,
+            92412,
+            cred_cap,
+            debt_cap,
+            RouteKind::Road,
+        );
+        engine.world.worldmap.corridors.retain(|c| {
+            (c.from_region == cred_cap && c.to_region == debt_cap)
+                || (c.from_region == debt_cap && c.to_region == cred_cap)
+        });
+        engine.world.built_corridors.clear();
+        engine.world.built_corridors.insert((cred_cap, debt_cap));
+        engine.world.built_corridors.insert((debt_cap, cred_cap));
+
+        for rid in engine.world.graph.regions.keys().copied().collect::<Vec<_>>() {
+            engine.world.region_taxes.insert(rid, 0.0);
+        }
+        for army in engine.world.graph.armies.values_mut() {
+            army.active = false;
+        }
+        engine.world.trade_convoys.clear();
+        engine.world.global_conservation.in_transit = 0;
+
+        // 1. Extend bilateral credit line from creditor to debtor
+        let mut ext_p = BTreeMap::new();
+        ext_p.insert("debtor".into(), FieldValue::Entity(debtor));
+        ext_p.insert("limit".into(), FieldValue::Float(400.0));
+        ext_p.insert("rate".into(), FieldValue::Float(0.08));
+        engine.submit_order(creditor, "extend_credit", ext_p);
+        engine.step_n(1);
+
+        assert!(
+            engine.world.bilateral_credits.iter().any(|cl| {
+                cl.creditor_actor_id == creditor
+                    && cl.debtor_actor_id == debtor
+                    && (cl.credit_limit - 400.0).abs() < 1e-6
+                    && !cl.frozen
+                    && !cl.defaulted
+            }),
+            "expected active BilateralCreditLine created by extend_credit"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "credit_extended"
+            }),
+            "expected Notable credit_extended milestone event"
+        );
+
+        // 2. Credit line unlocks autonomous convoy dispatch even when debtor treasury < 25.0
+        if let Some(c) = engine.world.currencies.get_mut(&debtor) {
+            c.treasury_coin = 5.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&creditor) {
+            c.treasury_coin = 300.0;
+        }
+        engine
+            .world
+            .region_inventories
+            .entry(cred_cap)
+            .or_default()
+            .stocks
+            .clear();
+        engine
+            .world
+            .region_inventories
+            .entry(cred_cap)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::SalvageAlloy, 80);
+        engine
+            .world
+            .region_inventories
+            .entry(debt_cap)
+            .or_default()
+            .stocks
+            .clear();
+
+        let rem12 = 12 - (engine.world.tick % 12);
+        engine.step_n(rem12);
+        let credit_convoy_id = engine
+            .world
+            .trade_convoys
+            .iter()
+            .find(|c| {
+                !c.is_state_caravan
+                    && !c.is_bullion_settlement
+                    && c.seller_actor_id == creditor
+                    && c.buyer_actor_id == debtor
+            })
+            .map(|c| c.id)
+            .expect("expected active credit line to allow autonomous convoy to low-treasury buyer");
+
+        for _ in 0..240 {
+            if !engine.world.trade_convoys.iter().any(|c| c.id == credit_convoy_id) {
+                break;
+            }
+            engine.step_n(1);
+        }
+        let booked_principal = engine
+            .world
+            .bilateral_credits
+            .iter()
+            .find(|cl| cl.creditor_actor_id == creditor && cl.debtor_actor_id == debtor)
+            .map(|cl| cl.principal)
+            .unwrap_or(0.0);
+        assert!(
+            booked_principal > 10.0,
+            "expected unpaid convoy balance booked onto bilateral credit principal (got {booked_principal:.2})"
+        );
+
+        // 3. Call loan when debtor cannot cover principal -> default, freeze, FX drop, & seam seizure
+        assert!(!engine.world.worldmap.seams.is_empty(), "expected worldmap seams");
+        let (seam_id, seam_x, seam_y) = {
+            let seam = &mut engine.world.worldmap.seams[0];
+            seam.claimed_by_actor = Some(debtor);
+            seam.claimed_region = Some(debt_cap);
+            (seam.id, seam.x, seam.y)
+        };
+        engine
+            .world
+            .worldmap
+            .set_owner_actor(seam_x, seam_y, debtor.0 as u16);
+
+        engine.world.trade_convoys.clear();
+        engine.world.global_conservation.in_transit = 0;
+
+        if let Some(cl) = engine
+            .world
+            .bilateral_credits
+            .iter_mut()
+            .find(|cl| cl.creditor_actor_id == creditor && cl.debtor_actor_id == debtor)
+        {
+            cl.principal = cl.principal.max(150.0);
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&debtor) {
+            c.treasury_coin = 20.0;
+            c.fx_vs_salvage = 1.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&creditor) {
+            c.treasury_coin = 300.0;
+        }
+        let fx_before = engine.world.currencies[&debtor].fx_vs_salvage;
+        let cred_before = engine.world.currencies[&creditor].treasury_coin;
+
+        let mut call_p = BTreeMap::new();
+        call_p.insert("debtor".into(), FieldValue::Entity(debtor));
+        engine.submit_order(creditor, "call_loan", call_p);
+        engine.step_n(1);
+
+        let cl_after = engine
+            .world
+            .bilateral_credits
+            .iter()
+            .find(|cl| cl.creditor_actor_id == creditor && cl.debtor_actor_id == debtor)
+            .unwrap();
+        assert!(cl_after.defaulted, "expected credit line marked defaulted");
+        assert!(cl_after.frozen, "expected credit line frozen on default");
+        assert!(
+            engine.world.currencies[&debtor].treasury_coin <= 0.01,
+            "expected debtor treasury drained toward loan repayment"
+        );
+        assert!(
+            engine.world.currencies[&creditor].treasury_coin >= cred_before + 19.9,
+            "expected creditor treasury credited with strictly conserved partial repayment"
+        );
+        assert!(
+            engine.world.currencies[&debtor].fx_vs_salvage < fx_before,
+            "expected debtor FX depressed after sovereign credit default"
+        );
+        let seized_seam = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .find(|s| s.id == seam_id)
+            .unwrap();
+        assert_eq!(
+            seized_seam.claimed_by_actor,
+            Some(creditor),
+            "expected debtor's claimed wilderness seam seized as collateral by creditor"
+        );
+        assert_eq!(
+            seized_seam.claimed_region,
+            Some(cred_cap),
+            "expected seized seam redirected to creditor capital"
+        );
+        assert_eq!(
+            engine.world.worldmap.get_owner_actor(seam_x, seam_y),
+            creditor.0 as u16,
+            "expected worldmap tile owner_actor updated on collateral seizure"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "credit_defaulted"
+            }),
+            "expected Notable credit_defaulted milestone event"
+        );
+    }
+
+    #[test]
+    fn v24b_closed_household_coin_velocity_wages_bazaar_taxes_and_strikes() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24b_household", 92413, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+
+        engine.world.region_taxes.insert(rid, 0.20);
+        engine.world.region_tenure.insert(rid, LandTenure::CrownLease);
+        engine.world.region_rations.insert(rid, 1.0);
+        {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.insert(CommodityKind::Tools, 25);
+            inv.stocks.insert(CommodityKind::Bread, 40);
+        }
+
+        // Ensure an industrial/processor workplace in rid has at least 2 alive workers
+        let target_wp_id = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|wp| {
+                wp.region_id == rid
+                    && matches!(
+                        wp.kind,
+                        WorkplaceKind::Foundry
+                            | WorkplaceKind::Workshop
+                            | WorkplaceKind::MineShaft
+                            | WorkplaceKind::Bakery
+                    )
+            })
+            .map(|wp| wp.id)
+            .expect("expected industrial/processor workplace in capital");
+
+        let local_pids: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid)
+            .take(3)
+            .map(|p| p.id)
+            .collect();
+        assert!(local_pids.len() >= 2, "expected at least 2 alive local citizens");
+        for wp in &mut engine.world.workplaces {
+            if wp.id != target_wp_id {
+                wp.worker_ids.retain(|wid| !local_pids.contains(wid));
+            }
+        }
+        if let Some(wp) = engine.world.workplaces.iter_mut().find(|w| w.id == target_wp_id) {
+            for &pid in &local_pids {
+                if !wp.worker_ids.contains(&pid) {
+                    wp.worker_ids.push(pid);
+                }
+            }
+            wp.max_workers = wp.max_workers.max(local_pids.len() as u8);
+        }
+        for p in &mut engine.world.people {
+            if p.alive && p.region_id == rid {
+                p.mood = 30;
+                p.coin_savings = 12.0;
+                if local_pids.contains(&p.id) {
+                    p.workplace_id = Some(target_wp_id);
+                }
+            }
+        }
+
+        // Step 12 ticks: verify closed household coin-velocity loop populates HouseholdEconomySummary
+        engine.step_n(12);
+        let he = engine
+            .world
+            .household_economies
+            .get(&rid)
+            .cloned()
+            .expect("expected HouseholdEconomySummary populated at tick 12");
+        assert!(he.avg_wage > 0.0, "expected positive avg_wage");
+        assert!(he.total_wages_paid > 0.0, "expected positive total_wages_paid");
+        assert!(he.bazaar_spending > 0.0, "expected positive bazaar_spending");
+        assert!(
+            he.tax_collected > 0.0 && he.tax_collected <= he.bazaar_spending,
+            "expected bounded positive tax_collected out of bazaar_spending (tax={:.2}, spend={:.2})",
+            he.tax_collected,
+            he.bazaar_spending
+        );
+        assert_eq!(he.striking_workplaces, 0, "expected no strikes while workers are happy");
+
+        // Advance to tick 23, then trigger a CrownLease ration-cut & low-mood strike on tick 24
+        engine.step_n(11);
+        engine.world.region_rations.insert(rid, 0.60);
+        if let Some(wp) = engine.world.workplaces.iter_mut().find(|w| w.id == target_wp_id) {
+            for &pid in &local_pids {
+                if !wp.worker_ids.contains(&pid) {
+                    wp.worker_ids.push(pid);
+                }
+            }
+        }
+        let target_worker_ids: std::collections::BTreeSet<u32> = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == target_wp_id)
+            .map(|w| w.worker_ids.iter().copied().collect())
+            .unwrap_or_default();
+        for p in &mut engine.world.people {
+            if p.alive && (p.workplace_id == Some(target_wp_id) || target_worker_ids.contains(&p.id))
+            {
+                p.mood = -45;
+                p.hunger = 195;
+                p.workplace_id = Some(target_wp_id);
+            }
+        }
+
+        engine.step_n(1);
+
+        let struck_wp = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == target_wp_id)
+            .unwrap();
+        assert!(
+            struck_wp.striking_until_tick > engine.world.tick,
+            "expected industrial workplace to enter 24-tick strike"
+        );
+        assert_eq!(struck_wp.output_per_shift, 0, "expected striking workplace output halted");
+        assert!(engine.world.strikes_total >= 1, "expected strikes_total >= 1");
+        assert!(
+            engine.world.household_economies[&rid].striking_workplaces >= 1,
+            "expected household_economies striking_workplaces >= 1"
+        );
+        assert!(
+            engine.world.region_inventories[&rid]
+                .stalled_workplaces
+                .iter()
+                .any(|s| s.contains("ON STRIKE")),
+            "expected ON STRIKE stall recorded in region inventory"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "workplace_strike"
+            }),
+            "expected Notable workplace_strike milestone event"
+        );
+    }
+
+    #[test]
+    fn v24b_master_artisan_brain_drain_emigrates_to_richer_freehold_rival() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24b_brain_drain", 92414, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 sovereigns");
+        let poor_actor = sovereigns[0];
+        let rich_actor = sovereigns[1];
+        let poor_rid = engine.world.graph.actor_capital_region(poor_actor).unwrap();
+        let rich_rid = engine.world.graph.actor_capital_region(rich_actor).unwrap();
+
+        engine.world.record_first_contact(
+            poor_actor,
+            rich_actor,
+            0,
+            128,
+            64,
+            rich_rid,
+            "Brain drain corridor contact".into(),
+        );
+        engine.world.record_region_discovery(poor_actor, rich_rid);
+        engine.world.record_region_discovery(rich_actor, poor_rid);
+        sim_core::stamp_road_corridor(
+            &mut engine.world.worldmap,
+            92414,
+            poor_rid,
+            rich_rid,
+            RouteKind::Road,
+        );
+        engine.world.built_corridors.clear();
+        engine.world.built_corridors.insert((poor_rid, rich_rid));
+        engine.world.built_corridors.insert((rich_rid, poor_rid));
+
+        // Advance to tick 47 so tick 48 runs the 48-tick Master-Artisan Brain Drain check cleanly
+        engine.step_n(47);
+
+        // Configure stark attractiveness gap: poor CrownLease vs rich Freehold with high wages & bread
+        engine.world.region_tenure.insert(poor_rid, LandTenure::CrownLease);
+        engine.world.region_tenure.insert(rich_rid, LandTenure::Freehold);
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id == poor_rid {
+                wp.wage_offer = 10;
+            } else if wp.region_id == rich_rid {
+                wp.wage_offer = 38;
+            }
+        }
+        engine
+            .world
+            .region_inventories
+            .entry(poor_rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Bread, 2);
+        engine
+            .world
+            .region_inventories
+            .entry(rich_rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Bread, 45);
+
+        let skill_id = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|wp| wp.region_id == rich_rid)
+            .map(|wp| wp.primary_skill_id)
+            .unwrap_or(1);
+
+        // Prepare one unhappy, underpaid Master artisan in poor_rid (all others happy & well-saved)
+        let mut chosen_master_id: Option<u32> = None;
+        for p in &mut engine.world.people {
+            if p.alive && p.region_id == poor_rid {
+                if chosen_master_id.is_none() {
+                    p.set_skill_level(skill_id, 95);
+                    p.mood = -20;
+                    p.coin_savings = 2.0;
+                    p.hunger = 190;
+                    chosen_master_id = Some(p.id);
+                } else {
+                    p.mood = 35;
+                    p.coin_savings = 40.0;
+                }
+            }
+        }
+        let master_id = chosen_master_id.expect("expected alive citizen in poor_rid");
+
+        // Tick 48 triggers Master-Artisan Brain Drain
+        engine.step_n(1);
+
+        let migrated = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == master_id)
+            .expect("expected master citizen to exist");
+        assert_eq!(
+            migrated.region_id, rich_rid,
+            "expected unhappy Master artisan to emigrate to richer Freehold rival region"
+        );
+        assert!(
+            migrated.workplace_id.is_some(),
+            "expected emigrated Master artisan to be assigned to a workplace in destination region"
+        );
+        let dest_wp_id = migrated.workplace_id.unwrap();
+        assert!(
+            engine
+                .world
+                .workplaces
+                .iter()
+                .any(|w| w.id == dest_wp_id && w.region_id == rich_rid && w.worker_ids.contains(&master_id)),
+            "expected emigrated Master artisan listed in destination workplace roster"
+        );
+        assert!(
+            engine.world.brain_drain_total >= 1,
+            "expected brain_drain_total >= 1"
+        );
+        assert!(
+            engine.world.household_economies[&poor_rid].brain_drain_out >= 1,
+            "expected poor_rid brain_drain_out >= 1"
+        );
+        assert!(
+            engine.world.household_economies[&rich_rid].brain_drain_in >= 1,
+            "expected rich_rid brain_drain_in >= 1"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "master_brain_drain"
+                    && e.payload["person_id"].as_u64() == Some(master_id as u64)
+            }),
+            "expected Notable master_brain_drain milestone event for emigrated master"
+        );
+    }
+
+    #[test]
+    fn v24c_economic_and_frontier_policy_fsm_triggers_prospect_and_levy() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24c_policy_fsm", 92421, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 active sovereigns");
+        let actor_id = sovereigns[0];
+        let rival_id = sovereigns[1];
+        let rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+
+        // Low coal triggers standing policy `prospect()` + `export_floor(coal, 15)`
+        {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.insert(CommodityKind::Coal, 2);
+            inv.stocks.insert(CommodityKind::Tools, 12);
+            inv.stocks.insert(CommodityKind::Timber, 20);
+        }
+        engine
+            .world
+            .currencies
+            .entry(actor_id)
+            .or_insert_with(|| CurrencyState::new(actor_id, format!("C{}", actor_id.0)))
+            .treasury_coin = 300.0;
+
+        // Ensure a prospectable seam lies within 44 tiles of rid's anchor
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| (a.x, a.y))
+            .unwrap_or((64, 64));
+        let has_local_seam = engine.world.worldmap.seams.iter().any(|s| {
+            let dx = s.x as i32 - ax as i32;
+            let dy = s.y as i32 - ay as i32;
+            dx * dx + dy * dy <= 44 * 44 && s.deep_prospects < 3
+        });
+        if !has_local_seam {
+            let next_id = engine
+                .world
+                .worldmap
+                .seams
+                .iter()
+                .map(|s| s.id)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            engine.world.worldmap.seams.push(ResourceSeam {
+                id: next_id,
+                name: "Policy Test Coal Seam".into(),
+                kind: DEPOSIT_COAL_SEAM,
+                x: ax,
+                y: ay,
+                tiles: 8,
+                richness_total: 150,
+                nearest_region: Some(rid),
+                claimed_by_actor: Some(actor_id),
+                claimed_region: Some(rid),
+                deep_prospects: 0,
+            });
+        }
+        let prospects_before: u32 = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .map(|s| s.deep_prospects as u32)
+            .sum();
+
+        // Seed an active border dispute so FSM transitions PEACE => MOBILIZED and calls raise_levy()
+        engine.world.border_disputes.push(BorderDispute {
+            id: 901,
+            claim_a_id: 1,
+            claim_b_id: 2,
+            actor_a: actor_id,
+            actor_b: rival_id,
+            x: ax,
+            y: ay,
+            overlap_tiles: 10,
+            opened_tick: 0,
+            tension_bonus: 20,
+        });
+
+        let pol_stmt = policy_dsl::parse_siltlang_stmt(
+            "p:auto_prospect prio=25 cd=24 @r[own & coal<10] -> prospect(), export_floor(coal, 15)",
+        )
+        .expect("standing policy should parse");
+        let policy_dsl::SiltStmt::PolicySet { canonical, .. } = pol_stmt else {
+            panic!("expected PolicySet");
+        };
+        let rep = engine
+            .set_policy(actor_id, &canonical)
+            .expect("policy DSL should parse");
+        assert!(
+            rep.valid,
+            "economic policy should validate cleanly: {:?}",
+            rep.errors
+        );
+
+        let fsm_stmt = policy_dsl::parse_siltlang_stmt(
+            "fsm:border_guard @r[own] init=PEACE :: PEACE: disputes>0 -> raise_levy() => MOBILIZED",
+        )
+        .expect("frontier FSM should parse");
+        let policy_dsl::SiltStmt::FsmSet(fsm) = fsm_stmt else {
+            panic!("expected FsmSet");
+        };
+        engine.set_fsm(actor_id, fsm);
+
+        // Tick 1: PolicyV1 publishes economic/frontier metrics into actor ledger & Phase 7 enqueues orders
+        engine.step_n(1);
+
+        let ledger = &engine.world.ledgers[&actor_id];
+        assert_eq!(
+            ledger.get_field(rid, "stocks.coal").map(|r| &r.value),
+            Some(&FieldValue::Int(2)),
+            "expected stocks.coal published to controller epistemic ledger on tick 1"
+        );
+        assert_eq!(
+            ledger
+                .get_field(rid, "frontier.border_disputes")
+                .map(|r| &r.value),
+            Some(&FieldValue::Int(1)),
+            "expected frontier.border_disputes published to controller epistemic ledger on tick 1"
+        );
+        assert!(
+            engine
+                .world
+                .pending_orders
+                .iter()
+                .any(|o| o.actor_id == actor_id && o.verb == "prospect"),
+            "expected standing policy to enqueue prospect order"
+        );
+        assert!(
+            engine
+                .world
+                .pending_orders
+                .iter()
+                .any(|o| o.actor_id == actor_id && o.verb == "export_floor"),
+            "expected standing policy to enqueue export_floor order"
+        );
+        assert!(
+            engine
+                .world
+                .pending_orders
+                .iter()
+                .any(|o| o.actor_id == actor_id && o.verb == "raise_levy"),
+            "expected frontier FSM to enqueue raise_levy order"
+        );
+        let fsm_state = engine.world.actor_fsms[&actor_id]
+            .iter()
+            .find(|f| f.name == "border_guard")
+            .and_then(|f| f.entity_states.get(&rid))
+            .map(String::as_str);
+        assert_eq!(
+            fsm_state,
+            Some("MOBILIZED"),
+            "expected border_guard FSM to transition PEACE => MOBILIZED"
+        );
+
+        // Tick 2: Phase 1 executes the policy/FSM-enqueued orders
+        engine.step_n(1);
+
+        let prospects_after: u32 = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .map(|s| s.deep_prospects as u32)
+            .sum();
+        assert!(
+            prospects_after > prospects_before,
+            "expected deep_prospects count to increment after policy-triggered prospect order"
+        );
+        assert_eq!(
+            engine
+                .world
+                .trade_policies
+                .get(&actor_id)
+                .and_then(|p| p.export_floors.get(&(rid, CommodityKind::Coal)))
+                .copied(),
+            Some(15),
+            "expected policy-triggered export_floor(coal, 15) applied"
+        );
+        assert!(
+            engine
+                .world
+                .levies
+                .iter()
+                .any(|lv| lv.actor_id == actor_id && lv.status != LevyStatus::Demobilized),
+            "expected FSM-triggered raise_levy to mobilize an active citizen levy"
+        );
+    }
+
+    #[test]
+    fn v24c_blueprint_monopoly_licensing_transfers_coin_and_inscribes_codex() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v24c_bp_license", 92422, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 active sovereigns");
+        let licensor = sovereigns[0];
+        let licensee = sovereigns[1];
+        let r_a = engine.world.graph.actor_capital_region(licensor).unwrap();
+        let r_b = engine.world.graph.actor_capital_region(licensee).unwrap();
+
+        // Give licensor physical Iron + Coal stock and mastery to invent SteamPower blueprint
+        {
+            let inv_a = engine.world.region_inventories.entry(r_a).or_default();
+            inv_a.stocks.insert(CommodityKind::IronIngot, 24);
+            inv_a.stocks.insert(CommodityKind::Coal, 24);
+        }
+        let smelt_id = engine
+            .world
+            .skill_registry
+            .find_by_code("metal_smelting")
+            .map(|s| s.id)
+            .expect("metal_smelting skill should exist");
+        let kiln_id = engine
+            .world
+            .skill_registry
+            .find_by_code("kiln_firing")
+            .map(|s| s.id)
+            .expect("kiln_firing skill should exist");
+        if let Some(p) = engine
+            .world
+            .people
+            .iter_mut()
+            .find(|p| p.alive && p.region_id == r_a)
+        {
+            p.set_skill_level(smelt_id, 60);
+            p.set_skill_level(kiln_id, 55);
+        }
+
+        let mut proto_p = BTreeMap::new();
+        proto_p.insert("region".into(), FieldValue::Entity(r_a));
+        proto_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        engine.submit_order(licensor, "prototype", proto_p);
+        engine.step_n(1);
+
+        let bp = engine
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|b| b.domain == TechDomain::SteamPower && b.origin_region_id == r_a)
+            .cloned()
+            .expect("expected SteamPower blueprint invented by licensor");
+
+        // 1. Verify high-tier monopoly friction (+12 mastery penalty) on licensee's region r_b
+        {
+            let inv_b = engine.world.region_inventories.entry(r_b).or_default();
+            inv_b.stocks.insert(CommodityKind::IronIngot, 24);
+            inv_b.stocks.insert(CommodityKind::Coal, 24);
+        }
+        for p in &mut engine.world.people {
+            if p.alive && p.region_id == r_b {
+                p.set_skill_level(smelt_id, 54);
+                p.set_skill_level(kiln_id, 48);
+            }
+        }
+        let eval = evaluate_blueprint(&bp.couplers);
+        assert!(
+            tech_v2::check_mastery_prerequisites(&engine.world, r_b, &eval).is_ok(),
+            "base SteamPower mastery (52/45) should pass at 54/48"
+        );
+        assert!(
+            tech_v2::check_mastery_prerequisites_with_bonus(&engine.world, r_b, &eval, 12).is_err(),
+            "high-tier monopoly +12 penalty (64/57) should block independent reinvention at 54/48"
+        );
+
+        // 2. Licensing must be rejected before first contact
+        if let Some(known) = engine.world.known_actors_by_actor.get_mut(&licensor) {
+            known.remove(&licensee);
+        }
+        let mut lic_p = BTreeMap::new();
+        lic_p.insert("blueprint_id".into(), FieldValue::Int(bp.id as i64));
+        lic_p.insert("to_actor".into(), FieldValue::Entity(licensee));
+        lic_p.insert("price".into(), FieldValue::Float(180.0));
+        engine.submit_order(licensor, "license_blueprint", lic_p.clone());
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "license_blueprint"
+                    && e.primary_entity == licensor
+            }),
+            "expected license_blueprint rejected before first contact"
+        );
+
+        // 3. Establish first contact, then verify insufficient treasury coin is rejected
+        engine.world.record_first_contact(
+            licensor,
+            licensee,
+            engine.world.tick,
+            100,
+            100,
+            r_b,
+            "Tech licensing envoy".into(),
+        );
+        engine
+            .world
+            .currencies
+            .entry(licensee)
+            .or_insert_with(|| CurrencyState::new(licensee, format!("C{}", licensee.0)))
+            .treasury_coin = 50.0;
+        let rej_before = engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::OrderRejected && e.payload["verb"] == "license_blueprint")
+            .count();
+        engine.submit_order(licensor, "license_blueprint", lic_p.clone());
+        engine.step_n(1);
+        let rej_after = engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::OrderRejected && e.payload["verb"] == "license_blueprint")
+            .count();
+        assert!(
+            rej_after > rej_before,
+            "expected license_blueprint rejected when licensee lacks coin"
+        );
+
+        // 4. Fund licensee and verify strict coin conservation, adoption, CodexChip, and Notable event
+        for rid in engine
+            .world
+            .graph
+            .actor_regions(licensor)
+            .into_iter()
+            .chain(engine.world.graph.actor_regions(licensee))
+        {
+            engine.world.region_taxes.insert(rid, 0.0);
+        }
+        engine.world.graph.armies.clear();
+        engine.world.site_subsidies.clear();
+        engine
+            .world
+            .currencies
+            .entry(licensor)
+            .or_insert_with(|| CurrencyState::new(licensor, format!("C{}", licensor.0)))
+            .treasury_coin = 400.0;
+        engine
+            .world
+            .currencies
+            .entry(licensee)
+            .or_insert_with(|| CurrencyState::new(licensee, format!("C{}", licensee.0)))
+            .treasury_coin = 500.0;
+
+        let licensee_sites: std::collections::BTreeSet<SiteId> = engine
+            .world
+            .graph
+            .actor_sites(licensee)
+            .into_iter()
+            .collect();
+        for arc in engine.world.graph.archives.values_mut() {
+            if licensee_sites.contains(&arc.site_id) {
+                arc.capacity_slots = arc.capacity_slots.max((arc.entries.len() + 4) as u16);
+            }
+        }
+
+        engine.submit_order(licensor, "license_blueprint", lic_p);
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderExecuted
+                    && e.payload["verb"] == "license_blueprint"
+                    && e.primary_entity == licensor
+            }),
+            "expected license_blueprint order accepted"
+        );
+
+        let licensor_coin = engine.world.currencies[&licensor].treasury_coin;
+        let licensee_coin = engine.world.currencies[&licensee].treasury_coin;
+        assert!(
+            (licensor_coin - 580.0).abs() < 1e-3,
+            "expected licensor treasury 400 + 180 = 580.0, got {licensor_coin}"
+        );
+        assert!(
+            (licensee_coin - 320.0).abs() < 1e-3,
+            "expected licensee treasury 500 - 180 = 320.0, got {licensee_coin}"
+        );
+        assert!(
+            ((licensor_coin + licensee_coin) - 900.0).abs() < 1e-3,
+            "expected strict coin conservation (sum == 900.0)"
+        );
+
+        let bp_after = engine
+            .world
+            .tech_blueprints
+            .iter()
+            .find(|b| b.id == bp.id)
+            .unwrap();
+        assert!(
+            bp_after.known_by_actors.contains(&licensee),
+            "expected licensee added to blueprint.known_by_actors"
+        );
+        assert!(
+            engine
+                .world
+                .workplaces
+                .iter()
+                .any(|wp| wp.region_id == r_b && wp.active_tech_name.as_deref() == Some(bp.name.as_str())),
+            "expected at least 1 workplace in licensee capital upgraded with licensed blueprint"
+        );
+
+        let expected_entry_id = format!("codex_tech_{}", bp.code);
+        assert!(
+            engine.world.graph.archives.values().any(|arc| {
+                licensee_sites.contains(&arc.site_id)
+                    && arc.entries.get(&expected_entry_id).is_some_and(|entry| {
+                        entry.kind == EntryKind::CodexChip
+                            && entry.provenance == EntryProvenance::ReceivedFrom(licensor)
+                    })
+            }),
+            "expected licensed CodexChip copy inscribed in licensee's archive"
+        );
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "blueprint_licensed"
+                    && e.payload["blueprint_id"].as_u64() == Some(bp.id as u64)
+            }),
+            "expected Notable blueprint_licensed CitizenMilestone event"
+        );
     }
 }

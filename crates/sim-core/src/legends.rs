@@ -356,11 +356,15 @@ impl LegendsGenerator {
             );
         }
 
-        // 5. Seed Sovereign Actors spread across the map (2-3 starting regions each)
-        let stride = (region_count / actor_count).max(2);
+        // 5. Seed Sovereign Actors spread across the map (1-3 starting regions each depending on region_count / actor_count)
+        let per_actor = (region_count / actor_count).max(1);
+        let max_owned = per_actor.min(3);
+        let reserved_caps: std::collections::BTreeSet<RegionId> = (0..actor_count)
+            .map(|i| region_ids[(i * per_actor) % region_count])
+            .collect();
         for a_idx in 0..actor_count {
             let aid = world.graph.alloc_id();
-            let cap_rid = region_ids[(a_idx * stride) % region_count];
+            let cap_rid = region_ids[(a_idx * per_actor) % region_count];
             let cap_sid = world.graph.region_primary_site(cap_rid).unwrap();
 
             world.graph.actors.insert(
@@ -384,13 +388,15 @@ impl LegendsGenerator {
                 CurrencyState::new(aid, CURRENCY_CODES[a_idx % CURRENCY_CODES.len()]),
             );
 
-            // Claim capital + 1-2 adjacent unclaimed regions
+            // Claim capital + adjacent unclaimed non-capital regions up to max_owned
             let mut owned = vec![cap_rid];
             for nb in world.graph.neighbor_regions(cap_rid) {
-                if owned.len() >= 3 {
+                if owned.len() >= max_owned {
                     break;
                 }
-                if world.graph.region_controller.get(&nb).copied().flatten().is_none() {
+                if !reserved_caps.contains(&nb)
+                    && world.graph.region_controller.get(&nb).copied().flatten().is_none()
+                {
                     owned.push(nb);
                 }
             }
@@ -974,6 +980,7 @@ impl LegendsGenerator {
                         sociability: rng.gen_range(35..92),
                         skill: rng.gen_range(20..70),
                         coin: rng.gen_range(18..65),
+                        coin_savings: 12.0,
                         carrying: None,
                         infection_strain: 0,
                         infection_stage: InfectionStage::Healthy,

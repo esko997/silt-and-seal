@@ -229,6 +229,10 @@ pub struct SocialTie {
     pub strength: u8,
 }
 
+fn default_person_coin_savings() -> f64 {
+    12.0
+}
+
 /// An individual named human being simulated via a compact classical FSM on a town's 32x32 grid.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Person {
@@ -259,6 +263,8 @@ pub struct Person {
     pub sociability: u8,
     pub skill: u8,
     pub coin: i32,
+    #[serde(default = "default_person_coin_savings")]
+    pub coin_savings: f64,
     #[serde(default)]
     pub carrying: Option<(CarryKind, u8)>,
     pub infection_strain: u16,

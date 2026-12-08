@@ -3,6 +3,16 @@ use serde::{Deserialize, Serialize};
 use sim_core::*;
 use std::collections::{BTreeMap, BTreeSet};
 
+#[inline]
+fn round2(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
 fn carry_kind_for_item(item: &str) -> CarryKind {
     match item {
         "grain" | "livestock" => CarryKind::Grain,
@@ -500,6 +510,8 @@ impl SimModule for WorkplacesV2Module {
             }
 
             // Two passes: pass 0 = depleting/renewable extractors & services, pass 1 = multi-input processors
+            let mut striking_count_by_region: BTreeMap<RegionId, u32> = BTreeMap::new();
+            let mut striking_wp_ids: BTreeSet<u32> = BTreeSet::new();
             let wp_count = ctx.world.workplaces.len();
             for pass in 0..2u8 {
                 for widx in 0..wp_count {
@@ -509,6 +521,7 @@ impl SimModule for WorkplacesV2Module {
                         continue;
                     }
 
+                    let wp_id = ctx.world.workplaces[widx].id;
                     let wp_region = ctx.world.workplaces[widx].region_id;
                     let wp_skill_id = ctx.world.workplaces[widx].primary_skill_id;
                     let wp_x = ctx.world.workplaces[widx].x;
@@ -524,6 +537,7 @@ impl SimModule for WorkplacesV2Module {
 
                     let mut active_workers: u32 = 0;
                     let mut eff_sum: u32 = 0;
+                    let mut mood_sum: i32 = 0;
                     let mut has_master = false;
                     for &wid in &ctx.world.workplaces[widx].worker_ids {
                         if let Some(pi) = person_idx_by_id.get(wid as usize).copied().flatten() {
@@ -531,6 +545,7 @@ impl SimModule for WorkplacesV2Module {
                             let apt_val = p.aptitudes.get(primary_apt) as u32;
                             let sk_val = p.skill_level(wp_skill_id) as u32;
                             eff_sum += (apt_val + sk_val).max(20);
+                            mood_sum += p.mood as i32;
                             if sk_val >= 70 {
                                 has_master = true;
                             }
@@ -541,6 +556,96 @@ impl SimModule for WorkplacesV2Module {
                     if active_workers == 0 {
                         ctx.world.workplaces[widx].output_per_shift = 0;
                         continue;
+                    }
+
+                    // Targeted Workplace Strikes: check ongoing strike or trigger new 24-tick strike
+                    if ctx.world.workplaces[widx].striking_until_tick > tick {
+                        ctx.world.workplaces[widx].output_per_shift = 0;
+                        *striking_count_by_region.entry(wp_region).or_insert(0) += 1;
+                        striking_wp_ids.insert(wp_id);
+                        let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                        record_stall(inv, format!("{wp_name}: ON STRIKE — workers halted shifts"));
+                        push_workplace_log(
+                            &mut ctx.world.workplaces[widx],
+                            format!("t{tick}: ON STRIKE — workers halted shifts"),
+                        );
+                        continue;
+                    }
+
+                    let tenure = ctx
+                        .world
+                        .region_tenure
+                        .get(&wp_region)
+                        .copied()
+                        .unwrap_or_default();
+                    let tool_starved = tool_starved_regions.contains(&wp_region);
+
+                    if (is_industrial_workplace(wp_kind) || is_processor_workplace(wp_kind))
+                        && active_workers >= 2
+                    {
+                        let avg_mood = mood_sum / (active_workers as i32);
+                        let ration = ctx
+                            .world
+                            .region_rations
+                            .get(&wp_region)
+                            .copied()
+                            .unwrap_or(1.0);
+                        let should_strike = avg_mood < -28
+                            || (tenure == LandTenure::GuildCharter
+                                && tool_starved
+                                && avg_mood < -15)
+                            || (tenure == LandTenure::CrownLease
+                                && ration < 0.75
+                                && avg_mood < -12);
+                        if should_strike {
+                            let until = tick.saturating_add(24);
+                            ctx.world.workplaces[widx].striking_until_tick = until;
+                            ctx.world.workplaces[widx].output_per_shift = 0;
+                            *striking_count_by_region.entry(wp_region).or_insert(0) += 1;
+                            striking_wp_ids.insert(wp_id);
+                            ctx.world.strikes_total = ctx.world.strikes_total.saturating_add(1);
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            record_stall(
+                                inv,
+                                format!("{wp_name}: ON STRIKE — workers halted shifts"),
+                            );
+                            push_workplace_log(
+                                &mut ctx.world.workplaces[widx],
+                                format!(
+                                    "t{tick}: ON STRIKE — workers halted shifts (until t{until})"
+                                ),
+                            );
+                            let owner_vec = ctx
+                                .world
+                                .graph
+                                .region_controller
+                                .get(&wp_region)
+                                .copied()
+                                .flatten()
+                                .map(|a| vec![a])
+                                .unwrap_or_default();
+                            ctx.bus.emit(
+                                tick,
+                                "workplaces_v2",
+                                EventKind::CitizenMilestone,
+                                wp_region,
+                                owner_vec,
+                                serde_json::json!({
+                                    "kind": "workplace_strike",
+                                    "workplace_id": wp_id,
+                                    "workplace_name": wp_name,
+                                    "avg_mood": avg_mood,
+                                    "tenure": tenure.code(),
+                                    "striking_until_tick": until,
+                                    "summary": format!(
+                                        "{} in {} went ON STRIKE until t{} (avg mood {})",
+                                        wp_name, wp_region, until, avg_mood
+                                    ),
+                                }),
+                                ChronicleTier::Notable,
+                            );
+                            continue;
+                        }
                     }
 
                     let mut desired = (eff_sum / 45).clamp(1, 24);
@@ -623,9 +728,29 @@ impl SimModule for WorkplacesV2Module {
                         desired = desired.saturating_add(1).min(28);
                     }
 
-                    if is_industrial_workplace(wp_kind) && tool_starved_regions.contains(&wp_region)
-                    {
+                    if is_industrial_workplace(wp_kind) && tool_starved {
                         desired = ((desired * 65) / 100).max(1);
+                    }
+
+                    // LandTenure grounded throughput bonuses (still strictly bounded by seam richness / fertility / inputs)
+                    match tenure {
+                        LandTenure::GuildCharter if is_processor_workplace(wp_kind) => {
+                            desired = desired.saturating_add(1).min(28);
+                        }
+                        LandTenure::CrownLease
+                            if matches!(
+                                wp_kind,
+                                WorkplaceKind::MineShaft
+                                    | WorkplaceKind::OilDerrick
+                                    | WorkplaceKind::QuarryPit
+                            ) =>
+                        {
+                            desired = desired.saturating_add(1).min(28);
+                        }
+                        LandTenure::Commons if wp_kind == WorkplaceKind::FarmPlot => {
+                            desired = desired.saturating_add(1).min(28);
+                        }
+                        _ => {}
                     }
 
                     let (ax, ay) = anchor_by_region
@@ -1233,6 +1358,139 @@ impl SimModule for WorkplacesV2Module {
                 }
             }
 
+            // Closed Household Coin-Velocity Loop (every 12 ticks):
+            // Real wages -> household coin_savings -> local Bazaar food spending -> bounded tax remittance
+            let mut total_wages_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
+            let mut wage_offer_sum_by_region: BTreeMap<RegionId, (f64, u32)> = BTreeMap::new();
+            for wp in &ctx.world.workplaces {
+                let entry = wage_offer_sum_by_region
+                    .entry(wp.region_id)
+                    .or_insert((0.0, 0));
+                entry.0 += wp.wage_offer as f64;
+                entry.1 += 1;
+                if striking_wp_ids.contains(&wp.id) || wp.striking_until_tick > tick {
+                    continue;
+                }
+                let wage = round2((wp.wage_offer as f64) * 0.12);
+                for &wid in &wp.worker_ids {
+                    if let Some(pi) = person_idx_by_id.get(wid as usize).copied().flatten() {
+                        let p = &mut ctx.world.people[pi];
+                        p.coin_savings = round2((p.coin_savings + wage).clamp(0.0, 500.0));
+                        let tw = total_wages_by_region.entry(wp.region_id).or_insert(0.0);
+                        *tw = round2(*tw + wage);
+                    }
+                }
+            }
+
+            let all_rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
+            let mut bread_spot_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
+            for &rid in &all_rids {
+                let spot = ctx
+                    .world
+                    .commodity_markets
+                    .get(&rid)
+                    .and_then(|m| m.get(&CommodityKind::Bread))
+                    .map(|q| q.spot_price)
+                    .unwrap_or_else(|| CommodityKind::Bread.base_price());
+                bread_spot_by_region.insert(rid, spot);
+            }
+
+            let mut bazaar_spending_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
+            let mut savings_acc_by_region: BTreeMap<RegionId, (f64, u32)> = BTreeMap::new();
+            for p in &mut ctx.world.people {
+                if !p.alive {
+                    continue;
+                }
+                let bread_spot = bread_spot_by_region
+                    .get(&p.region_id)
+                    .copied()
+                    .unwrap_or_else(|| CommodityKind::Bread.base_price());
+                let food_spend = round2((bread_spot * 0.35).min(p.coin_savings.max(0.0)));
+                if food_spend > 0.0 {
+                    p.coin_savings = round2((p.coin_savings - food_spend).max(0.0));
+                    let bs = bazaar_spending_by_region.entry(p.region_id).or_insert(0.0);
+                    *bs = round2(*bs + food_spend);
+                }
+                let sa = savings_acc_by_region.entry(p.region_id).or_insert((0.0, 0));
+                sa.0 += p.coin_savings;
+                sa.1 += 1;
+            }
+
+            for rid in all_rids {
+                let bazaar_spending = bazaar_spending_by_region.get(&rid).copied().unwrap_or(0.0);
+                let total_wages_paid = total_wages_by_region.get(&rid).copied().unwrap_or(0.0);
+                let (w_sum, w_cnt) = wage_offer_sum_by_region.get(&rid).copied().unwrap_or((0.0, 0));
+                let avg_wage = if w_cnt > 0 {
+                    round2(w_sum / (w_cnt as f64))
+                } else {
+                    0.0
+                };
+                let (s_sum, s_cnt) = savings_acc_by_region.get(&rid).copied().unwrap_or((0.0, 0));
+                let avg_savings = if s_cnt > 0 {
+                    round2(s_sum / (s_cnt as f64))
+                } else {
+                    0.0
+                };
+
+                let region_tax_rate = ctx
+                    .world
+                    .region_taxes
+                    .get(&rid)
+                    .copied()
+                    .unwrap_or(0.15)
+                    .clamp(0.0, 0.50);
+                let tenure = ctx
+                    .world
+                    .region_tenure
+                    .get(&rid)
+                    .copied()
+                    .unwrap_or_default();
+                let tenure_tax_mult = match tenure {
+                    LandTenure::CrownLease => 1.25,
+                    LandTenure::GuildCharter => 1.05,
+                    LandTenure::Freehold => 0.95,
+                    LandTenure::Commons => 0.80,
+                };
+                let effective_rate = (region_tax_rate * tenure_tax_mult).clamp(0.0, 0.65);
+                let tax_collected = round2((bazaar_spending * effective_rate).min(bazaar_spending));
+                if tax_collected > 0.0 {
+                    if let Some(owner) = ctx
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&rid)
+                        .copied()
+                        .flatten()
+                    {
+                        if let Some(curr) = ctx.world.currencies.get_mut(&owner) {
+                            curr.treasury_coin = round2(curr.treasury_coin + tax_collected);
+                        }
+                    }
+                }
+
+                let (prev_out, prev_in) = ctx
+                    .world
+                    .household_economies
+                    .get(&rid)
+                    .map(|h| (h.brain_drain_out, h.brain_drain_in))
+                    .unwrap_or((0, 0));
+                let striking_workplaces = striking_count_by_region.get(&rid).copied().unwrap_or(0);
+                ctx.world.household_economies.insert(
+                    rid,
+                    HouseholdEconomySummary {
+                        region_id: rid,
+                        avg_wage,
+                        total_wages_paid,
+                        bazaar_spending,
+                        tax_collected,
+                        avg_savings,
+                        striking_workplaces,
+                        brain_drain_out: prev_out,
+                        brain_drain_in: prev_in,
+                    },
+                );
+            }
+
             // Power Grid Upkeep Sink (every 36 ticks): consume 1 CopperWire (fallback 2 CopperOre)
             if tick % 36 == 0 {
                 let grid_rids: Vec<RegionId> = ctx.world.power_grids.keys().copied().collect();
@@ -1289,6 +1547,295 @@ impl SimModule for WorkplacesV2Module {
                         wp.input_stock = inv.get(in_c).min(80);
                     }
                 }
+            }
+        }
+
+        // 2b. Master-Artisan Brain Drain (every 48 ticks)
+        if tick > 0 && tick % 48 == 0 {
+            let levy_members: BTreeSet<u32> = ctx
+                .world
+                .levies
+                .iter()
+                .filter(|lv| lv.status != LevyStatus::Demobilized)
+                .flat_map(|lv| lv.member_person_ids.iter().copied())
+                .collect();
+
+            let mut scores: BTreeMap<RegionId, f64> = BTreeMap::new();
+            for &rid in ctx.world.graph.regions.keys() {
+                let avg_wage = ctx
+                    .world
+                    .household_economies
+                    .get(&rid)
+                    .map(|h| h.avg_wage)
+                    .unwrap_or_else(|| {
+                        let mut sum = 0.0;
+                        let mut cnt = 0u32;
+                        for wp in &ctx.world.workplaces {
+                            if wp.region_id == rid {
+                                sum += wp.wage_offer as f64;
+                                cnt += 1;
+                            }
+                        }
+                        if cnt > 0 {
+                            round2(sum / (cnt as f64))
+                        } else {
+                            0.0
+                        }
+                    });
+                let freehold_bonus =
+                    if ctx.world.region_tenure.get(&rid).copied() == Some(LandTenure::Freehold) {
+                        6.0
+                    } else {
+                        0.0
+                    };
+                let bread_stock = ctx
+                    .world
+                    .region_inventories
+                    .get(&rid)
+                    .map(|inv| inv.get(CommodityKind::Bread))
+                    .unwrap_or(0);
+                let bread_bonus = if bread_stock >= 20 { 4.0 } else { 0.0 };
+                scores.insert(rid, round2(avg_wage + freehold_bonus + bread_bonus));
+            }
+
+            let owned_rids: Vec<(RegionId, ActorId)> = ctx
+                .world
+                .graph
+                .region_controller
+                .iter()
+                .filter_map(|(&rid, &owner)| owner.map(|aid| (rid, aid)))
+                .collect();
+
+            for (rid, aid) in owned_rids {
+                let src_score = scores.get(&rid).copied().unwrap_or(0.0);
+                let mut best_dest: Option<(f64, RegionId, ActorId)> = None;
+                for &(c_from, c_to) in &ctx.world.built_corridors {
+                    let dest_rid = if c_from == rid {
+                        c_to
+                    } else if c_to == rid {
+                        c_from
+                    } else {
+                        continue;
+                    };
+                    if dest_rid == rid {
+                        continue;
+                    }
+                    let Some(dest_owner) = ctx
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&dest_rid)
+                        .copied()
+                        .flatten()
+                    else {
+                        continue;
+                    };
+                    if dest_owner == aid || !ctx.world.actor_knows_actor(aid, dest_owner) {
+                        continue;
+                    }
+                    let dest_score = scores.get(&dest_rid).copied().unwrap_or(0.0);
+                    if dest_score >= src_score + 5.0 {
+                        let better = match best_dest {
+                            None => true,
+                            Some((bs, br, _)) => {
+                                dest_score > bs
+                                    || ((dest_score - bs).abs() < 1e-9 && dest_rid < br)
+                            }
+                        };
+                        if better {
+                            best_dest = Some((dest_score, dest_rid, dest_owner));
+                        }
+                    }
+                }
+
+                let Some((dest_score, dest_rid, dest_owner)) = best_dest else {
+                    continue;
+                };
+
+                // Pick at most 1 unhappy/underpaid Master citizen in rid not in an active levy
+                let candidate_idx = ctx
+                    .world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| {
+                        p.alive
+                            && p.region_id == rid
+                            && !levy_members.contains(&p.id)
+                            && (p.mood < -5 || p.coin_savings < 6.0)
+                            && p.skills.iter().map(|&(_, lvl)| lvl).max().unwrap_or(0) >= 65
+                    })
+                    .min_by_key(|(_, p)| {
+                        let top_lvl = p.skills.iter().map(|&(_, lvl)| lvl).max().unwrap_or(0);
+                        (std::cmp::Reverse(top_lvl), p.id)
+                    })
+                    .map(|(pi, _)| pi);
+
+                let Some(pi) = candidate_idx else {
+                    continue;
+                };
+
+                let (pid, pname, old_wp_id, top_skill_id) = {
+                    let p = &ctx.world.people[pi];
+                    (
+                        p.id,
+                        p.name.clone(),
+                        p.workplace_id,
+                        p.top_skill().map(|(sid, _)| sid),
+                    )
+                };
+
+                if let Some(old_wid) = old_wp_id {
+                    if let Some(old_wp) =
+                        ctx.world.workplaces.iter_mut().find(|w| w.id == old_wid)
+                    {
+                        old_wp.worker_ids.retain(|&w| w != pid);
+                    }
+                }
+
+                let (dest_ax, dest_ay) = ctx
+                    .world
+                    .worldmap
+                    .settlement_anchor(dest_rid)
+                    .map(|a| (a.x, a.y))
+                    .unwrap_or((128, 128));
+                let dest_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&dest_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| dest_rid.to_string());
+
+                // Assign to matching workplace in dest_rid (prefer same skill with room, then highest wage)
+                let dest_widx = ctx
+                    .world
+                    .workplaces
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, wp)| {
+                        wp.region_id == dest_rid
+                            && top_skill_id == Some(wp.primary_skill_id)
+                            && wp.worker_ids.len() < wp.max_workers as usize
+                    })
+                    .max_by_key(|(_, wp)| (wp.wage_offer, std::cmp::Reverse(wp.id)))
+                    .map(|(wi, _)| wi)
+                    .or_else(|| {
+                        ctx.world
+                            .workplaces
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, wp)| {
+                                wp.region_id == dest_rid
+                                    && top_skill_id == Some(wp.primary_skill_id)
+                            })
+                            .max_by_key(|(_, wp)| (wp.wage_offer, std::cmp::Reverse(wp.id)))
+                            .map(|(wi, _)| wi)
+                    })
+                    .or_else(|| {
+                        ctx.world
+                            .workplaces
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, wp)| {
+                                wp.region_id == dest_rid
+                                    && wp.worker_ids.len() < wp.max_workers as usize
+                            })
+                            .max_by_key(|(_, wp)| (wp.wage_offer, std::cmp::Reverse(wp.id)))
+                            .map(|(wi, _)| wi)
+                    })
+                    .or_else(|| {
+                        ctx.world
+                            .workplaces
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, wp)| wp.region_id == dest_rid)
+                            .max_by_key(|(_, wp)| (wp.wage_offer, std::cmp::Reverse(wp.id)))
+                            .map(|(wi, _)| wi)
+                    });
+
+                let assigned = if let Some(dwi) = dest_widx {
+                    let wp = &mut ctx.world.workplaces[dwi];
+                    if !wp.worker_ids.contains(&pid) {
+                        if wp.worker_ids.len() >= wp.max_workers as usize {
+                            wp.max_workers = wp.max_workers.saturating_add(1).min(12);
+                        }
+                        wp.worker_ids.push(pid);
+                    }
+                    Some((
+                        wp.id,
+                        format!("{} at {}", wp.kind.work_verb(), wp.name),
+                    ))
+                } else {
+                    None
+                };
+
+                {
+                    let p = &mut ctx.world.people[pi];
+                    p.region_id = dest_rid;
+                    p.home_wx = dest_ax;
+                    p.home_wy = dest_ay;
+                    p.world_x = dest_ax as f32;
+                    p.world_y = dest_ay as f32;
+                    if let Some((new_wid, label)) = assigned {
+                        p.workplace_id = Some(new_wid);
+                        p.activity_label = label;
+                    } else {
+                        p.workplace_id = None;
+                    }
+                    p.log_event(
+                        tick,
+                        format!("Emigrated to {dest_name} seeking better wages and liberty"),
+                    );
+                }
+
+                {
+                    let src_he = ctx
+                        .world
+                        .household_economies
+                        .entry(rid)
+                        .or_insert_with(|| HouseholdEconomySummary {
+                            region_id: rid,
+                            ..Default::default()
+                        });
+                    src_he.brain_drain_out = src_he.brain_drain_out.saturating_add(1);
+                }
+                {
+                    let dst_he = ctx
+                        .world
+                        .household_economies
+                        .entry(dest_rid)
+                        .or_insert_with(|| HouseholdEconomySummary {
+                            region_id: dest_rid,
+                            ..Default::default()
+                        });
+                    dst_he.brain_drain_in = dst_he.brain_drain_in.saturating_add(1);
+                }
+                ctx.world.brain_drain_total = ctx.world.brain_drain_total.saturating_add(1);
+
+                ctx.bus.emit(
+                    tick,
+                    "workplaces_v2",
+                    EventKind::CitizenMilestone,
+                    dest_rid,
+                    vec![rid, aid, dest_owner],
+                    serde_json::json!({
+                        "kind": "master_brain_drain",
+                        "person_id": pid,
+                        "person_name": pname,
+                        "from_region": rid,
+                        "to_region": dest_rid,
+                        "from_actor": aid,
+                        "to_actor": dest_owner,
+                        "src_score": src_score,
+                        "dest_score": dest_score,
+                        "summary": format!(
+                            "Master artisan {} emigrated from {} to {} (attractiveness {:.1} vs {:.1})",
+                            pname, rid, dest_rid, dest_score, src_score
+                        ),
+                    }),
+                    ChronicleTier::Notable,
+                );
             }
         }
 
@@ -1573,6 +2120,7 @@ impl SimModule for WorkplacesV2Module {
                     "t{}: Founded {display_name} guild hall",
                     ctx.tick
                 )],
+                striking_until_tick: 0,
             });
             ctx.world.workplaces.len() - 1
         };

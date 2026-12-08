@@ -1055,12 +1055,28 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
             }
         }
 
+        // Active border disputes involving this region's controller (+18 tension each)
+        let dispute_count: u32 = my_owner
+            .map(|me| {
+                world
+                    .border_disputes
+                    .iter()
+                    .filter(|d| d.actor_a == me || d.actor_b == me)
+                    .count() as u32
+            })
+            .unwrap_or(0);
+        let dispute_term: u32 = dispute_count.saturating_mul(18);
+
         if contacted_rivals.is_empty() {
-            // Pre-contact calm isolation (5..=18)
+            // Pre-contact calm isolation (5..=18), escalated if border disputes are active
             if let Some(st) = world.region_ideologies.get_mut(&rid) {
                 let unrest_bump = (avg_unrest * 10.0).round() as u32;
                 let wear_bump = (st.war_weariness as u32) / 12;
-                st.tension_score = (6 + unrest_bump + wear_bump).clamp(5, 18) as u8;
+                if dispute_term == 0 {
+                    st.tension_score = (6 + unrest_bump + wear_bump).clamp(5, 18) as u8;
+                } else {
+                    st.tension_score = (6 + unrest_bump + wear_bump + dispute_term).min(100) as u8;
+                }
             }
             continue;
         }
@@ -1129,7 +1145,13 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
         if let Some(st) = world.region_ideologies.get_mut(&rid) {
             let weariness_term = (st.war_weariness as u32) / 4;
             let ideo_term = ((max_ideo_dist as u32) * 130) / 100;
-            let raw = ideo_term + max_gap_term + border_term + unrest_term + skirmish_term + weariness_term;
+            let raw = ideo_term
+                + max_gap_term
+                + border_term
+                + unrest_term
+                + skirmish_term
+                + weariness_term
+                + dispute_term;
             st.tension_score = raw.min(100) as u8;
         }
     }
@@ -1739,6 +1761,121 @@ impl SimModule for ConflictV2Module {
                         }),
                         ChronicleTier::Notable,
                     );
+                }
+            }
+        }
+
+        // 3c. Contested LandClaim Seizure: active CitizenLevy within 8.0 tiles seizes rival LandClaim
+        if !ctx.world.land_claims.is_empty() {
+            let active_levies: Vec<(u32, ActorId, f32, f32, String)> = ctx
+                .world
+                .levies
+                .iter()
+                .filter(|lv| {
+                    lv.status != LevyStatus::Demobilized && !lv.member_person_ids.is_empty()
+                })
+                .map(|lv| (lv.id, lv.actor_id, lv.x, lv.y, lv.name.clone()))
+                .collect();
+
+            if !active_levies.is_empty() {
+                let mut claim_seizures: Vec<(usize, u32, ActorId, ActorId, String)> = Vec::new();
+                for (cidx, claim) in ctx.world.land_claims.iter().enumerate() {
+                    for (lid, l_actor, lx, ly, lname) in &active_levies {
+                        if *l_actor != claim.actor_id
+                            && dist_sq(*lx, *ly, claim.x as f32, claim.y as f32) <= 8.0 * 8.0
+                        {
+                            claim_seizures.push((
+                                cidx,
+                                *lid,
+                                *l_actor,
+                                claim.actor_id,
+                                lname.clone(),
+                            ));
+                            break;
+                        }
+                    }
+                }
+
+                let mut any_seized = false;
+                for (cidx, lid, new_actor, prev_actor, lname) in claim_seizures {
+                    any_seized = true;
+                    let (cx, cy, radius_i32, claim_id, claim_name) = {
+                        let cl = &mut ctx.world.land_claims[cidx];
+                        cl.actor_id = new_actor;
+                        cl.is_contested = false;
+                        cl.contested_by = None;
+                        (cl.x, cl.y, cl.radius as i32, cl.id, cl.name.clone())
+                    };
+
+                    if ctx.world.worldmap.is_initialized() {
+                        let map_w = ctx.world.worldmap.width as i32;
+                        let map_h = ctx.world.worldmap.height as i32;
+                        let r2 = radius_i32 * radius_i32;
+                        let new_u16 = new_actor.0 as u16;
+                        let prev_u16 = prev_actor.0 as u16;
+                        for dy in -radius_i32..=radius_i32 {
+                            let ty = cy as i32 + dy;
+                            if ty < 0 || ty >= map_h {
+                                continue;
+                            }
+                            for dx in -radius_i32..=radius_i32 {
+                                if dx * dx + dy * dy > r2 {
+                                    continue;
+                                }
+                                let tx = cx as i32 + dx;
+                                if tx < 0 || tx >= map_w {
+                                    continue;
+                                }
+                                let ux = tx as u16;
+                                let uy = ty as u16;
+                                if ctx.world.worldmap.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                                    continue;
+                                }
+                                if ctx.world.worldmap.get_structure(ux, uy) == STRUCT_SETTLEMENT_HALL
+                                {
+                                    continue;
+                                }
+                                let cur_owner = ctx.world.worldmap.get_owner_actor(ux, uy);
+                                if cur_owner == 0 || cur_owner == prev_u16 {
+                                    ctx.world.worldmap.set_owner_actor(ux, uy, new_u16);
+                                }
+                            }
+                        }
+                    }
+
+                    let primary_ent = ctx
+                        .world
+                        .graph
+                        .actor_capital_region(new_actor)
+                        .or_else(|| ctx.world.graph.actor_regions(new_actor).into_iter().next())
+                        .unwrap_or(new_actor);
+                    let summary = format!(
+                        "{lname} seized land claim #{claim_id} ({claim_name}) at ({cx},{cy}) from {prev_actor}"
+                    );
+                    ctx.bus.emit(
+                        tick,
+                        "conflict_v2",
+                        EventKind::CitizenMilestone,
+                        primary_ent,
+                        vec![new_actor, prev_actor],
+                        serde_json::json!({
+                            "kind": "claim_seized",
+                            "claim_id": claim_id,
+                            "claim_name": claim_name,
+                            "levy_id": lid,
+                            "levy_name": lname,
+                            "new_actor": new_actor,
+                            "prev_actor": prev_actor,
+                            "x": cx,
+                            "y": cy,
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                }
+
+                if any_seized {
+                    crate::worldmap_v2::refresh_border_disputes(ctx.world, ctx.bus, tick);
                 }
             }
         }

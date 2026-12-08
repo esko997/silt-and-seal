@@ -1,5 +1,5 @@
 use crate::conflict::SupplyMode;
-use crate::ids::{ActorId, RegionId};
+use crate::ids::{ActorId, EntityId, RegionId};
 use crate::tech::MaterialKind;
 use crate::worldmap::{
     DEPOSIT_ANCIENT_SALVAGE, DEPOSIT_BRINE_SALT, DEPOSIT_CLAY, DEPOSIT_COAL_SEAM,
@@ -375,6 +375,8 @@ pub struct TradeConvoy {
     pub route_idx: usize,
     pub is_state_caravan: bool,
     pub intercepted: bool,
+    #[serde(default)]
+    pub is_bullion_settlement: bool,
 }
 
 /// Bilateral clearing house ledger recording gross trade flows, FX rates, and net settlement.
@@ -433,4 +435,49 @@ pub struct ConservationCounters {
     pub sunk_consumed: u64,
     pub minted_metal: u64,
     pub in_transit: u64,
+}
+
+/// Sovereign bilateral credit line extended between two actors.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BilateralCreditLine {
+    pub id: u32,
+    pub creditor_actor_id: ActorId,
+    pub debtor_actor_id: ActorId,
+    pub principal: f64,
+    pub interest_rate_per_season: f64,
+    pub credit_limit: f64,
+    pub issued_tick: u64,
+    pub due_tick: u64,
+    pub frozen: bool,
+    pub defaulted: bool,
+}
+
+/// Per-region household wage, bazaar spending, tax, savings, strike, and brain-drain summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HouseholdEconomySummary {
+    pub region_id: RegionId,
+    pub avg_wage: f64,
+    pub total_wages_paid: f64,
+    pub bazaar_spending: f64,
+    pub tax_collected: f64,
+    pub avg_savings: f64,
+    pub striking_workplaces: u32,
+    pub brain_drain_out: u32,
+    pub brain_drain_in: u32,
+}
+
+impl Default for HouseholdEconomySummary {
+    fn default() -> Self {
+        Self {
+            region_id: EntityId(0),
+            avg_wage: 0.0,
+            total_wages_paid: 0.0,
+            bazaar_spending: 0.0,
+            tax_collected: 0.0,
+            avg_savings: 0.0,
+            striking_workplaces: 0,
+            brain_drain_out: 0,
+            brain_drain_in: 0,
+        }
+    }
 }

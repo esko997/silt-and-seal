@@ -65,6 +65,105 @@ fn transport_cost_for_mode(mode: SupplyMode) -> f64 {
     }
 }
 
+fn bullion_unit_value(c: CommodityKind) -> f64 {
+    match c {
+        CommodityKind::SalvageAlloy => 25.0,
+        CommodityKind::CopperWire => 12.0,
+        CommodityKind::IronIngot => 10.0,
+        _ => c.base_price(),
+    }
+}
+
+fn find_bullion_route_pair(
+    world: &WorldState,
+    debtor: ActorId,
+    creditor: ActorId,
+    metal: CommodityKind,
+    min_stock: u32,
+    require_corridor: bool,
+) -> Option<(RegionId, RegionId, u32)> {
+    let debtor_regions = world.graph.actor_regions(debtor);
+    let creditor_regions = world.graph.actor_regions(creditor);
+    if debtor_regions.is_empty() || creditor_regions.is_empty() {
+        return None;
+    }
+
+    let mut corridor_pairs: BTreeSet<(RegionId, RegionId)> = BTreeSet::new();
+    for &(a, b) in &world.built_corridors {
+        if a != b {
+            corridor_pairs.insert((a, b));
+            corridor_pairs.insert((b, a));
+        }
+    }
+    for corr in &world.worldmap.corridors {
+        if corr.from_region != corr.to_region {
+            corridor_pairs.insert((corr.from_region, corr.to_region));
+            corridor_pairs.insert((corr.to_region, corr.from_region));
+        }
+    }
+
+    // Prefer a direct corridor between debtor's best-stocked region and a creditor region
+    let mut best_corr: Option<(u32, RegionId, RegionId)> = None;
+    for &from_rid in &debtor_regions {
+        let stock = world
+            .region_inventories
+            .get(&from_rid)
+            .map(|inv| inv.get(metal))
+            .unwrap_or(0);
+        if stock < min_stock {
+            continue;
+        }
+        for &to_rid in &creditor_regions {
+            if !corridor_pairs.contains(&(from_rid, to_rid)) {
+                continue;
+            }
+            let better = match best_corr {
+                None => true,
+                Some((bs, bf, bt)) => {
+                    stock > bs || (stock == bs && (from_rid, to_rid) < (bf, bt))
+                }
+            };
+            if better {
+                best_corr = Some((stock, from_rid, to_rid));
+            }
+        }
+    }
+    if let Some((stock, from_rid, to_rid)) = best_corr {
+        return Some((from_rid, to_rid, stock));
+    }
+
+    if require_corridor {
+        return None;
+    }
+
+    // Fallback for explicit settle_clearing: best-stocked debtor region to creditor capital
+    let mut best_from: Option<(u32, RegionId)> = None;
+    for &from_rid in &debtor_regions {
+        let stock = world
+            .region_inventories
+            .get(&from_rid)
+            .map(|inv| inv.get(metal))
+            .unwrap_or(0);
+        if stock < min_stock {
+            continue;
+        }
+        let better = match best_from {
+            None => true,
+            Some((bs, bf)) => stock > bs || (stock == bs && from_rid < bf),
+        };
+        if better {
+            best_from = Some((stock, from_rid));
+        }
+    }
+    let (stock, from_rid) = best_from?;
+    let to_rid = world
+        .graph
+        .actor_capital_region(creditor)
+        .filter(|r| creditor_regions.contains(r))
+        .unwrap_or(creditor_regions[0]);
+    Some((from_rid, to_rid, stock))
+}
+
 /// Determine the fastest transport mode unlocked by a region's active tech blueprints.
 pub fn best_supply_mode(world: &WorldState, rid: RegionId) -> SupplyMode {
     let owner = world.graph.region_controller.get(&rid).copied().flatten();
@@ -377,15 +476,90 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
 fn refresh_bop_fx_rates(world: &mut WorldState) {
     let tick = world.tick;
     let actor_ids: Vec<ActorId> = world.graph.actors.keys().copied().collect();
+    let defaulted_debtors: BTreeSet<ActorId> = world
+        .bilateral_credits
+        .iter()
+        .filter(|cl| cl.defaulted)
+        .map(|cl| cl.debtor_actor_id)
+        .collect();
     for aid in actor_ids {
         let net_bal = actor_net_trade_balance(world, aid);
         let curr = ensure_currency(world, aid);
-        let base_fx = compute_bop_fx(curr, net_bal);
-        curr.fx_vs_salvage = if curr.credit_frozen_until > tick {
-            round2((base_fx * 0.60).clamp(0.15, 2.50))
-        } else {
-            base_fx
-        };
+        let mut fx = compute_bop_fx(curr, net_bal);
+        if curr.credit_frozen_until > tick {
+            fx = round2((fx * 0.60).clamp(0.15, 2.50));
+        }
+        if defaulted_debtors.contains(&aid) {
+            fx = round2((fx * 0.80).clamp(0.15, 2.50));
+        }
+        curr.fx_vs_salvage = fx;
+    }
+
+    // Reserve Currency Hegemony: detect crash/contagion on previous issuer & crown strongest reserve currency
+    let prev_reserve = world.reserve_currency_actor;
+    let mut reserve_crashed = false;
+    if let Some(prev_aid) = prev_reserve {
+        let prev_fx = world
+            .currencies
+            .get(&prev_aid)
+            .map(|c| c.fx_vs_salvage)
+            .unwrap_or(0.0);
+        let prev_active = world
+            .graph
+            .actors
+            .get(&prev_aid)
+            .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .unwrap_or(false);
+        if !prev_active || prev_fx < 0.90 {
+            reserve_crashed = true;
+            let partners: Vec<ActorId> = world
+                .graph
+                .actors
+                .iter()
+                .filter(|(aid, act)| {
+                    let aid = **aid;
+                    aid != prev_aid
+                        && act.active
+                        && (world.actor_knows_actor(prev_aid, aid)
+                            || world.clearing_houses.values().any(|ch| {
+                                (ch.actor_a == prev_aid && ch.actor_b == aid)
+                                    || (ch.actor_b == prev_aid && ch.actor_a == aid)
+                            }))
+                })
+                .map(|(&aid, _)| aid)
+                .collect();
+            for paid in partners {
+                if let Some(curr) = world.currencies.get_mut(&paid) {
+                    curr.fx_vs_salvage = round2((curr.fx_vs_salvage - 0.05).max(0.15));
+                }
+            }
+            world.reserve_currency_actor = None;
+        }
+    }
+
+    let mut best_reserve: Option<(f64, ActorId)> = None;
+    for (&aid, act) in &world.graph.actors {
+        if !act.active || act.actor_kind != ActorKind::Sovereign {
+            continue;
+        }
+        if let Some(curr) = world.currencies.get(&aid) {
+            if curr.fx_vs_salvage >= 1.25 && curr.purity >= 0.90 {
+                let score =
+                    curr.fx_vs_salvage * curr.purity * (1.0 + curr.salvage_reserves / 2000.0);
+                let is_better = match best_reserve {
+                    None => true,
+                    Some((bs, ba)) => score > bs || ((score - bs).abs() < 1e-9 && aid < ba),
+                };
+                if is_better {
+                    best_reserve = Some((score, aid));
+                }
+            }
+        }
+    }
+    if let Some((_, best_aid)) = best_reserve {
+        world.reserve_currency_actor = Some(best_aid);
+    } else if reserve_crashed {
+        world.reserve_currency_actor = None;
     }
 
     let fx_snapshot: BTreeMap<ActorId, f64> = world
@@ -409,6 +583,8 @@ pub struct TradeV2Module {
     pub next_convoy_id: u32,
     #[serde(default)]
     pub next_future_id: u32,
+    #[serde(default)]
+    pub next_credit_id: u32,
 }
 
 impl TradeV2Module {
@@ -416,7 +592,26 @@ impl TradeV2Module {
         Self {
             next_convoy_id: 1,
             next_future_id: 1,
+            next_credit_id: 1,
         }
+    }
+
+    fn alloc_credit_id(&mut self, world: &WorldState) -> u32 {
+        let existing_max = world
+            .bilateral_credits
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0);
+        if self.next_credit_id <= existing_max {
+            self.next_credit_id = existing_max.saturating_add(1);
+        }
+        if self.next_credit_id == 0 {
+            self.next_credit_id = 1;
+        }
+        let id = self.next_credit_id;
+        self.next_credit_id = self.next_credit_id.saturating_add(1);
+        id
     }
 
     fn alloc_convoy_id(&mut self, world: &WorldState) -> u32 {
@@ -450,7 +645,7 @@ impl TradeV2Module {
         id
     }
 
-    fn dispatch_autonomous_convoys(&mut self, world: &mut WorldState) {
+    fn dispatch_autonomous_convoys(&mut self, world: &mut WorldState, bus: &mut EventBus) {
         if world.trade_convoys.len() >= 18 {
             return;
         }
@@ -483,16 +678,30 @@ impl TradeV2Module {
             if seller != buyer && !world.actor_knows_actor(seller, buyer) {
                 continue;
             }
-            if seller != buyer {
-                let buyer_treasury = world
+            let (buyer_treasury, credit_room) = if seller != buyer {
+                let treas = world
                     .currencies
                     .get(&buyer)
                     .map(|c| c.treasury_coin)
                     .unwrap_or(0.0);
-                if buyer_treasury < 25.0 {
+                let room = world
+                    .bilateral_credits
+                    .iter()
+                    .filter(|cl| {
+                        cl.creditor_actor_id == seller
+                            && cl.debtor_actor_id == buyer
+                            && !cl.frozen
+                            && !cl.defaulted
+                    })
+                    .map(|cl| (cl.credit_limit - cl.principal).max(0.0))
+                    .fold(0.0_f64, f64::max);
+                if treas < 25.0 && room <= 0.0 {
                     continue;
                 }
-            }
+                (treas, room)
+            } else {
+                (f64::INFINITY, 0.0)
+            };
 
             let mode = best_supply_mode(world, orig);
             let transport_cost = transport_cost_for_mode(mode);
@@ -520,7 +729,7 @@ impl TradeV2Module {
                 .cloned()
                 .unwrap_or_default();
 
-            let mut best: Option<(f64, CommodityKind, u32, f64, f64)> = None;
+            let mut best: Option<(f64, CommodityKind, u32, f64, f64, bool)> = None;
             for &c in CommodityKind::all() {
                 if seller != buyer
                     && (seller_pol.is_embargoed(buyer, c) || buyer_pol.is_embargoed(seller, c))
@@ -554,24 +763,34 @@ impl TradeV2Module {
                 } else {
                     0.0
                 };
+                let is_smuggler = seller != buyer
+                    && tariff > 0.15
+                    && ((world.tick + orig.0 + dest.0 + c as u64) % 4 == 0);
+                let effective_tariff = if is_smuggler { 0.0 } else { tariff };
 
                 let margin = (dest_bid * (dest_fx / orig_fx))
                     - orig_ask
                     - transport_cost
-                    - (dest_bid * tariff);
+                    - (dest_bid * effective_tariff);
                 if margin > 0.20 {
                     let qty = ((orig_stock - floor) / 3).clamp(4, 24);
+                    if seller != buyer && buyer_treasury < 25.0 {
+                        let est_gross = round2(dest_bid * (qty as f64));
+                        if est_gross > credit_room {
+                            continue;
+                        }
+                    }
                     let better = match best {
                         None => true,
-                        Some((bm, _, _, _, _)) => margin > bm,
+                        Some((bm, _, _, _, _, _)) => margin > bm,
                     };
                     if better {
-                        best = Some((margin, c, qty, dest_bid, tariff));
+                        best = Some((margin, c, qty, dest_bid, tariff, is_smuggler));
                     }
                 }
             }
 
-            if let Some((_, c, qty, dest_bid, tariff)) = best {
+            if let Some((_, c, qty, dest_bid, tariff, is_smuggler)) = best {
                 let took = world
                     .region_inventories
                     .entry(orig)
@@ -594,7 +813,34 @@ impl TradeV2Module {
                     .copied()
                     .unwrap_or_else(|| settlement_coords(world, orig));
                 let id = self.alloc_convoy_id(world);
-                let tariff_paid = round2(dest_bid * (qty as f64) * tariff);
+                let tariff_paid = if is_smuggler {
+                    0.0
+                } else {
+                    round2(dest_bid * (qty as f64) * tariff)
+                };
+
+                if is_smuggler {
+                    world.smuggling_incidents = world.smuggling_incidents.saturating_add(1);
+                    bus.emit(
+                        world.tick,
+                        "trade_v2",
+                        EventKind::CitizenMilestone,
+                        orig,
+                        vec![dest, seller, buyer],
+                        serde_json::json!({
+                            "kind": "smuggling_caravan",
+                            "convoy_id": id,
+                            "commodity": c.code(),
+                            "qty": qty,
+                            "evaded_tariff_rate": tariff,
+                            "summary": format!(
+                                "Smuggling caravan #{} slipped {} {} from {} to {} evading {:.0}% tariff",
+                                id, qty, c.label(), orig, dest, tariff * 100.0
+                            ),
+                        }),
+                        ChronicleTier::Minor,
+                    );
+                }
 
                 world.trade_convoys.push(TradeConvoy {
                     id,
@@ -613,6 +859,7 @@ impl TradeV2Module {
                     route_idx: 0,
                     is_state_caravan: false,
                     intercepted: false,
+                    is_bullion_settlement: false,
                 });
             }
         }
@@ -643,6 +890,7 @@ impl TradeV2Module {
             }
 
             let last_idx = cv.route_tiles.len().saturating_sub(1);
+            let prev_idx = cv.route_idx;
             let step = cv.mode.tiles_per_tick().max(1);
             cv.route_idx = (cv.route_idx + step).min(last_idx);
             let (tx, ty) = cv.route_tiles[cv.route_idx];
@@ -692,6 +940,61 @@ impl TradeV2Module {
                 }
             }
 
+            // Third-party territory & bridge transit tolls (strictly conserved coin transfer)
+            if cv.seller_actor_id != cv.buyer_actor_id && world.worldmap.is_initialized() {
+                let mut toll_collector: Option<ActorId> = None;
+                // Check any bridge crossed during this tick's step first so fast convoys never skip a bridge
+                let start_check = prev_idx.saturating_add(1).min(cv.route_idx);
+                for &(bx, by) in &cv.route_tiles[start_check..=cv.route_idx] {
+                    if world.worldmap.get_structure(bx, by) == STRUCT_BRIDGE {
+                        let owner = world.worldmap.get_owner_actor(bx, by);
+                        if owner > 0 {
+                            let third = EntityId(owner as u64);
+                            if third != cv.seller_actor_id
+                                && third != cv.buyer_actor_id
+                                && world.graph.actors.contains_key(&third)
+                            {
+                                toll_collector = Some(third);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if toll_collector.is_none() && cv.route_idx % 24 < step {
+                    let tile_owner = world.worldmap.get_owner_actor(tx, ty);
+                    if tile_owner > 0 {
+                        let third = EntityId(tile_owner as u64);
+                        if third != cv.seller_actor_id
+                            && third != cv.buyer_actor_id
+                            && world.graph.actors.contains_key(&third)
+                        {
+                            toll_collector = Some(third);
+                        }
+                    }
+                }
+                if let Some(third) = toll_collector {
+                    let toll = round2(((cv.qty as f64) * cv.unit_price * 0.03).clamp(0.5, 8.0));
+                    let buyer_avail = ensure_currency(world, cv.buyer_actor_id)
+                        .treasury_coin
+                        .max(0.0);
+                    let paid_toll = round2(toll.min(buyer_avail));
+                    if paid_toll > 0.0 {
+                        {
+                            let buyer_curr = ensure_currency(world, cv.buyer_actor_id);
+                            buyer_curr.treasury_coin =
+                                round2((buyer_curr.treasury_coin - paid_toll).max(0.0));
+                        }
+                        {
+                            let third_curr = ensure_currency(world, third);
+                            third_curr.treasury_coin =
+                                round2(third_curr.treasury_coin + paid_toll);
+                        }
+                        let entry = world.transit_tolls_collected.entry(third).or_insert(0.0);
+                        *entry = round2(*entry + paid_toll);
+                    }
+                }
+            }
+
             // Check arrival at destination
             if cv.route_idx >= last_idx {
                 {
@@ -708,6 +1011,68 @@ impl TradeV2Module {
                     .in_transit
                     .saturating_sub(cv.qty as u64);
 
+                // Bullion Settlement Convoy Arrival: reduce clearing imbalance & bilateral credit principal
+                if cv.is_bullion_settlement {
+                    let settlement_val =
+                        round2((cv.qty as f64) * bullion_unit_value(cv.commodity));
+                    let (_actor_a, _actor_b, pair_key) =
+                        canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
+                    if let Some(rec) = world.clearing_houses.get_mut(&pair_key) {
+                        if rec.net_balance_a > 0.0 {
+                            rec.net_balance_a =
+                                round2((rec.net_balance_a - settlement_val).max(0.0));
+                        } else if rec.net_balance_a < 0.0 {
+                            rec.net_balance_a =
+                                round2((rec.net_balance_a + settlement_val).min(0.0));
+                        }
+                        rec.total_shipments = rec.total_shipments.saturating_add(1);
+                        rec.last_settlement_tick = tick;
+                    }
+                    let mut rem_credit_apply = settlement_val;
+                    for cl in &mut world.bilateral_credits {
+                        if rem_credit_apply <= 0.0 {
+                            break;
+                        }
+                        if cl.creditor_actor_id == cv.buyer_actor_id
+                            && cl.debtor_actor_id == cv.seller_actor_id
+                            && cl.principal > 0.0
+                        {
+                            let cut = round2(cl.principal.min(rem_credit_apply));
+                            cl.principal = round2((cl.principal - cut).max(0.0));
+                            rem_credit_apply = round2((rem_credit_apply - cut).max(0.0));
+                        }
+                    }
+                    world.bullion_settlements_total =
+                        world.bullion_settlements_total.saturating_add(1);
+                    bus.emit(
+                        tick,
+                        "trade_v2",
+                        EventKind::CitizenMilestone,
+                        cv.dest_region_id,
+                        vec![cv.origin_region_id, cv.seller_actor_id, cv.buyer_actor_id],
+                        serde_json::json!({
+                            "kind": "bullion_settled",
+                            "convoy_id": cv.id,
+                            "debtor": cv.seller_actor_id,
+                            "creditor": cv.buyer_actor_id,
+                            "commodity": cv.commodity.code(),
+                            "qty": cv.qty,
+                            "settlement_value": settlement_val,
+                            "summary": format!(
+                                "Bullion convoy #{} delivered {} {} ({:.2} coin value) from {} to {} to settle clearing balance",
+                                cv.id,
+                                cv.qty,
+                                cv.commodity.label(),
+                                settlement_val,
+                                cv.origin_region_id,
+                                cv.dest_region_id
+                            ),
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                    continue;
+                }
+
                 let gross = round2((cv.qty as f64) * cv.unit_price);
                 let tariff_rate = if cv.seller_actor_id != cv.buyer_actor_id {
                     world
@@ -718,7 +1083,13 @@ impl TradeV2Module {
                 } else {
                     0.0
                 };
-                let tariff = round2(gross * tariff_rate);
+                let evaded_smuggler =
+                    cv.tariff_paid == 0.0 && tariff_rate > 0.15 && !cv.is_state_caravan;
+                let tariff = if evaded_smuggler {
+                    0.0
+                } else {
+                    round2(gross * tariff_rate)
+                };
 
                 if cv.seller_actor_id != cv.buyer_actor_id {
                     // Strict monetary conservation: never pay the seller or customs more coin
@@ -749,8 +1120,26 @@ impl TradeV2Module {
                             round2(seller_curr.treasury_coin + actual_seller);
                     }
 
+                    // If buyer could not cover full gross in cash, book unpaid balance onto an active bilateral credit line
+                    let unpaid = round2((gross - actual_paid).max(0.0));
+                    if unpaid > 0.0 {
+                        if let Some(cl) = world.bilateral_credits.iter_mut().find(|cl| {
+                            cl.creditor_actor_id == cv.seller_actor_id
+                                && cl.debtor_actor_id == cv.buyer_actor_id
+                                && !cl.frozen
+                                && !cl.defaulted
+                        }) {
+                            let room = (cl.credit_limit - cl.principal).max(0.0);
+                            let booked = round2(unpaid.min(room));
+                            if booked > 0.0 {
+                                cl.principal = round2(cl.principal + booked);
+                            }
+                        }
+                    }
+
                     // Settle through bilateral ClearingHouseRecord (record full gross so unpaid
-                    // trade arrears visibly depress debtor FX).
+                    // trade arrears visibly depress debtor FX; update net_balance_a incrementally
+                    // so prior bullion/coin clearing settlements are preserved).
                     let (actor_a, actor_b, pair_key) =
                         canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
                     let fx_a = world
@@ -791,10 +1180,11 @@ impl TradeV2Module {
                         });
                     if cv.seller_actor_id == rec.actor_a {
                         rec.gross_a_to_b = round2(rec.gross_a_to_b + gross);
+                        rec.net_balance_a = round2(rec.net_balance_a + gross);
                     } else {
                         rec.gross_b_to_a = round2(rec.gross_b_to_a + gross);
+                        rec.net_balance_a = round2(rec.net_balance_a - gross);
                     }
-                    rec.net_balance_a = round2(rec.gross_a_to_b - rec.gross_b_to_a);
                     rec.fx_a_per_b = fx_a_per_b;
                     rec.total_shipments = rec.total_shipments.saturating_add(1);
                     rec.total_tariffs = round2(rec.total_tariffs + actual_tariff);
@@ -974,6 +1364,133 @@ impl TradeV2Module {
             });
         }
     }
+
+    fn accrue_credit_interest_and_auto_settle(&mut self, world: &mut WorldState) {
+        // 1. Accrue seasonal interest on active bilateral credit lines
+        for cl in &mut world.bilateral_credits {
+            if cl.defaulted || cl.principal <= 0.0 {
+                continue;
+            }
+            let cap = (cl.credit_limit * 2.0).max(10_000.0);
+            let interest = round2(cl.principal * cl.interest_rate_per_season);
+            cl.principal = round2((cl.principal + interest).min(cap));
+        }
+
+        // 2. Auto-dispatch up to 2 physical bullion settlement convoys for large clearing imbalances
+        let candidates: Vec<(ActorId, ActorId, f64)> = world
+            .clearing_houses
+            .values()
+            .filter(|rec| rec.net_balance_a.abs() >= 250.0)
+            .map(|rec| {
+                if rec.net_balance_a > 0.0 {
+                    (rec.actor_b, rec.actor_a, rec.net_balance_a)
+                } else {
+                    (rec.actor_a, rec.actor_b, -rec.net_balance_a)
+                }
+            })
+            .collect();
+
+        let mut dispatched = 0usize;
+        const BULLION_METALS: [CommodityKind; 3] = [
+            CommodityKind::SalvageAlloy,
+            CommodityKind::CopperWire,
+            CommodityKind::IronIngot,
+        ];
+        for (debtor, creditor, owed) in candidates {
+            if dispatched >= 2 || world.trade_convoys.len() >= 24 {
+                break;
+            }
+            if !world.actor_knows_actor(debtor, creditor) {
+                continue;
+            }
+            let already_in_flight = world.trade_convoys.iter().any(|cv| {
+                cv.is_bullion_settlement
+                    && !cv.intercepted
+                    && cv.seller_actor_id == debtor
+                    && cv.buyer_actor_id == creditor
+            });
+            if already_in_flight {
+                continue;
+            }
+
+            let debtor_pol = world
+                .trade_policies
+                .get(&debtor)
+                .cloned()
+                .unwrap_or_default();
+            let creditor_pol = world
+                .trade_policies
+                .get(&creditor)
+                .cloned()
+                .unwrap_or_default();
+
+            let mut chosen: Option<(CommodityKind, RegionId, RegionId, u32)> = None;
+            for &metal in &BULLION_METALS {
+                if debtor_pol.is_embargoed(creditor, metal)
+                    || creditor_pol.is_embargoed(debtor, metal)
+                {
+                    continue;
+                }
+                if let Some((from_rid, to_rid, avail)) =
+                    find_bullion_route_pair(world, debtor, creditor, metal, 4, true)
+                {
+                    let unit_val = bullion_unit_value(metal);
+                    let needed = (owed / unit_val).ceil().max(4.0) as u32;
+                    let qty = needed.clamp(4, 12).min(avail);
+                    if qty >= 4 {
+                        chosen = Some((metal, from_rid, to_rid, qty));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((metal, from_rid, to_rid, qty)) = chosen {
+                let took = world
+                    .region_inventories
+                    .entry(from_rid)
+                    .or_default()
+                    .try_take(metal, qty);
+                if !took {
+                    continue;
+                }
+                if let Some(orig_inv) = world.region_inventories.get_mut(&from_rid) {
+                    orig_inv.exported_total = orig_inv.exported_total.saturating_add(qty as u64);
+                }
+                world.global_conservation.in_transit = world
+                    .global_conservation
+                    .in_transit
+                    .saturating_add(qty as u64);
+
+                let mode = best_supply_mode(world, from_rid);
+                let route_tiles = build_convoy_route(world, from_rid, to_rid);
+                let (sx, sy) = route_tiles
+                    .first()
+                    .copied()
+                    .unwrap_or_else(|| settlement_coords(world, from_rid));
+                let id = self.alloc_convoy_id(world);
+                world.trade_convoys.push(TradeConvoy {
+                    id,
+                    origin_region_id: from_rid,
+                    dest_region_id: to_rid,
+                    seller_actor_id: debtor,
+                    buyer_actor_id: creditor,
+                    commodity: metal,
+                    qty,
+                    unit_price: bullion_unit_value(metal),
+                    tariff_paid: 0.0,
+                    mode,
+                    x: sx as f32,
+                    y: sy as f32,
+                    route_tiles,
+                    route_idx: 0,
+                    is_state_caravan: true,
+                    intercepted: false,
+                    is_bullion_settlement: true,
+                });
+                dispatched += 1;
+            }
+        }
+    }
 }
 
 impl SimModule for TradeV2Module {
@@ -1025,6 +1542,18 @@ impl SimModule for TradeV2Module {
                     verb: "future".into(),
                     summary: "Open a speculative commodity futures contract (side, region, commodity, qty, maturity?)".into(),
                 },
+                OrderVerbSpec {
+                    verb: "extend_credit".into(),
+                    summary: "Extend or update a bilateral sovereign credit line to a known actor (debtor, limit, rate?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "call_loan".into(),
+                    summary: "Call in a bilateral sovereign loan from a debtor actor, seizing collateral on default (debtor)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "settle_clearing".into(),
+                    summary: "Settle a bilateral clearing-house imbalance via physical bullion convoy or coin transfer (partner)".into(),
+                },
             ],
             policy_predicates: vec![],
             policy_actions: vec![],
@@ -1050,7 +1579,7 @@ impl SimModule for TradeV2Module {
 
         // 3. Autonomous Price-Driven Import/Export Convoys (dispatch every 12 ticks, move every tick)
         if tick > 0 && tick % 12 == 0 {
-            self.dispatch_autonomous_convoys(ctx.world);
+            self.dispatch_autonomous_convoys(ctx.world, ctx.bus);
         }
         self.step_convoys(ctx.world, ctx.bus, tick);
 
@@ -1059,6 +1588,11 @@ impl SimModule for TradeV2Module {
             self.spawn_npc_speculators(ctx.world, tick);
         }
         self.settle_matured_futures(ctx.world, ctx.bus, tick);
+
+        // 5. Periodic Bilateral Credit Interest & Clearing-House Bullion Auto-Settlement (every 60 ticks)
+        if tick > 0 && tick % 60 == 0 {
+            self.accrue_credit_interest_and_auto_settle(ctx.world);
+        }
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
@@ -1512,6 +2046,7 @@ impl SimModule for TradeV2Module {
                     route_idx: 0,
                     is_state_caravan: true,
                     intercepted: false,
+                    is_bullion_settlement: false,
                 });
 
                 Some(OrderOutcome::Accepted {
@@ -1629,6 +2164,386 @@ impl SimModule for TradeV2Module {
                         rid,
                         strike_price,
                         maturity_tick
+                    ),
+                })
+            }
+
+            "extend_credit" => {
+                let Some(debtor) = order.params.get("debtor").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "extend_credit requires 'debtor' actor id".into(),
+                    });
+                };
+                if debtor == order.actor_id {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "cannot extend bilateral credit to self".into(),
+                    });
+                }
+                if !ctx.world.actor_knows_actor(order.actor_id, debtor) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "cannot extend credit to an uncontacted actor".into(),
+                    });
+                }
+                let debtor_active = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&debtor)
+                    .map(|a| a.active)
+                    .unwrap_or(false);
+                if !debtor_active {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "cannot extend credit to an inactive actor".into(),
+                    });
+                }
+                let Some(raw_limit) = order.params.get("limit").and_then(|v| v.as_f64()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "extend_credit requires 'limit' parameter".into(),
+                    });
+                };
+                let limit = round2(raw_limit.clamp(50.0, 5000.0));
+                let rate = round2(
+                    order
+                        .params
+                        .get("rate")
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(0.06)
+                        .clamp(0.02, 0.25),
+                );
+                let due_tick = ctx.tick.saturating_add(180);
+
+                let credit_id = if let Some(existing) = ctx
+                    .world
+                    .bilateral_credits
+                    .iter_mut()
+                    .find(|cl| cl.creditor_actor_id == order.actor_id && cl.debtor_actor_id == debtor)
+                {
+                    existing.credit_limit = limit;
+                    existing.interest_rate_per_season = rate;
+                    existing.frozen = false;
+                    existing.defaulted = false;
+                    existing.due_tick = due_tick;
+                    existing.id
+                } else {
+                    let id = self.alloc_credit_id(ctx.world);
+                    ctx.world.bilateral_credits.push(BilateralCreditLine {
+                        id,
+                        creditor_actor_id: order.actor_id,
+                        debtor_actor_id: debtor,
+                        principal: 0.0,
+                        interest_rate_per_season: rate,
+                        credit_limit: limit,
+                        issued_tick: ctx.tick,
+                        due_tick,
+                        frozen: false,
+                        defaulted: false,
+                    });
+                    id
+                };
+
+                let note = format!(
+                    "Extended bilateral credit line #{} to {} (limit={:.2} coin, rate={:.0}%, due t{})",
+                    credit_id,
+                    debtor,
+                    limit,
+                    rate * 100.0,
+                    due_tick
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "trade_v2",
+                    EventKind::CitizenMilestone,
+                    order.actor_id,
+                    vec![debtor],
+                    serde_json::json!({
+                        "kind": "credit_extended",
+                        "credit_id": credit_id,
+                        "creditor": order.actor_id,
+                        "debtor": debtor,
+                        "credit_limit": limit,
+                        "interest_rate_per_season": rate,
+                        "due_tick": due_tick,
+                        "summary": note,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note })
+            }
+
+            "call_loan" => {
+                let Some(debtor) = order.params.get("debtor").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "call_loan requires 'debtor' actor id".into(),
+                    });
+                };
+                let Some(cidx) = ctx.world.bilateral_credits.iter().position(|cl| {
+                    cl.creditor_actor_id == order.actor_id
+                        && cl.debtor_actor_id == debtor
+                        && cl.principal > 0.0
+                }) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("no active bilateral loan with principal owed by {debtor}"),
+                    });
+                };
+
+                let credit_id = ctx.world.bilateral_credits[cidx].id;
+                let principal_before = ctx.world.bilateral_credits[cidx].principal;
+                let debtor_treasury = ensure_currency(ctx.world, debtor).treasury_coin.max(0.0);
+                let paid = round2(principal_before.min(debtor_treasury));
+                if paid > 0.0 {
+                    {
+                        let d_curr = ensure_currency(ctx.world, debtor);
+                        d_curr.treasury_coin = round2((d_curr.treasury_coin - paid).max(0.0));
+                    }
+                    {
+                        let c_curr = ensure_currency(ctx.world, order.actor_id);
+                        c_curr.treasury_coin = round2(c_curr.treasury_coin + paid);
+                    }
+                }
+                let remaining_principal = round2((principal_before - paid).max(0.0));
+                ctx.world.bilateral_credits[cidx].principal = remaining_principal;
+
+                if remaining_principal > 1.0 {
+                    ctx.world.bilateral_credits[cidx].defaulted = true;
+                    ctx.world.bilateral_credits[cidx].frozen = true;
+                    let fx_after = {
+                        let d_curr = ensure_currency(ctx.world, debtor);
+                        d_curr.fx_vs_salvage =
+                            round2((d_curr.fx_vs_salvage * 0.80).max(0.15));
+                        d_curr.fx_vs_salvage
+                    };
+
+                    // Seize ONE claimed wilderness ResourceSeam from debtor as collateral if available
+                    let creditor_capital = ctx
+                        .world
+                        .graph
+                        .actor_capital_region(order.actor_id)
+                        .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next());
+                    let seized_seam_idx = ctx
+                        .world
+                        .worldmap
+                        .seams
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, s)| s.claimed_by_actor == Some(debtor))
+                        .min_by_key(|(_, s)| s.id)
+                        .map(|(idx, _)| idx);
+
+                    let mut seized_seam_info: Option<(u32, String)> = None;
+                    if let Some(sidx) = seized_seam_idx {
+                        let (sid, sname, sx, sy) = {
+                            let seam = &mut ctx.world.worldmap.seams[sidx];
+                            seam.claimed_by_actor = Some(order.actor_id);
+                            seam.claimed_region = creditor_capital;
+                            (seam.id, seam.name.clone(), seam.x, seam.y)
+                        };
+                        if ctx.world.worldmap.is_initialized() {
+                            ctx.world
+                                .worldmap
+                                .set_owner_actor(sx, sy, order.actor_id.0 as u16);
+                        }
+                        seized_seam_info = Some((sid, sname));
+                    }
+
+                    let note = if let Some((sid, ref sname)) = seized_seam_info {
+                        format!(
+                            "Loan #{} defaulted by {} (paid {:.2}, unpaid {:.2}, fx->{:.2}); seized collateral seam #{} '{}'",
+                            credit_id,
+                            debtor,
+                            paid,
+                            remaining_principal,
+                            fx_after,
+                            sid,
+                            sname
+                        )
+                    } else {
+                        format!(
+                            "Loan #{} defaulted by {} (paid {:.2}, unpaid {:.2}, fx->{:.2}); credit line frozen",
+                            credit_id, debtor, paid, remaining_principal, fx_after
+                        )
+                    };
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "trade_v2",
+                        EventKind::CitizenMilestone,
+                        order.actor_id,
+                        vec![debtor],
+                        serde_json::json!({
+                            "kind": "credit_defaulted",
+                            "credit_id": credit_id,
+                            "creditor": order.actor_id,
+                            "debtor": debtor,
+                            "paid": paid,
+                            "remaining_principal": remaining_principal,
+                            "fx_after": fx_after,
+                            "seized_seam_id": seized_seam_info.as_ref().map(|(id, _)| *id),
+                            "seized_seam_name": seized_seam_info.as_ref().map(|(_, n)| n.as_str()),
+                            "summary": note,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                    Some(OrderOutcome::Accepted { note })
+                } else {
+                    let note = format!(
+                        "Loan #{} repaid by {} ({:.2} coin transferred, remaining {:.2})",
+                        credit_id, debtor, paid, remaining_principal
+                    );
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "trade_v2",
+                        EventKind::CitizenMilestone,
+                        order.actor_id,
+                        vec![debtor],
+                        serde_json::json!({
+                            "kind": "loan_repaid",
+                            "credit_id": credit_id,
+                            "creditor": order.actor_id,
+                            "debtor": debtor,
+                            "paid": paid,
+                            "remaining_principal": remaining_principal,
+                            "summary": note,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                    Some(OrderOutcome::Accepted { note })
+                }
+            }
+
+            "settle_clearing" => {
+                let Some(partner) = order.params.get("partner").and_then(|v| v.as_entity()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "settle_clearing requires 'partner' actor id".into(),
+                    });
+                };
+                if partner == order.actor_id {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "cannot settle clearing house balance with self".into(),
+                    });
+                }
+                let (_actor_a, _actor_b, pair_key) = canonical_pair_key(order.actor_id, partner);
+                let Some(rec) = ctx.world.clearing_houses.get(&pair_key).cloned() else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("no bilateral clearing house record with {partner}"),
+                    });
+                };
+                let (debtor, creditor, owed) = if rec.net_balance_a > 0.01 {
+                    (rec.actor_b, rec.actor_a, rec.net_balance_a)
+                } else if rec.net_balance_a < -0.01 {
+                    (rec.actor_a, rec.actor_b, -rec.net_balance_a)
+                } else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "bilateral clearing house balance is already settled".into(),
+                    });
+                };
+
+                // Prefer physical bullion convoy (SalvageAlloy @ 25, CopperWire @ 12, IronIngot @ 10)
+                const BULLION_METALS: [CommodityKind; 3] = [
+                    CommodityKind::SalvageAlloy,
+                    CommodityKind::CopperWire,
+                    CommodityKind::IronIngot,
+                ];
+                let mut bullion_pick: Option<(CommodityKind, RegionId, RegionId, u32)> = None;
+                for &metal in &BULLION_METALS {
+                    if let Some((from_rid, to_rid, avail)) =
+                        find_bullion_route_pair(ctx.world, debtor, creditor, metal, 1, false)
+                    {
+                        let unit_val = bullion_unit_value(metal);
+                        let needed = (owed / unit_val).ceil().max(1.0) as u32;
+                        let qty = needed.min(avail).clamp(1, 40);
+                        bullion_pick = Some((metal, from_rid, to_rid, qty));
+                        break;
+                    }
+                }
+
+                if let Some((metal, from_rid, to_rid, qty)) = bullion_pick {
+                    let took = ctx
+                        .world
+                        .region_inventories
+                        .entry(from_rid)
+                        .or_default()
+                        .try_take(metal, qty);
+                    if !took {
+                        return Some(OrderOutcome::Rejected {
+                            reason: "failed to withdraw bullion metal from debtor warehouse".into(),
+                        });
+                    }
+                    if let Some(orig_inv) = ctx.world.region_inventories.get_mut(&from_rid) {
+                        orig_inv.exported_total = orig_inv.exported_total.saturating_add(qty as u64);
+                    }
+                    ctx.world.global_conservation.in_transit = ctx
+                        .world
+                        .global_conservation
+                        .in_transit
+                        .saturating_add(qty as u64);
+
+                    let mode = best_supply_mode(ctx.world, from_rid);
+                    let route_tiles = build_convoy_route(ctx.world, from_rid, to_rid);
+                    let (sx, sy) = route_tiles
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| settlement_coords(ctx.world, from_rid));
+                    let id = self.alloc_convoy_id(ctx.world);
+                    let unit_val = bullion_unit_value(metal);
+                    ctx.world.trade_convoys.push(TradeConvoy {
+                        id,
+                        origin_region_id: from_rid,
+                        dest_region_id: to_rid,
+                        seller_actor_id: debtor,
+                        buyer_actor_id: creditor,
+                        commodity: metal,
+                        qty,
+                        unit_price: unit_val,
+                        tariff_paid: 0.0,
+                        mode,
+                        x: sx as f32,
+                        y: sy as f32,
+                        route_tiles,
+                        route_idx: 0,
+                        is_state_caravan: true,
+                        intercepted: false,
+                        is_bullion_settlement: true,
+                    });
+                    return Some(OrderOutcome::Accepted {
+                        note: format!(
+                            "Dispatched bullion settlement convoy #{} carrying {} {} ({:.2} coin) from {} to {}",
+                            id,
+                            qty,
+                            metal.label(),
+                            round2((qty as f64) * unit_val),
+                            from_rid,
+                            to_rid
+                        ),
+                    });
+                }
+
+                // Fallback: direct conserved coin settlement up to min(owed, debtor_treasury * 0.5)
+                let debtor_treasury = ensure_currency(ctx.world, debtor).treasury_coin.max(0.0);
+                let direct_pay = round2(owed.min(debtor_treasury * 0.5));
+                if direct_pay <= 0.0 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "debtor has neither bullion metal nor sufficient treasury coin to settle clearing balance".into(),
+                    });
+                }
+                {
+                    let d_curr = ensure_currency(ctx.world, debtor);
+                    d_curr.treasury_coin = round2((d_curr.treasury_coin - direct_pay).max(0.0));
+                }
+                {
+                    let c_curr = ensure_currency(ctx.world, creditor);
+                    c_curr.treasury_coin = round2(c_curr.treasury_coin + direct_pay);
+                }
+                if let Some(ch) = ctx.world.clearing_houses.get_mut(&pair_key) {
+                    if ch.net_balance_a > 0.0 {
+                        ch.net_balance_a = round2((ch.net_balance_a - direct_pay).max(0.0));
+                    } else if ch.net_balance_a < 0.0 {
+                        ch.net_balance_a = round2((ch.net_balance_a + direct_pay).min(0.0));
+                    }
+                    ch.last_settlement_tick = ctx.tick;
+                }
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "Settled {:.2} coin directly in clearing house between {} and {}",
+                        direct_pay, debtor, creditor
                     ),
                 })
             }

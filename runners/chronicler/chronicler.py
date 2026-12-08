@@ -45,8 +45,10 @@ alongside physical tech breakthroughs, power grids, ideological drift, levies/su
 or steward diplomacy.
 - ANTI-BOILERPLATE: Avoid repetitive "harvest failed again" / "grain shortages loom" phrasing \
 unless a genuine new famine crisis occurred in this exact window. Spotlight wilderness scouting & \
-historic First Contacts, depleting mines & fuel-starved boilers, cross-realm commodity convoys, \
-bilateral trade balances & FX clearing houses, metal-backed coin minting, trade embargoes & \
+historic First Contacts, territorial border disputes & pioneer city/FOB foundings, upstream river \
+effluent & water politics, depleting mines & fuel-starved boilers, cross-realm commodity convoys, \
+bilateral trade balances, reserve currency hegemony, sovereign credit defaults & bullion settlements, \
+workplace strikes & master brain drain, metal-backed coin minting, trade embargoes & \
 speculative futures squeezes, inventions & blueprints, power grids, guilds, ideologies, conscription & \
 chokepoint skirmishes, ecology, civic works, Codex-Chips, and personal human stories.
 - DO NOT repeat or closely paraphrase the headlines or framing of the previous dispatches listed \
@@ -769,6 +771,41 @@ def fetch_window_dossier(
                     f"discoveries={sc.get('discoveries', 0)}"
                 )
 
+        border_disputes = [bd for bd in (wm_overview.get("border_disputes") or []) if isinstance(bd, dict)]
+        pioneer_convoys = [pc for pc in (wm_overview.get("pioneer_convoys") or []) if isinstance(pc, dict)]
+        high_effluent_rivers = [
+            rm
+            for rm in (wm_overview.get("region_river_metrics") or [])
+            if isinstance(rm, dict) and float(rm.get("effluent") or 0.0) > 0.20
+        ]
+        if border_disputes or pioneer_convoys or high_effluent_rivers:
+            lines.append("")
+            lines.append("BORDER DISPUTES, PIONEER CONVOYS & RIVER EFFLUENT (v2.4):")
+            for bd in border_disputes[:8]:
+                na = bd.get("actor_a_name") or actor_names.get(bd.get("actor_a"), f"e{bd.get('actor_a', '?')}")
+                nb = bd.get("actor_b_name") or actor_names.get(bd.get("actor_b"), f"e{bd.get('actor_b', '?')}")
+                lines.append(
+                    f"- [BORDER DISPUTE t{bd.get('opened_tick', '?')}] {na} vs {nb} "
+                    f"at ({bd.get('x', '?')}, {bd.get('y', '?')}): "
+                    f"overlap={bd.get('overlap_tiles', 0)} tiles, tension_bonus=+{float(bd.get('tension_bonus') or 0.0):.0f}"
+                )
+            for pc in pioneer_convoys[:6]:
+                aname = pc.get("actor_name") or actor_names.get(pc.get("actor_id"), f"e{pc.get('actor_id', '?')}")
+                lines.append(
+                    f"- [pioneer #{pc.get('id', '?')}] {aname} {pc.get('kind', 'city')} convoy -> "
+                    f"'{pc.get('target_name', '?')}' ({pc.get('settlers', 0)} settlers, "
+                    f"at ({pc.get('x', '?')}, {pc.get('y', '?')}) -> ({pc.get('target_x', '?')}, {pc.get('target_y', '?')}))"
+                )
+            high_effluent_rivers.sort(key=lambda rm: float(rm.get("effluent") or 0.0), reverse=True)
+            for rm in high_effluent_rivers[:8]:
+                rname = rm.get("region_name") or region_names.get(int(rm.get("region_id") or 0), "?")
+                lines.append(
+                    f"- [river effluent] {rname} on {rm.get('river_name', 'River')}: "
+                    f"effluent={float(rm.get('effluent') or 0.0):.2f}, "
+                    f"flow={float(rm.get('water_flow') or 0.0):.2f}, "
+                    f"upstream_draw={float(rm.get('upstream_draw') or 0.0):.2f}"
+                )
+
     # v2.2 Closed Physical Economy: Commodity Markets, Clearing Houses, Metal Minting & Futures
     try:
         econ_data = api_request(f"{base}/v1/spectator/economy", token=gm_token, timeout=15.0)
@@ -782,9 +819,54 @@ def fetch_window_dossier(
         futures = econ_data.get("futures") or []
         mint_ledger = econ_data.get("minting_ledger") or []
         trade_policies = econ_data.get("trade_policies") or []
-        if cons or warehouses or clearing_houses or convoys or futures or mint_ledger or trade_policies:
+        bilateral_credits = [bc for bc in (econ_data.get("bilateral_credits") or []) if isinstance(bc, dict)]
+        household_economies = [he for he in (econ_data.get("household_economies") or []) if isinstance(he, dict)]
+        reserve_currency_name = econ_data.get("reserve_currency_name")
+        bullion_settlements_total = int(econ_data.get("bullion_settlements_total") or 0)
+        strikes_total = int(econ_data.get("strikes_total") or 0)
+        brain_drain_total = int(econ_data.get("brain_drain_total") or 0)
+        smuggling_incidents = int(econ_data.get("smuggling_incidents") or 0)
+        has_v24_macro = bool(
+            reserve_currency_name
+            or bullion_settlements_total
+            or strikes_total
+            or brain_drain_total
+            or bilateral_credits
+        )
+        if cons or warehouses or clearing_houses or convoys or futures or mint_ledger or trade_policies or has_v24_macro:
             lines.append("")
-            lines.append("COMMODITY MARKETS, CLEARING HOUSES, METAL MINTING & FUTURES (v2.2):")
+            lines.append("COMMODITY MARKETS, CLEARING HOUSES, CREDIT, BULLION & LABOR (v2.4):")
+            if has_v24_macro:
+                lines.append(
+                    f"- [macro] reserve_currency={reserve_currency_name or 'None'}, "
+                    f"bullion_settlements={bullion_settlements_total}, "
+                    f"strikes_total={strikes_total}, brain_drain_total={brain_drain_total}, "
+                    f"smuggling={smuggling_incidents}"
+                )
+            defaulted_credits = [bc for bc in bilateral_credits if bc.get("defaulted")]
+            active_credits = [bc for bc in bilateral_credits if not bc.get("defaulted")]
+            for bc in (defaulted_credits + active_credits)[:6]:
+                cn = bc.get("creditor_name") or actor_names.get(bc.get("creditor_actor_id"), f"e{bc.get('creditor_actor_id', '?')}")
+                dn = bc.get("debtor_name") or actor_names.get(bc.get("debtor_actor_id"), f"e{bc.get('debtor_actor_id', '?')}")
+                flags = []
+                if bc.get("defaulted"):
+                    flags.append("DEFAULTED")
+                if bc.get("frozen"):
+                    flags.append("FROZEN")
+                flag_str = f" [{'/'.join(flags)}]" if flags else ""
+                lines.append(
+                    f"- [credit #{bc.get('id', '?')}] {cn} -> {dn}{flag_str}: "
+                    f"principal={float(bc.get('principal') or 0.0):.1f}/{float(bc.get('credit_limit') or 0.0):.1f}c, "
+                    f"rate={float(bc.get('interest_rate_per_season') or 0.0) * 100:.1f}%/s"
+                )
+            striking_regions = [he for he in household_economies if int(he.get("striking_workplaces") or 0) > 0]
+            for he in striking_regions[:6]:
+                rname = he.get("region_name") or region_names.get(int(he.get("region_id") or 0), "?")
+                lines.append(
+                    f"- [strike] {rname}: {he.get('striking_workplaces', 0)} striking workplaces, "
+                    f"avg_wage={float(he.get('avg_wage') or 0.0):.1f}c, "
+                    f"drain=-{he.get('brain_drain_out', 0)}/+{he.get('brain_drain_in', 0)}"
+                )
             if isinstance(cons, dict) and cons:
                 lines.append(
                     f"- [conservation] extracted={cons.get('extracted', 0)}, "

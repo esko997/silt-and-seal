@@ -1,6 +1,792 @@
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[inline]
+fn round2(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+/// Deterministic 4-connected straight-line tile path from `start` to `end` (inclusive).
+fn four_connected_path(start: (u16, u16), end: (u16, u16)) -> Vec<(u16, u16)> {
+    let mut out = Vec::new();
+    let mut x = start.0 as i32;
+    let mut y = start.1 as i32;
+    let x1 = end.0 as i32;
+    let y1 = end.1 as i32;
+    let dx = (x1 - x).abs();
+    let dy = (y1 - y).abs();
+    let sx = if x < x1 { 1 } else { -1 };
+    let sy = if y < y1 { 1 } else { -1 };
+    let mut err = dx - dy;
+
+    out.push((x.max(0) as u16, y.max(0) as u16));
+    while x != x1 || y != y1 {
+        if x == x1 {
+            y += sy;
+        } else if y == y1 {
+            x += sx;
+        } else if err >= 0 {
+            x += sx;
+            err -= dy;
+        } else {
+            y += sy;
+            err += dx;
+        }
+        out.push((x.max(0) as u16, y.max(0) as u16));
+    }
+    out
+}
+
+fn claim_overlap_tiles(c1: &LandClaim, c2: &LandClaim, map_w: u16, map_h: u16) -> u32 {
+    let r1 = c1.radius as i32;
+    let r2 = c2.radius as i32;
+    let x0 = (c1.x as i32 - r1).max(c2.x as i32 - r2).max(0);
+    let x1 = (c1.x as i32 + r1)
+        .min(c2.x as i32 + r2)
+        .min(map_w.saturating_sub(1) as i32);
+    let y0 = (c1.y as i32 - r1).max(c2.y as i32 - r2).max(0);
+    let y1 = (c1.y as i32 + r1)
+        .min(c2.y as i32 + r2)
+        .min(map_h.saturating_sub(1) as i32);
+    if x0 > x1 || y0 > y1 {
+        return 0;
+    }
+    let r1_sq = r1 * r1;
+    let r2_sq = r2 * r2;
+    let mut count = 0u32;
+    for ty in y0..=y1 {
+        let dy1 = ty - c1.y as i32;
+        let dy2 = ty - c2.y as i32;
+        let dy1_sq = dy1 * dy1;
+        let dy2_sq = dy2 * dy2;
+        for tx in x0..=x1 {
+            let dx1 = tx - c1.x as i32;
+            let dx2 = tx - c2.x as i32;
+            if dx1 * dx1 + dy1_sq <= r1_sq && dx2 * dx2 + dy2_sq <= r2_sq {
+                count = count.saturating_add(1);
+            }
+        }
+    }
+    count
+}
+
+/// Recompute overlapping rival sovereign `LandClaim`s, mark `is_contested`, update `world.border_disputes`,
+/// and emit a Notable `CitizenMilestone` (`border_dispute_opened`) for each newly opened dispute.
+pub fn refresh_border_disputes(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
+    let prev_map: BTreeMap<(u32, u32), (u32, u64)> = world
+        .border_disputes
+        .iter()
+        .map(|d| {
+            let key = (d.claim_a_id.min(d.claim_b_id), d.claim_a_id.max(d.claim_b_id));
+            (key, (d.id, d.opened_tick))
+        })
+        .collect();
+    let mut next_dispute_id = world
+        .border_disputes
+        .iter()
+        .map(|d| d.id)
+        .max()
+        .unwrap_or(0);
+
+    for cl in &mut world.land_claims {
+        cl.is_contested = false;
+        cl.contested_by = None;
+    }
+
+    let map_w = if world.worldmap.width > 0 {
+        world.worldmap.width
+    } else {
+        256
+    };
+    let map_h = if world.worldmap.height > 0 {
+        world.worldmap.height
+    } else {
+        256
+    };
+
+    let n = world.land_claims.len();
+    let mut contested_marks: Vec<(usize, ActorId)> = Vec::new();
+    let mut next_disputes: Vec<BorderDispute> = Vec::new();
+    let mut newly_opened: Vec<BorderDispute> = Vec::new();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let c1 = &world.land_claims[i];
+            let c2 = &world.land_claims[j];
+            if c1.actor_id == c2.actor_id {
+                continue;
+            }
+            let dx = c1.x as i64 - c2.x as i64;
+            let dy = c1.y as i64 - c2.y as i64;
+            let r_sum = (c1.radius as i64) + (c2.radius as i64);
+            if dx * dx + dy * dy < r_sum * r_sum {
+                contested_marks.push((i, c2.actor_id));
+                contested_marks.push((j, c1.actor_id));
+
+                let overlap = claim_overlap_tiles(c1, c2, map_w, map_h).max(1);
+                let mx = ((c1.x as u32 + c2.x as u32) / 2) as u16;
+                let my = ((c1.y as u32 + c2.y as u32) / 2) as u16;
+                let (claim_a_id, claim_b_id, actor_a, actor_b) = if c1.id <= c2.id {
+                    (c1.id, c2.id, c1.actor_id, c2.actor_id)
+                } else {
+                    (c2.id, c1.id, c2.actor_id, c1.actor_id)
+                };
+                let key = (claim_a_id, claim_b_id);
+                let (dispute_id, opened_tick, is_new) = if let Some(&(old_id, old_tick)) =
+                    prev_map.get(&key)
+                {
+                    (old_id, old_tick, false)
+                } else {
+                    next_dispute_id = next_dispute_id.saturating_add(1);
+                    (next_dispute_id, tick, true)
+                };
+
+                let dispute = BorderDispute {
+                    id: dispute_id,
+                    claim_a_id,
+                    claim_b_id,
+                    actor_a,
+                    actor_b,
+                    x: mx,
+                    y: my,
+                    overlap_tiles: overlap,
+                    opened_tick,
+                    tension_bonus: 18,
+                };
+                if is_new {
+                    newly_opened.push(dispute.clone());
+                }
+                next_disputes.push(dispute);
+            }
+        }
+    }
+
+    for (idx, rival) in contested_marks {
+        world.land_claims[idx].is_contested = true;
+        if world.land_claims[idx].contested_by.is_none() {
+            world.land_claims[idx].contested_by = Some(rival);
+        }
+    }
+    world.border_disputes = next_disputes;
+
+    for d in newly_opened {
+        let primary_ent = world
+            .graph
+            .actor_capital_region(d.actor_a)
+            .or_else(|| world.graph.actor_regions(d.actor_a).into_iter().next())
+            .unwrap_or(d.actor_a);
+        let name_a = world
+            .graph
+            .actors
+            .get(&d.actor_a)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| d.actor_a.to_string());
+        let name_b = world
+            .graph
+            .actors
+            .get(&d.actor_b)
+            .map(|a| a.name.clone())
+            .unwrap_or_else(|| d.actor_b.to_string());
+        let summary = format!(
+            "Border dispute #{} opened between {} and {} at ({},{}) ({} overlapping tiles)",
+            d.id, name_a, name_b, d.x, d.y, d.overlap_tiles
+        );
+        bus.emit(
+            tick,
+            "worldmap_v2",
+            EventKind::CitizenMilestone,
+            primary_ent,
+            vec![d.actor_a, d.actor_b],
+            serde_json::json!({
+                "kind": "border_dispute_opened",
+                "dispute_id": d.id,
+                "claim_a_id": d.claim_a_id,
+                "claim_b_id": d.claim_b_id,
+                "actor_a": d.actor_a,
+                "actor_b": d.actor_b,
+                "x": d.x,
+                "y": d.y,
+                "overlap_tiles": d.overlap_tiles,
+                "tension_bonus": d.tension_bonus,
+                "summary": summary,
+            }),
+            ChronicleTier::Notable,
+        );
+    }
+}
+
+fn pick_pioneer_settlers(
+    world: &WorldState,
+    from_rid: RegionId,
+    count: usize,
+    min_keep: usize,
+) -> Result<Vec<u32>, String> {
+    let mut busy_ids: BTreeSet<u32> = BTreeSet::new();
+    for lv in &world.levies {
+        if lv.status != LevyStatus::Demobilized {
+            for &pid in &lv.member_person_ids {
+                busy_ids.insert(pid);
+            }
+        }
+    }
+    for cv in &world.pioneer_convoys {
+        if !cv.intercepted {
+            for &pid in &cv.settler_person_ids {
+                busy_ids.insert(pid);
+            }
+        }
+    }
+
+    let total_alive = world
+        .people
+        .iter()
+        .filter(|p| p.alive && p.region_id == from_rid)
+        .count();
+    if total_alive < count + min_keep {
+        return Err(format!(
+            "origin region {from_rid} needs at least {} living citizens ({count} settlers + {min_keep} remaining; have {total_alive})",
+            count + min_keep
+        ));
+    }
+
+    let mut wp_remaining: BTreeMap<u32, usize> = world
+        .workplaces
+        .iter()
+        .filter(|wp| wp.region_id == from_rid)
+        .map(|wp| (wp.id, wp.worker_ids.len()))
+        .collect();
+
+    let mut unassigned: Vec<u32> = Vec::new();
+    let mut employed: Vec<(u32, u32)> = Vec::new();
+    for p in &world.people {
+        if !p.alive || p.region_id != from_rid || busy_ids.contains(&p.id) {
+            continue;
+        }
+        if let Some(wid) = p.workplace_id {
+            employed.push((p.id, wid));
+        } else {
+            unassigned.push(p.id);
+        }
+    }
+    unassigned.sort_unstable();
+    employed.sort_by_key(|&(pid, _)| pid);
+
+    let mut chosen: Vec<u32> = Vec::with_capacity(count);
+    let mut deferred_last: Vec<u32> = Vec::new();
+
+    for pid in unassigned {
+        if chosen.len() >= count {
+            break;
+        }
+        chosen.push(pid);
+    }
+    for (pid, wid) in employed {
+        if chosen.len() >= count {
+            break;
+        }
+        let rem = wp_remaining.get(&wid).copied().unwrap_or(0);
+        if rem > 1 {
+            chosen.push(pid);
+            wp_remaining.insert(wid, rem - 1);
+        } else {
+            deferred_last.push(pid);
+        }
+    }
+    for pid in deferred_last {
+        if chosen.len() >= count {
+            break;
+        }
+        chosen.push(pid);
+    }
+
+    if chosen.len() < count {
+        return Err(format!(
+            "not enough available non-deployed citizens in {from_rid} (need {count}, available {})",
+            chosen.len()
+        ));
+    }
+
+    Ok(chosen)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_pioneer_convoy(
+    world: &mut WorldState,
+    bus: &mut EventBus,
+    tick: u64,
+    actor_id: ActorId,
+    from_rid: RegionId,
+    kind: PioneerKind,
+    target_name: String,
+    target_x: u16,
+    target_y: u16,
+    settler_ids: Vec<u32>,
+    timber: u32,
+    stone: u32,
+    tools: u32,
+    food: u32,
+    coin_cost: f64,
+) -> u32 {
+    let settler_set: BTreeSet<u32> = settler_ids.iter().copied().collect();
+    for wp in &mut world.workplaces {
+        if wp.region_id == from_rid {
+            wp.worker_ids.retain(|id| !settler_set.contains(id));
+        }
+    }
+    for p in &mut world.people {
+        if p.alive && settler_set.contains(&p.id) {
+            p.workplace_id = None;
+            p.activity_label = format!("Pioneering toward {target_name}");
+            p.log_event(
+                tick,
+                format!("Departed {from_rid} as pioneer for {target_name}"),
+            );
+        }
+    }
+
+    {
+        let inv = world.region_inventories.entry(from_rid).or_default();
+        inv.take_up_to(CommodityKind::Timber, timber);
+        inv.take_up_to(CommodityKind::Stone, stone);
+        inv.take_up_to(CommodityKind::Tools, tools);
+        let bread_taken = inv.take_up_to(CommodityKind::Bread, food);
+        let grain_rem = food.saturating_sub(bread_taken);
+        inv.take_up_to(CommodityKind::Grain, grain_rem);
+    }
+    let total_cargo = (timber + stone + tools + food) as u64;
+    world.global_conservation.in_transit = world
+        .global_conservation
+        .in_transit
+        .saturating_add(total_cargo);
+
+    if coin_cost > 0.0 {
+        if let Some(curr) = world.currencies.get_mut(&actor_id) {
+            curr.treasury_coin = round2((curr.treasury_coin - coin_cost).max(0.0));
+        }
+    }
+
+    let (ox, oy) = world
+        .worldmap
+        .settlement_anchor(from_rid)
+        .map(|a| (a.x, a.y))
+        .unwrap_or((128, 128));
+    let route_tiles = four_connected_path((ox, oy), (target_x, target_y));
+    let convoy_id = world
+        .pioneer_convoys
+        .iter()
+        .map(|c| c.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+
+    let settler_count = settler_ids.len();
+    world.pioneer_convoys.push(PioneerConvoy {
+        id: convoy_id,
+        actor_id,
+        origin_region_id: from_rid,
+        kind,
+        target_name: target_name.clone(),
+        target_x,
+        target_y,
+        x: ox as f32,
+        y: oy as f32,
+        settler_person_ids: settler_ids,
+        timber,
+        stone,
+        tools,
+        food,
+        route_tiles,
+        route_idx: 0,
+        intercepted: false,
+    });
+
+    let origin_name = world
+        .graph
+        .regions
+        .get(&from_rid)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| from_rid.to_string());
+    let summary = format!(
+        "Dispatched {} pioneer convoy #{convoy_id} ({settler_count} settlers) from {origin_name} toward {target_name} ({target_x},{target_y})",
+        kind.label()
+    );
+    bus.emit(
+        tick,
+        "worldmap_v2",
+        EventKind::CitizenMilestone,
+        from_rid,
+        vec![actor_id],
+        serde_json::json!({
+            "kind": "pioneer_dispatched",
+            "convoy_id": convoy_id,
+            "pioneer_kind": kind.code(),
+            "target_name": target_name,
+            "target_x": target_x,
+            "target_y": target_y,
+            "settlers": settler_count,
+            "timber": timber,
+            "stone": stone,
+            "tools": tools,
+            "food": food,
+            "summary": summary,
+        }),
+        ChronicleTier::Notable,
+    );
+
+    convoy_id
+}
+
+fn river_name_for(river_id: u8) -> &'static str {
+    match river_id {
+        1 => "West Silt River",
+        2 => "Central Alkali River",
+        _ => "East Glass River",
+    }
+}
+
+fn assign_settlement_river(map: &ContiguousWorldMap, ax: u16, ay: u16) -> u8 {
+    let mut nearest_water: Option<(i32, u16)> = None;
+    if map.is_initialized() {
+        let max_x = map.width.saturating_sub(1) as i32;
+        let max_y = map.height.saturating_sub(1) as i32;
+        let x0 = (ax as i32 - 28).clamp(0, max_x);
+        let x1 = (ax as i32 + 28).clamp(0, max_x);
+        let y0 = (ay as i32 - 28).clamp(0, max_y);
+        let y1 = (ay as i32 + 28).clamp(0, max_y);
+        let mut ty = y0;
+        while ty <= y1 {
+            let mut tx = x0;
+            while tx <= x1 {
+                let ux = tx as u16;
+                let uy = ty as u16;
+                if map.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                    let dx = tx - ax as i32;
+                    let dy = ty - ay as i32;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= 28 * 28
+                        && nearest_water
+                            .map(|(bd, bx)| (d2, ux) < (bd, bx))
+                            .unwrap_or(true)
+                    {
+                        nearest_water = Some((d2, ux));
+                    }
+                }
+                tx += 2;
+            }
+            ty += 2;
+        }
+    }
+
+    let ref_x = nearest_water.map(|(_, rx)| rx as i32).unwrap_or(ax as i32);
+    let d1 = (ref_x - 68).abs();
+    let d2 = (ref_x - 128).abs();
+    let d3 = (ref_x - 188).abs();
+    if d1 <= d2 && d1 <= d3 {
+        1
+    } else if d2 <= d3 {
+        2
+    } else {
+        3
+    }
+}
+
+/// Recompute connected continental river hydrology (north-to-south upstream -> downstream flow,
+/// industrial effluent, agricultural/hydro draw, and waterborne pathogen inflow).
+pub fn refresh_river_hydrology(world: &mut WorldState, tick: u64) {
+    if !world.worldmap.is_initialized() {
+        return;
+    }
+
+    let map_w = world.worldmap.width;
+    let map_h = world.worldmap.height;
+
+    // Measure approximate length_tiles for each of the 3 north-south rivers
+    let mut river_lengths = [0u16; 3];
+    for y in 0..map_h {
+        let mut seen = [false; 3];
+        for x in 0..map_w {
+            if world.worldmap.get_biome(x, y) == BIOME_RIVER_WATER {
+                let band = if x < 96 {
+                    0
+                } else if x < 160 {
+                    1
+                } else {
+                    2
+                };
+                seen[band] = true;
+            }
+        }
+        for b in 0..3 {
+            if seen[b] {
+                river_lengths[b] = river_lengths[b].saturating_add(1);
+            }
+        }
+    }
+
+    // Group settlements by nearest river
+    let mut by_river: BTreeMap<u8, Vec<(RegionId, u16, u16)>> = BTreeMap::new();
+    for s in &world.worldmap.settlements {
+        let rid_num = assign_settlement_river(&world.worldmap, s.x, s.y);
+        by_river.entry(rid_num).or_default().push((s.region_id, s.x, s.y));
+    }
+
+    // Precompute per-region active workplace counts & sick citizen counts
+    let mut farms_by_reg: BTreeMap<RegionId, u32> = BTreeMap::new();
+    let mut pumps_by_reg: BTreeMap<RegionId, u32> = BTreeMap::new();
+    let mut foundries_by_reg: BTreeMap<RegionId, u32> = BTreeMap::new();
+    let mut oils_by_reg: BTreeMap<RegionId, u32> = BTreeMap::new();
+    let mut kilns_by_reg: BTreeMap<RegionId, u32> = BTreeMap::new();
+    for wp in &world.workplaces {
+        if wp.worker_ids.is_empty() {
+            continue;
+        }
+        match wp.kind {
+            WorkplaceKind::FarmPlot => {
+                *farms_by_reg.entry(wp.region_id).or_insert(0) += 1;
+            }
+            WorkplaceKind::WellPump => {
+                *pumps_by_reg.entry(wp.region_id).or_insert(0) += 1;
+            }
+            WorkplaceKind::Foundry => {
+                *foundries_by_reg.entry(wp.region_id).or_insert(0) += 1;
+            }
+            WorkplaceKind::OilDerrick => {
+                *oils_by_reg.entry(wp.region_id).or_insert(0) += 1;
+            }
+            WorkplaceKind::Kiln => {
+                *kilns_by_reg.entry(wp.region_id).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    let mut sick_by_reg: BTreeMap<RegionId, (u32, u16)> = BTreeMap::new();
+    for p in &world.people {
+        if p.alive && p.infection_stage == InfectionStage::Symptomatic {
+            let entry = sick_by_reg.entry(p.region_id).or_insert((0, 0));
+            entry.0 += 1;
+            if entry.1 == 0 && p.infection_strain != 0 {
+                entry.1 = p.infection_strain;
+            }
+        }
+    }
+
+    let fallback_strain_id = world.pathogen_strains.keys().next().copied().unwrap_or(0);
+    let mut new_hydro: Vec<RiverHydrologyState> = Vec::with_capacity(3);
+    let mut new_metrics: BTreeMap<RegionId, RegionRiverMetrics> = BTreeMap::new();
+
+    for river_id in 1..=3u8 {
+        let rname = river_name_for(river_id).to_string();
+        let mut nodes = by_river.remove(&river_id).unwrap_or_default();
+        // Order strictly upstream (north, lowest y) -> downstream (south, highest y)
+        nodes.sort_by_key(|&(rid, x, y)| (y, x, rid));
+
+        let mut flow = 1.0_f64;
+        let mut effluent = 0.0_f64;
+        let mut pathogen_inflow = 0.0_f64;
+        let mut upstream_draw = 0.0_f64;
+        let mut carried_strain: u16 = 0;
+        let mut prev_y: Option<u16> = None;
+
+        let mut affected_regions: Vec<RegionId> = Vec::with_capacity(nodes.len());
+        let mut eff_sum = 0.0_f64;
+        let mut sal_sum = 0.0_f64;
+
+        for (rid, ax, ay) in nodes {
+            if let Some(py) = prev_y {
+                let dy = ay.saturating_sub(py) as f64;
+                let eff_dil = (1.0 - dy * 0.0012).clamp(0.75, 1.0);
+                let path_dil = (1.0 - dy * 0.0015).clamp(0.70, 1.0);
+                effluent = round2(effluent * eff_dil);
+                pathogen_inflow = round2(pathogen_inflow * path_dil);
+            }
+            prev_y = Some(ay);
+
+            let incoming_flow = round2(flow.clamp(0.15, 1.0));
+            let incoming_effluent = round2(effluent.clamp(0.0, 2.0));
+            let incoming_draw = round2(upstream_draw.clamp(0.0, 1.0));
+            let incoming_pathogen = round2(pathogen_inflow.clamp(0.0, 1.0));
+            let river_pos_pct = (((ay as u32) * 100) / map_h.saturating_sub(1).max(1) as u32)
+                .min(100) as u8;
+
+            new_metrics.insert(
+                rid,
+                RegionRiverMetrics {
+                    region_id: rid,
+                    river_id,
+                    river_name: rname.clone(),
+                    river_pos_pct,
+                    water_flow: incoming_flow,
+                    effluent: incoming_effluent,
+                    upstream_draw: incoming_draw,
+                    pathogen_inflow: incoming_pathogen,
+                },
+            );
+            affected_regions.push(rid);
+
+            // Apply gentle physical downstream effects on non-initial refreshes
+            if tick > 1 {
+                let max_x_i = map_w.saturating_sub(1) as i32;
+                let max_y_i = map_h.saturating_sub(1) as i32;
+                if incoming_effluent > 0.22 {
+                    let sal_bump = ((incoming_effluent * 4.0).round() as u8).clamp(1, 4);
+                    let x0 = (ax as i32 - 6).clamp(0, max_x_i);
+                    let x1 = (ax as i32 + 6).clamp(0, max_x_i);
+                    let y0 = (ay as i32 - 6).clamp(0, max_y_i);
+                    let y1 = (ay as i32 + 6).clamp(0, max_y_i);
+                    let mut ty = y0;
+                    while ty <= y1 {
+                        let mut tx = x0;
+                        while tx <= x1 {
+                            let ux = tx as u16;
+                            let uy = ty as u16;
+                            if world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER {
+                                let ns = world
+                                    .worldmap
+                                    .get_salinity(ux, uy)
+                                    .saturating_add(sal_bump)
+                                    .min(220);
+                                let nf = world
+                                    .worldmap
+                                    .get_fertility(ux, uy)
+                                    .saturating_sub(1)
+                                    .max(15);
+                                world.worldmap.set_salinity(ux, uy, ns);
+                                world.worldmap.set_fertility(ux, uy, nf);
+                            }
+                            tx += 2;
+                        }
+                        ty += 2;
+                    }
+                    if let Some(bio) = world.biospheres.get_mut(&rid) {
+                        let bio_salt = ((incoming_effluent * 5.0).round() as u8).clamp(1, 4);
+                        for cell in &mut bio.cells {
+                            if cell.water >= 120 {
+                                cell.salt = cell.salt.saturating_add(bio_salt).min(220);
+                            }
+                        }
+                    }
+                }
+
+                if incoming_flow < 0.72 {
+                    let x0 = (ax as i32 - 6).clamp(0, max_x_i);
+                    let x1 = (ax as i32 + 6).clamp(0, max_x_i);
+                    let y0 = (ay as i32 - 6).clamp(0, max_y_i);
+                    let y1 = (ay as i32 + 6).clamp(0, max_y_i);
+                    let mut ty = y0;
+                    while ty <= y1 {
+                        let mut tx = x0;
+                        while tx <= x1 {
+                            let ux = tx as u16;
+                            let uy = ty as u16;
+                            if world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER {
+                                let ns = world
+                                    .worldmap
+                                    .get_salinity(ux, uy)
+                                    .saturating_add(1)
+                                    .min(220);
+                                let nw = world
+                                    .worldmap
+                                    .get_water(ux, uy)
+                                    .saturating_sub(2)
+                                    .max(15);
+                                world.worldmap.set_salinity(ux, uy, ns);
+                                world.worldmap.set_water(ux, uy, nw);
+                            }
+                            tx += 2;
+                        }
+                        ty += 2;
+                    }
+                    if let Some(bio) = world.biospheres.get_mut(&rid) {
+                        for cell in &mut bio.cells {
+                            if cell.water >= 135 {
+                                cell.salt = cell.salt.saturating_add(1).min(220);
+                            }
+                        }
+                    }
+                }
+
+                if incoming_pathogen > 0.15 {
+                    let seed_strain = if carried_strain != 0 {
+                        carried_strain
+                    } else {
+                        fallback_strain_id
+                    };
+                    if seed_strain != 0 {
+                        if let Some(bio) = world.biospheres.get_mut(&rid) {
+                            let bw = bio.width;
+                            let bh = bio.height;
+                            for sx in 10..14u8 {
+                                if sx < bw && 20 < bh {
+                                    let cell = bio.get_mut(sx, 20);
+                                    if cell.water >= 120 {
+                                        if cell.pathogen_id == 0 {
+                                            cell.pathogen_id = seed_strain;
+                                        }
+                                        cell.pathogen_load = cell.pathogen_load.max(12);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Compute this settlement's own draw, effluent, and pathogen discharge for downstream cities
+            let farms = farms_by_reg.get(&rid).copied().unwrap_or(0);
+            let pumps = pumps_by_reg.get(&rid).copied().unwrap_or(0);
+            let has_dynamo = world
+                .power_grids
+                .get(&rid)
+                .map(|g| g.generated_watts > 0)
+                .unwrap_or(false) as u32;
+            let foundries = foundries_by_reg.get(&rid).copied().unwrap_or(0);
+            let oils = oils_by_reg.get(&rid).copied().unwrap_or(0);
+            let kilns = kilns_by_reg.get(&rid).copied().unwrap_or(0);
+            let (sick_cnt, local_strain) = sick_by_reg.get(&rid).copied().unwrap_or((0, 0));
+
+            let local_draw =
+                ((farms as f64) * 0.03 + (pumps as f64) * 0.02 + (has_dynamo as f64) * 0.05)
+                    .min(0.35);
+            let local_effluent =
+                ((foundries as f64) * 0.14 + (oils as f64) * 0.16 + (kilns as f64) * 0.08)
+                    .min(0.90);
+            let local_pathogen = ((sick_cnt as f64) * 0.04).min(0.60);
+
+            if local_strain != 0 {
+                carried_strain = local_strain;
+            }
+            upstream_draw = (upstream_draw + local_draw).min(1.0);
+            flow = (flow - local_draw).clamp(0.15, 1.0);
+            effluent = (effluent + local_effluent).min(2.0);
+            pathogen_inflow = (pathogen_inflow + local_pathogen).min(1.0);
+
+            eff_sum += incoming_effluent + local_effluent * 0.5;
+            sal_sum += (world.worldmap.get_salinity(ax, ay) as f64) / 255.0;
+        }
+
+        let cnt = affected_regions.len().max(1) as f64;
+        new_hydro.push(RiverHydrologyState {
+            river_id,
+            name: rname,
+            length_tiles: river_lengths[(river_id - 1) as usize].max(1),
+            headwater_flow: 1.0,
+            avg_effluent: round2(eff_sum / cnt),
+            avg_salinity: round2(sal_sum / cnt),
+            affected_regions,
+        });
+    }
+
+    world.river_hydrology = new_hydro;
+    world.region_river_metrics = new_metrics;
+}
 
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
@@ -87,6 +873,22 @@ impl SimModule for WorldmapV2Module {
                 OrderVerbSpec {
                     verb: "claim_seam".into(),
                     summary: "Establish an extraction outpost on a discovered wilderness resource seam (seam_id)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "claim_land".into(),
+                    summary: "Claim wilderness territory around (x, y) (x, y, radius?, name?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "land_rights".into(),
+                    summary: "Enact regional land tenure charter (region?, tenure: commons|freehold|guild_charter|crown_lease)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "found_city".into(),
+                    summary: "Dispatch a pioneer convoy to found a new sovereign frontier city (x, y, name?, from?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "found_fob".into(),
+                    summary: "Dispatch a pioneer convoy to build a fortified forward operating base (x, y, name?, from?)".into(),
                 },
             ],
             policy_predicates: vec![],
@@ -837,6 +1639,377 @@ impl SimModule for WorldmapV2Module {
                 }
             }
         }
+
+        // 6. Step active PioneerConvoys (2 tiles/tick), check interception, and found settlements on arrival
+        if !ctx.world.pioneer_convoys.is_empty() {
+            let active_levies: Vec<(u32, ActorId, f32, f32, String)> = ctx
+                .world
+                .levies
+                .iter()
+                .filter(|lv| {
+                    lv.status != LevyStatus::Demobilized && !lv.member_person_ids.is_empty()
+                })
+                .map(|lv| (lv.id, lv.actor_id, lv.x, lv.y, lv.name.clone()))
+                .collect();
+
+            let convoys = std::mem::take(&mut ctx.world.pioneer_convoys);
+            let mut remaining: Vec<PioneerConvoy> = Vec::with_capacity(convoys.len());
+
+            for mut cv in convoys {
+                if cv.intercepted {
+                    continue;
+                }
+                if cv.route_tiles.is_empty() {
+                    let start = (cv.x.round().max(0.0) as u16, cv.y.round().max(0.0) as u16);
+                    cv.route_tiles = four_connected_path(start, (cv.target_x, cv.target_y));
+                    cv.route_idx = 0;
+                }
+
+                let last_idx = cv.route_tiles.len().saturating_sub(1);
+                cv.route_idx = (cv.route_idx + 2).min(last_idx);
+                let (tx, ty) = cv.route_tiles[cv.route_idx];
+                cv.x = tx as f32;
+                cv.y = ty as f32;
+
+                // Keep living pioneers visually positioned with their convoy
+                for &pid in &cv.settler_person_ids {
+                    if let Some(p) = ctx.world.people.iter_mut().find(|p| p.id == pid && p.alive) {
+                        p.world_x = cv.x;
+                        p.world_y = cv.y;
+                    }
+                }
+
+                // Check interception by opposing active CitizenLevy within 5.5 tiles outside own home radius
+                let home_xy = ctx
+                    .world
+                    .worldmap
+                    .settlement_anchor(cv.origin_region_id)
+                    .map(|a| (a.x as f32, a.y as f32))
+                    .unwrap_or((cv.x, cv.y));
+                let home_dx = cv.x - home_xy.0;
+                let home_dy = cv.y - home_xy.1;
+                let outside_home = home_dx * home_dx + home_dy * home_dy > 16.0 * 16.0;
+
+                if outside_home {
+                    let raider = active_levies
+                        .iter()
+                        .find(|(_, l_actor, lx, ly, _)| {
+                            *l_actor != cv.actor_id && {
+                                let dx = cv.x - *lx;
+                                let dy = cv.y - *ly;
+                                dx * dx + dy * dy <= 5.5 * 5.5
+                            }
+                        })
+                        .cloned();
+                    if let Some((lid, l_actor, _, _, lname)) = raider {
+                        cv.intercepted = true;
+                        let cargo_total = (cv.timber + cv.stone + cv.tools + cv.food) as u64;
+                        ctx.world.global_conservation.in_transit = ctx
+                            .world
+                            .global_conservation
+                            .in_transit
+                            .saturating_sub(cargo_total);
+
+                        // Return conserved cargo to origin warehouse and return settlers home
+                        {
+                            let inv = ctx
+                                .world
+                                .region_inventories
+                                .entry(cv.origin_region_id)
+                                .or_default();
+                            inv.add(CommodityKind::Timber, cv.timber);
+                            inv.add(CommodityKind::Stone, cv.stone);
+                            inv.add(CommodityKind::Tools, cv.tools);
+                            inv.add(CommodityKind::Bread, cv.food);
+                        }
+                        for &pid in &cv.settler_person_ids {
+                            if let Some(p) =
+                                ctx.world.people.iter_mut().find(|p| p.id == pid && p.alive)
+                            {
+                                p.world_x = p.home_wx as f32;
+                                p.world_y = p.home_wy as f32;
+                                p.activity_label = "Resting at household".to_string();
+                                p.log_event(
+                                    tick,
+                                    format!(
+                                        "Pioneer expedition to {} intercepted by {lname}; returned home",
+                                        cv.target_name
+                                    ),
+                                );
+                            }
+                        }
+
+                        let summary = format!(
+                            "{lname} intercepted {} pioneer convoy #{} bound for {} at ({tx},{ty})",
+                            cv.kind.label(),
+                            cv.id,
+                            cv.target_name
+                        );
+                        ctx.bus.emit(
+                            tick,
+                            "worldmap_v2",
+                            EventKind::CitizenMilestone,
+                            cv.origin_region_id,
+                            vec![cv.actor_id, l_actor],
+                            serde_json::json!({
+                                "kind": "pioneer_intercepted",
+                                "convoy_id": cv.id,
+                                "pioneer_kind": cv.kind.code(),
+                                "target_name": cv.target_name,
+                                "levy_id": lid,
+                                "levy_name": lname,
+                                "x": tx,
+                                "y": ty,
+                                "summary": summary,
+                            }),
+                            ChronicleTier::Notable,
+                        );
+                        continue;
+                    }
+                }
+
+                // Arrival: found new dynamic settlement with strictly conserved settlers & cargo
+                if cv.route_idx >= last_idx {
+                    let cargo_total = (cv.timber + cv.stone + cv.tools + cv.food) as u64;
+                    ctx.world.global_conservation.in_transit = ctx
+                        .world
+                        .global_conservation
+                        .in_transit
+                        .saturating_sub(cargo_total);
+
+                    let settler_count = cv.settler_person_ids.len();
+                    let target_name = cv.target_name.clone();
+                    let kind = cv.kind;
+                    let actor_id = cv.actor_id;
+                    let target_x = cv.target_x;
+                    let target_y = cv.target_y;
+
+                    let new_rid = sim_core::found_dynamic_settlement(
+                        ctx.world,
+                        actor_id,
+                        target_name.clone(),
+                        target_x,
+                        target_y,
+                        kind,
+                        cv.settler_person_ids,
+                        cv.timber,
+                        cv.stone,
+                        cv.tools,
+                        cv.food,
+                    );
+                    refresh_border_disputes(ctx.world, ctx.bus, tick);
+
+                    let event_kind_tag = match kind {
+                        PioneerKind::ForwardBase => "fob_founded",
+                        PioneerKind::City | PioneerKind::Boomtown => "city_founded",
+                    };
+                    let summary = format!(
+                        "Founded {} {} ({new_rid}) at ({target_x},{target_y}) with {settler_count} settlers",
+                        kind.label(),
+                        target_name
+                    );
+                    ctx.bus.emit(
+                        tick,
+                        "worldmap_v2",
+                        EventKind::CitizenMilestone,
+                        new_rid,
+                        vec![actor_id],
+                        serde_json::json!({
+                            "kind": event_kind_tag,
+                            "region_id": new_rid,
+                            "name": target_name,
+                            "pioneer_kind": kind.code(),
+                            "x": target_x,
+                            "y": target_y,
+                            "settlers": settler_count,
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Historic,
+                    );
+                    continue;
+                }
+
+                remaining.push(cv);
+            }
+
+            ctx.world.pioneer_convoys = remaining;
+        }
+
+        // 7. Organic Frontier Boomtowns (every 180 ticks)
+        if tick > 0
+            && tick % 180 == 0
+            && ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() < 16
+        {
+            let mut pop_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+            for p in &ctx.world.people {
+                if p.alive {
+                    *pop_by_region.entry(p.region_id).or_insert(0) += 1;
+                }
+            }
+
+            let candidate_seams: Vec<(u32, String, u16, u16, ActorId)> = ctx
+                .world
+                .worldmap
+                .seams
+                .iter()
+                .filter_map(|sm| {
+                    let aid = sm.claimed_by_actor?;
+                    if sm.richness_total < 400 {
+                        return None;
+                    }
+                    let far_settlements = ctx.world.worldmap.settlements.iter().all(|s| {
+                        let dx = s.x as i32 - sm.x as i32;
+                        let dy = s.y as i32 - sm.y as i32;
+                        dx * dx + dy * dy >= 30 * 30
+                    });
+                    let far_convoys = ctx.world.pioneer_convoys.iter().all(|cv| {
+                        if cv.intercepted {
+                            return true;
+                        }
+                        let dx = cv.target_x as i32 - sm.x as i32;
+                        let dy = cv.target_y as i32 - sm.y as i32;
+                        dx * dx + dy * dy >= 30 * 30
+                    });
+                    if far_settlements && far_convoys {
+                        Some((sm.id, sm.name.clone(), sm.x, sm.y, aid))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+
+            for (_seam_id, seam_name, sx, sy, aid) in candidate_seams {
+                let crowded_origin = ctx
+                    .world
+                    .graph
+                    .actor_regions(aid)
+                    .into_iter()
+                    .filter(|rid| {
+                        let pop = pop_by_region.get(rid).copied().unwrap_or(0);
+                        if pop < 250 {
+                            return false;
+                        }
+                        let inv = ctx.world.region_inventories.get(rid);
+                        let timber = inv.map(|i| i.get(CommodityKind::Timber)).unwrap_or(0);
+                        let stone = inv.map(|i| i.get(CommodityKind::Stone)).unwrap_or(0);
+                        let food = inv
+                            .map(|i| i.get(CommodityKind::Bread) + i.get(CommodityKind::Grain))
+                            .unwrap_or(0);
+                        timber >= 8 && stone >= 6 && food >= 12
+                    })
+                    .max_by_key(|rid| (pop_by_region.get(rid).copied().unwrap_or(0), std::cmp::Reverse(*rid)));
+
+                let Some(from_rid) = crowded_origin else {
+                    continue;
+                };
+                let Ok(settlers) = pick_pioneer_settlers(ctx.world, from_rid, 8, 20) else {
+                    continue;
+                };
+
+                // Find a dry tile beside the seam within 1..=5 tiles
+                let mut target_tile: Option<(u16, u16)> = None;
+                'boom_spot: for r in 1..=5i32 {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if dx.abs() != r && dy.abs() != r {
+                                continue;
+                            }
+                            let nx = sx as i32 + dx;
+                            let ny = sy as i32 + dy;
+                            if !(16..240).contains(&nx) || !(16..240).contains(&ny) {
+                                continue;
+                            }
+                            let ux = nx as u16;
+                            let uy = ny as u16;
+                            if ctx.world.worldmap.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                                continue;
+                            }
+                            let spaced = ctx.world.worldmap.settlements.iter().all(|s| {
+                                let sdx = s.x as i32 - nx;
+                                let sdy = s.y as i32 - ny;
+                                sdx * sdx + sdy * sdy >= 26 * 26
+                            }) && ctx.world.pioneer_convoys.iter().all(|cv| {
+                                cv.intercepted || {
+                                    let cdx = cv.target_x as i32 - nx;
+                                    let cdy = cv.target_y as i32 - ny;
+                                    cdx * cdx + cdy * cdy >= 26 * 26
+                                }
+                            });
+                            if spaced {
+                                target_tile = Some((ux, uy));
+                                break 'boom_spot;
+                            }
+                        }
+                    }
+                }
+
+                if let Some((bx, by)) = target_tile {
+                    let boom_name = format!("{seam_name} Camp");
+                    dispatch_pioneer_convoy(
+                        ctx.world,
+                        ctx.bus,
+                        tick,
+                        aid,
+                        from_rid,
+                        PioneerKind::Boomtown,
+                        boom_name,
+                        bx,
+                        by,
+                        settlers,
+                        8,
+                        6,
+                        0,
+                        12,
+                        0.0,
+                    );
+                    break;
+                }
+            }
+        }
+
+        // 8. Crowding Pressure (every 36 ticks): gentle mood pressure above 260 citizens (Commons grants +1 resilience)
+        if tick > 0 && tick % 36 == 0 {
+            let mut pop_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+            for p in &ctx.world.people {
+                if p.alive {
+                    *pop_by_region.entry(p.region_id).or_insert(0) += 1;
+                }
+            }
+            let mut penalty_by_region: BTreeMap<RegionId, i8> = BTreeMap::new();
+            for (rid, pop) in pop_by_region {
+                if pop > 260 {
+                    let base: i8 = if pop > 300 { 2 } else { 1 };
+                    let tenure = ctx
+                        .world
+                        .region_tenure
+                        .get(&rid)
+                        .copied()
+                        .unwrap_or_default();
+                    let net = if tenure == LandTenure::Commons {
+                        base.saturating_sub(1)
+                    } else {
+                        base
+                    };
+                    if net > 0 {
+                        penalty_by_region.insert(rid, net);
+                    }
+                }
+            }
+            if !penalty_by_region.is_empty() {
+                for p in &mut ctx.world.people {
+                    if p.alive {
+                        if let Some(&pen) = penalty_by_region.get(&p.region_id) {
+                            p.mood = p.mood.saturating_sub(pen).max(-100);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 9. Connected Continental River Hydrology (tick 1 seed + every 24 ticks)
+        if tick == 1 || (tick > 0 && tick % 24 == 0) {
+            refresh_river_hydrology(ctx.world, tick);
+        }
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
@@ -1487,6 +2660,564 @@ impl SimModule for WorldmapV2Module {
                 );
                 Some(OrderOutcome::Accepted { note: summary })
             }
+            "claim_land" => {
+                if !ctx.world.worldmap.is_initialized() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "worldmap is not initialized".into(),
+                    });
+                }
+                let Some(x_raw) = order.params.get("x").and_then(|v| v.as_i64()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "claim_land requires integer 'x' and 'y' coordinates".into(),
+                    });
+                };
+                let Some(y_raw) = order.params.get("y").and_then(|v| v.as_i64()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "claim_land requires integer 'x' and 'y' coordinates".into(),
+                    });
+                };
+                if !(10..246).contains(&x_raw) || !(10..246).contains(&y_raw) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "claim_land coordinates ({x_raw},{y_raw}) out of bounds (must be within 10..246)"
+                        ),
+                    });
+                }
+                let x = x_raw as u16;
+                let y = y_raw as u16;
+                let radius = order
+                    .params
+                    .get("radius")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(16)
+                    .clamp(10, 22) as u8;
+
+                let actor_claim_count = ctx
+                    .world
+                    .land_claims
+                    .iter()
+                    .filter(|c| c.actor_id == order.actor_id)
+                    .count();
+                if actor_claim_count >= 12 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor has reached the maximum of 12 land claims".into(),
+                    });
+                }
+
+                let treasury = ctx
+                    .world
+                    .currencies
+                    .get(&order.actor_id)
+                    .map(|c| c.treasury_coin)
+                    .unwrap_or(0.0);
+                if treasury < 25.0 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "claim_land requires 25.0 treasury coin (have {treasury:.2})"
+                        ),
+                    });
+                }
+
+                // Reachability: within 96 tiles of owned settlement, OR within 36 tiles of owned scout/levy,
+                // OR actor has >= 1 completed scout or first contact.
+                let near_settlement = ctx.world.worldmap.settlements.iter().any(|s| {
+                    s.controller_actor == Some(order.actor_id) && {
+                        let dx = s.x as i32 - x as i32;
+                        let dy = s.y as i32 - y as i32;
+                        dx * dx + dy * dy <= 96 * 96
+                    }
+                });
+                let near_scout = ctx.world.scout_parties.iter().any(|sp| {
+                    sp.actor_id == order.actor_id && {
+                        let dx = sp.x - x as f32;
+                        let dy = sp.y - y as f32;
+                        dx * dx + dy * dy <= 36.0 * 36.0
+                    }
+                });
+                let near_levy = ctx.world.levies.iter().any(|lv| {
+                    lv.actor_id == order.actor_id
+                        && lv.status != LevyStatus::Demobilized
+                        && !lv.member_person_ids.is_empty()
+                        && {
+                            let dx = lv.x - x as f32;
+                            let dy = lv.y - y as f32;
+                            dx * dx + dy * dy <= 36.0 * 36.0
+                        }
+                });
+                let has_completed_scout_or_contact = ctx
+                    .world
+                    .scout_parties
+                    .iter()
+                    .any(|sp| sp.actor_id == order.actor_id && sp.status == "completed")
+                    || ctx
+                        .world
+                        .first_contacts
+                        .iter()
+                        .any(|fc| fc.actor_a == order.actor_id || fc.actor_b == order.actor_id);
+
+                if !(near_settlement
+                    || near_scout
+                    || near_levy
+                    || has_completed_scout_or_contact)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "claim_land target ({x},{y}) is unreachable — stay within 96 tiles of a settlement, 36 tiles of a scout/levy, or complete a scout expedition first"
+                        ),
+                    });
+                }
+
+                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                    curr.treasury_coin = round2((curr.treasury_coin - 25.0).max(0.0));
+                }
+
+                let claim_id = ctx
+                    .world
+                    .land_claims
+                    .iter()
+                    .map(|c| c.id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+                let claim_name = order
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| format!("Frontier Claim #{claim_id}"));
+
+                ctx.world.land_claims.push(LandClaim {
+                    id: claim_id,
+                    actor_id: order.actor_id,
+                    name: claim_name.clone(),
+                    x,
+                    y,
+                    radius,
+                    claimed_tick: ctx.tick,
+                    is_contested: false,
+                    contested_by: None,
+                });
+
+                // Stamp owner_actor on unclaimed non-water land tiles within radius
+                let r_i32 = radius as i32;
+                let r2 = r_i32 * r_i32;
+                let map_w = ctx.world.worldmap.width as i32;
+                let map_h = ctx.world.worldmap.height as i32;
+                let owner_u16 = order.actor_id.0 as u16;
+                let mut stamped_tiles = 0u32;
+                for dy in -r_i32..=r_i32 {
+                    let ty = y as i32 + dy;
+                    if ty < 0 || ty >= map_h {
+                        continue;
+                    }
+                    for dx in -r_i32..=r_i32 {
+                        if dx * dx + dy * dy > r2 {
+                            continue;
+                        }
+                        let tx = x as i32 + dx;
+                        if tx < 0 || tx >= map_w {
+                            continue;
+                        }
+                        let ux = tx as u16;
+                        let uy = ty as u16;
+                        if ctx.world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER
+                            && ctx.world.worldmap.get_owner_actor(ux, uy) == 0
+                        {
+                            ctx.world.worldmap.set_owner_actor(ux, uy, owner_u16);
+                            stamped_tiles += 1;
+                        }
+                    }
+                }
+
+                refresh_border_disputes(ctx.world, ctx.bus, ctx.tick);
+
+                let primary_ent = ctx
+                    .world
+                    .graph
+                    .actor_capital_region(order.actor_id)
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next())
+                    .unwrap_or(order.actor_id);
+                let summary = format!(
+                    "Claimed wilderness tract #{claim_id} ({claim_name}) at ({x},{y}) radius {radius} ({stamped_tiles} tiles stamped)"
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    primary_ent,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "land_claimed",
+                        "claim_id": claim_id,
+                        "name": claim_name,
+                        "x": x,
+                        "y": y,
+                        "radius": radius,
+                        "stamped_tiles": stamped_tiles,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "land_rights" => {
+                let rid = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .filter(|r| ctx.world.graph.regions.contains_key(r))
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next());
+                let Some(rid) = rid else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "land_rights requires a controlled 'region'".into(),
+                    });
+                };
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("actor does not control region {rid} for land_rights"),
+                    });
+                }
+
+                let Some(tenure_raw) = order.params.get("tenure").and_then(|v| v.as_str()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "land_rights requires 'tenure' (commons|freehold|guild_charter|crown_lease)".into(),
+                    });
+                };
+                let Some(tenure) = LandTenure::parse(tenure_raw) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "unknown land tenure '{tenure_raw}' (use commons|freehold|guild_charter|crown_lease)"
+                        ),
+                    });
+                };
+
+                ctx.world.region_tenure.insert(rid, tenure);
+
+                // Immediate ideology nudge on world.region_ideologies[rid]
+                let ideo = ctx
+                    .world
+                    .region_ideologies
+                    .entry(rid)
+                    .or_insert_with(|| RegionIdeologyState {
+                        region_id: rid,
+                        profile: IdeologyProfile::default(),
+                        dominant_ethos: "Balanced Civic".to_string(),
+                        drift_summary: "Land charter enacted".to_string(),
+                        war_weariness: 0,
+                        tension_score: 8,
+                    });
+                match tenure {
+                    LandTenure::Commons => {
+                        ideo.profile.commons_vs_guild =
+                            (ideo.profile.commons_vs_guild as i32 - 10).clamp(-100, 100) as i8;
+                        ideo.profile.ecology_vs_industry =
+                            (ideo.profile.ecology_vs_industry as i32 - 6).clamp(-100, 100) as i8;
+                    }
+                    LandTenure::Freehold => {
+                        ideo.profile.autonomy_vs_state =
+                            (ideo.profile.autonomy_vs_state as i32 - 10).clamp(-100, 100) as i8;
+                        ideo.profile.open_vs_secret =
+                            (ideo.profile.open_vs_secret as i32 - 6).clamp(-100, 100) as i8;
+                    }
+                    LandTenure::GuildCharter => {
+                        ideo.profile.commons_vs_guild =
+                            (ideo.profile.commons_vs_guild as i32 + 12).clamp(-100, 100) as i8;
+                        ideo.profile.ecology_vs_industry =
+                            (ideo.profile.ecology_vs_industry as i32 + 6).clamp(-100, 100) as i8;
+                    }
+                    LandTenure::CrownLease => {
+                        ideo.profile.autonomy_vs_state =
+                            (ideo.profile.autonomy_vs_state as i32 + 12).clamp(-100, 100) as i8;
+                        ideo.profile.ecology_vs_industry =
+                            (ideo.profile.ecology_vs_industry as i32 + 6).clamp(-100, 100) as i8;
+                    }
+                }
+                ideo.dominant_ethos = ideo.profile.dominant_ethos();
+
+                let rname = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                let summary = format!("Enacted {} land tenure in {rname} ({rid})", tenure.label());
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "land_rights_enacted",
+                        "region_id": rid,
+                        "tenure": tenure.code(),
+                        "tenure_label": tenure.label(),
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "found_city" | "found_fob" => {
+                if !ctx.world.worldmap.is_initialized() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "worldmap is not initialized".into(),
+                    });
+                }
+                let kind = if order.verb == "found_fob" {
+                    PioneerKind::ForwardBase
+                } else {
+                    PioneerKind::City
+                };
+                if ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() >= 16 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "global settlement cap (16 regions + active pioneer convoys) reached".into(),
+                    });
+                }
+
+                let Some(x_raw) = order.params.get("x").and_then(|v| v.as_i64()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("{} requires integer 'x' and 'y' coordinates", order.verb),
+                    });
+                };
+                let Some(y_raw) = order.params.get("y").and_then(|v| v.as_i64()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("{} requires integer 'x' and 'y' coordinates", order.verb),
+                    });
+                };
+                if !(16..240).contains(&x_raw) || !(16..240).contains(&y_raw) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "{} coordinates ({x_raw},{y_raw}) out of bounds (must be within 16..240)",
+                            order.verb
+                        ),
+                    });
+                }
+                let tx = x_raw as u16;
+                let ty = y_raw as u16;
+
+                if ctx.world.worldmap.get_biome(tx, ty) == BIOME_RIVER_WATER {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "cannot found settlement on river water at ({tx},{ty})"
+                        ),
+                    });
+                }
+
+                let too_close_settlement = ctx.world.worldmap.settlements.iter().any(|s| {
+                    let dx = s.x as i32 - tx as i32;
+                    let dy = s.y as i32 - ty as i32;
+                    dx * dx + dy * dy < 26 * 26
+                });
+                let too_close_convoy = ctx.world.pioneer_convoys.iter().any(|cv| {
+                    !cv.intercepted && {
+                        let dx = cv.target_x as i32 - tx as i32;
+                        let dy = cv.target_y as i32 - ty as i32;
+                        dx * dx + dy * dy < 26 * 26
+                    }
+                });
+                if too_close_settlement || too_close_convoy {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "target ({tx},{ty}) is too close to an existing settlement or pending pioneer target (minimum 26 tiles)"
+                        ),
+                    });
+                }
+
+                // Reachability: within 110 tiles of owned settlement, OR within 40 tiles of owned scout/levy,
+                // OR inside an owned LandClaim.
+                let near_settlement = ctx.world.worldmap.settlements.iter().any(|s| {
+                    s.controller_actor == Some(order.actor_id) && {
+                        let dx = s.x as i32 - tx as i32;
+                        let dy = s.y as i32 - ty as i32;
+                        dx * dx + dy * dy <= 110 * 110
+                    }
+                });
+                let near_scout = ctx.world.scout_parties.iter().any(|sp| {
+                    sp.actor_id == order.actor_id && {
+                        let dx = sp.x - tx as f32;
+                        let dy = sp.y - ty as f32;
+                        dx * dx + dy * dy <= 40.0 * 40.0
+                    }
+                });
+                let near_levy = ctx.world.levies.iter().any(|lv| {
+                    lv.actor_id == order.actor_id
+                        && lv.status != LevyStatus::Demobilized
+                        && !lv.member_person_ids.is_empty()
+                        && {
+                            let dx = lv.x - tx as f32;
+                            let dy = lv.y - ty as f32;
+                            dx * dx + dy * dy <= 40.0 * 40.0
+                        }
+                });
+                let inside_claim = ctx.world.land_claims.iter().any(|cl| {
+                    cl.actor_id == order.actor_id && {
+                        let dx = cl.x as i32 - tx as i32;
+                        let dy = cl.y as i32 - ty as i32;
+                        let r = cl.radius as i32;
+                        dx * dx + dy * dy <= r * r
+                    }
+                });
+                if !(near_settlement || near_scout || near_levy || inside_claim) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "{} target ({tx},{ty}) is out of reach (must be within 110 tiles of owned settlement, 40 tiles of scout/levy, or inside an owned land claim)",
+                            order.verb
+                        ),
+                    });
+                }
+
+                // Determine origin region (explicit 'from' or actor's most populous owned region)
+                let from_rid = if let Some(explicit) =
+                    order.params.get("from").and_then(|v| v.as_entity())
+                {
+                    if ctx
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&explicit)
+                        .copied()
+                        .flatten()
+                        != Some(order.actor_id)
+                    {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "actor does not control origin region {explicit} for {}",
+                                order.verb
+                            ),
+                        });
+                    }
+                    explicit
+                } else {
+                    let owned = ctx.world.graph.actor_regions(order.actor_id);
+                    let best = owned.into_iter().max_by_key(|&rid| {
+                        let alive = ctx
+                            .world
+                            .people
+                            .iter()
+                            .filter(|p| p.alive && p.region_id == rid)
+                            .count();
+                        (alive, std::cmp::Reverse(rid))
+                    });
+                    let Some(picked) = best else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!("actor controls no origin region for {}", order.verb),
+                        });
+                    };
+                    picked
+                };
+
+                let (settler_need, min_keep, timber_need, stone_need, tools_need, food_need, coin_need) =
+                    match kind {
+                        PioneerKind::City => (10usize, 24usize, 12u32, 8u32, 4u32, 16u32, 60.0f64),
+                        PioneerKind::ForwardBase => {
+                            (6usize, 20usize, 8u32, 8u32, 3u32, 12u32, 40.0f64)
+                        }
+                        PioneerKind::Boomtown => {
+                            (8usize, 20usize, 8u32, 6u32, 0u32, 12u32, 0.0f64)
+                        }
+                    };
+
+                let treasury = ctx
+                    .world
+                    .currencies
+                    .get(&order.actor_id)
+                    .map(|c| c.treasury_coin)
+                    .unwrap_or(0.0);
+                if treasury < coin_need {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "{} requires {coin_need:.1} treasury coin (have {treasury:.2})",
+                            order.verb
+                        ),
+                    });
+                }
+
+                let (avail_timber, avail_stone, avail_tools, avail_food) = ctx
+                    .world
+                    .region_inventories
+                    .get(&from_rid)
+                    .map(|inv| {
+                        (
+                            inv.get(CommodityKind::Timber),
+                            inv.get(CommodityKind::Stone),
+                            inv.get(CommodityKind::Tools),
+                            inv.get(CommodityKind::Bread) + inv.get(CommodityKind::Grain),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0, 0));
+                let timber_pack = avail_timber.min(timber_need);
+                let stone_pack = stone_need + timber_need.saturating_sub(timber_pack);
+                let tools_pack = avail_tools.min(tools_need);
+                if avail_stone < stone_pack || avail_food < food_need {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "{} from {from_rid} requires {} building materials (Timber+Stone, min {stone_need} Stone) and {food_need} Bread/Grain (have Timber={avail_timber}, Stone={avail_stone}, Food={avail_food})",
+                            order.verb,
+                            timber_need + stone_need
+                        ),
+                    });
+                }
+
+                let settlers = match pick_pioneer_settlers(ctx.world, from_rid, settler_need, min_keep)
+                {
+                    Ok(s) => s,
+                    Err(reason) => return Some(OrderOutcome::Rejected { reason }),
+                };
+
+                let target_name = order
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| {
+                        let seq =
+                            ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() + 1;
+                        match kind {
+                            PioneerKind::ForwardBase => format!("Bastion {seq}"),
+                            _ => format!("New Hold {seq}"),
+                        }
+                    });
+
+                let convoy_id = dispatch_pioneer_convoy(
+                    ctx.world,
+                    ctx.bus,
+                    ctx.tick,
+                    order.actor_id,
+                    from_rid,
+                    kind,
+                    target_name.clone(),
+                    tx,
+                    ty,
+                    settlers,
+                    timber_pack,
+                    stone_pack,
+                    tools_pack,
+                    food_need,
+                    coin_need,
+                );
+
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "Dispatched {} pioneer convoy #{convoy_id} ({settler_need} settlers) from {from_rid} toward {target_name} ({tx},{ty})",
+                        kind.label()
+                    ),
+                })
+            }
             _ => None,
         }
     }
@@ -1526,6 +3257,47 @@ impl SimModule for WorldmapV2Module {
             world
                 .truth
                 .set_measured(rid, "worldmap.structures", FieldValue::Int(core_structs));
+        }
+
+        // Reflect gentle downstream hydrology impact onto regional truth metrics
+        let river_impacts: Vec<(RegionId, f64, f64)> = world
+            .region_river_metrics
+            .iter()
+            .filter(|(_, m)| m.effluent > 0.22 || m.water_flow < 0.72)
+            .map(|(&rid, m)| (rid, m.effluent, m.water_flow))
+            .collect();
+        for (rid, effluent, water_flow) in river_impacts {
+            let mut sal_delta = 0.0f64;
+            let mut yield_delta = 0.0f64;
+            if effluent > 0.22 {
+                sal_delta += effluent * 0.012;
+                yield_delta -= effluent * 0.012;
+            }
+            if water_flow < 0.72 {
+                sal_delta += 0.005;
+            }
+            if sal_delta > 0.0 {
+                let cur_sal = world
+                    .truth
+                    .get_hidden(rid, "eco.salinity")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.25);
+                let next_sal = (cur_sal + sal_delta).clamp(0.05, 0.95);
+                world
+                    .truth
+                    .set_hidden(rid, "eco.salinity", FieldValue::Float(next_sal));
+            }
+            if yield_delta < 0.0 {
+                let cur_y = world
+                    .truth
+                    .get_measured(rid, "eco.yield_ratio")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.80);
+                let next_y = (cur_y + yield_delta).clamp(0.20, 1.40);
+                world
+                    .truth
+                    .set_measured(rid, "eco.yield_ratio", FieldValue::Float(next_y));
+            }
         }
     }
 

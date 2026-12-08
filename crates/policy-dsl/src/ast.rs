@@ -140,4 +140,40 @@ impl PolicyAction {
             .or_else(|| self.positional.get(idx))
             .and_then(|v| v.as_str())
     }
+
+    pub fn arg_u32(&self, idx: usize, name: &str) -> Option<u32> {
+        self.arg_i64(idx, name).and_then(|v| u32::try_from(v).ok())
+    }
+
+    /// Decode an economic or frontier policy action emitted by a standing policy or FSM.
+    pub fn as_economic_frontier(&self) -> Option<EconomicPolicyAction> {
+        match self.action_name.as_str() {
+            "prospect" => Some(EconomicPolicyAction::Prospect),
+            "mint_coin" => Some(EconomicPolicyAction::MintCoin),
+            "export_floor" => {
+                let commodity = self.arg_str(0, "commodity")?.to_string();
+                let min_stock = self
+                    .arg_u32(1, "min_stock")
+                    .or_else(|| self.arg_i64(1, "min_stock").map(|v| v.max(0) as u32))
+                    .unwrap_or(0);
+                Some(EconomicPolicyAction::SetExportFloor {
+                    commodity,
+                    min_stock,
+                })
+            }
+            "settle_clearing" => Some(EconomicPolicyAction::SettleClearing),
+            "raise_levy" => Some(EconomicPolicyAction::RaiseLevy),
+            _ => None,
+        }
+    }
+}
+
+/// Typed economic & frontier actions supported by Policy DSL standing rules and FSM mini-AIs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EconomicPolicyAction {
+    Prospect,
+    MintCoin,
+    SetExportFloor { commodity: String, min_stock: u32 },
+    SettleClearing,
+    RaiseLevy,
 }

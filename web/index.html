@@ -157,6 +157,8 @@
               <button type="button" class="tbtn" id="btn-wm-geology" title="Toggle Geology &amp; Mineral Seams Overlay [G]">[G: GEOLOGY]</button>
               <button type="button" class="tbtn" id="btn-wm-ecology" title="Toggle Ecology &amp; Herds Overlay [E]">[E: ECOLOGY]</button>
               <button type="button" class="tbtn" id="btn-wm-power" title="Toggle Conductive Power Grid &amp; Dynamos Overlay [P]">[P: POWER]</button>
+              <button type="button" class="tbtn active wm-overlay-on" id="wm-toggle-borders" title="Toggle Land Claims &amp; Border Disputes Overlay [L]">[L: BORDERS]</button>
+              <button type="button" class="tbtn" id="wm-toggle-rivers" title="Toggle River Flow &amp; Effluent Overlay [H]">[H: RIVERS]</button>
               <button type="button" class="tbtn" id="btn-wm-zoom-in" title="Zoom In">[+]</button>
               <button type="button" class="tbtn" id="btn-wm-zoom-out" title="Zoom Out">[-]</button>
               <button type="button" class="tbtn accent" id="btn-wm-reset" title="Reset to Full 256×256 Continent View [R]">[R: FULL WORLD]</button>
@@ -167,7 +169,7 @@
             <div class="worldmap-legend hidden" id="worldmap-legend"></div>
             <div class="worldmap-hover-card hidden" id="worldmap-hover-card"></div>
           </div>
-          <div class="hover-bar" id="worldmap-hover">Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [R] Full World.</div>
+          <div class="hover-bar" id="worldmap-hover">Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [L] Borders · [H] Rivers · [R] Full World.</div>
         </div>
         <div class="iso-stage" id="view-iso">
           <div class="iso-breadcrumb" id="iso-breadcrumb">
@@ -242,6 +244,9 @@
       </div>
       <div class="tab-body" id="tab-mint">
         <div class="empty-hint">Awaiting Closed Physical Economy, Clearing Houses, Commodity Warehouses, Metal Minting &amp; Futures telemetry…</div>
+        <div class="mint-macro-strip" id="mint-macro-strip"></div>
+        <div class="mint-credit-list" id="mint-credit-list"></div>
+        <div class="mint-households-list" id="mint-households-list"></div>
       </div>
       <div class="tab-body" id="tab-conspiracy"></div>
       <div class="tab-body" id="tab-archives"></div>
@@ -250,6 +255,7 @@
       </div>
       <div id="tab-war" class="tab-body tab-panel" hidden>
         <div class="empty-hint">Awaiting citizen levies, physical supply convoys &amp; ideological telemetry…</div>
+        <div class="war-disputes-list" id="war-disputes-list"></div>
       </div>
       <div class="tab-body" id="tab-gm"></div>
     </aside>

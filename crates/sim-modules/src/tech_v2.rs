@@ -320,6 +320,17 @@ pub fn check_mastery_prerequisites(
     rid: RegionId,
     eval: &TechPhysicsEval,
 ) -> Result<(), String> {
+    check_mastery_prerequisites_with_bonus(world, rid, eval, 0)
+}
+
+/// Same as `check_mastery_prerequisites`, raising each required local craft mastery threshold
+/// by `extra_mastery` (clamped to `<= 90`) for high-tier monopoly friction.
+pub fn check_mastery_prerequisites_with_bonus(
+    world: &WorldState,
+    rid: RegionId,
+    eval: &TechPhysicsEval,
+    extra_mastery: u8,
+) -> Result<(), String> {
     let mats = local_available_materials(world, rid);
     let rname = world
         .graph
@@ -344,13 +355,14 @@ pub fn check_mastery_prerequisites(
         | TechDomain::Toolcraft
         | TechDomain::Preservation
         | TechDomain::HydroMechanical => {
+            let req = 30u8.saturating_add(extra_mastery).min(90);
             let carp = max_local_skill(world, rid, "wood_carpentry");
             let quar = max_local_skill(world, rid, "stone_quarrying");
             let farm = max_local_skill(world, rid, "grain_farming");
             let best = carp.max(quar).max(farm);
-            if best < 30 {
+            if best < req {
                 return Err(format!(
-                    "Requires base craft mastery (Wood Carpentry, Stone Quarrying, or Grain Farming) >= 30 in {rname} (current max: {best})"
+                    "Requires base craft mastery (Wood Carpentry, Stone Quarrying, or Grain Farming) >= {req} in {rname} (current max: {best})"
                 ));
             }
         }
@@ -367,16 +379,18 @@ pub fn check_mastery_prerequisites(
                     ));
                 }
             }
+            let req_smelt = 52u8.saturating_add(extra_mastery).min(90);
+            let req_kiln = 45u8.saturating_add(extra_mastery).min(90);
             let smelt = max_local_skill(world, rid, "metal_smelting");
             let kiln = max_local_skill(world, rid, "kiln_firing");
-            if smelt < 52 {
+            if smelt < req_smelt {
                 return Err(format!(
-                    "Requires Metal Smelting mastery >= 52 in {rname} (current max: {smelt})"
+                    "Requires Metal Smelting mastery >= {req_smelt} in {rname} (current max: {smelt})"
                 ));
             }
-            if kiln < 45 {
+            if kiln < req_kiln {
                 return Err(format!(
-                    "Requires Kiln Firing mastery >= 45 in {rname} (current max: {kiln})"
+                    "Requires Kiln Firing mastery >= {req_kiln} in {rname} (current max: {kiln})"
                 ));
             }
         }
@@ -386,12 +400,15 @@ pub fn check_mastery_prerequisites(
                     "Requires physical Copper stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
+            let req_mill = 45u8.saturating_add(extra_mastery).min(90);
+            let req_boil = 50u8.saturating_add(extra_mastery).min(90);
+            let req_smelt = 58u8.saturating_add(extra_mastery).min(90);
             let mill = max_local_skill(world, rid, "millwrighting");
             let boil = max_local_skill(world, rid, "boiler_fitting");
             let smelt = max_local_skill(world, rid, "metal_smelting");
-            if mill < 45 && boil < 50 && smelt < 58 {
+            if mill < req_mill && boil < req_boil && smelt < req_smelt {
                 return Err(format!(
-                    "Requires Millwrighting >= 45, Boiler-Fitting >= 50, or Metal Smelting >= 58 in {rname} (current: mill={mill}, boiler={boil}, smelt={smelt})"
+                    "Requires Millwrighting >= {req_mill}, Boiler-Fitting >= {req_boil}, or Metal Smelting >= {req_smelt} in {rname} (current: mill={mill}, boiler={boil}, smelt={smelt})"
                 ));
             }
         }
@@ -401,10 +418,11 @@ pub fn check_mastery_prerequisites(
                     "Requires physical Crude Oil stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
+            let req_oil = 48u8.saturating_add(extra_mastery).min(90);
             let oil = max_local_skill(world, rid, "oil_extraction");
-            if oil < 48 {
+            if oil < req_oil {
                 return Err(format!(
-                    "Requires Oil Extraction mastery >= 48 in {rname} (current max: {oil})"
+                    "Requires Oil Extraction mastery >= {req_oil} in {rname} (current max: {oil})"
                 ));
             }
         }
@@ -419,22 +437,34 @@ pub fn check_mastery_prerequisites(
                     "Requires physical Iron or Salvage Alloy stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
+            let req_refn = 50u8.saturating_add(extra_mastery).min(90);
+            let req_smelt = 62u8.saturating_add(extra_mastery).min(90);
             let refn = max_local_skill(world, rid, "fractional_refining");
             let smelt = max_local_skill(world, rid, "metal_smelting");
-            if refn < 50 {
+            if refn < req_refn {
                 return Err(format!(
-                    "Requires Fractional Refining mastery >= 50 in {rname} (current max: {refn})"
+                    "Requires Fractional Refining mastery >= {req_refn} in {rname} (current max: {refn})"
                 ));
             }
-            if smelt < 62 {
+            if smelt < req_smelt {
                 return Err(format!(
-                    "Requires Metal Smelting mastery >= 62 in {rname} (current max: {smelt})"
+                    "Requires Metal Smelting mastery >= {req_smelt} in {rname} (current max: {smelt})"
                 ));
             }
         }
     }
 
     Ok(())
+}
+
+fn is_high_tier_domain(domain: TechDomain) -> bool {
+    matches!(
+        domain,
+        TechDomain::SteamPower
+            | TechDomain::ElectricalGrid
+            | TechDomain::InternalCombustion
+            | TechDomain::Refining
+    )
 }
 
 /// True when any `BIOME_RIVER_WATER` tile lies within 18 tiles of the settlement anchor.
@@ -827,6 +857,107 @@ fn inscribe_blueprint_codex(
             "blueprint_id": bp.id,
             "blueprint_name": bp.name,
             "domain": bp.domain.code(),
+        }),
+        ChronicleTier::Minor,
+    );
+
+    Some(chosen_aid.0 as u32)
+}
+
+fn inscribe_licensed_blueprint_codex(
+    world: &mut WorldState,
+    bus: &mut EventBus,
+    tick: u64,
+    dest_rid: RegionId,
+    licensor: ActorId,
+    licensee: ActorId,
+    bp: &TechBlueprint,
+) -> Option<u32> {
+    let entry_id = format!("codex_tech_{}", bp.code);
+    let own_sites: BTreeSet<SiteId> = world.graph.actor_sites(licensee).into_iter().collect();
+
+    let chosen_aid = world
+        .graph
+        .archives
+        .values()
+        .find(|a| {
+            a.region_id == dest_rid
+                && own_sites.contains(&a.site_id)
+                && (a.entries.contains_key(&entry_id)
+                    || a.entries.len() < a.capacity_slots as usize)
+        })
+        .map(|a| a.id)
+        .or_else(|| {
+            world
+                .graph
+                .archives
+                .values()
+                .find(|a| {
+                    own_sites.contains(&a.site_id)
+                        && (a.entries.contains_key(&entry_id)
+                            || a.entries.len() < a.capacity_slots as usize)
+                })
+                .map(|a| a.id)
+        })?;
+
+    let coupler_desc: Vec<String> = bp.couplers.iter().map(|c| c.label()).collect();
+    let body = format!(
+        "LICENSED BLUEPRINT #{id} [{code}]\nname: {name}\ndomain: {domain}\ninventor: {inv}\nlicensor: {licensor}\nskill: {skill}\npower_watts: {pw}\ngrid_watts: {gw}\nefficiency_pct: {eff}\nreliability_pct: {rel}\ncouplers: {couplers}",
+        id = bp.id,
+        code = bp.code,
+        name = bp.name,
+        domain = bp.domain.code(),
+        inv = bp.inventor_name,
+        skill = bp.minted_skill_name,
+        pw = bp.power_watts,
+        gw = bp.grid_watts,
+        eff = bp.efficiency_pct,
+        rel = bp.reliability_pct,
+        couplers = coupler_desc.join(" -> "),
+    );
+
+    if let Some(arc) = world.graph.archives.get_mut(&chosen_aid) {
+        let mut entry = ArchiveEntry {
+            entry_id: entry_id.clone(),
+            kind: EntryKind::CodexChip,
+            tags: vec![
+                "codex".to_string(),
+                "tech".to_string(),
+                "licensed".to_string(),
+                bp.domain.code().to_string(),
+            ],
+            title: format!("Licensed Blueprint: {}", bp.name),
+            body,
+            authored_tick: tick,
+            last_recopied_tick: tick,
+            clarity: 1.0,
+            provenance: EntryProvenance::ReceivedFrom(licensor),
+            biography: Vec::new(),
+        };
+        entry.record_event(
+            tick,
+            Some(licensee),
+            "licensed",
+            format!(
+                "Licensed blueprint #{} ({}) from {} onto Codex-Chip",
+                bp.id, bp.name, licensor
+            ),
+        );
+        arc.entries.insert(entry_id.clone(), entry);
+    }
+
+    bus.emit(
+        tick,
+        "tech_v2",
+        EventKind::CodexInscribed,
+        chosen_aid,
+        vec![dest_rid, licensor, licensee],
+        serde_json::json!({
+            "entry_id": entry_id,
+            "blueprint_id": bp.id,
+            "blueprint_name": bp.name,
+            "domain": bp.domain.code(),
+            "licensed_from": licensor,
         }),
         ChronicleTier::Minor,
     );
@@ -1462,6 +1593,12 @@ impl SimModule for TechV2Module {
                         "Adopt an invented tech blueprint into local workplaces and power grid"
                             .into(),
                 },
+                OrderVerbSpec {
+                    verb: "license_blueprint".into(),
+                    summary:
+                        "License an owned tech blueprint to a contacted actor for conserved coin"
+                            .into(),
+                },
             ],
             policy_predicates: vec![],
             policy_actions: vec![],
@@ -1594,6 +1731,13 @@ impl SimModule for TechV2Module {
                 let mats = local_available_materials(ctx.world, rid);
                 let river = has_river_access(ctx.world, rid);
                 let candidates = propose_local_candidate_graphs(ctx.world, rid, &mats, river);
+                let actor_id = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten();
 
                 let mut chosen: Option<(Vec<Coupler>, TechPhysicsEval)> = None;
                 for couplers in candidates {
@@ -1602,20 +1746,34 @@ impl SimModule for TechV2Module {
                         continue;
                     }
                     let eval = evaluate_blueprint(&couplers);
-                    if eval.viable && check_mastery_prerequisites(ctx.world, rid, &eval).is_ok() {
+                    let monopoly_penalty: u8 = if is_high_tier_domain(eval.domain)
+                        && ctx.world.tech_blueprints.iter().any(|bp| {
+                            (bp.domain == eval.domain || bp.name == eval.emergent_name)
+                                && match (bp.origin_actor_id, actor_id) {
+                                    (Some(other), Some(me)) => other != me,
+                                    (Some(_), None) => true,
+                                    (None, _) => bp.origin_region_id != rid,
+                                }
+                        }) {
+                        12
+                    } else {
+                        0
+                    };
+                    if eval.viable
+                        && check_mastery_prerequisites_with_bonus(
+                            ctx.world,
+                            rid,
+                            &eval,
+                            monopoly_penalty,
+                        )
+                        .is_ok()
+                    {
                         chosen = Some((couplers, eval));
                         break;
                     }
                 }
 
                 if let Some((couplers, eval)) = chosen {
-                    let actor_id = ctx
-                        .world
-                        .graph
-                        .region_controller
-                        .get(&rid)
-                        .copied()
-                        .flatten();
                     install_blueprint_in_region(
                         ctx.world,
                         ctx.bus,
@@ -1805,6 +1963,276 @@ impl SimModule for TechV2Module {
                     note: format!(
                         "Adopted blueprint #{} '{}' in {} (adopted_workplaces={})",
                         bp.id, bp.name, rid, bp.adopted_workplaces
+                    ),
+                })
+            }
+            "license_blueprint" => {
+                let bp_id = order
+                    .params
+                    .get("blueprint_id")
+                    .or_else(|| order.params.get("bp_id"))
+                    .or_else(|| order.params.get("id"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| u32::try_from(n).ok());
+
+                let Some(bp_id) = bp_id else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "license_blueprint requires integer 'blueprint_id'".into(),
+                    });
+                };
+
+                let to_actor = order
+                    .params
+                    .get("to_actor")
+                    .or_else(|| order.params.get("to"))
+                    .or_else(|| order.params.get("target"))
+                    .and_then(|v| v.as_entity());
+
+                let Some(to_actor) = to_actor else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "license_blueprint requires entity 'to_actor'".into(),
+                    });
+                };
+
+                if to_actor == order.actor_id {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "cannot license a blueprint to self".into(),
+                    });
+                }
+
+                if !ctx.world.graph.actors.contains_key(&to_actor) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown target actor {to_actor}"),
+                    });
+                }
+
+                if !ctx.world.actor_knows_actor(order.actor_id, to_actor) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "cannot license blueprint before first contact with {to_actor}"
+                        ),
+                    });
+                }
+
+                let raw_price = order
+                    .params
+                    .get("price")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(150.0);
+                let price = (raw_price.clamp(0.0, 5000.0) * 100.0).round() / 100.0;
+
+                let Some(bp_idx) = ctx.world.tech_blueprints.iter().position(|b| b.id == bp_id)
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("blueprint #{bp_id} not found"),
+                    });
+                };
+
+                let own_regions: BTreeSet<RegionId> = ctx
+                    .world
+                    .graph
+                    .actor_regions(order.actor_id)
+                    .into_iter()
+                    .collect();
+                let licensor_holds = {
+                    let bp = &ctx.world.tech_blueprints[bp_idx];
+                    own_regions.contains(&bp.origin_region_id)
+                        || bp.origin_actor_id == Some(order.actor_id)
+                        || bp.known_by_actors.contains(&order.actor_id)
+                        || ctx.world.workplaces.iter().any(|wp| {
+                            own_regions.contains(&wp.region_id)
+                                && wp.active_tech_name.as_deref() == Some(bp.name.as_str())
+                        })
+                };
+                if !licensor_holds {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "actor {} does not control or hold blueprint #{bp_id}",
+                            order.actor_id
+                        ),
+                    });
+                }
+
+                let Some(dest_rid) = ctx
+                    .world
+                    .graph
+                    .actor_capital_region(to_actor)
+                    .or_else(|| ctx.world.graph.actor_regions(to_actor).into_iter().next())
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "target actor {to_actor} has no controlled region for blueprint licensing"
+                        ),
+                    });
+                };
+
+                // Strict coin conservation: verify licensee treasury covers full license price
+                let buyer_coin = ctx
+                    .world
+                    .currencies
+                    .get(&to_actor)
+                    .map(|c| c.treasury_coin)
+                    .unwrap_or(0.0);
+                if buyer_coin + 1e-6 < price {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "licensee {to_actor} has insufficient treasury coin ({buyer_coin:.2} < {price:.2})"
+                        ),
+                    });
+                }
+
+                if price > 0.0 {
+                    {
+                        let buyer_curr = ctx
+                            .world
+                            .currencies
+                            .entry(to_actor)
+                            .or_insert_with(|| {
+                                CurrencyState::new(to_actor, format!("C{}", to_actor.0))
+                            });
+                        buyer_curr.treasury_coin =
+                            ((buyer_curr.treasury_coin - price).max(0.0) * 100.0).round() / 100.0;
+                    }
+                    {
+                        let seller_curr = ctx
+                            .world
+                            .currencies
+                            .entry(order.actor_id)
+                            .or_insert_with(|| {
+                                CurrencyState::new(order.actor_id, format!("C{}", order.actor_id.0))
+                            });
+                        seller_curr.treasury_coin =
+                            ((seller_curr.treasury_coin + price) * 100.0).round() / 100.0;
+                    }
+                }
+
+                let (bp_name, bp_domain, bp_couplers, bp_power, bp_grid, bp_skill_id, bp_skill_name) = {
+                    let bp = &ctx.world.tech_blueprints[bp_idx];
+                    (
+                        bp.name.clone(),
+                        bp.domain,
+                        bp.couplers.clone(),
+                        bp.power_watts,
+                        bp.grid_watts,
+                        bp.minted_skill_id,
+                        bp.minted_skill_name.clone(),
+                    )
+                };
+
+                let eval = evaluate_blueprint(&bp_couplers);
+                let title_noun = ctx
+                    .world
+                    .skill_registry
+                    .get(bp_skill_id)
+                    .map(|s| s.title_noun.clone())
+                    .unwrap_or_else(|| eval.skill_title_noun.clone());
+
+                let (upgraded_cnt, workers) = upgrade_region_workplaces(
+                    ctx.world,
+                    ctx.tick,
+                    dest_rid,
+                    &bp_name,
+                    bp_power,
+                    &eval.target_workplaces,
+                    1,
+                );
+
+                let stamped_pos =
+                    stamp_domain_structure(ctx.world, dest_rid, Some(to_actor), bp_domain, bp_grid);
+                if bp_grid > 0 {
+                    let conductor = conductor_from_couplers(&bp_couplers);
+                    build_or_update_power_grid(
+                        ctx.world,
+                        dest_rid,
+                        Some(to_actor),
+                        conductor,
+                        bp_grid,
+                        stamped_pos,
+                    );
+                }
+
+                train_local_technicians(
+                    ctx.world,
+                    ctx.tick,
+                    dest_rid,
+                    bp_skill_id,
+                    &bp_skill_name,
+                    &title_noun,
+                    &bp_name,
+                    None,
+                    &workers,
+                );
+
+                let bp_out = {
+                    let bp = &mut ctx.world.tech_blueprints[bp_idx];
+                    bp.adopted_workplaces =
+                        bp.adopted_workplaces.saturating_add(upgraded_cnt.max(1));
+                    if !bp.known_by_actors.contains(&to_actor) {
+                        bp.known_by_actors.push(to_actor);
+                    }
+                    bp.clone()
+                };
+
+                let licensed_archive_id = inscribe_licensed_blueprint_codex(
+                    ctx.world,
+                    ctx.bus,
+                    ctx.tick,
+                    dest_rid,
+                    order.actor_id,
+                    to_actor,
+                    &bp_out,
+                );
+
+                let licensor_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&order.actor_id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| order.actor_id.to_string());
+                let licensee_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&to_actor)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| to_actor.to_string());
+                let dest_region_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&dest_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| dest_rid.to_string());
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "tech_v2",
+                    EventKind::CitizenMilestone,
+                    dest_rid,
+                    vec![order.actor_id, to_actor],
+                    serde_json::json!({
+                        "kind": "blueprint_licensed",
+                        "summary": format!(
+                            "{} licensed blueprint '{}' to {} in {} for {:.2} coin",
+                            licensor_name, bp_out.name, licensee_name, dest_region_name, price
+                        ),
+                        "blueprint_id": bp_out.id,
+                        "blueprint_name": bp_out.name,
+                        "domain": bp_out.domain.code(),
+                        "licensor_actor_id": order.actor_id,
+                        "licensee_actor_id": to_actor,
+                        "dest_region_id": dest_rid,
+                        "price": price,
+                        "codex_archive_id": licensed_archive_id,
+                    }),
+                    ChronicleTier::Notable,
+                );
+
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "Licensed blueprint #{} '{}' to {} in {} for {:.2} coin",
+                        bp_out.id, bp_out.name, to_actor, dest_rid, price
                     ),
                 })
             }
