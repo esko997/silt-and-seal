@@ -252,6 +252,30 @@ pub struct WorldState {
     /// Bidirectional set of region pairs connected by a physically built road corridor.
     #[serde(default)]
     pub built_corridors: BTreeSet<(RegionId, RegionId)>,
+    /// Closed-loop physical commodity inventories per Region.
+    #[serde(default)]
+    pub region_inventories: BTreeMap<RegionId, RegionInventory>,
+    /// Regional commodity spot/bid/ask market quotes.
+    #[serde(default)]
+    pub commodity_markets: BTreeMap<RegionId, BTreeMap<CommodityKind, CommodityQuote>>,
+    /// Per-actor sovereign trade policies (tariffs, embargoes, export floors).
+    #[serde(default)]
+    pub trade_policies: BTreeMap<ActorId, TradePolicyState>,
+    /// Active physical trade convoys transporting commodities across built corridors.
+    #[serde(default)]
+    pub trade_convoys: Vec<TradeConvoy>,
+    /// Bilateral trade clearing house records keyed by canonical pair key.
+    #[serde(default)]
+    pub clearing_houses: BTreeMap<String, ClearingHouseRecord>,
+    /// Active and settled commodity futures contracts.
+    #[serde(default)]
+    pub futures_contracts: Vec<FuturesContract>,
+    /// Historical audit ledger of physical metal-backed coin minting events.
+    #[serde(default)]
+    pub minting_ledger: Vec<MintingLedgerEntry>,
+    /// Global closed-loop physical conservation counters.
+    #[serde(default)]
+    pub global_conservation: ConservationCounters,
 }
 
 impl WorldState {
@@ -311,6 +335,14 @@ impl WorldState {
             scout_parties: Vec::new(),
             first_contacts: Vec::new(),
             built_corridors: BTreeSet::new(),
+            region_inventories: BTreeMap::new(),
+            commodity_markets: BTreeMap::new(),
+            trade_policies: BTreeMap::new(),
+            trade_convoys: Vec::new(),
+            clearing_houses: BTreeMap::new(),
+            futures_contracts: Vec::new(),
+            minting_ledger: Vec::new(),
+            global_conservation: ConservationCounters::default(),
         }
     }
 
@@ -503,6 +535,24 @@ impl WorldState {
         }
         hasher.update((self.first_contacts.len() as u64).to_le_bytes());
         hasher.update((self.built_corridors.len() as u64).to_le_bytes());
+        hasher.update((self.region_inventories.len() as u64).to_le_bytes());
+        let total_inventory_stocks: u64 = self
+            .region_inventories
+            .values()
+            .flat_map(|inv| inv.stocks.values())
+            .map(|&v| v as u64)
+            .sum();
+        hasher.update(total_inventory_stocks.to_le_bytes());
+        hasher.update((self.trade_convoys.len() as u64).to_le_bytes());
+        hasher.update((self.clearing_houses.len() as u64).to_le_bytes());
+        hasher.update((self.futures_contracts.len() as u64).to_le_bytes());
+        hasher.update((self.minting_ledger.len() as u64).to_le_bytes());
+        hasher.update(self.global_conservation.extracted.to_le_bytes());
+        hasher.update(self.global_conservation.processed_in.to_le_bytes());
+        hasher.update(self.global_conservation.processed_out.to_le_bytes());
+        hasher.update(self.global_conservation.sunk_consumed.to_le_bytes());
+        hasher.update(self.global_conservation.minted_metal.to_le_bytes());
+        hasher.update(self.global_conservation.in_transit.to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

@@ -45,7 +45,9 @@ alongside physical tech breakthroughs, power grids, ideological drift, levies/su
 or steward diplomacy.
 - ANTI-BOILERPLATE: Avoid repetitive "harvest failed again" / "grain shortages loom" phrasing \
 unless a genuine new famine crisis occurred in this exact window. Spotlight wilderness scouting & \
-historic First Contacts, inventions & blueprints, power grids, guilds, ideologies, conscription & \
+historic First Contacts, depleting mines & fuel-starved boilers, cross-realm commodity convoys, \
+bilateral trade balances & FX clearing houses, metal-backed coin minting, trade embargoes & \
+speculative futures squeezes, inventions & blueprints, power grids, guilds, ideologies, conscription & \
 chokepoint skirmishes, ecology, civic works, Codex-Chips, and personal human stories.
 - DO NOT repeat or closely paraphrase the headlines or framing of the previous dispatches listed \
 in PREVIOUS DISPATCH HEADLINES.
@@ -58,7 +60,7 @@ in PREVIOUS DISPATCH HEADLINES.
   "tags": ["tech", "civic"]
 }
 - `spotlight_region` must be one of the exact region IDs listed in VALID REGIONS (e.g. "e1") or null.
-- `tags` must be 1-4 short lowercase topic tags (e.g. "exploration", "first_contact", "tech", "power", "guild", "ideology", "levy", "skirmish", "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
+- `tags` must be 1-4 short lowercase topic tags (e.g. "exploration", "first_contact", "trade", "mint", "futures", "embargo", "tech", "power", "guild", "ideology", "levy", "skirmish", "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
 """
 
 
@@ -766,6 +768,109 @@ def fetch_window_dossier(
                     f"at ({sc.get('x', '?')}, {sc.get('y', '?')}) -> ({sc.get('target_x', '?')}, {sc.get('target_y', '?')}), "
                     f"discoveries={sc.get('discoveries', 0)}"
                 )
+
+    # v2.2 Closed Physical Economy: Commodity Markets, Clearing Houses, Metal Minting & Futures
+    try:
+        econ_data = api_request(f"{base}/v1/spectator/economy", token=gm_token, timeout=15.0)
+    except Exception:
+        econ_data = {}
+    if isinstance(econ_data, dict):
+        cons = econ_data.get("conservation") or {}
+        warehouses = econ_data.get("warehouses") or []
+        clearing_houses = econ_data.get("clearing_houses") or []
+        convoys = econ_data.get("convoys") or []
+        futures = econ_data.get("futures") or []
+        mint_ledger = econ_data.get("minting_ledger") or []
+        trade_policies = econ_data.get("trade_policies") or []
+        if cons or warehouses or clearing_houses or convoys or futures or mint_ledger or trade_policies:
+            lines.append("")
+            lines.append("COMMODITY MARKETS, CLEARING HOUSES, METAL MINTING & FUTURES (v2.2):")
+            if isinstance(cons, dict) and cons:
+                lines.append(
+                    f"- [conservation] extracted={cons.get('extracted', 0)}, "
+                    f"processed={cons.get('processed_in', 0)}->{cons.get('processed_out', 0)}, "
+                    f"sunk_consumed={cons.get('sunk_consumed', 0)}, "
+                    f"minted_metal={cons.get('minted_metal', 0)}, "
+                    f"in_transit={cons.get('in_transit', 0)}"
+                )
+            for wh in warehouses[:6]:
+                if not isinstance(wh, dict):
+                    continue
+                rname = wh.get("region_name") or region_names.get(int(wh.get("region_id") or 0), "?")
+                aname = wh.get("actor_name") or actor_names.get(wh.get("actor_id"), f"e{wh.get('actor_id', '?')}")
+                quotes = [q for q in (wh.get("quotes") or []) if isinstance(q, dict)]
+                quotes.sort(
+                    key=lambda q: (
+                        abs(float(q.get("trend_pct") or 0.0)),
+                        1 if (q.get("is_fuel") or q.get("is_metal")) else 0,
+                        float(q.get("spot_price") or 0.0),
+                    ),
+                    reverse=True,
+                )
+                q_parts = []
+                for q in quotes[:5]:
+                    tr = float(q.get("trend_pct") or 0.0)
+                    tr_s = f"{tr:+.0f}%" if abs(tr) >= 0.5 else "0%"
+                    q_parts.append(
+                        f"{q.get('label') or q.get('code', '?')}: stock={q.get('stock', 0)}, "
+                        f"spot=${float(q.get('spot_price') or 0.0):.2f} ({tr_s})"
+                    )
+                lines.append(
+                    f"- [warehouse] {rname} ({aname}, ext={wh.get('extracted_total', 0)}, "
+                    f"proc={wh.get('processed_total', 0)}, sink={wh.get('consumed_total', 0)}, "
+                    f"imp={wh.get('imported_total', 0)}, exp={wh.get('exported_total', 0)}): "
+                    + ("; ".join(q_parts) if q_parts else "no quotes")
+                )
+            for ch in clearing_houses[:6]:
+                if not isinstance(ch, dict):
+                    continue
+                na = ch.get("actor_a_name") or actor_names.get(ch.get("actor_a"), f"e{ch.get('actor_a', '?')}")
+                nb = ch.get("actor_b_name") or actor_names.get(ch.get("actor_b"), f"e{ch.get('actor_b', '?')}")
+                net_a = float(ch.get("net_balance_a") or 0.0)
+                lines.append(
+                    f"- [clearing] {na} <-> {nb} ({ch.get('region_a_name', '?')} <-> {ch.get('region_b_name', '?')}): "
+                    f"A->B={ch.get('gross_a_to_b', 0)}, B->A={ch.get('gross_b_to_a', 0)}, "
+                    f"net_A={net_a:+.1f}, FX={float(ch.get('fx_a_per_b') or 1.0):.2f}, "
+                    f"shipments={ch.get('total_shipments', 0)}, tariffs={ch.get('total_tariffs', 0)}c"
+                )
+            for cv in convoys[:6]:
+                if not isinstance(cv, dict):
+                    continue
+                seller = actor_names.get(cv.get("seller_actor_id"), f"e{cv.get('seller_actor_id', '?')}")
+                raided = " [INTERCEPTED]" if cv.get("intercepted") else ""
+                lines.append(
+                    f"- [convoy #{cv.get('id', '?')}] {seller}: {cv.get('qty', 0)} "
+                    f"{cv.get('commodity_label') or cv.get('commodity', '?')} via {cv.get('mode', '?')} "
+                    f"at ({cv.get('x', '?')}, {cv.get('y', '?')}){raided}"
+                )
+            for ml in mint_ledger[-6:]:
+                if not isinstance(ml, dict):
+                    continue
+                aname = ml.get("actor_name") or actor_names.get(ml.get("actor_id"), f"e{ml.get('actor_id', '?')}")
+                lines.append(
+                    f"- [mint t{ml.get('tick', '?')}] {aname} ({ml.get('region_name', '?')}): "
+                    f"{ml.get('metal_consumed', 0)} {ml.get('metal_label') or ml.get('metal', '?')} -> "
+                    f"{ml.get('coins_minted', 0)}c (purity {float(ml.get('purity_after') or 1.0) * 100:.0f}%, "
+                    f"FX {float(ml.get('fx_after') or 1.0):.2f})"
+                )
+            for ft in futures[-8:]:
+                if not isinstance(ft, dict):
+                    continue
+                side = "LONG" if ft.get("is_long") else "SHORT"
+                who = ft.get("actor_name") or actor_names.get(ft.get("actor_id"), f"e{ft.get('actor_id', '?')}")
+                npc_tag = " [NPC SPECULATOR]" if ft.get("is_speculative_npc") else ""
+                if ft.get("settled"):
+                    st_str = f"SETTLED PnL={float(ft.get('settlement_pnl') or 0.0):+.1f}c"
+                else:
+                    st_str = f"OPEN matures t{ft.get('maturity_tick', '?')}"
+                lines.append(
+                    f"- [future #{ft.get('id', '?')}] {side}{npc_tag} {who} ({ft.get('region_name', '?')}): "
+                    f"{ft.get('qty', 0)} {ft.get('commodity_label') or ft.get('commodity', '?')} "
+                    f"@ strike ${float(ft.get('strike_price') or 0.0):.2f} ({st_str})"
+                )
+            for tp in trade_policies[:6]:
+                if isinstance(tp, dict):
+                    lines.append(f"- [trade_policy] {json.dumps(tp, sort_keys=True)[:180]}")
 
     # Physical Codex-Chips in archives
     codex_lines: list[str] = []

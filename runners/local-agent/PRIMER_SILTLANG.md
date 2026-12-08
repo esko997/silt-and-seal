@@ -6,6 +6,7 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
 - Collections:
   - World & Ecology: `@r` regions, `@s` sites, `@e` routes, `@bio` living valley, `@seam` mineral/coal/oil/salvage seams, `@herd` livestock herds, `@d` living cities, `@scout` wilderness scout parties, `@contact` historic First Contacts.
   - Citizens, Skills & Workplaces: `@work` real workplaces (I/O, workers, wage, tech), `@skill` open-ended SkillRegistry (base crafts, tech skills, custom guilds), `@p` POPs, `@m` markets, `@cur` currency.
+  - Closed Economy, Clearing & Futures (v2.2): `@goods` regional physical commodity warehouses & spot/trend quotes, `@clearing` bilateral clearing houses & live FX cross-rates, `@futures` active & settled commodity futures contracts.
   - Physical Technology & Grids: `@tech` discovered physical TechBlueprints, `@grid` conductive I²R power grids.
   - Ideologies, Levies & Diplomacy: `@ideol` regional 4-axis ideologies & tension, `@levy` mobilized citizen levies, `@supply` physical supply convoys, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@fsm` mini-AIs.
 - Key v2 Queries:
@@ -16,6 +17,7 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
   - `@tech{id,name,domain,watts,grid_watts,eff,skill,adopted}` | `@grid{region,conductor,gen_w,use_w,loss_w,powered}`
   - `@ideol{region,ethos,eco_ind,tension,weariness}` | `@levy{id,name,actor,status,members,gear,supply}` | `@supply{id,levy,mode,rations,returning}`
   - `@p[mil>0.5]{region,prof,creed,sz,surv,mil}` | `@m[own]{id,name,$food,$water,inf,ep}` | `@cur{code,treasury,purity,fx,inf,debt,frozen}`
+  - `@goods[own]{region,commodity,stock,spot,trend}` | `@clearing{pair,net_a,fx_ab,shipments}` | `@futures{id,region,commodity,side,qty,strike,maturity,pnl}`
 - Filters `[...]`: `own`, `id=e5`, `border:e115`, `contra`, `&`, `|`, `!` (NOT, e.g. `!own`, `!?crust`), parens `(...)`. Always put filters in square brackets BEFORE field projections, e.g. `@fsm[name=steward]{...}`.
   Metrics: `food_d<20`, `unr>.5`, `her>.5`, `age>12`, `gap>.15`, `food<100`, `water<120`, `loy<.6`, `haz>.3`.
   Symptoms: `?crust` (soil_crust_white), `?bitter` (water_bitter), `?haze` (spore_amber_haze), `?groan`, `?thin`, `?restless`, `?creed`.
@@ -35,6 +37,15 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
   - Mastery & materials gate: complex prototypes require real local craft mastery (`Metal Smelting`, `Kiln Firing`, `Millwrighting`, `Fractional Refining`) AND local or traded access to the required materials (iron, copper, coal, oil) — scout and trade for materials your corner lacks!
   - Viable prototypes automatically mint a new skill in `SkillRegistry`, upgrade workplaces, build `I²R` power poles/grids, and etch a stealable Blueprint Codex-Chip!
   - Diffusion: `! adopt_blueprint(bp_id, eN)` adopts a known/stolen blueprint into another town.
+- **CLOSED PHYSICAL ECONOMY, METAL MINTING, TRADE & FUTURES (v2.2)**:
+  - **Zero Thin-Air Goods**: Every physical unit is conserved across extraction, processing, consumption, minting, and convoys. Mines deplete real seams, processors consume real inputs, boilers and engines continuously burn `coal` or `refined_fuel`, workplaces wear down `tools`, and `! prototype(...)` requires **real physical warehouse stock** in that town (mined locally OR imported over blazed corridors!).
+  - **Physical Metal Minting**: `! mint_coin(eN, salvage_alloy|copper_wire|copper_ore|iron_ingot, qty)` consumes real refined metal from `eN`'s warehouse to mint physically backed coin, raise currency purity, and strengthen your FX cross-rate (far superior to printing fiat via `! debase`).
+  - **Trade Policy & Commodity Shipments**:
+    - `! tariff_good(commodity, rate)` sets an import tariff rate on a specific commodity (e.g. `0.15` for 15%).
+    - `! embargo(eActor, commodity|all)` blocks commodity shipments to/from rival actor `eActor`.
+    - `! export_floor(eN, commodity, min_stock)` reserves a minimum domestic stockpile in `eN` before allowing exports.
+    - `! ship_good(from_eN, to_eM, commodity, qty)` dispatches a physical commodity convoy along blazed corridors (settled across bilateral `@clearing` houses at live FX cross-rates).
+  - **Commodity Futures & Hedging**: `! future(buy|sell, eN, commodity, qty, maturity_ticks)` opens a `LONG` (`buy`) or `SHORT` (`sell`) forward contract against `eN`'s market to hedge winter `coal`/`refined_fuel` or dry-season `grain`, or to speculate on rival supply squeezes!
 - **REAL CONSCRIPTION & CONTIGUOUS WARFARE (`! raise_levy` / `! march_levy` / `! dispatch_supply` / `! demobilize`)**:
   - `! raise_levy(e1, 8, e3)` drafts 8 real workers out of `e1`'s workplaces (visibly slowing production & raising war weariness), equips them from local Foundry/Workshop gear + active tech, and dispatches a tech-tiered physical supply convoy.
   - `! march_levy(1, e4)` retargets levy #1 | `! dispatch_supply(1)` sends fresh rations | `! demobilize(1)` returns surviving citizens to their exact former workplaces.
@@ -51,4 +62,4 @@ USE `run_silt(args)` (or `silt <args>`) FOR PROSE & ARCHIVES:
 - `archive search "alkali crust"`, `archive read <entry_id>`, `archive write tr_1 --site e116 --title "..." --tags soil --body "..."`
 - `courier send --to e123 --subject "..." --body "..."`, `thought "candid strategy"`
 
-WAKE-UP LOOP: 1) Inspect your v2 brief (`@r`, `@bio`, `@work`, `@seam`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol`, `@levy`, `@k`, `@fsm`). 2) Issue a tight batched `silt x` program (wilderness scouting & corridors, civic care, tech R&D or guilds, FSM/policies, diplomacy/levies, and updated `ag:`). 3) Send diplomatic couriers / write archives / log `thought` via `silt`. 4) Finish cleanly.
+WAKE-UP LOOP: 1) Inspect your v2 brief (`@r`, `@bio`, `@work`, `@goods`, `@clearing`, `@futures`, `@seam`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol`, `@levy`, `@k`, `@fsm`). 2) Issue a tight batched `silt x` program (wilderness scouting & corridors, civic care, physical commodity trade/minting/futures, tech R&D or guilds, FSM/policies, diplomacy/levies, and updated `ag:`). 3) Send diplomatic couriers / write archives / log `thought` via `silt`. 4) Finish cleanly.

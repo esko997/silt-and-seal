@@ -146,10 +146,93 @@ fn raw_local_materials(world: &WorldState, rid: RegionId) -> BTreeSet<MaterialKi
     mats
 }
 
-/// Inspect strictly local seams (within 44 tiles) PLUS materials accessible from settlements
-/// connected by a physically built corridor (`world.built_corridors`) or active trade with a
-/// contacted realm (`world.actor_knows_actor`).
+/// Physical warehouse units available in `inv` for a given `MaterialKind`.
+pub fn material_physical_stock(inv: &RegionInventory, m: MaterialKind) -> u32 {
+    match m {
+        MaterialKind::Wood => inv.get(CommodityKind::Timber),
+        MaterialKind::Stone => inv.get(CommodityKind::Stone),
+        MaterialKind::Clay => inv
+            .get(CommodityKind::Clay)
+            .saturating_add(inv.get(CommodityKind::ClayBrick)),
+        MaterialKind::Fiber => inv.get(CommodityKind::Grain),
+        MaterialKind::Leather => inv.get(CommodityKind::Livestock),
+        MaterialKind::Salt => inv.get(CommodityKind::Salt),
+        MaterialKind::SilicaGlass => inv.get(CommodityKind::Stone),
+        MaterialKind::Copper => inv
+            .get(CommodityKind::CopperOre)
+            .saturating_add(inv.get(CommodityKind::CopperWire)),
+        MaterialKind::Iron => inv
+            .get(CommodityKind::IronOre)
+            .saturating_add(inv.get(CommodityKind::IronIngot)),
+        MaterialKind::Coal => inv.get(CommodityKind::Coal),
+        MaterialKind::CrudeOil => inv
+            .get(CommodityKind::CrudeOil)
+            .saturating_add(inv.get(CommodityKind::RefinedFuel)),
+        MaterialKind::SalvageAlloy => inv.get(CommodityKind::SalvageAlloy),
+    }
+}
+
+/// Physically deduct up to `4` units of each required material from `world.region_inventories[rid]`,
+/// recording the real physical sink in both `inv.consumed_total` and `world.global_conservation.sunk_consumed`.
+fn consume_blueprint_materials(
+    world: &mut WorldState,
+    rid: RegionId,
+    required: &[MaterialKind],
+) {
+    if world.region_inventories.is_empty() {
+        return;
+    }
+    let inv = world.region_inventories.entry(rid).or_default();
+    let mut total_sunk: u64 = 0;
+    for &m in required {
+        let sources: &[CommodityKind] = match m {
+            MaterialKind::Wood => &[CommodityKind::Timber],
+            MaterialKind::Stone | MaterialKind::SilicaGlass => &[CommodityKind::Stone],
+            MaterialKind::Clay => &[CommodityKind::ClayBrick, CommodityKind::Clay],
+            MaterialKind::Fiber => &[CommodityKind::Grain],
+            MaterialKind::Leather => &[CommodityKind::Livestock],
+            MaterialKind::Salt => &[CommodityKind::Salt],
+            MaterialKind::Copper => &[CommodityKind::CopperWire, CommodityKind::CopperOre],
+            MaterialKind::Iron => &[CommodityKind::IronIngot, CommodityKind::IronOre],
+            MaterialKind::Coal => &[CommodityKind::Coal],
+            MaterialKind::CrudeOil => &[CommodityKind::RefinedFuel, CommodityKind::CrudeOil],
+            MaterialKind::SalvageAlloy => &[CommodityKind::SalvageAlloy],
+        };
+        let mut rem = 4u32;
+        for &c in sources {
+            if rem == 0 {
+                break;
+            }
+            let taken = inv.take_up_to(c, rem);
+            rem -= taken;
+            total_sunk = total_sunk.saturating_add(taken as u64);
+        }
+    }
+    if total_sunk > 0 {
+        inv.consumed_total = inv.consumed_total.saturating_add(total_sunk);
+        world.global_conservation.sunk_consumed = world
+            .global_conservation
+            .sunk_consumed
+            .saturating_add(total_sunk);
+    }
+}
+
+/// Inspect ACTUAL physical stock in `world.region_inventories[rid]` (`>= 3` units per material).
+/// Falls back to seam/corridor proximity ONLY when `world.region_inventories` is empty
+/// (backwards compatibility for legacy snapshots).
 pub fn local_available_materials(world: &WorldState, rid: RegionId) -> BTreeSet<MaterialKind> {
+    if !world.region_inventories.is_empty() {
+        let mut mats = BTreeSet::new();
+        if let Some(inv) = world.region_inventories.get(&rid) {
+            for &m in MaterialKind::all() {
+                if material_physical_stock(inv, m) >= 3 {
+                    mats.insert(m);
+                }
+            }
+        }
+        return mats;
+    }
+
     let mut mats = raw_local_materials(world, rid);
     let my_owner = world.graph.region_controller.get(&rid).copied().flatten();
 
@@ -245,13 +328,12 @@ pub fn check_mastery_prerequisites(
         .map(|r| r.name.clone())
         .unwrap_or_else(|| rid.to_string());
 
-    // 1. Every material referenced by the coupler graph must be locally or corridor-accessible
+    // 1. Every material referenced by the coupler graph must have physical stock in warehouse
     for &m in &eval.required_materials {
         if !mats.contains(&m) {
             return Err(format!(
-                "Requires {} access in {rname} (scout or build a trade corridor with a {}-bearing region)",
-                m.label(),
-                m.label().to_ascii_lowercase()
+                "Requires physical {} stock in warehouse for {rname} (mine locally or import via trade corridor)",
+                m.label()
             ));
         }
     }
@@ -276,12 +358,12 @@ pub fn check_mastery_prerequisites(
             if eval.domain == TechDomain::SteamPower {
                 if !mats.contains(&MaterialKind::Iron) {
                     return Err(format!(
-                        "Requires Iron access in {rname} (scout or trade with an iron-bearing region)"
+                        "Requires physical Iron stock in warehouse for {rname} (mine locally or import via trade corridor)"
                     ));
                 }
                 if !mats.contains(&MaterialKind::Coal) {
                     return Err(format!(
-                        "Requires Coal access in {rname} (scout or trade with a coal-bearing region)"
+                        "Requires physical Coal stock in warehouse for {rname} (mine locally or import via trade corridor)"
                     ));
                 }
             }
@@ -301,7 +383,7 @@ pub fn check_mastery_prerequisites(
         TechDomain::ElectricalGrid => {
             if !mats.contains(&MaterialKind::Copper) {
                 return Err(format!(
-                    "Requires Copper access in {rname} (scout or trade with a copper-bearing region)"
+                    "Requires physical Copper stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
             let mill = max_local_skill(world, rid, "millwrighting");
@@ -316,7 +398,7 @@ pub fn check_mastery_prerequisites(
         TechDomain::Refining => {
             if !mats.contains(&MaterialKind::CrudeOil) {
                 return Err(format!(
-                    "Requires Crude Oil access in {rname} (scout or trade with an oil-bearing region)"
+                    "Requires physical Crude Oil stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
             let oil = max_local_skill(world, rid, "oil_extraction");
@@ -329,12 +411,12 @@ pub fn check_mastery_prerequisites(
         TechDomain::InternalCombustion => {
             if !mats.contains(&MaterialKind::CrudeOil) {
                 return Err(format!(
-                    "Requires Crude Oil access in {rname} (scout or trade with an oil-bearing region)"
+                    "Requires physical Crude Oil stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
             if !mats.contains(&MaterialKind::Iron) && !mats.contains(&MaterialKind::SalvageAlloy) {
                 return Err(format!(
-                    "Requires Iron or Salvage Alloy access in {rname} (scout or trade with a metal-bearing region)"
+                    "Requires physical Iron or Salvage Alloy stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
             let refn = max_local_skill(world, rid, "fractional_refining");
@@ -801,10 +883,13 @@ fn upgrade_region_workplaces(
     matched_indices.truncate(cap);
 
     let mut worker_ids: Vec<u32> = Vec::new();
+    let legacy_no_inv = world.region_inventories.is_empty();
     for &idx in &matched_indices {
         let wp = &mut world.workplaces[idx];
         wp.active_tech_name = Some(bp_name.to_string());
-        wp.output_stock = wp.output_stock.saturating_add(4).min(200);
+        if legacy_no_inv {
+            wp.output_stock = wp.output_stock.saturating_add(4).min(200);
+        }
         wp.wage_offer = wp.wage_offer.saturating_add(4).min(45);
         push_workplace_log(
             wp,
@@ -901,6 +986,7 @@ pub fn adopt_blueprint_in_region(
     };
 
     let eval = evaluate_blueprint(&bp_couplers);
+    consume_blueprint_materials(world, rid, &eval.required_materials);
     let title_noun = world
         .skill_registry
         .get(bp_skill_id)
@@ -1008,6 +1094,8 @@ pub fn install_blueprint_in_region(
         .max()
         .unwrap_or(0)
         .saturating_add(1);
+
+    consume_blueprint_materials(world, rid, &eval.required_materials);
 
     let minted_skill_id = world.skill_registry.register_or_get(
         &eval.skill_code,
@@ -1388,52 +1476,79 @@ impl SimModule for TechV2Module {
             return;
         }
 
-        // 1. Every 12 ticks: apply active technology production bonuses & refresh power grids
+        // 1. Every 12 ticks: refresh power grids (and apply legacy workplace tech bonuses only if
+        //    closed-loop region_inventories are absent; otherwise workplaces_v2 handles conserved bonuses).
         if tick > 0 && tick % 12 == 0 {
             if !ctx.world.tech_blueprints.is_empty() || !ctx.world.power_grids.is_empty() {
-                let bp_by_name: BTreeMap<String, (TechDomain, u32, u16)> = ctx
-                    .world
-                    .tech_blueprints
-                    .iter()
-                    .map(|b| (b.name.clone(), (b.domain, b.power_watts, b.rolling_factor_x10)))
-                    .collect();
+                if ctx.world.region_inventories.is_empty() {
+                    let bp_by_name: BTreeMap<String, (TechDomain, u32, u16)> = ctx
+                        .world
+                        .tech_blueprints
+                        .iter()
+                        .map(|b| (b.name.clone(), (b.domain, b.power_watts, b.rolling_factor_x10)))
+                        .collect();
 
-                let powered_regions: BTreeSet<RegionId> = ctx
-                    .world
-                    .power_grids
-                    .iter()
-                    .filter(|(_, g)| g.generated_watts > g.line_loss_watts)
-                    .map(|(&rid, _)| rid)
-                    .collect();
+                    let powered_regions: BTreeSet<RegionId> = ctx
+                        .world
+                        .power_grids
+                        .iter()
+                        .filter(|(_, g)| g.generated_watts > g.line_loss_watts)
+                        .map(|(&rid, _)| rid)
+                        .collect();
 
-                for wp in &mut ctx.world.workplaces {
-                    if wp.worker_ids.is_empty() {
-                        continue;
-                    }
-                    let mut bonus: u32 = 0;
-                    if let Some(tech_name) = &wp.active_tech_name {
-                        if let Some(&(domain, power_watts, rolling_x10)) = bp_by_name.get(tech_name) {
-                            bonus += match domain {
-                                TechDomain::Hauling => (rolling_x10 as u32 / 15).clamp(1, 3),
-                                TechDomain::SteamPower | TechDomain::InternalCombustion => {
-                                    (power_watts / 1800).clamp(1, 4)
-                                }
-                                TechDomain::ElectricalGrid => 2,
-                                _ => 1,
-                            };
+                    for wp in &mut ctx.world.workplaces {
+                        if wp.worker_ids.is_empty() {
+                            continue;
                         }
-                    }
-                    if powered_regions.contains(&wp.region_id) {
-                        bonus = bonus.saturating_add(1);
-                    }
-                    if bonus > 0 {
-                        wp.output_stock = wp.output_stock.saturating_add(bonus).min(200);
-                        wp.total_produced = wp.total_produced.saturating_add(bonus as u64);
+                        let mut bonus: u32 = 0;
+                        if let Some(tech_name) = &wp.active_tech_name {
+                            if let Some(&(domain, power_watts, rolling_x10)) =
+                                bp_by_name.get(tech_name)
+                            {
+                                bonus += match domain {
+                                    TechDomain::Hauling => (rolling_x10 as u32 / 15).clamp(1, 3),
+                                    TechDomain::SteamPower | TechDomain::InternalCombustion => {
+                                        (power_watts / 1800).clamp(1, 4)
+                                    }
+                                    TechDomain::ElectricalGrid => 2,
+                                    _ => 1,
+                                };
+                            }
+                        }
+                        if powered_regions.contains(&wp.region_id) {
+                            bonus = bonus.saturating_add(1);
+                        }
+                        if bonus > 0 {
+                            wp.output_stock = wp.output_stock.saturating_add(bonus).min(200);
+                            wp.total_produced = wp.total_produced.saturating_add(bonus as u64);
+                        }
                     }
                 }
 
-                for grid in ctx.world.power_grids.values_mut() {
-                    recompute_grid_losses(grid);
+                let has_closed_loop = !ctx.world.region_inventories.is_empty();
+                let grid_rids: Vec<RegionId> = ctx.world.power_grids.keys().copied().collect();
+                for rid in grid_rids {
+                    let copper_starved = has_closed_loop
+                        && ctx
+                            .world
+                            .region_inventories
+                            .get(&rid)
+                            .map(|inv| {
+                                inv.get(CommodityKind::CopperWire) == 0
+                                    && inv.get(CommodityKind::CopperOre) < 2
+                            })
+                            .unwrap_or(true);
+                    if let Some(grid) = ctx.world.power_grids.get_mut(&rid) {
+                        recompute_grid_losses(grid);
+                        if copper_starved && grid.generated_watts > 0 {
+                            let penalty = (grid.generated_watts / 4).max(50);
+                            let max_loss = (grid.generated_watts * 90) / 100;
+                            grid.line_loss_watts =
+                                grid.line_loss_watts.saturating_add(penalty).min(max_loss);
+                            let net = grid.generated_watts.saturating_sub(grid.line_loss_watts);
+                            grid.consumed_watts = grid.consumed_watts.min(net);
+                        }
+                    }
                 }
             }
         }
@@ -1592,25 +1707,31 @@ impl SimModule for TechV2Module {
                     return Some(OrderOutcome::Rejected { reason });
                 }
 
-                // Consume modest real workplace output stock (6 units from local Workshop/Foundry/Sawmill)
-                let mut to_consume = 6u32;
-                for kind in [
-                    WorkplaceKind::Workshop,
-                    WorkplaceKind::Foundry,
-                    WorkplaceKind::Sawmill,
-                ] {
-                    for wp in &mut ctx.world.workplaces {
-                        if to_consume == 0 {
-                            break;
-                        }
-                        if wp.region_id == rid && wp.kind == kind && wp.output_stock > 0 {
-                            let take = wp.output_stock.min(to_consume);
-                            wp.output_stock -= take;
-                            to_consume -= take;
-                            push_workplace_log(
-                                wp,
-                                format!("t{}: Supplied {take} {} to prototype {}", ctx.tick, wp.output_item, eval.emergent_name),
-                            );
+                // Legacy stock drain when closed-loop region_inventories are absent;
+                // otherwise `install_blueprint_in_region` deducts 4 units per required material from warehouse.
+                if ctx.world.region_inventories.is_empty() {
+                    let mut to_consume = 6u32;
+                    for kind in [
+                        WorkplaceKind::Workshop,
+                        WorkplaceKind::Foundry,
+                        WorkplaceKind::Sawmill,
+                    ] {
+                        for wp in &mut ctx.world.workplaces {
+                            if to_consume == 0 {
+                                break;
+                            }
+                            if wp.region_id == rid && wp.kind == kind && wp.output_stock > 0 {
+                                let take = wp.output_stock.min(to_consume);
+                                wp.output_stock -= take;
+                                to_consume -= take;
+                                push_workplace_log(
+                                    wp,
+                                    format!(
+                                        "t{}: Supplied {take} {} to prototype {}",
+                                        ctx.tick, wp.output_item, eval.emergent_name
+                                    ),
+                                );
+                            }
                         }
                     }
                 }

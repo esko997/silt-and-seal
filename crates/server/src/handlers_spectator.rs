@@ -668,7 +668,6 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
     let prim = ev.primary_entity;
     let sec0 = ev.secondary_entities.first().copied();
     let sec1 = ev.secondary_entities.get(1).copied();
-    let sec2 = ev.secondary_entities.get(2).copied();
 
     match ev.kind {
         EventKind::LegendsMilestone => p
@@ -891,11 +890,7 @@ fn narrate_event(w: &sim_core::WorldState, ev: &WorldEvent) -> String {
                 .map(|s| s.to_string())
                 .or_else(|| sec0.map(|c| resolve_char_name(w, c)))
                 .unwrap_or_else(|| "A rebellious governor".into());
-            let new_realm = payload_entity(p, "new_actor")
-                .or(sec2)
-                .map(|a| resolve_actor_name(w, a))
-                .unwrap_or_else(|| "a breakaway realm".into());
-            format!("COUP in {rname}! Governor {gov} seceded to form {new_realm}.")
+            format!("COUP in {rname}! Governor {gov} staged a domestic palace revolt.")
         }
         EventKind::SovereignExiled => {
             let aname = resolve_actor_name(w, prim);
@@ -4040,6 +4035,229 @@ pub async fn get_conflict_overview(
     })))
 }
 
+/// Physical commodity warehouses, clearing houses, active trade convoys, futures contracts,
+/// metal-backed minting ledger, and sovereign trade policies (`GET /v1/spectator/economy`).
+pub async fn get_economy_overview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<WorldQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let historical: Option<sim_core::WorldState> = match q.tick {
+        Some(t) if t != rt.engine.world.tick => rt.store.load_world_snapshot(t).unwrap_or(None),
+        _ => None,
+    };
+    let w = historical.as_ref().unwrap_or(&rt.engine.world);
+
+    let conservation = serde_json::json!({
+        "extracted": w.global_conservation.extracted,
+        "processed_in": w.global_conservation.processed_in,
+        "processed_out": w.global_conservation.processed_out,
+        "sunk_consumed": w.global_conservation.sunk_consumed,
+        "minted_metal": w.global_conservation.minted_metal,
+        "in_transit": w.global_conservation.in_transit,
+    });
+
+    let warehouses: Vec<serde_json::Value> = w
+        .graph
+        .regions
+        .keys()
+        .copied()
+        .map(|rid| {
+            let actor_id = w.graph.region_controller.get(&rid).copied().flatten();
+            let actor_name = actor_id.map(|aid| resolve_actor_name(w, aid));
+            let inv = w.region_inventories.get(&rid);
+            let mkt = w.commodity_markets.get(&rid);
+            let quotes: Vec<serde_json::Value> = CommodityKind::all()
+                .iter()
+                .filter_map(|&c| {
+                    let quote = mkt.and_then(|m| m.get(&c));
+                    let stock = inv
+                        .map(|i| i.get(c))
+                        .or_else(|| quote.map(|q| q.stock))
+                        .unwrap_or(0);
+                    if stock == 0 && quote.is_none() {
+                        return None;
+                    }
+                    let spot = quote.map(|q| q.spot_price).unwrap_or_else(|| c.base_price());
+                    let bid = quote.map(|q| q.bid_price).unwrap_or(spot * 0.95);
+                    let ask = quote.map(|q| q.ask_price).unwrap_or(spot * 1.05);
+                    let trend_pct = quote.map(|q| q.price_trend_pct).unwrap_or(0.0);
+                    Some(serde_json::json!({
+                        "code": c.code(),
+                        "label": c.label(),
+                        "stock": stock,
+                        "spot_price": spot,
+                        "bid_price": bid,
+                        "ask_price": ask,
+                        "trend_pct": trend_pct,
+                        "is_metal": c.is_metal(),
+                        "is_fuel": c.is_fuel(),
+                    }))
+                })
+                .collect();
+            serde_json::json!({
+                "region_id": rid,
+                "region_name": resolve_region_name(w, rid),
+                "actor_id": actor_id,
+                "actor_name": actor_name,
+                "extracted_total": inv.map(|i| i.extracted_total).unwrap_or(0),
+                "processed_total": inv.map(|i| i.processed_total).unwrap_or(0),
+                "consumed_total": inv.map(|i| i.consumed_total).unwrap_or(0),
+                "imported_total": inv.map(|i| i.imported_total).unwrap_or(0),
+                "exported_total": inv.map(|i| i.exported_total).unwrap_or(0),
+                "quotes": quotes,
+            })
+        })
+        .collect();
+
+    let clearing_houses: Vec<serde_json::Value> = w
+        .clearing_houses
+        .values()
+        .map(|ch| {
+            serde_json::json!({
+                "pair_key": ch.pair_key,
+                "actor_a": ch.actor_a,
+                "actor_a_name": resolve_actor_name(w, ch.actor_a),
+                "actor_b": ch.actor_b,
+                "actor_b_name": resolve_actor_name(w, ch.actor_b),
+                "region_a_name": resolve_region_name(w, ch.region_a),
+                "region_b_name": resolve_region_name(w, ch.region_b),
+                "gross_a_to_b": ch.gross_a_to_b,
+                "gross_b_to_a": ch.gross_b_to_a,
+                "net_balance_a": ch.net_balance_a,
+                "fx_a_per_b": ch.fx_a_per_b,
+                "total_shipments": ch.total_shipments,
+                "total_tariffs": ch.total_tariffs,
+                "last_settlement_tick": ch.last_settlement_tick,
+            })
+        })
+        .collect();
+
+    let convoys: Vec<serde_json::Value> = w
+        .trade_convoys
+        .iter()
+        .map(|cv| {
+            serde_json::json!({
+                "id": cv.id,
+                "origin_region_name": resolve_region_name(w, cv.origin_region_id),
+                "dest_region_name": resolve_region_name(w, cv.dest_region_id),
+                "seller_actor_id": cv.seller_actor_id,
+                "seller_name": resolve_actor_name(w, cv.seller_actor_id),
+                "buyer_actor_id": cv.buyer_actor_id,
+                "buyer_name": resolve_actor_name(w, cv.buyer_actor_id),
+                "commodity": cv.commodity.code(),
+                "commodity_label": cv.commodity.label(),
+                "qty": cv.qty,
+                "unit_price": cv.unit_price,
+                "tariff_paid": cv.tariff_paid,
+                "mode": cv.mode.code(),
+                "mode_label": cv.mode.label(),
+                "x": cv.x,
+                "y": cv.y,
+                "is_state_caravan": cv.is_state_caravan,
+                "intercepted": cv.intercepted,
+            })
+        })
+        .collect();
+
+    let futures: Vec<serde_json::Value> = w
+        .futures_contracts
+        .iter()
+        .map(|fc| {
+            serde_json::json!({
+                "id": fc.id,
+                "actor_id": fc.actor_id,
+                "actor_name": resolve_actor_name(w, fc.actor_id),
+                "region_name": resolve_region_name(w, fc.region_id),
+                "commodity": fc.commodity.code(),
+                "commodity_label": fc.commodity.label(),
+                "is_long": fc.is_long,
+                "qty": fc.qty,
+                "strike_price": fc.strike_price,
+                "created_tick": fc.created_tick,
+                "maturity_tick": fc.maturity_tick,
+                "settled": fc.settled,
+                "settlement_pnl": fc.settlement_pnl,
+                "is_speculative_npc": fc.is_speculative_npc,
+            })
+        })
+        .collect();
+
+    let minting_ledger: Vec<serde_json::Value> = w
+        .minting_ledger
+        .iter()
+        .rev()
+        .take(100)
+        .map(|ml| {
+            serde_json::json!({
+                "tick": ml.tick,
+                "actor_id": ml.actor_id,
+                "actor_name": resolve_actor_name(w, ml.actor_id),
+                "region_name": resolve_region_name(w, ml.region_id),
+                "metal": ml.metal.code(),
+                "metal_label": ml.metal.label(),
+                "metal_consumed": ml.metal_consumed,
+                "coins_minted": ml.coins_minted,
+                "purity_after": ml.purity_after,
+                "fx_after": ml.fx_after,
+            })
+        })
+        .collect();
+
+    let trade_policies: Vec<serde_json::Value> = w
+        .trade_policies
+        .iter()
+        .map(|(&aid, tp)| {
+            let tariffs: Vec<serde_json::Value> = tp
+                .tariffs
+                .iter()
+                .map(|(&c, &rate)| {
+                    serde_json::json!({
+                        "commodity": c.code(),
+                        "rate": rate,
+                    })
+                })
+                .collect();
+            let embargo_all: Vec<String> = tp
+                .embargo_all
+                .iter()
+                .map(|&target| resolve_actor_name(w, target))
+                .collect();
+            let embargoes: Vec<serde_json::Value> = tp
+                .embargoes
+                .iter()
+                .map(|(&target, comms)| {
+                    let commodities: Vec<&'static str> = comms.iter().map(|c| c.code()).collect();
+                    serde_json::json!({
+                        "target_name": resolve_actor_name(w, target),
+                        "commodities": commodities,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "actor_id": aid,
+                "actor_name": resolve_actor_name(w, aid),
+                "tariffs": tariffs,
+                "embargo_all": embargo_all,
+                "embargoes": embargoes,
+            })
+        })
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "conservation": conservation,
+        "warehouses": warehouses,
+        "clearing_houses": clearing_houses,
+        "convoys": convoys,
+        "futures": futures,
+        "minting_ledger": minting_ledger,
+        "trade_policies": trade_policies,
+    })))
+}
+
 /// Full ground-truth world snapshot for the Web Spectator & TUI clients (live or historical `?tick=T`).
 pub async fn get_world_snapshot(
     State(state): State<AppState>,
@@ -5847,6 +6065,27 @@ pub async fn get_worldmap_overview(
         })
         .collect();
 
+    let trade_convoys: Vec<serde_json::Value> = w
+        .trade_convoys
+        .iter()
+        .map(|cv| {
+            let route_tiles: Vec<[u16; 2]> =
+                cv.route_tiles.iter().map(|&(tx, ty)| [tx, ty]).collect();
+            serde_json::json!({
+                "id": cv.id,
+                "seller_actor_id": cv.seller_actor_id,
+                "commodity": cv.commodity.code(),
+                "commodity_label": cv.commodity.label(),
+                "qty": cv.qty,
+                "mode": cv.mode.code(),
+                "x": cv.x,
+                "y": cv.y,
+                "route_tiles": route_tiles,
+                "intercepted": cv.intercepted,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -5876,6 +6115,7 @@ pub async fn get_worldmap_overview(
         "skirmishes": skirmishes,
         "scouts": scouts,
         "first_contacts": first_contacts,
+        "trade_convoys": trade_convoys,
         "stats": {
             "total_tiles": total_tiles,
             "developed_tiles": developed_tiles,
@@ -5926,6 +6166,7 @@ pub async fn get_worldmap_chunks(
             "skirmishes": Vec::<serde_json::Value>::new(),
             "scouts": Vec::<serde_json::Value>::new(),
             "first_contacts": Vec::<serde_json::Value>::new(),
+            "trade_convoys": Vec::<serde_json::Value>::new(),
         })));
     }
 
@@ -6200,6 +6441,30 @@ pub async fn get_worldmap_chunks(
         })
         .collect();
 
+    let trade_convoys: Vec<serde_json::Value> = w
+        .trade_convoys
+        .iter()
+        .filter(|cv| {
+            cv.x >= pad_min_x && cv.x <= pad_max_x && cv.y >= pad_min_y && cv.y <= pad_max_y
+        })
+        .map(|cv| {
+            let route_tiles: Vec<[u16; 2]> =
+                cv.route_tiles.iter().map(|&(tx, ty)| [tx, ty]).collect();
+            serde_json::json!({
+                "id": cv.id,
+                "seller_actor_id": cv.seller_actor_id,
+                "commodity": cv.commodity.code(),
+                "commodity_label": cv.commodity.label(),
+                "qty": cv.qty,
+                "mode": cv.mode.code(),
+                "x": cv.x,
+                "y": cv.y,
+                "route_tiles": route_tiles,
+                "intercepted": cv.intercepted,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -6219,6 +6484,7 @@ pub async fn get_worldmap_chunks(
         "skirmishes": skirmishes,
         "scouts": scouts,
         "first_contacts": first_contacts,
+        "trade_convoys": trade_convoys,
     })))
 }
 
@@ -7561,6 +7827,27 @@ mod tests {
             let aid = bundle.actors.values().next().unwrap().actor_id;
             let mut rt = state.inner.write().await;
             let rid = rt.engine.world.graph.actor_regions(aid)[0];
+            {
+                let inv = rt.engine.world.region_inventories.entry(rid).or_default();
+                inv.add(CommodityKind::CopperOre, 40);
+                inv.add(CommodityKind::CopperWire, 20);
+                inv.add(CommodityKind::Timber, 40);
+                inv.add(CommodityKind::IronIngot, 20);
+                inv.add(CommodityKind::Coal, 20);
+            }
+            for code in ["metal_smelting", "kiln_firing", "wood_carpentry"] {
+                if let Some(sk) = rt.engine.world.skill_registry.find_by_code(code).map(|s| s.id) {
+                    if let Some(p) = rt
+                        .engine
+                        .world
+                        .people
+                        .iter_mut()
+                        .find(|p| p.alive && p.region_id == rid)
+                    {
+                        p.set_skill_level(sk, 70);
+                    }
+                }
+            }
             let mut params = std::collections::BTreeMap::new();
             params.insert("region".to_string(), FieldValue::Entity(rid));
             params.insert("preset".to_string(), FieldValue::Text("hydro_dynamo".into()));
@@ -7626,6 +7913,7 @@ mod tests {
                 "skirmishes",
                 "scouts",
                 "first_contacts",
+                "trade_convoys",
                 "stats",
             ] {
                 assert!(
@@ -7667,6 +7955,7 @@ mod tests {
                 "skirmishes",
                 "scouts",
                 "first_contacts",
+                "trade_convoys",
             ] {
                 assert!(
                     ch.get(key).is_some(),
@@ -8164,6 +8453,42 @@ mod tests {
                 assert!(
                     sl_json.get(skey).is_some(),
                     "missing key '{skey}' in /v1/spectator/siltlang-library"
+                );
+            }
+
+            // 11. /v1/spectator/economy endpoint
+            let mut econ_resp = client
+                .get(&format!("{base}/v1/spectator/economy"))
+                .call()
+                .unwrap();
+            assert_eq!(econ_resp.status().as_u16(), 200);
+            let econ_json: serde_json::Value = econ_resp.body_mut().read_json().unwrap();
+            for ekey in [
+                "tick",
+                "conservation",
+                "warehouses",
+                "clearing_houses",
+                "convoys",
+                "futures",
+                "minting_ledger",
+                "trade_policies",
+            ] {
+                assert!(
+                    econ_json.get(ekey).is_some(),
+                    "missing key '{ekey}' in /v1/spectator/economy"
+                );
+            }
+            for ckey in [
+                "extracted",
+                "processed_in",
+                "processed_out",
+                "sunk_consumed",
+                "minted_metal",
+                "in_transit",
+            ] {
+                assert!(
+                    econ_json["conservation"].get(ckey).is_some(),
+                    "missing conservation key '{ckey}' in /v1/spectator/economy"
                 );
             }
         });

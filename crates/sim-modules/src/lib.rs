@@ -11,6 +11,7 @@ pub mod people_v1;
 pub mod politics_v1;
 pub mod pops_v1;
 pub mod tech_v2;
+pub mod trade_v2;
 pub mod workplaces_v2;
 pub mod worldmap_v2;
 
@@ -28,6 +29,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(people_v1::PeopleV1::default()),
         Box::new(workplaces_v2::WorkplacesV2Module),
         Box::new(tech_v2::TechV2Module::new()),
+        Box::new(trade_v2::TradeV2Module::new()),
         Box::new(conflict_v2::ConflictV2Module::new()),
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
@@ -2559,15 +2561,28 @@ mod tests {
                         .iter()
                         .any(|wp| wp.region_id == rid && wp.kind == k)
                 };
+                let has_iron_mine = engine.world.workplaces.iter().any(|wp| {
+                    wp.region_id == rid
+                        && wp.kind == WorkplaceKind::MineShaft
+                        && wp.output_item == "iron_ore"
+                });
                 has(WorkplaceKind::FarmPlot)
                     && has(WorkplaceKind::Bakery)
-                    && has(WorkplaceKind::MineShaft)
+                    && has_iron_mine
                     && has(WorkplaceKind::Foundry)
             })
-            .expect("expected a settlement containing FarmPlot, Bakery, MineShaft, and Foundry");
+            .expect("expected a settlement containing FarmPlot, Bakery, iron MineShaft, and Foundry");
 
-        // Ensure all 4 chain workplaces in target_rid have active workers and drain processor inputs to 0
+        // Ensure target_rid has coal fuel for smelting (v2.2 strict fuel conservation) and drain processor inputs to 0
         // so Bakery MUST pull grain from FarmPlot and Foundry MUST pull iron_ore from MineShaft.
+        {
+            let inv = engine.world.region_inventories.entry(target_rid).or_default();
+            inv.stocks.remove(&CommodityKind::Grain);
+            inv.stocks.remove(&CommodityKind::IronOre);
+            if inv.get(CommodityKind::Coal) < 12 {
+                inv.add(CommodityKind::Coal, 12);
+            }
+        }
         let mut region_people: Vec<usize> = engine
             .world
             .people
@@ -2576,17 +2591,21 @@ mod tests {
             .filter(|(_, p)| p.alive && p.region_id == target_rid)
             .map(|(i, _)| i)
             .collect();
-        for kind in [
-            WorkplaceKind::FarmPlot,
-            WorkplaceKind::Bakery,
-            WorkplaceKind::MineShaft,
-            WorkplaceKind::Foundry,
+        for (kind, expected_out) in [
+            (WorkplaceKind::FarmPlot, "grain"),
+            (WorkplaceKind::Bakery, "bread"),
+            (WorkplaceKind::MineShaft, "iron_ore"),
+            (WorkplaceKind::Foundry, "iron_ingot"),
         ] {
             let wp_idx = engine
                 .world
                 .workplaces
                 .iter()
-                .position(|wp| wp.region_id == target_rid && wp.kind == kind)
+                .position(|wp| {
+                    wp.region_id == target_rid
+                        && wp.kind == kind
+                        && wp.output_item == expected_out
+                })
                 .unwrap();
             if matches!(kind, WorkplaceKind::Bakery | WorkplaceKind::Foundry) {
                 engine.world.workplaces[wp_idx].input_stock = 0;
@@ -2623,7 +2642,11 @@ mod tests {
                 .world
                 .workplaces
                 .iter()
-                .find(|wp| wp.region_id == target_rid && wp.kind == kind)
+                .find(|wp| {
+                    wp.region_id == target_rid
+                        && wp.kind == kind
+                        && wp.output_item == expected_out
+                })
                 .unwrap();
             assert_eq!(wp.output_item, expected_out);
             assert!(
@@ -2989,6 +3012,15 @@ mod tests {
             .settlement_anchor(rid)
             .map(|a| (a.x, a.y))
             .unwrap_or((128, 128));
+        {
+            let inv = world.region_inventories.entry(rid).or_default();
+            if inv.get(CommodityKind::Timber) < 20 {
+                inv.add(CommodityKind::Timber, 20);
+            }
+            if inv.get(CommodityKind::Stone) < 12 {
+                inv.add(CommodityKind::Stone, 12);
+            }
+        }
         for &dk in deposits {
             let next_id = world.worldmap.seams.iter().map(|s| s.id).max().unwrap_or(0) + 1;
             world.worldmap.seams.push(ResourceSeam {
@@ -3001,6 +3033,16 @@ mod tests {
                 richness_total: 1200,
                 nearest_region: Some(rid),
             });
+            if let Some(c) = CommodityKind::from_deposit_kind(dk) {
+                let inv = world.region_inventories.entry(rid).or_default();
+                inv.add(c, 24);
+                match dk {
+                    DEPOSIT_IRON_ORE => inv.add(CommodityKind::IronIngot, 12),
+                    DEPOSIT_COPPER_ORE => inv.add(CommodityKind::CopperWire, 12),
+                    DEPOSIT_CRUDE_OIL_SEEP => inv.add(CommodityKind::RefinedFuel, 8),
+                    _ => {}
+                }
+            }
         }
         for &(code, lvl) in skills {
             let sid = world.skill_registry.register_or_get(
@@ -4545,11 +4587,848 @@ mod tests {
             "expected Notable corridor_built CitizenMilestone event"
         );
 
-        // Verify traded materials now flow across the built corridor!
+        // Verify traded materials physically flow across the built corridor (no thin-air teleportation!)
+        engine.world.record_region_discovery(ne_actor, nw_cap);
+        {
+            let ne_inv = engine.world.region_inventories.entry(ne_cap).or_default();
+            if ne_inv.get(CommodityKind::IronOre) < 12 {
+                ne_inv.add(CommodityKind::IronOre, 12);
+            }
+            if ne_inv.get(CommodityKind::Coal) < 12 {
+                ne_inv.add(CommodityKind::Coal, 12);
+            }
+        }
+        let mut ship_iron = BTreeMap::new();
+        ship_iron.insert("from".into(), FieldValue::Entity(ne_cap));
+        ship_iron.insert("to".into(), FieldValue::Entity(nw_cap));
+        ship_iron.insert("commodity".into(), FieldValue::Text("iron_ore".into()));
+        ship_iron.insert("qty".into(), FieldValue::Int(8));
+        engine.submit_order(ne_actor, "ship_good", ship_iron);
+
+        let mut ship_coal = BTreeMap::new();
+        ship_coal.insert("from".into(), FieldValue::Entity(ne_cap));
+        ship_coal.insert("to".into(), FieldValue::Entity(nw_cap));
+        ship_coal.insert("commodity".into(), FieldValue::Text("coal".into()));
+        ship_coal.insert("qty".into(), FieldValue::Int(8));
+        engine.submit_order(ne_actor, "ship_good", ship_coal);
+
+        for _ in 0..220 {
+            engine.step_n(1);
+            let mats = tech_v2::local_available_materials(&engine.world, nw_cap);
+            if mats.contains(&MaterialKind::Iron) && mats.contains(&MaterialKind::Coal) {
+                break;
+            }
+        }
         let nw_mats_after = tech_v2::local_available_materials(&engine.world, nw_cap);
         assert!(
             nw_mats_after.contains(&MaterialKind::Iron) && nw_mats_after.contains(&MaterialKind::Coal),
-            "expected built corridor to NE to unlock traded Iron & Coal in NW: {nw_mats_after:?}"
+            "expected physical shipment along built corridor from NE to deliver Iron & Coal in NW: {nw_mats_after:?}"
+        );
+    }
+
+    #[test]
+    fn strict_mass_conservation_extractors_deplete_seams_and_processors_consume_inputs() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v22_conservation_test", 91001, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        // Pick NE sovereign capital which has iron & coal seams and industrial workplaces
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let ne_actor = sovereigns[1];
+        let rid = engine.world.graph.actor_capital_region(ne_actor).unwrap();
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+
+        // Ensure a staffed MineShaft (iron_ore) and staffed Foundry exist in `rid`
+        let mut mine_idx = engine
+            .world
+            .workplaces
+            .iter()
+            .position(|wp| wp.region_id == rid && wp.kind == WorkplaceKind::MineShaft);
+        if mine_idx.is_none() {
+            let next_id = engine.world.workplaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+            engine.world.workplaces.push(Workplace {
+                id: next_id,
+                name: "Test Iron Mine".into(),
+                kind: WorkplaceKind::MineShaft,
+                region_id: rid,
+                x: ax,
+                y: ay,
+                owner_actor: Some(ne_actor),
+                primary_skill_id: 1,
+                max_workers: 6,
+                worker_ids: Vec::new(),
+                wage_offer: 20,
+                input_item: None,
+                input_stock: 0,
+                output_item: "iron_ore".into(),
+                output_stock: 0,
+                output_per_shift: 0,
+                total_produced: 0,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+            });
+            mine_idx = Some(engine.world.workplaces.len() - 1);
+        }
+        let mine_idx = mine_idx.unwrap();
+        engine.world.workplaces[mine_idx].output_item = "iron_ore".into();
+        let mine_id = engine.world.workplaces[mine_idx].id;
+
+        let mut foundry_idx = engine
+            .world
+            .workplaces
+            .iter()
+            .position(|wp| wp.region_id == rid && wp.kind == WorkplaceKind::Foundry);
+        if foundry_idx.is_none() {
+            let next_id = engine.world.workplaces.iter().map(|w| w.id).max().unwrap_or(0) + 1;
+            engine.world.workplaces.push(Workplace {
+                id: next_id,
+                name: "Test Smelter Foundry".into(),
+                kind: WorkplaceKind::Foundry,
+                region_id: rid,
+                x: ax,
+                y: ay,
+                owner_actor: Some(ne_actor),
+                primary_skill_id: 1,
+                max_workers: 6,
+                worker_ids: Vec::new(),
+                wage_offer: 22,
+                input_item: Some("iron_ore".into()),
+                input_stock: 0,
+                output_item: "iron_ingot".into(),
+                output_stock: 0,
+                output_per_shift: 0,
+                total_produced: 0,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+            });
+            foundry_idx = Some(engine.world.workplaces.len() - 1);
+        }
+        let foundry_idx = foundry_idx.unwrap();
+        let foundry_id = engine.world.workplaces[foundry_idx].id;
+        engine.world.workplaces[mine_idx].wage_offer = 45;
+        engine.world.workplaces[foundry_idx].wage_offer = 45;
+
+        // Assign alive local citizens to both workplaces if needed
+        let alive_pids: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid)
+            .map(|p| p.id)
+            .collect();
+        assert!(alive_pids.len() >= 4, "expected at least 4 alive citizens in rid");
+        for (slot, &pid) in alive_pids.iter().take(2).enumerate() {
+            let target_wp = if slot == 0 { mine_id } else { foundry_id };
+            if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == pid) {
+                if let Some(old_wp) = p.workplace_id {
+                    if let Some(owp) = engine.world.workplaces.iter_mut().find(|w| w.id == old_wp) {
+                        owp.worker_ids.retain(|&w| w != pid);
+                    }
+                }
+                p.workplace_id = Some(target_wp);
+            }
+            if let Some(wp) = engine.world.workplaces.iter_mut().find(|w| w.id == target_wp) {
+                if !wp.worker_ids.contains(&pid) {
+                    wp.worker_ids.push(pid);
+                }
+            }
+        }
+
+        // Snapshot total richness of iron seams near `rid`
+        let iron_richness_before: u32 = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .filter(|s| {
+                s.kind == DEPOSIT_IRON_ORE
+                    && (s.x as i32 - ax as i32).pow(2) + (s.y as i32 - ay as i32).pow(2) <= 44 * 44
+            })
+            .map(|s| s.richness_total)
+            .sum();
+        assert!(iron_richness_before > 0, "expected active iron seam near NE capital");
+
+        // 1. Step 12 ticks: MineShaft must physically deplete seam richness & increment conservation counters
+        engine.step_n(12);
+        let iron_richness_after: u32 = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .filter(|s| {
+                s.kind == DEPOSIT_IRON_ORE
+                    && (s.x as i32 - ax as i32).pow(2) + (s.y as i32 - ay as i32).pow(2) <= 44 * 44
+            })
+            .map(|s| s.richness_total)
+            .sum();
+        assert!(
+            iron_richness_after < iron_richness_before,
+            "expected MineShaft extraction to physically deplete ResourceSeam richness ({iron_richness_before} -> {iron_richness_after})"
+        );
+        assert!(
+            engine.world.global_conservation.extracted > 0,
+            "expected global_conservation.extracted > 0"
+        );
+        assert!(
+            engine.world.region_inventories[&rid].extracted_total > 0,
+            "expected region extracted_total > 0"
+        );
+
+        // 2. Deplete iron seams & empty IronOre/IronIngot -> Foundry MUST stall with 0 output (never thin air!)
+        for sm in &mut engine.world.worldmap.seams {
+            if sm.kind == DEPOSIT_IRON_ORE
+                && (sm.x as i32 - ax as i32).pow(2) + (sm.y as i32 - ay as i32).pow(2) <= 44 * 44
+            {
+                sm.richness_total = 0;
+            }
+        }
+        {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.remove(&CommodityKind::IronOre);
+            inv.stocks.remove(&CommodityKind::IronIngot);
+        }
+        engine.step_n(12);
+        let foundry_stalled = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == foundry_id)
+            .unwrap();
+        assert_eq!(
+            foundry_stalled.output_per_shift, 0,
+            "expected Foundry without physical IronOre to produce 0 ingots"
+        );
+        assert_eq!(
+            engine.world.region_inventories[&rid].get(CommodityKind::IronIngot),
+            0,
+            "expected 0 IronIngot fabricated from thin air"
+        );
+        assert!(
+            engine.world.region_inventories[&rid]
+                .stalled_workplaces
+                .iter()
+                .any(|s| s.contains("missing iron_ore")),
+            "expected stalled_workplaces to record missing iron_ore: {:?}",
+            engine.world.region_inventories[&rid].stalled_workplaces
+        );
+
+        // 3. Stock physical IronOre + Coal -> Foundry consumes BOTH inputs to smelt IronIngot
+        {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.insert(CommodityKind::IronOre, 12);
+            inv.stocks.insert(CommodityKind::Coal, 12);
+            inv.stocks.remove(&CommodityKind::IronIngot);
+        }
+        // Prevent any local Workshop from eating our fresh IronIngot in the same cycle,
+        // and ensure Foundry retains an alive worker even across tick-24 wage reallocation
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id == rid && wp.kind == WorkplaceKind::Workshop {
+                wp.worker_ids.clear();
+            }
+        }
+        if engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == foundry_id)
+            .unwrap()
+            .worker_ids
+            .is_empty()
+        {
+            let pid = alive_pids[1];
+            if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == pid) {
+                p.workplace_id = Some(foundry_id);
+            }
+            if let Some(wp) = engine.world.workplaces.iter_mut().find(|w| w.id == foundry_id) {
+                wp.worker_ids.push(pid);
+            }
+        }
+        let proc_in_before = engine.world.global_conservation.processed_in;
+        let proc_out_before = engine.world.global_conservation.processed_out;
+        engine.step_n(12);
+
+        let inv_after = &engine.world.region_inventories[&rid];
+        let ingots = inv_after.get(CommodityKind::IronIngot);
+        let ore_left = inv_after.get(CommodityKind::IronOre);
+        let in_transit_ingots: u32 = engine
+            .world
+            .trade_convoys
+            .iter()
+            .filter(|c| c.origin_region_id == rid && c.commodity == CommodityKind::IronIngot)
+            .map(|c| c.qty)
+            .sum();
+        assert!(
+            ingots + in_transit_ingots > 0,
+            "expected Foundry to smelt IronIngot when supplied with ore + coal"
+        );
+        assert_eq!(
+            ore_left + ingots + in_transit_ingots,
+            12,
+            "expected strict mass conservation (warehouse + transit): IronOre consumed ({}) == IronIngot produced ({ingots} + {in_transit_ingots} in transit)",
+            12 - ore_left
+        );
+        assert!(
+            engine.world.global_conservation.processed_in > proc_in_before
+                && engine.world.global_conservation.processed_out > proc_out_before,
+            "expected global_conservation.processed_in and processed_out to increment"
+        );
+    }
+
+    #[test]
+    fn metal_backed_minting_requires_physical_metal_and_moves_fx() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v22_minting_test", 91002, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+
+        // 1. With 0 physical SalvageAlloy in warehouse, mint_coin MUST be rejected
+        engine
+            .world
+            .region_inventories
+            .entry(cap_rid)
+            .or_default()
+            .stocks
+            .remove(&CommodityKind::SalvageAlloy);
+        let mut bad_mint = BTreeMap::new();
+        bad_mint.insert("region".into(), FieldValue::Entity(cap_rid));
+        bad_mint.insert("metal".into(), FieldValue::Text("salvage_alloy".into()));
+        bad_mint.insert("amount".into(), FieldValue::Int(5));
+        engine.submit_order(actor_id, "mint_coin", bad_mint);
+        engine.step_n(1);
+
+        assert!(
+            engine.world.minting_ledger.is_empty(),
+            "expected no minting ledger entry when physical metal is absent"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == actor_id
+                    && e.payload["verb"] == "mint_coin"
+                    && e.payload["reason"]
+                        .as_str()
+                        .map(|r| r.contains("Insufficient physical metal"))
+                        .unwrap_or(false)
+            }),
+            "expected OrderRejected for insufficient physical metal"
+        );
+
+        // 2. Stock 10 SalvageAlloy, lower purity/FX slightly, then mint 6 units -> consumes 6 metal, mints 150 coin, boosts purity & FX
+        engine
+            .world
+            .region_inventories
+            .entry(cap_rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::SalvageAlloy, 10);
+        if let Some(curr) = engine.world.currencies.get_mut(&actor_id) {
+            curr.purity = 0.72;
+            curr.fx_vs_salvage = 0.68;
+            curr.salvage_reserves = 100.0;
+            curr.money_supply = 2400.0;
+        }
+        let curr_before = engine.world.currencies[&actor_id].clone();
+
+        let mut ok_mint = BTreeMap::new();
+        ok_mint.insert("region".into(), FieldValue::Entity(cap_rid));
+        ok_mint.insert("metal".into(), FieldValue::Text("salvage_alloy".into()));
+        ok_mint.insert("amount".into(), FieldValue::Int(6));
+        engine.submit_order(actor_id, "mint_coin", ok_mint);
+        engine.step_n(1);
+
+        assert_eq!(
+            engine.world.region_inventories[&cap_rid].get(CommodityKind::SalvageAlloy),
+            4,
+            "expected exactly 6 SalvageAlloy consumed from warehouse"
+        );
+        assert_eq!(engine.world.global_conservation.minted_metal, 6);
+        assert_eq!(engine.world.minting_ledger.len(), 1);
+        let entry = &engine.world.minting_ledger[0];
+        assert_eq!(entry.metal, CommodityKind::SalvageAlloy);
+        assert_eq!(entry.metal_consumed, 6);
+        assert!((entry.coins_minted - 150.0).abs() < 1e-6);
+
+        let curr_after = &engine.world.currencies[&actor_id];
+        assert!(
+            curr_after.treasury_coin >= curr_before.treasury_coin + 145.0,
+            "expected treasury credited with ~150 minted coin"
+        );
+        assert!(
+            curr_after.salvage_reserves > curr_before.salvage_reserves + 20.0,
+            "expected salvage_reserves backed by physical minting"
+        );
+        assert!(curr_after.purity > curr_before.purity, "expected purity boost");
+        assert!(
+            curr_after.fx_vs_salvage > curr_before.fx_vs_salvage,
+            "expected FX to strengthen after metal-backed minting ({} -> {})",
+            curr_before.fx_vs_salvage,
+            curr_after.fx_vs_salvage
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "metal_minted"
+            }),
+            "expected Notable metal_minted CitizenMilestone event"
+        );
+    }
+
+    #[test]
+    fn price_driven_import_export_convoys_settle_through_clearing_house_and_respect_embargoes() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v22_trade_clearing_test", 91003, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let reg_a = engine.world.graph.actor_capital_region(actor_a).unwrap();
+        let reg_b = engine.world.graph.actor_capital_region(actor_b).unwrap();
+
+        // Establish First Contact and a physical road corridor between reg_a and reg_b
+        engine.world.record_first_contact(
+            actor_a,
+            actor_b,
+            0,
+            128,
+            64,
+            reg_b,
+            "Trade embassy contact".into(),
+        );
+        engine.world.record_region_discovery(actor_a, reg_b);
+        engine.world.record_region_discovery(actor_b, reg_a);
+        sim_core::stamp_road_corridor(
+            &mut engine.world.worldmap,
+            91003,
+            reg_a,
+            reg_b,
+            RouteKind::Road,
+        );
+        engine.world.built_corridors.insert((reg_a, reg_b));
+        engine.world.built_corridors.insert((reg_b, reg_a));
+
+        // Give actor_b a 10% import tariff on SalvageAlloy and create a huge SalvageAlloy arbitrage (reg_a surplus -> reg_b shortage)
+        let mut tariff_p = BTreeMap::new();
+        tariff_p.insert("commodity".into(), FieldValue::Text("salvage_alloy".into()));
+        tariff_p.insert("rate".into(), FieldValue::Float(0.10));
+        engine.submit_order(actor_b, "tariff_good", tariff_p);
+
+        {
+            let inv_a = engine.world.region_inventories.entry(reg_a).or_default();
+            inv_a.stocks.clear();
+            inv_a.add(CommodityKind::SalvageAlloy, 80);
+        }
+        {
+            let inv_b = engine.world.region_inventories.entry(reg_b).or_default();
+            inv_b.stocks.clear();
+        }
+
+        // Step 12 ticks: market discovery + autonomous price-driven convoy dispatch
+        engine.step_n(12);
+        let spawned_cross = engine.world.trade_convoys.iter().any(|c| {
+            c.origin_region_id == reg_a
+                && c.dest_region_id == reg_b
+                && c.seller_actor_id == actor_a
+                && c.buyer_actor_id == actor_b
+                && c.commodity == CommodityKind::SalvageAlloy
+        });
+        assert!(
+            spawned_cross,
+            "expected autonomous cross-faction SalvageAlloy convoy from reg_a to reg_b (convoys={:?})",
+            engine.world.trade_convoys.len()
+        );
+        assert!(
+            engine.world.global_conservation.in_transit > 0,
+            "expected global_conservation.in_transit > 0 while convoy is on the road"
+        );
+
+        // Step until the taxed SalvageAlloy convoy arrives and settles through the bilateral ClearingHouseRecord
+        let mut settled = false;
+        for _ in 0..200 {
+            engine.step_n(1);
+            if engine.world.clearing_houses.values().any(|ch| {
+                ((ch.actor_a == actor_a && ch.actor_b == actor_b)
+                    || (ch.actor_a == actor_b && ch.actor_b == actor_a))
+                    && ch.total_shipments >= 1
+                    && ch.total_tariffs > 0.0
+            }) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(
+            settled,
+            "expected cross-faction convoy to arrive and settle through bilateral clearing house"
+        );
+        let rec = engine
+            .world
+            .clearing_houses
+            .values()
+            .find(|ch| {
+                (ch.actor_a == actor_a && ch.actor_b == actor_b)
+                    || (ch.actor_a == actor_b && ch.actor_b == actor_a)
+            })
+            .unwrap()
+            .clone();
+        assert!(rec.gross_a_to_b + rec.gross_b_to_a > 0.0);
+        assert!(rec.total_tariffs > 0.0, "expected customs tariffs recorded in clearing house");
+        assert!(
+            engine.world.region_inventories[&reg_b].imported_total > 0,
+            "expected destination imported_total > 0"
+        );
+        let trade_vol = engine
+            .world
+            .truth
+            .get_measured(reg_a, "trade.volume")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        assert!(trade_vol > 0.0, "expected published trade.volume > 0");
+
+        // Part 2: Impose full embargo from actor_a on actor_b -> ZERO new convoys between them!
+        let mut emb_p = BTreeMap::new();
+        emb_p.insert("target".into(), FieldValue::Entity(actor_b));
+        emb_p.insert("commodity".into(), FieldValue::Text("all".into()));
+        engine.submit_order(actor_a, "embargo", emb_p);
+        engine.step_n(1);
+
+        // Clear any pre-existing convoys on that corridor, re-stock Coal arbitrage, and step 24 ticks
+        let dropped_qty: u64 = engine
+            .world
+            .trade_convoys
+            .iter()
+            .filter(|c| {
+                (c.seller_actor_id == actor_a && c.buyer_actor_id == actor_b)
+                    || (c.seller_actor_id == actor_b && c.buyer_actor_id == actor_a)
+            })
+            .map(|c| c.qty as u64)
+            .sum();
+        engine.world.trade_convoys.retain(|c| {
+            !((c.seller_actor_id == actor_a && c.buyer_actor_id == actor_b)
+                || (c.seller_actor_id == actor_b && c.buyer_actor_id == actor_a))
+        });
+        engine.world.global_conservation.in_transit = engine
+            .world
+            .global_conservation
+            .in_transit
+            .saturating_sub(dropped_qty);
+
+        engine
+            .world
+            .region_inventories
+            .entry(reg_a)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Coal, 90);
+        engine
+            .world
+            .region_inventories
+            .entry(reg_b)
+            .or_default()
+            .stocks
+            .remove(&CommodityKind::Coal);
+
+        engine.step_n(24);
+        let embargo_violated = engine.world.trade_convoys.iter().any(|c| {
+            (c.seller_actor_id == actor_a && c.buyer_actor_id == actor_b)
+                || (c.seller_actor_id == actor_b && c.buyer_actor_id == actor_a)
+        });
+        assert!(
+            !embargo_violated,
+            "expected embargo to completely block autonomous cross-faction convoys"
+        );
+    }
+
+    #[test]
+    fn physical_fuel_and_tool_sinks_stall_machines_when_supply_cut_off() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v22_sinks_test", 91004, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+
+        // Prototype steam_piston in rid so a local workplace gets active Steam tech
+        grant_test_tech_prereqs(
+            &mut engine.world,
+            rid,
+            &[DEPOSIT_COAL_SEAM, DEPOSIT_IRON_ORE],
+            &[("metal_smelting", 56), ("kiln_firing", 48)],
+        );
+        let mut steam_p = BTreeMap::new();
+        steam_p.insert("region".into(), FieldValue::Entity(rid));
+        steam_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        engine.submit_order(actor_id, "prototype", steam_p);
+        engine.step_n(1);
+
+        let steam_wp_id = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|wp| {
+                wp.region_id == rid
+                    && wp
+                        .active_tech_name
+                        .as_deref()
+                        .map(|t| t.to_ascii_lowercase().contains("steam"))
+                        .unwrap_or(false)
+            })
+            .map(|wp| wp.id)
+            .expect("expected steam-upgraded workplace in rid");
+
+        // Ensure the steam workplace has an alive worker
+        if engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == steam_wp_id)
+            .unwrap()
+            .worker_ids
+            .is_empty()
+        {
+            let pid = engine
+                .world
+                .people
+                .iter()
+                .find(|p| p.alive && p.region_id == rid)
+                .map(|p| p.id)
+                .expect("expected alive citizen");
+            if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == pid) {
+                p.workplace_id = Some(steam_wp_id);
+            }
+            if let Some(wp) = engine
+                .world
+                .workplaces
+                .iter_mut()
+                .find(|w| w.id == steam_wp_id)
+            {
+                wp.worker_ids.push(pid);
+            }
+        }
+
+        // Prevent local Coal extraction / Timber logging from refilling fuel during our sink test
+        for sm in &mut engine.world.worldmap.seams {
+            if sm.kind == DEPOSIT_COAL_SEAM
+                && (sm.x as i32 - ax as i32).pow(2) + (sm.y as i32 - ay as i32).pow(2) <= 44 * 44
+            {
+                sm.richness_total = 0;
+            }
+        }
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id == rid
+                && wp.id != steam_wp_id
+                && matches!(wp.kind, WorkplaceKind::Sawmill | WorkplaceKind::Workshop)
+            {
+                wp.worker_ids.clear();
+            }
+        }
+
+        // Part 1: Stock Coal + Tools (with 0 IronIngot/Timber so no Tools are crafted) ->
+        // stepping to next 12-tick cycle physically burns Coal & wears Tools
+        {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.insert(CommodityKind::Coal, 10);
+            inv.stocks.insert(CommodityKind::Tools, 10);
+            inv.stocks.insert(CommodityKind::IronOre, 20);
+            inv.stocks.remove(&CommodityKind::IronIngot);
+            inv.stocks.remove(&CommodityKind::Timber);
+        }
+        let sunk_before = engine.world.global_conservation.sunk_consumed;
+        let rem = 12 - (engine.world.tick % 12);
+        engine.step_n(rem);
+
+        assert!(
+            engine.world.region_inventories[&rid].get(CommodityKind::Coal) < 10,
+            "expected steam machine to physically burn Coal from warehouse"
+        );
+        assert!(
+            engine.world.region_inventories[&rid].get(CommodityKind::Tools) < 10,
+            "expected industrial workplaces to physically wear Tools from warehouse"
+        );
+        assert!(
+            engine.world.global_conservation.sunk_consumed > sunk_before,
+            "expected global_conservation.sunk_consumed to rise from real fuel & tool sinks"
+        );
+
+        // Part 2: Cut off Coal, Timber, and Tools completely (including sister towns/convoys so
+        // no domestic merchant rescues the steam engine before the next 12-tick cycle)
+        for inv in engine.world.region_inventories.values_mut() {
+            inv.stocks.remove(&CommodityKind::Coal);
+            inv.stocks.remove(&CommodityKind::Timber);
+            inv.stocks.remove(&CommodityKind::Tools);
+        }
+        engine.world.trade_convoys.retain(|c| {
+            !matches!(
+                c.commodity,
+                CommodityKind::Coal | CommodityKind::Timber | CommodityKind::Tools
+            )
+        });
+        engine.step_n(12);
+
+        let stalls = &engine.world.region_inventories[&rid].stalled_workplaces;
+        assert!(
+            stalls.iter().any(|s| s.contains("fuel starved")),
+            "expected fuel-starved machine stall recorded in stalled_workplaces: {stalls:?}"
+        );
+        assert!(
+            stalls.iter().any(|s| s.contains("0 tools")),
+            "expected 0-tools regional penalty recorded in stalled_workplaces: {stalls:?}"
+        );
+        let steam_wp = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.id == steam_wp_id)
+            .unwrap();
+        assert!(
+            steam_wp.recent_log.iter().any(|l| l.contains("fuel starved")),
+            "expected fuel starved entry in steam workplace recent_log: {:?}",
+            steam_wp.recent_log
+        );
+    }
+
+    #[test]
+    fn commodity_futures_settle_pnl_on_spot_price_squeeze() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v22_futures_test", 91005, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        engine.step_n(1);
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+
+        // Seed abundant Coal so initial spot price is low, then refresh commodity markets
+        engine
+            .world
+            .region_inventories
+            .entry(rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Coal, 60);
+        trade_v2::refresh_commodity_markets(&mut engine.world);
+        let initial_spot = engine.world.commodity_markets[&rid][&CommodityKind::Coal].spot_price;
+        let treasury_before = engine.world.currencies[&actor_id].treasury_coin;
+
+        // Open a LONG futures contract on Coal (qty=50, maturity=24 ticks)
+        let mut fut_p = BTreeMap::new();
+        fut_p.insert("side".into(), FieldValue::Text("long".into()));
+        fut_p.insert("region".into(), FieldValue::Entity(rid));
+        fut_p.insert("commodity".into(), FieldValue::Text("coal".into()));
+        fut_p.insert("qty".into(), FieldValue::Int(50));
+        fut_p.insert("maturity".into(), FieldValue::Int(24));
+        engine.submit_order(actor_id, "future", fut_p);
+        engine.step_n(1);
+
+        let contract_id = engine
+            .world
+            .futures_contracts
+            .iter()
+            .find(|f| f.actor_id == actor_id && !f.is_speculative_npc && !f.settled)
+            .map(|f| f.id)
+            .expect("expected active sovereign LONG Coal futures contract");
+
+        // Trigger a physical Coal supply squeeze (drain warehouse to 1 & deplete local coal seams)
+        for sm in &mut engine.world.worldmap.seams {
+            if sm.kind == DEPOSIT_COAL_SEAM
+                && (sm.x as i32 - ax as i32).pow(2) + (sm.y as i32 - ay as i32).pow(2) <= 44 * 44
+            {
+                sm.richness_total = 0;
+            }
+        }
+        engine
+            .world
+            .region_inventories
+            .entry(rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Coal, 1);
+
+        // Step 24 ticks past market refresh and contract maturity
+        engine.step_n(24);
+
+        let squeezed_spot = engine.world.commodity_markets[&rid][&CommodityKind::Coal].spot_price;
+        assert!(
+            squeezed_spot > initial_spot * 2.0,
+            "expected Coal spot price to surge on supply squeeze ({initial_spot:.2} -> {squeezed_spot:.2})"
+        );
+
+        let settled_fc = engine
+            .world
+            .futures_contracts
+            .iter()
+            .find(|f| f.id == contract_id)
+            .expect("expected futures contract retained after settlement");
+        assert!(settled_fc.settled, "expected futures contract to settle at maturity");
+        assert!(
+            settled_fc.settlement_pnl >= 75.0,
+            "expected large positive LONG settlement PnL on Coal squeeze, got {:.2}",
+            settled_fc.settlement_pnl
+        );
+        assert!(
+            engine.world.currencies[&actor_id].treasury_coin > treasury_before + 70.0,
+            "expected sovereign treasury credited with futures settlement profit"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "futures_settled"
+            }),
+            "expected Notable futures_settled CitizenMilestone event"
         );
     }
 }

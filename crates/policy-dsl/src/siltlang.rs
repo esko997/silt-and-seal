@@ -40,6 +40,9 @@ pub enum Collection {
     Supplies,   // @supply
     Scouts,     // @scout
     Contacts,   // @contact
+    Goods,      // @goods
+    Clearing,   // @clearing
+    Futures,    // @futures
 }
 
 impl Collection {
@@ -71,6 +74,11 @@ impl Collection {
             "supply" | "supplies" => Some(Self::Supplies),
             "scout" | "scouts" => Some(Self::Scouts),
             "contact" | "contacts" | "first_contact" | "first_contacts" => Some(Self::Contacts),
+            "goods" | "good" | "inv" | "inventory" | "commodity" | "commodities" => {
+                Some(Self::Goods)
+            }
+            "clearing" | "clear" | "trade" | "clearinghouse" => Some(Self::Clearing),
+            "futures" | "future" | "spec" | "contracts" => Some(Self::Futures),
             _ => None,
         }
     }
@@ -103,6 +111,9 @@ impl Collection {
             Self::Supplies => "@supply",
             Self::Scouts => "@scout",
             Self::Contacts => "@contact",
+            Self::Goods => "@goods",
+            Self::Clearing => "@clearing",
+            Self::Futures => "@futures",
         }
     }
 }
@@ -1450,6 +1461,15 @@ impl SiltParser {
                     | "range"
                     | "build_corridor"
                     | "blaze_road"
+                    | "mint_coin"
+                    | "mint"
+                    | "tariff_good"
+                    | "embargo"
+                    | "export_floor"
+                    | "ship_good"
+                    | "ship"
+                    | "future"
+                    | "speculate"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -1481,14 +1501,17 @@ impl SiltParser {
             Tok::LBrace => {
                 self.advance();
                 let mut fields = Vec::new();
-                if !matches!(self.peek().kind, Tok::RBrace) {
-                    loop {
-                        fields.push(self.parse_dotted_ident("projection field")?);
-                        if matches!(self.peek().kind, Tok::Comma) {
+                while matches!(self.peek().kind, Tok::Comma) {
+                    self.advance();
+                }
+                while !matches!(self.peek().kind, Tok::RBrace | Tok::Eof) {
+                    fields.push(self.parse_dotted_ident("projection field")?);
+                    if matches!(self.peek().kind, Tok::Comma) {
+                        while matches!(self.peek().kind, Tok::Comma) {
                             self.advance();
-                        } else {
-                            break;
                         }
+                    } else {
+                        break;
                     }
                 }
                 self.expect(Tok::RBrace, "'}'")?;
@@ -1585,13 +1608,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid, ideol, levy, supply, scout, contact)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid, ideol, levy, supply, scout, contact, goods, clearing, futures)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid, @ideol, @levy, @supply, @scout, @contact)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid, @ideol, @levy, @supply, @scout, @contact, @goods, @clearing, @futures)"
                 ),
             });
         };
@@ -1766,10 +1789,10 @@ impl SiltParser {
                     });
                 }
 
-                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`, `@cur[frozen]`, `@supply[returning]`)
+                // Bare boolean flags (e.g., `@k[unread]`, `@k[read]`, `@k[intercepted]`, `@o[alive]`, `@cur[frozen]`, `@supply[returning]`, `@futures[settled]`)
                 if matches!(
                     lower.as_str(),
-                    "unread" | "read" | "intercepted" | "alive" | "frozen" | "returning"
+                    "unread" | "read" | "intercepted" | "alive" | "frozen" | "returning" | "settled"
                 ) {
                     return Ok(FilterExpr::BoolFlag(lower));
                 }
@@ -2071,7 +2094,10 @@ fn compile_selector_to_policy(
         | Collection::Levies
         | Collection::Supplies
         | Collection::Scouts
-        | Collection::Contacts => {
+        | Collection::Contacts
+        | Collection::Goods
+        | Collection::Clearing
+        | Collection::Futures => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -3510,6 +3536,216 @@ mod tests {
                 assert_eq!(actions[0].args[0].value, ValueLit::Ident("e3".into()));
             }
             other => panic!("expected targeted build_corridor Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_goods_clearing_futures_trailing_commas_and_trade_actions() {
+        let prog = concat!(
+            "@r[own]{id, name, }; ",
+            "@goods[own]{region, , commodity, stock, spot, bid, ask, trend, supply, demand, }; ",
+            "@inv[region=e1]{commodity, stock}; ",
+            "@commodity{region, commodity, stock}; ",
+            "@clearing{pair, actor_a, actor_b, gross_ab, gross_ba, net_a, fx_ab, shipments, tariffs, }; ",
+            "@trade{pair, net_a}; ",
+            "@futures[!settled]{id, actor, region, commodity, side, qty, strike, maturity, settled, pnl, }; ",
+            "@spec{id, side, qty}; ",
+            "! mint_coin(e1, salvage_alloy, 4); ",
+            "mint(e1, copper_wire, 6); ",
+            "@r[id=e1] ! mint_coin(copper_wire, 6); ",
+            "! tariff_good(copper_ore, 0.25); ",
+            "tariff_good(iron_ingot, 0.15); ",
+            "! embargo(e84, crude_oil); ",
+            "embargo(e84, all); ",
+            "! embargo(e84, crude_oil, lift); ",
+            "! export_floor(e1, coal, 20); ",
+            "export_floor(e1, grain, 30); ",
+            "! ship_good(e1, e7, grain, 40); ",
+            "ship(e1, e7, coal, 15); ",
+            "! future(buy, e1, coal, 20, 48); ",
+            "speculate(sell, e1, grain, 15)"
+        );
+        let stmts = parse_siltlang(prog)
+            .expect("@goods, @clearing, @futures, trailing commas, and trade actions should parse");
+        assert_eq!(stmts.len(), 22);
+
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(fields, &["id", "name"]);
+            }
+            other => panic!("expected @r trailing-comma Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Goods);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+                assert_eq!(
+                    fields,
+                    &[
+                        "region",
+                        "commodity",
+                        "stock",
+                        "spot",
+                        "bid",
+                        "ask",
+                        "trend",
+                        "supply",
+                        "demand"
+                    ]
+                );
+            }
+            other => panic!("expected @goods Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, .. } => assert_eq!(selector.collection, Collection::Goods),
+            other => panic!("expected @inv Query, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Query { selector, .. } => assert_eq!(selector.collection, Collection::Goods),
+            other => panic!("expected @commodity Query, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Clearing);
+                assert_eq!(
+                    fields,
+                    &[
+                        "pair",
+                        "actor_a",
+                        "actor_b",
+                        "gross_ab",
+                        "gross_ba",
+                        "net_a",
+                        "fx_ab",
+                        "shipments",
+                        "tariffs"
+                    ]
+                );
+            }
+            other => panic!("expected @clearing Query, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Clearing)
+            }
+            other => panic!("expected @trade Query, got {other:?}"),
+        }
+        match &stmts[6] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Futures);
+                assert!(selector.filter.is_some());
+                assert_eq!(
+                    fields,
+                    &[
+                        "id",
+                        "actor",
+                        "region",
+                        "commodity",
+                        "side",
+                        "qty",
+                        "strike",
+                        "maturity",
+                        "settled",
+                        "pnl"
+                    ]
+                );
+            }
+            other => panic!("expected @futures Query, got {other:?}"),
+        }
+        match &stmts[7] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Futures)
+            }
+            other => panic!("expected @spec Query, got {other:?}"),
+        }
+        match &stmts[8] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Currency);
+                assert_eq!(actions[0].name, "mint_coin");
+                assert_eq!(actions[0].args.len(), 3);
+            }
+            other => panic!("expected ! mint_coin Action, got {other:?}"),
+        }
+        match &stmts[9] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "mint");
+                assert_eq!(actions[0].args.len(), 3);
+            }
+            other => panic!("expected bare mint Action, got {other:?}"),
+        }
+        match &stmts[10] {
+            SiltStmt::Action { selector, actions } => {
+                assert_eq!(selector.collection, Collection::Regions);
+                assert_eq!(actions[0].name, "mint_coin");
+                assert_eq!(actions[0].args.len(), 2);
+            }
+            other => panic!("expected targeted mint_coin Action, got {other:?}"),
+        }
+        match &stmts[11] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "tariff_good");
+                assert_eq!(actions[0].args.len(), 2);
+            }
+            other => panic!("expected ! tariff_good Action, got {other:?}"),
+        }
+        match &stmts[12] {
+            SiltStmt::Action { actions, .. } => assert_eq!(actions[0].name, "tariff_good"),
+            other => panic!("expected bare tariff_good Action, got {other:?}"),
+        }
+        match &stmts[13] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "embargo");
+                assert_eq!(actions[0].args.len(), 2);
+            }
+            other => panic!("expected ! embargo Action, got {other:?}"),
+        }
+        match &stmts[14] {
+            SiltStmt::Action { actions, .. } => assert_eq!(actions[0].name, "embargo"),
+            other => panic!("expected bare embargo Action, got {other:?}"),
+        }
+        match &stmts[15] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "embargo");
+                assert_eq!(actions[0].args.len(), 3);
+            }
+            other => panic!("expected lift embargo Action, got {other:?}"),
+        }
+        match &stmts[16] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "export_floor");
+                assert_eq!(actions[0].args.len(), 3);
+            }
+            other => panic!("expected ! export_floor Action, got {other:?}"),
+        }
+        match &stmts[17] {
+            SiltStmt::Action { actions, .. } => assert_eq!(actions[0].name, "export_floor"),
+            other => panic!("expected bare export_floor Action, got {other:?}"),
+        }
+        match &stmts[18] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "ship_good");
+                assert_eq!(actions[0].args.len(), 4);
+            }
+            other => panic!("expected ! ship_good Action, got {other:?}"),
+        }
+        match &stmts[19] {
+            SiltStmt::Action { actions, .. } => assert_eq!(actions[0].name, "ship"),
+            other => panic!("expected bare ship Action, got {other:?}"),
+        }
+        match &stmts[20] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "future");
+                assert_eq!(actions[0].args.len(), 5);
+            }
+            other => panic!("expected ! future Action, got {other:?}"),
+        }
+        match &stmts[21] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "speculate");
+                assert_eq!(actions[0].args.len(), 4);
+            }
+            other => panic!("expected bare speculate Action, got {other:?}"),
         }
     }
 }

@@ -312,6 +312,47 @@ function carryingBundleMeta(carrying) {
   return { fill: "#f0c451", hi: "#fff0b2" };
 }
 
+function tradeCommodityMeta(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9_]+/g, "");
+  if (s === "salvage_alloy" || s.includes("salvage")) {
+    return { fill: "#5cf2e8", hi: "#ffe66d", accent: "#ffe66d", short: "Alloy", dual: true };
+  }
+  if (s === "copper_ore" || s === "copper_wire" || s.includes("copper")) {
+    return { fill: "#3ce0c2", hi: "#e0874a", accent: "#7ffae2", short: s.includes("wire") ? "Cu Wire" : "Copper", dual: true };
+  }
+  if (s === "coal" || s.includes("coal")) {
+    return { fill: "#464a52", hi: "#f09b46", accent: "#c79a6b", short: "Coal", dual: false };
+  }
+  if (s === "crude_oil" || s === "refined_fuel" || s.includes("oil") || s.includes("fuel")) {
+    return { fill: "#2e2438", hi: "#f5a623", accent: "#ffbe4d", short: s.includes("fuel") ? "Fuel" : "Oil", dual: true };
+  }
+  if (s === "iron_ore" || s === "iron_ingot" || s.includes("iron") || s.includes("steel")) {
+    return { fill: "#c9663c", hi: "#b8c6d8", accent: "#e88b5a", short: s.includes("ingot") ? "Iron" : "Fe Ore", dual: true };
+  }
+  if (s === "grain" || s === "bread" || s.includes("grain") || s.includes("bread") || s.includes("wheat") || s.includes("food")) {
+    return { fill: "#f0c451", hi: "#fff2a8", accent: "#ffe382", short: s.includes("bread") ? "Bread" : "Grain", dual: false };
+  }
+  if (s === "timber" || s.includes("timber") || s.includes("wood") || s.includes("lumber")) {
+    return { fill: "#a86434", hi: "#d9965c", accent: "#cc8349", short: "Timber", dual: false };
+  }
+  if (s.includes("tool")) {
+    return { fill: "#52d8e8", hi: "#c8fbff", accent: "#7ef0ff", short: "Tools", dual: false };
+  }
+  if (s.includes("stone") || s.includes("lime") || s.includes("clay") || s.includes("brick")) {
+    return { fill: "#aba394", hi: "#e6decb", accent: "#cfc7b8", short: "Stone", dual: false };
+  }
+  if (s.includes("salt")) {
+    return { fill: "#e6dec4", hi: "#ffffff", accent: "#f2ecda", short: "Salt", dual: false };
+  }
+  if (s.includes("water")) {
+    return { fill: "#48d1e8", hi: "#c4fbff", accent: "#78e6f7", short: "Water", dual: false };
+  }
+  if (s.includes("herb") || s.includes("med") || s.includes("tonic")) {
+    return { fill: "#3ee888", hi: "#b0ffd4", accent: "#6df2a7", short: "Herbs", dual: false };
+  }
+  return { fill: "#e8b84c", hi: "#fff0b2", accent: "#f5d073", short: "Cargo", dual: false };
+}
+
 function personActivityGlyph(p) {
   if (!p) return null;
   const act = String(p.activity_label || "").toLowerCase();
@@ -451,6 +492,11 @@ export class ContiguousWorldViewport {
     this._chunkFirstContacts = [];
     this._overviewExploreTick = -1;
     this._chunkExploreTick = -1;
+    this.worldTradeConvoys = [];
+    this._overviewTradeConvoys = [];
+    this._chunkTradeConvoys = [];
+    this._overviewTradeTick = -1;
+    this._chunkTradeTick = -1;
     this._personInterp = new Map(); // personId -> { x, y, dx, dy }
 
     // Fly-to golden reticle
@@ -466,6 +512,7 @@ export class ContiguousWorldViewport {
     this._hitHerds = [];
     this._hitLevies = [];
     this._hitSupplyTrains = [];
+    this._hitTradeConvoys = [];
     this._hitSkirmishes = [];
     this._hitScouts = [];
     this._hitFirstContacts = [];
@@ -595,6 +642,12 @@ export class ContiguousWorldViewport {
     if (exploreUpdated) {
       this._overviewExploreTick = newTick;
       this._syncExplorationWorldData();
+    }
+
+    if (Array.isArray(overview.trade_convoys)) {
+      this._overviewTradeConvoys = overview.trade_convoys;
+      this._overviewTradeTick = newTick;
+      this._syncTradeConvoysData();
     }
 
     if (newTick !== prevTick || !this._continentCanvas) {
@@ -752,6 +805,38 @@ export class ContiguousWorldViewport {
         return `${a}:${b}:${fc.tick ?? ""}:${fc.x ?? ""},${fc.y ?? ""}`;
       }
     );
+  }
+
+  setEconomyData(economy) {
+    if (!economy || typeof economy !== "object") return;
+    if (!Array.isArray(economy.convoys)) return;
+    const tick = Number(economy.tick ?? this._lastOverviewTick ?? 0);
+    if (tick >= this._overviewTradeTick) {
+      this._overviewTradeConvoys = economy.convoys;
+      this._overviewTradeTick = tick;
+      this._syncTradeConvoysData();
+    }
+  }
+
+  _syncTradeConvoysData() {
+    const keyFn = (cv) =>
+      cv.id != null
+        ? String(cv.id)
+        : `${cv.seller_actor_id ?? ""}:${cv.commodity ?? ""}:${cv.x ?? ""},${cv.y ?? ""}`;
+    const map = new Map();
+    for (const item of this._overviewTradeConvoys || []) {
+      if (!item) continue;
+      map.set(keyFn(item), item);
+    }
+    if (this._chunkTradeTick >= this._overviewTradeTick || !map.size) {
+      for (const item of this._chunkTradeConvoys || []) {
+        if (!item) continue;
+        const key = keyFn(item);
+        const prev = map.get(key);
+        map.set(key, prev ? { ...prev, ...item } : item);
+      }
+    }
+    this.worldTradeConvoys = [...map.values()];
   }
 
   toggleOverlay(mode) {
@@ -1404,6 +1489,12 @@ export class ContiguousWorldViewport {
       if (chunkExploreUpdated) {
         this._chunkExploreTick = respTick;
         this._syncExplorationWorldData();
+      }
+
+      if (Array.isArray(payload.trade_convoys)) {
+        this._chunkTradeConvoys = payload.trade_convoys;
+        this._chunkTradeTick = respTick;
+        this._syncTradeConvoysData();
       }
 
       for (const ch of payload.chunks) {
@@ -2765,6 +2856,7 @@ export class ContiguousWorldViewport {
     this._hitHerds = [];
     this._hitLevies = [];
     this._hitSupplyTrains = [];
+    this._hitTradeConvoys = [];
     this._hitSkirmishes = [];
     this._hitScouts = [];
     this._hitFirstContacts = [];
@@ -2846,6 +2938,9 @@ export class ContiguousWorldViewport {
 
     // 7c) v2.1 Exploration Layer: Active Scout Parties & First Contact Beacons (ALL 3 zoom tiers!)
     this._drawExplorationLayer(ctx, now, tier);
+
+    // 7d) v2.2 Live Commodity Trade Convoys moving along blazed corridors (ALL 3 zoom tiers!)
+    this._drawTradeConvoysLayer(ctx, now, tier);
 
     // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
@@ -4072,6 +4167,313 @@ export class ContiguousWorldViewport {
     }
   }
 
+  _drawTradeConvoysLayer(ctx, now, tier) {
+    const convoys = Array.isArray(this.worldTradeConvoys) ? this.worldTradeConvoys : [];
+    if (!convoys.length) return;
+
+    const z = this.cam.zoom;
+    const t = now * 0.001;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.006);
+    const dashOff = -(now * 0.024) % 18;
+
+    // Pass 1: Dashed emerald/amber trade routes along route_tiles
+    for (const cv of convoys) {
+      if (!cv || !Array.isArray(cv.route_tiles) || cv.route_tiles.length < 2) continue;
+      const isHovered = this.hoverHit?.kind === "trade_convoy" && this.hoverHit.convoy?.id === cv.id;
+      ctx.save();
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      let validCount = 0;
+      let lastPt = null;
+      for (const rawPt of cv.route_tiles) {
+        const pt = this._extractTileXY(rawPt);
+        if (!pt) continue;
+        const s = this.worldToScreen(pt.x + 0.5, pt.y + 0.5, this._sampleElevation(pt.x, pt.y));
+        if (validCount === 0) ctx.moveTo(s.x, s.y);
+        else ctx.lineTo(s.x, s.y);
+        lastPt = s;
+        validCount++;
+      }
+      if (validCount >= 2) {
+        // Subtle obsidian shadow backing
+        ctx.strokeStyle = "rgba(10, 14, 10, 0.68)";
+        ctx.lineWidth = tier === 1 ? 3.2 : Math.max(3.0, 3.2 * z);
+        ctx.stroke();
+
+        // Emerald trade corridor dash
+        ctx.strokeStyle = isHovered ? "rgba(92, 245, 168, 0.96)" : "rgba(62, 214, 142, 0.82)";
+        ctx.lineWidth = tier === 1 ? 2.0 : Math.max(1.9, 2.0 * z);
+        ctx.setLineDash([6, 5]);
+        ctx.lineDashOffset = dashOff;
+        ctx.stroke();
+
+        // Interleaved warm amber gold accent dash
+        ctx.strokeStyle = isHovered ? "#ffe985" : "rgba(240, 196, 81, 0.82)";
+        ctx.lineWidth = tier === 1 ? 1.15 : Math.max(1.1, 1.15 * z);
+        ctx.setLineDash([3, 8]);
+        ctx.lineDashOffset = dashOff + 3;
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Destination diamond pip
+        if (lastPt && lastPt.x > -30 && lastPt.x < this.viewW + 30 && lastPt.y > -30 && lastPt.y < this.viewH + 30) {
+          const dr = isHovered ? 4.2 : 3.0;
+          ctx.fillStyle = "#5be391";
+          ctx.beginPath();
+          ctx.moveTo(lastPt.x, lastPt.y - dr);
+          ctx.lineTo(lastPt.x + dr, lastPt.y);
+          ctx.lineTo(lastPt.x, lastPt.y + dr);
+          ctx.lineTo(lastPt.x - dr, lastPt.y);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    // Pass 2: Active Commodity Convoy Sprites, Cargo Color Pips & Compact Badges
+    for (const cv of convoys) {
+      if (!cv || cv.x == null || cv.y == null) continue;
+      const elev = this._sampleElevation(cv.x, cv.y);
+      const s = this.worldToScreen(cv.x + 0.5, cv.y + 0.5, elev);
+      if (s.x < -100 || s.y < -70 || s.x > this.viewW + 100 || s.y > this.viewH + 70) continue;
+
+      const sellerId = cv.seller_actor_id;
+      const factionCol = sellerId != null ? this.getActorColor(sellerId) : "#52b2a5";
+      const cargo = tradeCommodityMeta(cv.commodity || cv.commodity_label);
+      const mode = String(cv.mode || "freight_carts").toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const isHovered = this.hoverHit?.kind === "trade_convoy" && this.hoverHit.convoy?.id === cv.id;
+      const sc = tier === 1 ? 0.94 : clamp(z * 0.88, 0.94, 1.85);
+      const idSeed = Number(cv.id ?? 0) * 1.37;
+      const bob = cv.intercepted ? 0 : Math.abs(Math.sin(t * 5.4 + idSeed)) * 1.3 * sc;
+      const sx = s.x;
+      const sy = s.y - bob;
+
+      ctx.save();
+
+      // Ground shadow
+      ctx.fillStyle = "rgba(8, 6, 4, 0.54)";
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 1.8 * sc, 6.4 * sc, 2.6 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Hovered golden halo or intercepted crimson warning ring
+      if (cv.intercepted || isHovered) {
+        const ringCol = cv.intercepted
+          ? `rgba(255, 68, 68, ${(0.6 + pulse * 0.4).toFixed(3)})`
+          : `rgba(92, 245, 168, ${(0.65 + pulse * 0.35).toFixed(3)})`;
+        ctx.strokeStyle = ringCol;
+        ctx.lineWidth = isHovered ? 1.8 : 1.5;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 0.8 * sc, (8.6 + pulse * 2.6) * sc, (4.4 + pulse * 1.3) * sc, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      if (mode.includes("combustion") || mode.includes("truck") || mode.includes("lorry")) {
+        // Combustion Cargo Truck
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 6.8 * sc, sy - 6.5 * sc, 13.6 * sc, 6.9 * sc);
+        // Steel cargo bed filled with commodity cargo color
+        ctx.fillStyle = "#48505a";
+        ctx.fillRect(sx - 6.2 * sc, sy - 5.6 * sc, 8.2 * sc, 4.4 * sc);
+        ctx.fillStyle = cargo.fill;
+        ctx.fillRect(sx - 5.7 * sc, sy - 6.8 * sc, 7.2 * sc, 2.4 * sc);
+        ctx.fillStyle = cargo.hi;
+        ctx.fillRect(sx - 5.3 * sc, sy - 6.5 * sc, 3.6 * sc, 1.1 * sc);
+        // Faction stripe
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx - 5.8 * sc, sy - 3.3 * sc, 7.2 * sc, 1.1 * sc);
+        // Cab & amber windshield
+        ctx.fillStyle = "#363e47";
+        ctx.fillRect(sx + 1.9 * sc, sy - 6.0 * sc, 4.3 * sc, 4.8 * sc);
+        ctx.fillStyle = "#ffe084";
+        ctx.fillRect(sx + 3.4 * sc, sy - 5.2 * sc, 2.2 * sc, 1.7 * sc);
+        // Heavy tires
+        ctx.fillStyle = "#141212";
+        ctx.beginPath();
+        ctx.arc(sx - 3.6 * sc, sy + 0.4 * sc, 2.0 * sc, 0, Math.PI * 2);
+        ctx.arc(sx + 3.4 * sc, sy + 0.4 * sc, 2.0 * sc, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.fillStyle = "#b0b8c4";
+        ctx.fillRect(sx - 4.1 * sc, sy - 0.1 * sc, 1.0 * sc, 1.0 * sc);
+        ctx.fillRect(sx + 2.9 * sc, sy - 0.1 * sc, 1.0 * sc, 1.0 * sc);
+        if (!cv.intercepted) {
+          const exCycle = (t * 1.45 + idSeed * 0.25) % 1;
+          ctx.fillStyle = `rgba(116, 108, 128, ${((1 - exCycle) * 0.62).toFixed(3)})`;
+          ctx.beginPath();
+          ctx.arc(sx - 6.6 * sc - exCycle * 4.2 * sc, sy - 6.6 * sc - exCycle * 6.0 * sc, (1.2 + exCycle * 1.8) * sc, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      } else if (mode.includes("steam")) {
+        // Puffing Iron Steam Freight Convoy
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 6.8 * sc, sy - 7.0 * sc, 13.6 * sc, 7.2 * sc);
+        // Iron boiler barrel + brass dome
+        ctx.fillStyle = "#2f363f";
+        ctx.fillRect(sx - 6.0 * sc, sy - 5.8 * sc, 7.4 * sc, 4.4 * sc);
+        ctx.fillStyle = "#5c6878";
+        ctx.fillRect(sx - 5.6 * sc, sy - 5.4 * sc, 6.6 * sc, 1.1 * sc);
+        ctx.fillStyle = "#e0ad42";
+        ctx.fillRect(sx - 2.6 * sc, sy - 7.3 * sc, 2.2 * sc, 1.7 * sc);
+        // Commodity cargo hopper behind cab
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx + 1.4 * sc, sy - 5.4 * sc, 4.8 * sc, 4.0 * sc);
+        ctx.fillStyle = cargo.fill;
+        ctx.fillRect(sx + 1.8 * sc, sy - 7.2 * sc, 4.0 * sc, 2.2 * sc);
+        ctx.fillStyle = cargo.hi;
+        ctx.fillRect(sx + 2.0 * sc, sy - 6.9 * sc, 2.0 * sc, 1.0 * sc);
+        // Smokestack
+        ctx.fillStyle = "#1b1f24";
+        ctx.fillRect(sx - 5.3 * sc, sy - 9.4 * sc, 1.8 * sc, 3.8 * sc);
+        // Brass spoked traction wheels
+        ctx.fillStyle = "#c98b38";
+        ctx.beginPath();
+        ctx.arc(sx - 3.5 * sc, sy + 0.2 * sc, 1.8 * sc, 0, Math.PI * 2);
+        ctx.arc(sx + 3.2 * sc, sy + 0.0 * sc, 2.2 * sc, 0, Math.PI * 2);
+        ctx.fill();
+        // Billowing white steam puffs
+        if (!cv.intercepted) {
+          for (let p = 0; p < 2; p++) {
+            const pCyc = (t * 1.18 + p * 0.5 + idSeed * 0.2) % 1;
+            ctx.fillStyle = `rgba(244, 250, 255, ${((1 - pCyc) * 0.74).toFixed(3)})`;
+            ctx.beginPath();
+            ctx.arc(
+              sx - 4.4 * sc - pCyc * 4.8 * sc,
+              sy - 10.2 * sc - pCyc * 9.5 * sc,
+              (1.3 + pCyc * 2.5) * sc,
+              0,
+              Math.PI * 2
+            );
+            ctx.fill();
+          }
+        }
+      } else if (mode.includes("cart") || mode.includes("wagon") || mode.includes("freight")) {
+        // Freight Cart loaded with visible color-coded commodity cargo
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 6.2 * sc, sy - 6.8 * sc, 12.4 * sc, 6.8 * sc);
+        // Timber wagon box
+        ctx.fillStyle = "#8c5b2e";
+        ctx.fillRect(sx - 5.6 * sc, sy - 3.6 * sc, 11.2 * sc, 3.0 * sc);
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx - 5.2 * sc, sy - 2.6 * sc, 10.4 * sc, 1.1 * sc);
+        // Heaped commodity cargo crates
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 5.0 * sc, sy - 6.8 * sc, 10.0 * sc, 3.6 * sc);
+        ctx.fillStyle = cargo.fill;
+        ctx.fillRect(sx - 4.4 * sc, sy - 6.2 * sc, 8.8 * sc, 2.8 * sc);
+        ctx.fillStyle = cargo.hi;
+        ctx.fillRect(sx - 4.0 * sc, sy - 5.9 * sc, 4.4 * sc, 1.2 * sc);
+        // Spoked wooden wheels
+        for (const wx0 of [-3.4 * sc, 3.4 * sc]) {
+          ctx.fillStyle = "#120e0a";
+          ctx.beginPath();
+          ctx.arc(sx + wx0, sy + 0.2 * sc, 1.9 * sc, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.strokeStyle = "#d9a256";
+          ctx.lineWidth = Math.max(0.9, 1.0 * sc);
+          ctx.beginPath();
+          ctx.arc(sx + wx0, sy + 0.2 * sc, 1.5 * sc, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      } else {
+        // Pack Bearers: sturdy pixel pack mule with commodity-colored cargo saddlebags
+        ctx.fillStyle = "#120e0a";
+        ctx.fillRect(sx - 5.0 * sc, sy - 5.4 * sc, 10.0 * sc, 5.8 * sc);
+        ctx.fillStyle = "#825b3b";
+        ctx.fillRect(sx - 4.0 * sc, sy - 4.0 * sc, 6.6 * sc, 2.8 * sc);
+        ctx.fillStyle = "#4d331f";
+        ctx.fillRect(sx - 3.6 * sc, sy - 1.2 * sc, 1.1 * sc, 1.8 * sc);
+        ctx.fillRect(sx + 1.0 * sc, sy - 1.2 * sc, 1.1 * sc, 1.8 * sc);
+        ctx.fillStyle = "#6e4b2e";
+        ctx.fillRect(sx + 2.4 * sc, sy - 5.2 * sc, 2.1 * sc, 2.4 * sc);
+        ctx.fillStyle = "#a37b58";
+        ctx.fillRect(sx + 2.6 * sc, sy - 6.6 * sc, 0.8 * sc, 1.6 * sc);
+        ctx.fillRect(sx + 3.6 * sc, sy - 6.4 * sc, 0.8 * sc, 1.4 * sc);
+        // Commodity cargo bundle on back
+        ctx.fillStyle = cargo.fill;
+        ctx.fillRect(sx - 3.0 * sc, sy - 5.6 * sc, 4.4 * sc, 2.8 * sc);
+        ctx.fillStyle = cargo.hi;
+        ctx.fillRect(sx - 2.6 * sc, sy - 5.3 * sc, 2.2 * sc, 1.1 * sc);
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(sx - 2.8 * sc, sy - 3.5 * sc, 4.0 * sc, 0.9 * sc);
+      }
+
+      // Distinct floating pixel cargo color pip above convoy (always crisp across all 3 tiers)
+      const pipY = sy - (mode.includes("steam") ? 11.4 : 9.4) * sc;
+      ctx.fillStyle = "#0e0b08";
+      ctx.fillRect(sx - 3.6, pipY - 3.6, 7.2, 7.2);
+      ctx.fillStyle = cargo.fill;
+      ctx.fillRect(sx - 2.6, pipY - 2.6, 5.2, 5.2);
+      ctx.fillStyle = cargo.hi;
+      if (cargo.dual) {
+        ctx.fillRect(sx, pipY - 2.6, 2.6, 5.2);
+      } else {
+        ctx.fillRect(sx - 2.2, pipY - 2.2, 2.4, 2.0);
+      }
+
+      if (cv.intercepted) {
+        const cx0 = sx + 6.4 * sc;
+        const cy0 = pipY;
+        ctx.fillStyle = "#1c0808";
+        ctx.fillRect(cx0 - 3.4, cy0 - 3.4, 6.8, 6.8);
+        ctx.fillStyle = "#e83b3b";
+        ctx.fillRect(cx0 - 2.6, cy0 - 2.6, 5.2, 5.2);
+      }
+
+      // Compact badge on hover OR Tier 2/3 (`📦 14 Copper`)
+      let bx = Math.round(sx - 9 * sc);
+      let by = Math.round(pipY - 5);
+      let bw = Math.round(18 * sc);
+      let bh = Math.round(14 * sc);
+
+      if (isHovered || tier >= 2) {
+        const qtyStr = fmtCompact(cv.qty ?? 0);
+        const commName = String(cv.commodity_label || cargo.short || cv.commodity || "Cargo").trim();
+        const shortComm = commName.length > 14 ? `${commName.slice(0, 13)}…` : commName;
+        const badgeText = `📦 ${qtyStr} ${shortComm}`;
+        ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(badgeText).width;
+        bw = tw + 16;
+        bh = 15;
+        bx = Math.round(sx - bw * 0.5);
+        by = Math.round(pipY - bh - 5);
+
+        ctx.fillStyle = isHovered ? "rgba(22, 34, 24, 0.96)" : "rgba(14, 16, 12, 0.90)";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = cv.intercepted ? "#ff574a" : isHovered ? "#ffe078" : "#52c48c";
+        ctx.lineWidth = isHovered ? 1.4 : 1.0;
+        ctx.strokeRect(bx, by, bw, bh);
+
+        // Seller faction tick on left edge + commodity color swatch on right
+        ctx.fillStyle = factionCol;
+        ctx.fillRect(bx + 1, by + 1, 3, bh - 2);
+        ctx.fillStyle = cargo.fill;
+        ctx.fillRect(bx + bw - 5, by + 3, 3, bh - 6);
+
+        ctx.fillStyle = cv.intercepted ? "#ffcbc4" : "#e8f7df";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText(badgeText, bx + 6, by + bh * 0.5 + 0.5);
+      }
+
+      ctx.restore();
+
+      this._hitTradeConvoys.push({
+        kind: "trade_convoy",
+        convoy: cv,
+        color: cargo.accent || cargo.fill,
+        bx,
+        by,
+        bw,
+        bh,
+        sx: s.x,
+        sy: s.y - 3 * sc,
+        r: Math.max(13, 10.5 * sc),
+      });
+    }
+  }
+
   _drawWorkplacesLayer(ctx, now, tier) {
     if (!Array.isArray(this.chunkWorkplaces) || !this.chunkWorkplaces.length) return;
 
@@ -4937,6 +5339,17 @@ export class ContiguousWorldViewport {
       if (dx * dx + dy * dy <= h.r * h.r) return h;
     }
 
+    // 2b-ii. v2.2 Live Commodity Trade Convoys
+    for (let i = this._hitTradeConvoys.length - 1; i >= 0; i--) {
+      const h = this._hitTradeConvoys[i];
+      if (
+        (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) ||
+        (mx - h.sx) * (mx - h.sx) + (my - h.sy) * (my - h.sy) <= h.r * h.r
+      ) {
+        return h;
+      }
+    }
+
     // 2c. v2.1 Exploration layer: First Contact Beacons & Active Scout Parties
     for (let i = this._hitFirstContacts.length - 1; i >= 0; i--) {
       const h = this._hitFirstContacts[i];
@@ -5346,6 +5759,20 @@ export class ContiguousWorldViewport {
         color: "#f0c451",
         x: fc.x,
         y: fc.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "trade_convoy" && hit.convoy) {
+      const cv = hit.convoy;
+      this.selectedFeature = {
+        kind: "trade_convoy",
+        convoy: cv,
+        title: `${cv.commodity_label || cv.commodity || "Cargo"} Convoy #${cv.id ?? ""}`.trim(),
+        color: cv.intercepted ? "#ff4d45" : hit.color || "#52c48c",
+        x: cv.x,
+        y: cv.y,
       };
       this.onSelectFeature(this.selectedFeature);
     }

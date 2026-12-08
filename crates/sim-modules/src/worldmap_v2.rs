@@ -1045,6 +1045,31 @@ impl SimModule for WorldmapV2Module {
                 ctx.world.built_corridors.insert((from_rid, to_rid));
                 ctx.world.built_corridors.insert((to_rid, from_rid));
 
+                // Consume up to 4 units of physical road-building materials (Stone, then Timber)
+                let builder_rid = if from_owner == Some(order.actor_id) {
+                    from_rid
+                } else {
+                    to_rid
+                };
+                let (stone_used, timber_used) = if let Some(inv) =
+                    ctx.world.region_inventories.get_mut(&builder_rid)
+                {
+                    let s = inv.take_up_to(CommodityKind::Stone, 4);
+                    let t = inv.take_up_to(CommodityKind::Timber, 4u32.saturating_sub(s));
+                    let total = s + t;
+                    if total > 0 {
+                        inv.consumed_total = inv.consumed_total.saturating_add(total as u64);
+                        ctx.world.global_conservation.sunk_consumed = ctx
+                            .world
+                            .global_conservation
+                            .sunk_consumed
+                            .saturating_add(total as u64);
+                    }
+                    (s, t)
+                } else {
+                    (0, 0)
+                };
+
                 if ctx.world.graph.route_between(from_rid, to_rid).is_none() {
                     let route_id = ctx.world.graph.alloc_id();
                     ctx.world.graph.routes.insert(
@@ -1065,8 +1090,13 @@ impl SimModule for WorldmapV2Module {
                     .iter()
                     .filter(|&&(x, y)| ctx.world.worldmap.get_structure(x, y) == STRUCT_BRIDGE)
                     .count();
+                let mat_note = if stone_used + timber_used > 0 {
+                    format!(" [materials: {stone_used} stone, {timber_used} timber]")
+                } else {
+                    String::new()
+                };
                 let summary = format!(
-                    "Blazed {}-tile road corridor linking {from_name} and {to_name} ({bridges} river bridges)",
+                    "Blazed {}-tile road corridor linking {from_name} and {to_name} ({bridges} river bridges){mat_note}",
                     corr.length
                 );
 
@@ -1082,6 +1112,8 @@ impl SimModule for WorldmapV2Module {
                         "to_region": to_rid,
                         "length": corr.length,
                         "bridges": bridges,
+                        "stone_used": stone_used,
+                        "timber_used": timber_used,
                         "summary": summary,
                     }),
                     ChronicleTier::Notable,

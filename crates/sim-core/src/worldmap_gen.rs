@@ -752,17 +752,27 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     }
 
     // 6. Stamp each settlement's living town footprint directly onto the 256x256 map
-    //    and collect productive workplaces for world.workplaces.
-    let mut stamped_workplaces: Vec<(RegionId, String, Option<ActorId>, WorkplaceKind, u16, u16)> =
-        Vec::new();
+    //    and collect productive workplaces (strictly specialized to real seams within 44 tiles).
+    let mut stamped_workplaces: Vec<(
+        RegionId,
+        String,
+        Option<ActorId>,
+        WorkplaceKind,
+        Option<String>,
+        Option<String>,
+        u16,
+        u16,
+    )> = Vec::new();
     for anchor in &settlements {
-        let town_wps = stamp_settlement_footprint(&mut map, world, anchor);
-        for (kind, wx, wy) in town_wps {
+        let town_wps = stamp_settlement_footprint(&mut map, world, anchor, &seams);
+        for (kind, custom_name, custom_output, wx, wy) in town_wps {
             stamped_workplaces.push((
                 anchor.region_id,
                 anchor.name.clone(),
                 anchor.controller_actor,
                 kind,
+                custom_name,
+                custom_output,
                 wx,
                 wy,
             ));
@@ -930,15 +940,127 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
 
     world.worldmap = map;
 
+    // 8b. Seed strictly asymmetric local RegionInventories from actual nearby seams/biomes/herds
+    //     (zero thin-air foreign strategic materials!).
+    world.region_inventories.clear();
+    world.commodity_markets.clear();
+    world.trade_convoys.clear();
+    world.clearing_houses.clear();
+    world.futures_contracts.clear();
+    world.minting_ledger.clear();
+    world.global_conservation = ConservationCounters::default();
+
+    for anchor in &world.worldmap.settlements {
+        let ax = anchor.x as i32;
+        let ay = anchor.y as i32;
+        let mut has_iron = false;
+        let mut has_coal = false;
+        let mut has_copper = false;
+        let mut has_oil = false;
+        let mut has_salvage = false;
+        let mut has_clay = false;
+        let mut has_stone = false;
+        let mut has_salt = false;
+
+        for seam in &world.worldmap.seams {
+            let dx = seam.x as i32 - ax;
+            let dy = seam.y as i32 - ay;
+            if dx * dx + dy * dy <= 44 * 44 {
+                match seam.kind {
+                    DEPOSIT_IRON_ORE => has_iron = true,
+                    DEPOSIT_COAL_SEAM => has_coal = true,
+                    DEPOSIT_COPPER_ORE => has_copper = true,
+                    DEPOSIT_CRUDE_OIL_SEEP => has_oil = true,
+                    DEPOSIT_ANCIENT_SALVAGE => has_salvage = true,
+                    DEPOSIT_CLAY => has_clay = true,
+                    DEPOSIT_LIMESTONE | DEPOSIT_SILICA_SAND => has_stone = true,
+                    DEPOSIT_BRINE_SALT => has_salt = true,
+                    _ => {}
+                }
+            }
+        }
+
+        let mut has_timber = false;
+        let x0 = (ax - 24).clamp(0, MAP_W_I32 - 1);
+        let x1 = (ax + 24).clamp(0, MAP_W_I32 - 1);
+        let y0 = (ay - 24).clamp(0, MAP_H_I32 - 1);
+        let y1 = (ay + 24).clamp(0, MAP_H_I32 - 1);
+        let mut ty = y0;
+        while ty <= y1 {
+            let mut tx = x0;
+            while tx <= x1 {
+                let ux = tx as u16;
+                let uy = ty as u16;
+                let b = world.worldmap.get_biome(ux, uy);
+                let v = world.worldmap.get_vegetation(ux, uy);
+                if b == BIOME_HARDWOOD_FOREST
+                    || b == BIOME_ALLUVIAL_PLAIN
+                    || v == VEG_HARDWOOD_TIMBER
+                {
+                    has_timber = true;
+                }
+                if b == BIOME_HIGHLAND_STONE {
+                    has_stone = true;
+                }
+                tx += 2;
+            }
+            ty += 2;
+        }
+
+        let has_herds = world.worldmap.herds.iter().any(|h| {
+            let dx = h.x as i32 - ax;
+            let dy = h.y as i32 - ay;
+            dx * dx + dy * dy <= 36 * 36
+        });
+
+        let mut inv = RegionInventory::default();
+        inv.add(CommodityKind::Grain, 24);
+        inv.add(CommodityKind::Bread, 12);
+        inv.add(CommodityKind::Tools, 10);
+        inv.add(CommodityKind::Salt, if has_salt { 14 } else { 10 });
+        if has_timber {
+            inv.add(CommodityKind::Timber, 18);
+        }
+        if has_herds {
+            inv.add(CommodityKind::Livestock, 8);
+        }
+        if has_iron {
+            inv.add(CommodityKind::IronOre, 14);
+        }
+        if has_coal {
+            inv.add(CommodityKind::Coal, 14);
+        }
+        if has_copper {
+            inv.add(CommodityKind::CopperOre, 14);
+        }
+        if has_oil {
+            inv.add(CommodityKind::CrudeOil, 14);
+        }
+        if has_salvage {
+            inv.add(CommodityKind::SalvageAlloy, 8);
+        }
+        if has_clay {
+            inv.add(CommodityKind::Clay, 12);
+        }
+        if has_stone {
+            inv.add(CommodityKind::Stone, 14);
+        }
+        world.region_inventories.insert(anchor.region_id, inv);
+    }
+
     // 9. Populate world.workplaces from stamped settlement buildings
     let mut next_wp_id = 1u32;
-    for (region_id, town_name, owner_actor, kind, wx, wy) in stamped_workplaces {
+    for (region_id, town_name, owner_actor, kind, custom_name, custom_output, wx, wy) in
+        stamped_workplaces
+    {
         let primary_skill_id = world
             .skill_registry
             .find_by_code(kind.primary_skill_code())
             .map(|s| s.id)
             .unwrap_or(1);
-        let (input_opt, output_str) = kind.io_recipe();
+        let (input_opt, default_output_str) = kind.io_recipe();
+        let output_item = custom_output.unwrap_or_else(|| default_output_str.to_string());
+        let wp_name = custom_name.unwrap_or_else(|| format!("{town_name} {}", kind.label()));
         let max_workers: u8 = match kind {
             WorkplaceKind::FarmPlot => 7,
             WorkplaceKind::Bakery
@@ -954,9 +1076,17 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             WorkplaceKind::Bakery | WorkplaceKind::Workshop | WorkplaceKind::MineShaft => 15,
             _ => 14,
         };
+        let inv_ref = world.region_inventories.get(&region_id);
+        let init_input_stock = input_opt
+            .and_then(CommodityKind::parse)
+            .and_then(|c| inv_ref.map(|inv| inv.get(c).min(80)))
+            .unwrap_or(0);
+        let init_output_stock = CommodityKind::parse(&output_item)
+            .and_then(|c| inv_ref.map(|inv| inv.get(c).min(200)))
+            .unwrap_or(if input_opt.is_none() { 8 } else { 0 });
         world.workplaces.push(Workplace {
             id: next_wp_id,
-            name: format!("{town_name} {}", kind.label()),
+            name: wp_name,
             kind,
             region_id,
             x: wx,
@@ -967,9 +1097,9 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             worker_ids: Vec::new(),
             wage_offer,
             input_item: input_opt.map(|s| s.to_string()),
-            input_stock: if input_opt.is_some() { 10 } else { 0 },
-            output_item: output_str.to_string(),
-            output_stock: if input_opt.is_none() { 12 } else { 6 },
+            input_stock: init_input_stock,
+            output_item,
+            output_stock: init_output_stock,
             output_per_shift: 0,
             total_produced: 0,
             active_tech_name: None,
@@ -1138,16 +1268,78 @@ fn is_protected_civic_building(s: u8) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn place_extractor_tile(
+    map: &mut ContiguousWorldMap,
+    sx: i32,
+    sy: i32,
+    reg_u16: u16,
+    owner_u16: u16,
+    prefer_deposit: Option<u8>,
+    prefer_forest: bool,
+    struct_code: u8,
+) -> Option<(u16, u16)> {
+    // Pass 0: prefer matching deposit or forest tile within radius 14
+    // Pass 1: fallback to any clear dry outskirts tile within radius 14
+    let passes = if prefer_deposit.is_some() || prefer_forest {
+        2u8
+    } else {
+        1u8
+    };
+    for pass in 0..passes {
+        for r in 4..=14i32 {
+            for dy in -r..=r {
+                for dx in -r..=r {
+                    if dx.abs() != r && dy.abs() != r {
+                        continue;
+                    }
+                    let tx = sx + dx;
+                    let ty = sy + dy;
+                    if !(4..MAP_W_I32 - 4).contains(&tx) || !(4..MAP_H_I32 - 4).contains(&ty) {
+                        continue;
+                    }
+                    let ux = tx as u16;
+                    let uy = ty as u16;
+                    if map.get_biome(ux, uy) == BIOME_RIVER_WATER
+                        || map.get_structure(ux, uy) != STRUCT_NONE
+                    {
+                        continue;
+                    }
+                    if pass == 0 {
+                        if let Some(dk) = prefer_deposit {
+                            if map.get_deposit_kind(ux, uy) != dk {
+                                continue;
+                            }
+                        } else if prefer_forest
+                            && map.get_vegetation(ux, uy) != VEG_HARDWOOD_TIMBER
+                            && map.get_biome(ux, uy) != BIOME_HARDWOOD_FOREST
+                        {
+                            continue;
+                        }
+                    }
+                    map.set_structure(ux, uy, struct_code);
+                    map.set_controller_region(ux, uy, reg_u16);
+                    map.set_owner_actor(ux, uy, owner_u16);
+                    return Some((ux, uy));
+                }
+            }
+        }
+    }
+    None
+}
+
 fn stamp_settlement_footprint(
     map: &mut ContiguousWorldMap,
     world: &WorldState,
     anchor: &SettlementAnchor,
-) -> Vec<(WorkplaceKind, u16, u16)> {
+    seams: &[ResourceSeam],
+) -> Vec<(WorkplaceKind, Option<String>, Option<String>, u16, u16)> {
     let sx = anchor.x as i32;
     let sy = anchor.y as i32;
     let owner_u16 = anchor.controller_actor.map(|a| a.0 as u16).unwrap_or(0);
     let reg_u16 = anchor.region_id.0 as u16;
-    let mut workplaces: Vec<(WorkplaceKind, u16, u16)> = Vec::with_capacity(14);
+    let mut workplaces: Vec<(WorkplaceKind, Option<String>, Option<String>, u16, u16)> =
+        Vec::with_capacity(16);
 
     let set_town_tile = |map: &mut ContiguousWorldMap,
                          dx: i32,
@@ -1211,7 +1403,7 @@ fn stamp_settlement_footprint(
         (-1, -2, WorkplaceKind::ScribeHall),
     ] {
         if let Some((ux, uy)) = set_town_tile(map, dx, dy, kind.structure_code(), Some(VEG_NONE)) {
-            workplaces.push((kind, ux, uy));
+            workplaces.push((kind, None, None, ux, uy));
         }
     }
 
@@ -1251,7 +1443,7 @@ fn stamp_settlement_footprint(
         }
     }
     if let Some((ux, uy)) = farm_wp {
-        workplaces.push((WorkplaceKind::FarmPlot, ux, uy));
+        workplaces.push((WorkplaceKind::FarmPlot, None, None, ux, uy));
     }
 
     let mut pasture_wp: Option<(u16, u16)> = None;
@@ -1264,7 +1456,7 @@ fn stamp_settlement_footprint(
         }
     }
     if let Some((ux, uy)) = pasture_wp {
-        workplaces.push((WorkplaceKind::PasturePen, ux, uy));
+        workplaces.push((WorkplaceKind::PasturePen, None, None, ux, uy));
     }
 
     // Ruin site if region has a pre-collapse Ruin in EntityGraph
@@ -1282,79 +1474,234 @@ fn stamp_settlement_footprint(
         }
     }
 
-    // Stamp resource-matched extractors within radius 14
-    let mut placed_mine = false;
-    let mut placed_other_extractor = false;
-    let mut placed_sawmill = false;
-    let r_scan = 14i32;
-    'outer: for r in 4..=r_scan {
-        for dy in -r..=r {
-            for dx in -r..=r {
-                if dx.abs() != r && dy.abs() != r {
-                    continue;
-                }
-                let tx = sx + dx;
-                let ty = sy + dy;
-                if !(4..MAP_W_I32 - 4).contains(&tx) || !(4..MAP_H_I32 - 4).contains(&ty) {
-                    continue;
-                }
-                let ux = tx as u16;
-                let uy = ty as u16;
-                if map.get_biome(ux, uy) == BIOME_RIVER_WATER
-                    || map.get_structure(ux, uy) != STRUCT_NONE
-                {
-                    continue;
-                }
-                let dk = map.get_deposit_kind(ux, uy);
-                if !placed_mine
-                    && matches!(
-                        dk,
-                        DEPOSIT_IRON_ORE | DEPOSIT_COPPER_ORE | DEPOSIT_COAL_SEAM
-                    )
-                {
-                    map.set_structure(ux, uy, STRUCT_MINE_SHAFT);
-                    map.set_controller_region(ux, uy, reg_u16);
-                    map.set_owner_actor(ux, uy, owner_u16);
-                    workplaces.push((WorkplaceKind::MineShaft, ux, uy));
-                    placed_mine = true;
-                    continue;
-                }
-                if !placed_other_extractor {
-                    let ext_kind = match dk {
-                        DEPOSIT_CRUDE_OIL_SEEP => Some(WorkplaceKind::OilDerrick),
-                        DEPOSIT_LIMESTONE | DEPOSIT_CLAY => Some(WorkplaceKind::QuarryPit),
-                        _ => None,
-                    };
-                    if let Some(kind) = ext_kind {
-                        map.set_structure(ux, uy, kind.structure_code());
-                        map.set_controller_region(ux, uy, reg_u16);
-                        map.set_owner_actor(ux, uy, owner_u16);
-                        workplaces.push((kind, ux, uy));
-                        placed_other_extractor = true;
-                        continue;
-                    }
-                }
-                if !placed_sawmill && map.get_vegetation(ux, uy) == VEG_HARDWOOD_TIMBER {
-                    map.set_structure(ux, uy, STRUCT_SAWMILL);
-                    map.set_controller_region(ux, uy, reg_u16);
-                    map.set_owner_actor(ux, uy, owner_u16);
-                    workplaces.push((WorkplaceKind::Sawmill, ux, uy));
-                    placed_sawmill = true;
-                }
-                if placed_mine && placed_other_extractor && placed_sawmill {
-                    break 'outer;
-                }
+    // Specialize resource extractors strictly to ACTUAL geological seams within 44 tiles!
+    // Never stamp an Iron Mine in a corner lacking an iron seam.
+    let mut has_iron = false;
+    let mut has_coal = false;
+    let mut has_copper = false;
+    let mut has_oil = false;
+    let mut has_salvage = false;
+    let mut has_clay = false;
+    let mut has_limestone = false;
+    let mut has_silica = false;
+    let mut has_salt = false;
+
+    for seam in seams {
+        let dx = seam.x as i32 - sx;
+        let dy = seam.y as i32 - sy;
+        if dx * dx + dy * dy <= 44 * 44 {
+            match seam.kind {
+                DEPOSIT_IRON_ORE => has_iron = true,
+                DEPOSIT_COAL_SEAM => has_coal = true,
+                DEPOSIT_COPPER_ORE => has_copper = true,
+                DEPOSIT_CRUDE_OIL_SEEP => has_oil = true,
+                DEPOSIT_ANCIENT_SALVAGE => has_salvage = true,
+                DEPOSIT_CLAY => has_clay = true,
+                DEPOSIT_LIMESTONE => has_limestone = true,
+                DEPOSIT_SILICA_SAND => has_silica = true,
+                DEPOSIT_BRINE_SALT => has_salt = true,
+                _ => {}
             }
         }
     }
 
-    // Ensure settlements with a Foundry have a local MineShaft supply chain
-    if !placed_mine {
-        for &(dx, dy) in &[(4, -1), (4, 1), (-4, 1), (-4, -1)] {
-            if let Some((ux, uy)) = set_town_tile(map, dx, dy, STRUCT_MINE_SHAFT, Some(VEG_NONE)) {
-                workplaces.push((WorkplaceKind::MineShaft, ux, uy));
-                break;
+    let town = &anchor.name;
+    if has_iron {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_IRON_ORE),
+            false,
+            STRUCT_MINE_SHAFT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::MineShaft,
+                Some(format!("{town} Iron Mine")),
+                Some("iron_ore".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_coal {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_COAL_SEAM),
+            false,
+            STRUCT_MINE_SHAFT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::MineShaft,
+                Some(format!("{town} Coal Colliery")),
+                Some("coal".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_copper {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_COPPER_ORE),
+            false,
+            STRUCT_MINE_SHAFT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::MineShaft,
+                Some(format!("{town} Copper Mine")),
+                Some("copper_ore".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_oil {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_CRUDE_OIL_SEEP),
+            false,
+            STRUCT_OIL_DERRICK,
+        ) {
+            workplaces.push((
+                WorkplaceKind::OilDerrick,
+                Some(format!("{town} Oil Derrick")),
+                Some("crude_oil".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_salvage {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_ANCIENT_SALVAGE),
+            false,
+            STRUCT_QUARRY_PIT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::QuarryPit,
+                Some(format!("{town} Salvage Yard")),
+                Some("salvage_alloy".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_clay {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_CLAY),
+            false,
+            STRUCT_QUARRY_PIT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::QuarryPit,
+                Some(format!("{town} Clay Pit")),
+                Some("clay".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_limestone || has_silica {
+        let pref = if has_limestone {
+            Some(DEPOSIT_LIMESTONE)
+        } else {
+            Some(DEPOSIT_SILICA_SAND)
+        };
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            pref,
+            false,
+            STRUCT_QUARRY_PIT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::QuarryPit,
+                Some(format!("{town} Stone Quarry")),
+                Some("stone".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+    if has_salt {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            Some(DEPOSIT_BRINE_SALT),
+            false,
+            STRUCT_QUARRY_PIT,
+        ) {
+            workplaces.push((
+                WorkplaceKind::QuarryPit,
+                Some(format!("{town} Salt Pan")),
+                Some("salt".to_string()),
+                ux,
+                uy,
+            ));
+        }
+    }
+
+    // Stamp a Sawmill ONLY if hardwood forest tiles exist within 24 tiles
+    let mut has_nearby_forest = false;
+    let fx0 = (sx - 24).clamp(0, MAP_W_I32 - 1);
+    let fx1 = (sx + 24).clamp(0, MAP_W_I32 - 1);
+    let fy0 = (sy - 24).clamp(0, MAP_H_I32 - 1);
+    let fy1 = (sy + 24).clamp(0, MAP_H_I32 - 1);
+    'forest_scan: for fy in (fy0..=fy1).step_by(2) {
+        for fx in (fx0..=fx1).step_by(2) {
+            let ux = fx as u16;
+            let uy = fy as u16;
+            if map.get_biome(ux, uy) == BIOME_HARDWOOD_FOREST
+                || map.get_vegetation(ux, uy) == VEG_HARDWOOD_TIMBER
+            {
+                has_nearby_forest = true;
+                break 'forest_scan;
             }
+        }
+    }
+    if has_nearby_forest {
+        if let Some((ux, uy)) = place_extractor_tile(
+            map,
+            sx,
+            sy,
+            reg_u16,
+            owner_u16,
+            None,
+            true,
+            STRUCT_SAWMILL,
+        ) {
+            workplaces.push((WorkplaceKind::Sawmill, None, None, ux, uy));
         }
     }
 

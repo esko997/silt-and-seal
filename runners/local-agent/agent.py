@@ -369,9 +369,11 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.token,
                 [
                     "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @goods[own]{region,commodity,stock,spot,trend}; @clearing{pair,net_a,fx_ab,shipments}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}",
                 ],
             )
+            if len(brief_x) > 5200:
+                brief_x = brief_x[:5200] + "\n...[snapshot truncated for brevity]..."
             boot_brief = (
                 f"WAKE TRIGGER:\n{wake_note}\n\n"
                 f"=== silt status ===\n{status_out}\n\n"
@@ -391,9 +393,14 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
     steward_hint = (
-        "\nSTEWARD V2 ORDERS (Exploration, Living Earth, Guilds, Physical Tech & Levies):\n"
-        "Inspect `@bio[own]`, `@work[own]`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam{id,name,kind,x,y,richness}` to inspect local geology). "
+        "\nSTEWARD V2 ORDERS (Exploration, Closed Physical Economy, Living Earth, Guilds, Physical Tech & Levies):\n"
+        "Inspect `@bio[own]`, `@work[own]`, `@goods[own]`, `@clearing`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam{id,name,kind,x,y,richness}` for geology and `@futures{id,region,commodity,side,qty,strike,maturity,pnl}` for open forwards). "
         "Wilderness exploration & corridors: your realm starts isolated with `@r[!own]` empty — send scouts with `! scout(eN, center)` / `! scout(eN, se)` / `! scout(eN, x, y)` to find mineral seams and make First Contact, then blaze real roads/bridges with `! build_corridor(e_own, e_discovered)`. "
+        "Closed economy, minting, trade & futures (v2.2 — zero thin-air goods; boilers/engines burn coal/refined_fuel and `! prototype` consumes real warehouse stock): "
+        "`! mint_coin(eN, salvage_alloy|copper_wire|copper_ore|iron_ingot, qty)` (mint physically metal-backed coin & lift FX), "
+        "`! ship_good(from_eN, to_eM, commodity, qty)` (dispatch commodity convoy along corridors), "
+        "`! tariff_good(commodity, rate)`, `! embargo(eActor, commodity|all)`, `! export_floor(eN, commodity, min_stock)`, "
+        "and `! future(buy|sell, eN, commodity, qty, maturity_ticks)` (hedge seasonal fuel/grain or speculate on shortages). "
         "Grounded orders: `! plant_reeds(eN)`, `! healers(eN)`, `! quarantine(eN)`, `! festival(eN)`, "
         "`@r[id=eN] ! repair(2)` (on `sym:sluice_groan`), `! settle(eN)` (100 coin frontier charter), "
         "`! found_guild(code, Name, eN, wit|dexterity|strength|attunement|presence)` (mint a custom skill guild), "

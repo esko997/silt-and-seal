@@ -1,17 +1,175 @@
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 fn carry_kind_for_item(item: &str) -> CarryKind {
     match item {
         "grain" | "livestock" => CarryKind::Grain,
         "bread" | "trade_goods" => CarryKind::Bread,
-        "clean_water" | "crude_oil" => CarryKind::WaterJar,
+        "clean_water" | "crude_oil" | "refined_fuel" => CarryKind::WaterJar,
         "herbal_tonic" | "herbs" => CarryKind::Herbs,
         "scrolls" => CarryKind::Spores,
         _ => CarryKind::Stone,
     }
+}
+
+fn is_industrial_workplace(kind: WorkplaceKind) -> bool {
+    matches!(
+        kind,
+        WorkplaceKind::MineShaft
+            | WorkplaceKind::OilDerrick
+            | WorkplaceKind::QuarryPit
+            | WorkplaceKind::Sawmill
+            | WorkplaceKind::Foundry
+            | WorkplaceKind::Workshop
+            | WorkplaceKind::Kiln
+    )
+}
+
+fn is_processor_workplace(kind: WorkplaceKind) -> bool {
+    matches!(
+        kind,
+        WorkplaceKind::Foundry
+            | WorkplaceKind::Workshop
+            | WorkplaceKind::Bakery
+            | WorkplaceKind::Kiln
+            | WorkplaceKind::Apothecary
+    )
+}
+
+fn workplace_output_commodity(wp: &Workplace) -> Option<CommodityKind> {
+    if let Some(c) = CommodityKind::parse(&wp.output_item) {
+        return Some(c);
+    }
+    match wp.kind {
+        WorkplaceKind::MineShaft => Some(CommodityKind::IronOre),
+        WorkplaceKind::OilDerrick => Some(CommodityKind::CrudeOil),
+        WorkplaceKind::QuarryPit => Some(CommodityKind::Stone),
+        WorkplaceKind::FarmPlot => Some(CommodityKind::Grain),
+        WorkplaceKind::Sawmill => Some(CommodityKind::Timber),
+        WorkplaceKind::PasturePen => Some(CommodityKind::Livestock),
+        WorkplaceKind::Foundry => Some(CommodityKind::IronIngot),
+        WorkplaceKind::Workshop => Some(CommodityKind::Tools),
+        WorkplaceKind::Bakery => Some(CommodityKind::Bread),
+        WorkplaceKind::Kiln => Some(CommodityKind::ClayBrick),
+        WorkplaceKind::Apothecary => Some(CommodityKind::HerbalTonic),
+        WorkplaceKind::ScribeHall | WorkplaceKind::WellPump | WorkplaceKind::Bazaar => None,
+    }
+}
+
+fn record_stall(inv: &mut RegionInventory, note: String) {
+    if inv.stalled_workplaces.len() < 16 && !inv.stalled_workplaces.contains(&note) {
+        inv.stalled_workplaces.push(note);
+    }
+}
+
+fn avg_local_fertility(map: &ContiguousWorldMap, ax: u16, ay: u16) -> u32 {
+    if !map.is_initialized() {
+        return 0;
+    }
+    let max_x = map.width.saturating_sub(1) as i32;
+    let max_y = map.height.saturating_sub(1) as i32;
+    let x0 = (ax as i32 - 8).clamp(0, max_x);
+    let x1 = (ax as i32 + 8).clamp(0, max_x);
+    let y0 = (ay as i32 - 8).clamp(0, max_y);
+    let y1 = (ay as i32 + 8).clamp(0, max_y);
+    let mut sum = 0u32;
+    let mut cnt = 0u32;
+    let mut ty = y0;
+    while ty <= y1 {
+        let mut tx = x0;
+        while tx <= x1 {
+            let ux = tx as u16;
+            let uy = ty as u16;
+            if map.get_biome(ux, uy) != BIOME_RIVER_WATER {
+                sum += map.get_fertility(ux, uy) as u32;
+                cnt += 1;
+            }
+            tx += 2;
+        }
+        ty += 2;
+    }
+    if cnt == 0 {
+        0
+    } else {
+        sum / cnt
+    }
+}
+
+fn count_nearby_forest_tiles(map: &ContiguousWorldMap, ax: u16, ay: u16) -> u32 {
+    if !map.is_initialized() {
+        return 0;
+    }
+    let max_x = map.width.saturating_sub(1) as i32;
+    let max_y = map.height.saturating_sub(1) as i32;
+    let x0 = (ax as i32 - 24).clamp(0, max_x);
+    let x1 = (ax as i32 + 24).clamp(0, max_x);
+    let y0 = (ay as i32 - 24).clamp(0, max_y);
+    let y1 = (ay as i32 + 24).clamp(0, max_y);
+    let mut cnt = 0u32;
+    let mut ty = y0;
+    while ty <= y1 {
+        let mut tx = x0;
+        while tx <= x1 {
+            let ux = tx as u16;
+            let uy = ty as u16;
+            if map.get_biome(ux, uy) == BIOME_HARDWOOD_FOREST
+                || map.get_vegetation(ux, uy) == VEG_HARDWOOD_TIMBER
+            {
+                cnt += 1;
+            }
+            tx += 2;
+        }
+        ty += 2;
+    }
+    cnt
+}
+
+fn count_nearby_herds(map: &ContiguousWorldMap, ax: u16, ay: u16) -> u32 {
+    let axi = ax as i32;
+    let ayi = ay as i32;
+    map.herds
+        .iter()
+        .filter(|h| {
+            if h.count == 0 {
+                return false;
+            }
+            let dx = h.x as i32 - axi;
+            let dy = h.y as i32 - ayi;
+            dx * dx + dy * dy <= 36 * 36
+        })
+        .count() as u32
+}
+
+fn find_nearest_active_seam(
+    seams: &[ResourceSeam],
+    out_comm: CommodityKind,
+    wx: u16,
+    wy: u16,
+    ax: u16,
+    ay: u16,
+) -> Option<usize> {
+    let mut best: Option<(i32, u32, usize)> = None;
+    for (idx, s) in seams.iter().enumerate() {
+        if s.richness_total == 0 || CommodityKind::from_deposit_kind(s.kind) != Some(out_comm) {
+            continue;
+        }
+        let dwx = s.x as i32 - wx as i32;
+        let dwy = s.y as i32 - wy as i32;
+        let d2_wp = dwx * dwx + dwy * dwy;
+        let dax = s.x as i32 - ax as i32;
+        let day = s.y as i32 - ay as i32;
+        let d2_anc = dax * dax + day * day;
+        let min_d2 = d2_wp.min(d2_anc);
+        if min_d2 <= 48 * 48 {
+            let cand = (min_d2, s.id, idx);
+            if best.map(|b| (cand.0, cand.1) < (b.0, b.1)).unwrap_or(true) {
+                best = Some(cand);
+            }
+        }
+    }
+    best.map(|(_, _, idx)| idx)
 }
 
 fn slugify_code(raw: &str) -> String {
@@ -255,7 +413,7 @@ impl SimModule for WorkplacesV2Module {
             }
         }
 
-        // 2. Workplace Production, Local Supply Chains, Learning-by-Doing & Apprenticeship (every 12 ticks)
+        // 2. Closed-Loop Conserved Production, Depleting Extraction, Multi-Input Processing & Real Physical Sinks (every 12 ticks)
         if tick > 0 && tick % 12 == 0 {
             let max_pid = ctx
                 .world
@@ -284,17 +442,79 @@ impl SimModule for WorkplacesV2Module {
                 });
             }
 
-            // Two passes: pass 0 = raw extractors/producers, pass 1 = processors consuming local outputs
+            let mut anchor_by_region: BTreeMap<RegionId, (u16, u16)> = BTreeMap::new();
+            for anchor in &ctx.world.worldmap.settlements {
+                anchor_by_region.insert(anchor.region_id, (anchor.x, anchor.y));
+                ctx.world
+                    .region_inventories
+                    .entry(anchor.region_id)
+                    .or_default()
+                    .stalled_workplaces
+                    .clear();
+            }
+            for inv in ctx.world.region_inventories.values_mut() {
+                inv.stalled_workplaces.clear();
+            }
+
+            // Index tech blueprints & active power grids for conserved throughput bonuses
+            let bp_by_name: BTreeMap<String, (TechDomain, u32, u16)> = ctx
+                .world
+                .tech_blueprints
+                .iter()
+                .map(|b| (b.name.clone(), (b.domain, b.power_watts, b.rolling_factor_x10)))
+                .collect();
+            let powered_regions: BTreeSet<RegionId> = ctx
+                .world
+                .power_grids
+                .iter()
+                .filter(|(_, g)| g.generated_watts > g.line_loss_watts)
+                .map(|(&rid, _)| rid)
+                .collect();
+
+            // Tool Wear Sink: consume 1 Tools per 2 active industrial workplaces; 0 Tools -> -35% penalty!
+            let mut active_industrial_by_region: BTreeMap<RegionId, u32> = BTreeMap::new();
+            for wp in &ctx.world.workplaces {
+                if !wp.worker_ids.is_empty() && is_industrial_workplace(wp.kind) {
+                    *active_industrial_by_region.entry(wp.region_id).or_insert(0) += 1;
+                }
+            }
+            let mut tool_starved_regions: BTreeSet<RegionId> = BTreeSet::new();
+            for (rid, ind_cnt) in active_industrial_by_region {
+                let tools_needed = ind_cnt.div_ceil(2);
+                let inv = ctx.world.region_inventories.entry(rid).or_default();
+                if inv.get(CommodityKind::Tools) == 0 {
+                    tool_starved_regions.insert(rid);
+                    record_stall(
+                        inv,
+                        "Regional industry: 0 tools (-35% output penalty)".to_string(),
+                    );
+                } else {
+                    let used = inv.take_up_to(CommodityKind::Tools, tools_needed);
+                    inv.consumed_total = inv.consumed_total.saturating_add(used as u64);
+                    ctx.world.global_conservation.sunk_consumed = ctx
+                        .world
+                        .global_conservation
+                        .sunk_consumed
+                        .saturating_add(used as u64);
+                }
+            }
+
+            // Two passes: pass 0 = depleting/renewable extractors & services, pass 1 = multi-input processors
             let wp_count = ctx.world.workplaces.len();
             for pass in 0..2u8 {
                 for widx in 0..wp_count {
-                    let has_input = ctx.world.workplaces[widx].input_item.is_some();
-                    if (pass == 0 && has_input) || (pass == 1 && !has_input) {
+                    let wp_kind = ctx.world.workplaces[widx].kind;
+                    let is_proc = is_processor_workplace(wp_kind);
+                    if (pass == 0 && is_proc) || (pass == 1 && !is_proc) {
                         continue;
                     }
 
                     let wp_region = ctx.world.workplaces[widx].region_id;
                     let wp_skill_id = ctx.world.workplaces[widx].primary_skill_id;
+                    let wp_x = ctx.world.workplaces[widx].x;
+                    let wp_y = ctx.world.workplaces[widx].y;
+                    let wp_name = ctx.world.workplaces[widx].name.clone();
+                    let active_tech = ctx.world.workplaces[widx].active_tech_name.clone();
                     let primary_apt = ctx
                         .world
                         .skill_registry
@@ -323,64 +543,472 @@ impl SimModule for WorkplacesV2Module {
                         continue;
                     }
 
-                    let desired = (eff_sum / 45).clamp(1, 24);
-                    let input_need_opt = ctx.world.workplaces[widx].input_item.clone();
+                    let mut desired = (eff_sum / 45).clamp(1, 24);
 
-                    let produced = if let Some(need_item) = input_need_opt {
-                        // Replenish input_stock from same-region producers matching `need_item`
-                        let cur_in = ctx.world.workplaces[widx].input_stock;
-                        let target_in = (desired * 2).min(80);
-                        let mut pulled: u32 = 0;
-                        let mut has_matching_producer = false;
-                        if cur_in < target_in {
-                            let mut still_needed = target_in - cur_in;
-                            for pidx in 0..wp_count {
-                                if pidx == widx || still_needed == 0 {
-                                    continue;
-                                }
-                                let prod = &mut ctx.world.workplaces[pidx];
-                                if prod.region_id == wp_region && prod.output_item == need_item {
-                                    has_matching_producer = true;
-                                    if prod.output_stock > 0 {
-                                        let take = prod.output_stock.min(still_needed);
-                                        prod.output_stock -= take;
-                                        pulled += take;
-                                        still_needed -= take;
+                    // Tech Fuel Burn sink & conserved tech/grid throughput bonus
+                    let mut fuel_starved = false;
+                    if let Some(tech_name) = &active_tech {
+                        let lower = tech_name.to_ascii_lowercase();
+                        let needs_coal_or_wood =
+                            lower.contains("steam") || lower.contains("blast");
+                        let needs_oil_fuel = lower.contains("combustion");
+                        if needs_coal_or_wood {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let burned = if inv.try_take(CommodityKind::Coal, 1) {
+                                1u32
+                            } else if inv.try_take(CommodityKind::Timber, 2) {
+                                2u32
+                            } else {
+                                0u32
+                            };
+                            if burned > 0 {
+                                inv.consumed_total = inv.consumed_total.saturating_add(burned as u64);
+                                ctx.world.global_conservation.sunk_consumed = ctx
+                                    .world
+                                    .global_conservation
+                                    .sunk_consumed
+                                    .saturating_add(burned as u64);
+                            } else {
+                                fuel_starved = true;
+                                record_stall(inv, format!("{wp_name}: stalled — fuel starved"));
+                                push_workplace_log(
+                                    &mut ctx.world.workplaces[widx],
+                                    format!("t{tick}: stalled — fuel starved"),
+                                );
+                            }
+                        } else if needs_oil_fuel {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let burned = if inv.try_take(CommodityKind::RefinedFuel, 1) {
+                                1u32
+                            } else if inv.try_take(CommodityKind::CrudeOil, 2) {
+                                2u32
+                            } else {
+                                0u32
+                            };
+                            if burned > 0 {
+                                inv.consumed_total = inv.consumed_total.saturating_add(burned as u64);
+                                ctx.world.global_conservation.sunk_consumed = ctx
+                                    .world
+                                    .global_conservation
+                                    .sunk_consumed
+                                    .saturating_add(burned as u64);
+                            } else {
+                                fuel_starved = true;
+                                record_stall(inv, format!("{wp_name}: stalled — fuel starved"));
+                                push_workplace_log(
+                                    &mut ctx.world.workplaces[widx],
+                                    format!("t{tick}: stalled — fuel starved"),
+                                );
+                            }
+                        }
+
+                        if !fuel_starved {
+                            if let Some(&(domain, power_watts, rolling_x10)) =
+                                bp_by_name.get(tech_name)
+                            {
+                                let bonus: u32 = match domain {
+                                    TechDomain::Hauling => (rolling_x10 as u32 / 15).clamp(1, 3),
+                                    TechDomain::SteamPower | TechDomain::InternalCombustion => {
+                                        (power_watts / 1800).clamp(1, 4)
+                                    }
+                                    TechDomain::ElectricalGrid => 2,
+                                    _ => 1,
+                                };
+                                desired = desired.saturating_add(bonus).min(28);
+                            }
+                        }
+                    }
+
+                    if !fuel_starved && powered_regions.contains(&wp_region) {
+                        desired = desired.saturating_add(1).min(28);
+                    }
+
+                    if is_industrial_workplace(wp_kind) && tool_starved_regions.contains(&wp_region)
+                    {
+                        desired = ((desired * 65) / 100).max(1);
+                    }
+
+                    let (ax, ay) = anchor_by_region
+                        .get(&wp_region)
+                        .copied()
+                        .unwrap_or((wp_x, wp_y));
+
+                    let mut produced: u32 = 0;
+                    let mut custom_log: Option<String> = None;
+                    let mut stall_msg: Option<String> = None;
+
+                    match wp_kind {
+                        // Primary Geological Extractors: strictly deduct from real ResourceSeam.richness_total!
+                        WorkplaceKind::MineShaft
+                        | WorkplaceKind::OilDerrick
+                        | WorkplaceKind::QuarryPit => {
+                            let out_comm = workplace_output_commodity(&ctx.world.workplaces[widx])
+                                .unwrap_or(CommodityKind::Stone);
+                            if let Some(seam_idx) = find_nearest_active_seam(
+                                &ctx.world.worldmap.seams,
+                                out_comm,
+                                wp_x,
+                                wp_y,
+                                ax,
+                                ay,
+                            ) {
+                                let extracted =
+                                    desired.min(ctx.world.worldmap.seams[seam_idx].richness_total);
+                                ctx.world.worldmap.seams[seam_idx].richness_total -= extracted;
+                                let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                                inv.add(out_comm, extracted);
+                                inv.extracted_total =
+                                    inv.extracted_total.saturating_add(extracted as u64);
+                                ctx.world.global_conservation.extracted = ctx
+                                    .world
+                                    .global_conservation
+                                    .extracted
+                                    .saturating_add(extracted as u64);
+                                produced = extracted;
+
+                                // If OilDerrick has active Fractional Refining tech, refine CrudeOil -> RefinedFuel
+                                if wp_kind == WorkplaceKind::OilDerrick && !fuel_starved {
+                                    let has_refining = active_tech
+                                        .as_deref()
+                                        .map(|t| {
+                                            let lt = t.to_ascii_lowercase();
+                                            lt.contains("refin") || lt.contains("fractional")
+                                        })
+                                        .unwrap_or(false);
+                                    if has_refining {
+                                        let ref_amt = (desired / 2)
+                                            .max(1)
+                                            .min(inv.get(CommodityKind::CrudeOil));
+                                        if ref_amt > 0 {
+                                            inv.take_up_to(CommodityKind::CrudeOil, ref_amt);
+                                            inv.add(CommodityKind::RefinedFuel, ref_amt);
+                                            inv.processed_total =
+                                                inv.processed_total.saturating_add(ref_amt as u64);
+                                            ctx.world.global_conservation.processed_in = ctx
+                                                .world
+                                                .global_conservation
+                                                .processed_in
+                                                .saturating_add(ref_amt as u64);
+                                            ctx.world.global_conservation.processed_out = ctx
+                                                .world
+                                                .global_conservation
+                                                .processed_out
+                                                .saturating_add(ref_amt as u64);
+                                            custom_log = Some(format!(
+                                                "t{tick}: {active_workers} workers pumped {extracted} crude_oil & refined {ref_amt} refined_fuel"
+                                            ));
+                                        }
                                     }
                                 }
+                            } else {
+                                stall_msg = Some("seam depleted / unavailable".to_string());
                             }
-                        } else {
-                            has_matching_producer = ctx.world.workplaces.iter().any(|prod| {
-                                prod.region_id == wp_region && prod.output_item == need_item
-                            });
                         }
 
-                        // Local natural gathering fallback for non-manufactured local inputs
-                        // (riverbank clay, wild herbs, or stray timber when no Sawmill exists)
-                        if cur_in + pulled < desired {
-                            let gathered = match need_item.as_str() {
-                                "clay" | "herbs" => desired.min(4),
-                                "timber" if !has_matching_producer => 2,
-                                _ => 0,
+                        // Renewable Extractors: bounded by real soil fertility, forest tiles, or herds!
+                        WorkplaceKind::FarmPlot => {
+                            let fert = avg_local_fertility(&ctx.world.worldmap, ax, ay);
+                            let cap = fert / 20;
+                            let extracted = desired.min(cap);
+                            if extracted > 0 {
+                                let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                                inv.add(CommodityKind::Grain, extracted);
+                                inv.extracted_total =
+                                    inv.extracted_total.saturating_add(extracted as u64);
+                                ctx.world.global_conservation.extracted = ctx
+                                    .world
+                                    .global_conservation
+                                    .extracted
+                                    .saturating_add(extracted as u64);
+                                produced = extracted;
+                            } else {
+                                stall_msg = Some("soil fertility too poor".to_string());
+                            }
+                        }
+                        WorkplaceKind::Sawmill => {
+                            let forest_tiles =
+                                count_nearby_forest_tiles(&ctx.world.worldmap, ax, ay);
+                            if forest_tiles == 0 {
+                                stall_msg = Some("no hardwood forest within 24 tiles".to_string());
+                            } else {
+                                let cap = (forest_tiles / 3).max(1);
+                                let extracted = desired.min(cap);
+                                let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                                inv.add(CommodityKind::Timber, extracted);
+                                inv.extracted_total =
+                                    inv.extracted_total.saturating_add(extracted as u64);
+                                ctx.world.global_conservation.extracted = ctx
+                                    .world
+                                    .global_conservation
+                                    .extracted
+                                    .saturating_add(extracted as u64);
+                                produced = extracted;
+                            }
+                        }
+                        WorkplaceKind::PasturePen => {
+                            let herds = count_nearby_herds(&ctx.world.worldmap, ax, ay);
+                            if herds == 0 {
+                                stall_msg = Some("no livestock herds within 36 tiles".to_string());
+                            } else {
+                                let cap = herds.saturating_mul(2).max(1);
+                                let extracted = desired.min(cap);
+                                let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                                inv.add(CommodityKind::Livestock, extracted);
+                                inv.extracted_total =
+                                    inv.extracted_total.saturating_add(extracted as u64);
+                                ctx.world.global_conservation.extracted = ctx
+                                    .world
+                                    .global_conservation
+                                    .extracted
+                                    .saturating_add(extracted as u64);
+                                produced = extracted;
+                            }
+                        }
+
+                        // Service Buildings: civic services, zero thin-air commodities
+                        WorkplaceKind::ScribeHall
+                        | WorkplaceKind::WellPump
+                        | WorkplaceKind::Bazaar => {
+                            produced = desired.min(4);
+                        }
+
+                        // Multi-Input Processors: strictly consume from region_inventories[rid] — NEVER thin air!
+                        WorkplaceKind::Foundry => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let avail_ore = inv.get(CommodityKind::IronOre);
+                            let avail_coal = inv.get(CommodityKind::Coal);
+                            let avail_timber = inv.get(CommodityKind::Timber);
+                            if avail_ore == 0 {
+                                stall_msg = Some("missing iron_ore".to_string());
+                            } else if avail_coal > 0 {
+                                let made = desired.min(avail_ore).min(avail_coal.saturating_mul(2));
+                                let fuel_need = made.div_ceil(2);
+                                inv.take_up_to(CommodityKind::IronOre, made);
+                                inv.take_up_to(CommodityKind::Coal, fuel_need);
+                                inv.add(CommodityKind::IronIngot, made);
+                                inv.processed_total =
+                                    inv.processed_total.saturating_add(made as u64);
+                                ctx.world.global_conservation.processed_in = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_in
+                                    .saturating_add((made + fuel_need) as u64);
+                                ctx.world.global_conservation.processed_out = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_out
+                                    .saturating_add(made as u64);
+                                produced = made;
+                            } else if avail_timber > 0 {
+                                let half_desired = (desired / 2).max(1);
+                                let made = half_desired
+                                    .min(avail_ore)
+                                    .min(avail_timber.saturating_mul(2));
+                                let fuel_need = made.div_ceil(2);
+                                inv.take_up_to(CommodityKind::IronOre, made);
+                                inv.take_up_to(CommodityKind::Timber, fuel_need);
+                                inv.add(CommodityKind::IronIngot, made);
+                                inv.processed_total =
+                                    inv.processed_total.saturating_add(made as u64);
+                                ctx.world.global_conservation.processed_in = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_in
+                                    .saturating_add((made + fuel_need) as u64);
+                                ctx.world.global_conservation.processed_out = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_out
+                                    .saturating_add(made as u64);
+                                produced = made;
+                            } else {
+                                stall_msg = Some("missing fuel (coal/timber)".to_string());
+                            }
+                        }
+                        WorkplaceKind::Workshop => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let avail_cu = inv.get(CommodityKind::CopperOre);
+                            let cur_wire = inv.get(CommodityKind::CopperWire);
+                            if avail_cu >= 2 && cur_wire < 12 {
+                                let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
+                                    Some(CommodityKind::Coal)
+                                } else if inv.get(CommodityKind::Timber) > 0 {
+                                    Some(CommodityKind::Timber)
+                                } else {
+                                    None
+                                };
+                                if let Some(fc) = fuel_comm {
+                                    let fuel_avail = inv.get(fc);
+                                    let wire_room = 12u32.saturating_sub(cur_wire).max(1);
+                                    let made = desired
+                                        .min(avail_cu)
+                                        .min(fuel_avail.saturating_mul(2))
+                                        .min(wire_room);
+                                    if made > 0 {
+                                        let fuel_need = made.div_ceil(2);
+                                        inv.take_up_to(CommodityKind::CopperOre, made);
+                                        inv.take_up_to(fc, fuel_need);
+                                        inv.add(CommodityKind::CopperWire, made);
+                                        inv.processed_total =
+                                            inv.processed_total.saturating_add(made as u64);
+                                        ctx.world.global_conservation.processed_in = ctx
+                                            .world
+                                            .global_conservation
+                                            .processed_in
+                                            .saturating_add((made + fuel_need) as u64);
+                                        ctx.world.global_conservation.processed_out = ctx
+                                            .world
+                                            .global_conservation
+                                            .processed_out
+                                            .saturating_add(made as u64);
+                                        produced = made;
+                                        custom_log = Some(format!(
+                                            "t{tick}: {active_workers} workers drew {made} copper_wire"
+                                        ));
+                                    }
+                                } else {
+                                    stall_msg = Some("missing fuel for copper_wire".to_string());
+                                }
+                            } else {
+                                let avail_ingot = inv.get(CommodityKind::IronIngot);
+                                let avail_timber = inv.get(CommodityKind::Timber);
+                                let made = desired.min(avail_ingot).min(avail_timber);
+                                if made > 0 {
+                                    inv.take_up_to(CommodityKind::IronIngot, made);
+                                    inv.take_up_to(CommodityKind::Timber, made);
+                                    inv.add(CommodityKind::Tools, made);
+                                    inv.processed_total =
+                                        inv.processed_total.saturating_add(made as u64);
+                                    ctx.world.global_conservation.processed_in = ctx
+                                        .world
+                                        .global_conservation
+                                        .processed_in
+                                        .saturating_add((made * 2) as u64);
+                                    ctx.world.global_conservation.processed_out = ctx
+                                        .world
+                                        .global_conservation
+                                        .processed_out
+                                        .saturating_add(made as u64);
+                                    produced = made;
+                                } else {
+                                    stall_msg =
+                                        Some("missing iron_ingot or timber for tools".to_string());
+                                }
+                            }
+                        }
+                        WorkplaceKind::Bakery => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let made = desired.min(inv.get(CommodityKind::Grain));
+                            if made > 0 {
+                                inv.take_up_to(CommodityKind::Grain, made);
+                                inv.add(CommodityKind::Bread, made);
+                                inv.processed_total =
+                                    inv.processed_total.saturating_add(made as u64);
+                                ctx.world.global_conservation.processed_in = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_in
+                                    .saturating_add(made as u64);
+                                ctx.world.global_conservation.processed_out = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_out
+                                    .saturating_add(made as u64);
+                                produced = made;
+                            } else {
+                                stall_msg = Some("missing grain".to_string());
+                            }
+                        }
+                        WorkplaceKind::Kiln => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let avail_clay = inv.get(CommodityKind::Clay);
+                            let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
+                                Some(CommodityKind::Coal)
+                            } else if inv.get(CommodityKind::Timber) > 0 {
+                                Some(CommodityKind::Timber)
+                            } else {
+                                None
                             };
-                            pulled += gathered;
+                            if avail_clay > 0 {
+                                if let Some(fc) = fuel_comm {
+                                    let made = desired
+                                        .min(avail_clay)
+                                        .min(inv.get(fc).saturating_mul(2));
+                                    if made > 0 {
+                                        let fuel_need = made.div_ceil(2);
+                                        inv.take_up_to(CommodityKind::Clay, made);
+                                        inv.take_up_to(fc, fuel_need);
+                                        inv.add(CommodityKind::ClayBrick, made);
+                                        inv.processed_total =
+                                            inv.processed_total.saturating_add(made as u64);
+                                        ctx.world.global_conservation.processed_in = ctx
+                                            .world
+                                            .global_conservation
+                                            .processed_in
+                                            .saturating_add((made + fuel_need) as u64);
+                                        ctx.world.global_conservation.processed_out = ctx
+                                            .world
+                                            .global_conservation
+                                            .processed_out
+                                            .saturating_add(made as u64);
+                                        produced = made;
+                                    }
+                                } else {
+                                    stall_msg = Some("missing fuel (coal/timber)".to_string());
+                                }
+                            } else {
+                                stall_msg = Some("missing clay".to_string());
+                            }
                         }
+                        WorkplaceKind::Apothecary => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let made = desired
+                                .min(inv.get(CommodityKind::Grain))
+                                .min(inv.get(CommodityKind::Salt));
+                            if made > 0 {
+                                inv.take_up_to(CommodityKind::Grain, made);
+                                inv.take_up_to(CommodityKind::Salt, made);
+                                inv.add(CommodityKind::HerbalTonic, made);
+                                inv.processed_total =
+                                    inv.processed_total.saturating_add(made as u64);
+                                ctx.world.global_conservation.processed_in = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_in
+                                    .saturating_add((made * 2) as u64);
+                                ctx.world.global_conservation.processed_out = ctx
+                                    .world
+                                    .global_conservation
+                                    .processed_out
+                                    .saturating_add(made as u64);
+                                produced = made;
+                            } else {
+                                stall_msg = Some("missing grain or salt".to_string());
+                            }
+                        }
+                    }
 
-                        let wp = &mut ctx.world.workplaces[widx];
-                        wp.input_stock = wp.input_stock.saturating_add(pulled).min(80);
-                        let made = desired.min(wp.input_stock);
-                        wp.input_stock -= made;
-                        made
-                    } else {
-                        desired
-                    };
+                    if let Some(reason) = stall_msg {
+                        let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                        record_stall(inv, format!("{wp_name}: {reason}"));
+                        push_workplace_log(
+                            &mut ctx.world.workplaces[widx],
+                            format!("t{tick}: {reason}"),
+                        );
+                    }
 
                     {
                         let wp = &mut ctx.world.workplaces[widx];
                         wp.output_per_shift = produced;
-                        wp.output_stock = wp.output_stock.saturating_add(produced).min(200);
+                        if !is_processor_workplace(wp.kind)
+                            && workplace_output_commodity(wp).is_none()
+                        {
+                            wp.output_stock = wp.output_stock.saturating_add(produced).min(200);
+                        }
                         wp.total_produced = wp.total_produced.saturating_add(produced as u64);
-                        if produced > 0 {
+                        if let Some(msg) = custom_log {
+                            push_workplace_log(wp, msg);
+                        } else if produced > 0 {
                             let msg = format!(
                                 "t{tick}: {active_workers} workers produced {produced} {}",
                                 wp.output_item
@@ -406,6 +1034,119 @@ impl SimModule for WorkplacesV2Module {
                     }
                 }
             }
+
+            // Subsistence & Winter Heating Sinks (every 12 ticks)
+            let mut pop_by_region: BTreeMap<RegionId, u32> = BTreeMap::new();
+            for p in &ctx.world.people {
+                if p.alive {
+                    *pop_by_region.entry(p.region_id).or_insert(0) += 1;
+                }
+            }
+            let is_winter = ctx.world.season() == Season::StaticCold;
+            let mut unheated_winter_regions: BTreeSet<RegionId> = BTreeSet::new();
+            for (rid, pop_cnt) in pop_by_region {
+                let inv = ctx.world.region_inventories.entry(rid).or_default();
+                let food_need = (pop_cnt / 8).clamp(2, 4);
+                let ate_bread = inv.take_up_to(CommodityKind::Bread, food_need);
+                let ate_grain =
+                    inv.take_up_to(CommodityKind::Grain, food_need.saturating_sub(ate_bread));
+                let total_eaten = ate_bread + ate_grain;
+                if total_eaten > 0 {
+                    inv.consumed_total = inv.consumed_total.saturating_add(total_eaten as u64);
+                    ctx.world.global_conservation.sunk_consumed = ctx
+                        .world
+                        .global_conservation
+                        .sunk_consumed
+                        .saturating_add(total_eaten as u64);
+                }
+
+                if is_winter {
+                    let heat_coal = inv.take_up_to(CommodityKind::Coal, 2);
+                    let heat_wood =
+                        inv.take_up_to(CommodityKind::Timber, 2u32.saturating_sub(heat_coal));
+                    let total_heat = heat_coal + heat_wood;
+                    if total_heat > 0 {
+                        inv.consumed_total = inv.consumed_total.saturating_add(total_heat as u64);
+                        ctx.world.global_conservation.sunk_consumed = ctx
+                            .world
+                            .global_conservation
+                            .sunk_consumed
+                            .saturating_add(total_heat as u64);
+                    }
+                    if total_heat < 2 {
+                        unheated_winter_regions.insert(rid);
+                        record_stall(
+                            inv,
+                            "Winter heating shortfall: missing coal/timber (-2 mood)".to_string(),
+                        );
+                    }
+                }
+            }
+            if !unheated_winter_regions.is_empty() {
+                for p in &mut ctx.world.people {
+                    if p.alive && unheated_winter_regions.contains(&p.region_id) {
+                        p.mood = p.mood.saturating_sub(2).max(-100);
+                    }
+                }
+            }
+
+            // Power Grid Upkeep Sink (every 36 ticks): consume 1 CopperWire (fallback 2 CopperOre)
+            if tick % 36 == 0 {
+                let grid_rids: Vec<RegionId> = ctx.world.power_grids.keys().copied().collect();
+                for rid in grid_rids {
+                    let gen_w = ctx
+                        .world
+                        .power_grids
+                        .get(&rid)
+                        .map(|g| g.generated_watts)
+                        .unwrap_or(0);
+                    if gen_w == 0 {
+                        continue;
+                    }
+                    let inv = ctx.world.region_inventories.entry(rid).or_default();
+                    let copper_used = if inv.try_take(CommodityKind::CopperWire, 1) {
+                        1u32
+                    } else if inv.try_take(CommodityKind::CopperOre, 2) {
+                        2u32
+                    } else {
+                        0u32
+                    };
+                    if copper_used > 0 {
+                        inv.consumed_total = inv.consumed_total.saturating_add(copper_used as u64);
+                        ctx.world.global_conservation.sunk_consumed = ctx
+                            .world
+                            .global_conservation
+                            .sunk_consumed
+                            .saturating_add(copper_used as u64);
+                    } else {
+                        record_stall(
+                            inv,
+                            "Power Grid: missing copper_wire/copper_ore upkeep (line losses elevated)"
+                                .to_string(),
+                        );
+                        if let Some(grid) = ctx.world.power_grids.get_mut(&rid) {
+                            let penalty = (grid.generated_watts / 4).max(50);
+                            let max_loss = (grid.generated_watts * 90) / 100;
+                            grid.line_loss_watts =
+                                grid.line_loss_watts.saturating_add(penalty).min(max_loss);
+                            let net = grid.generated_watts.saturating_sub(grid.line_loss_watts);
+                            grid.consumed_watts = grid.consumed_watts.min(net);
+                        }
+                    }
+                }
+            }
+
+            // Mirror every commodity workplace's output_stock & input_stock to real RegionInventory
+            for wp in &mut ctx.world.workplaces {
+                if let Some(inv) = ctx.world.region_inventories.get(&wp.region_id) {
+                    if let Some(out_c) = workplace_output_commodity(wp) {
+                        wp.output_stock = inv.get(out_c).min(200);
+                    }
+                    if let Some(in_c) = wp.input_item.as_deref().and_then(CommodityKind::parse) {
+                        wp.input_stock = inv.get(in_c).min(80);
+                    }
+                }
+            }
         }
 
         // 3. Dynamic Wage Re-Allocation / Emergent Specialization (every 24 ticks)
@@ -417,16 +1158,8 @@ impl SimModule for WorkplacesV2Module {
                 }
             }
 
-            // Update wage offers dynamically & apply gentle town consumption
+            // Update wage offers dynamically from real mirrored warehouse scarcity
             for wp in &mut ctx.world.workplaces {
-                if matches!(
-                    wp.output_item.as_str(),
-                    "bread" | "clean_water" | "herbal_tonic" | "trade_goods" | "tools"
-                ) && wp.output_stock > 20
-                {
-                    wp.output_stock = wp.output_stock.saturating_sub(2);
-                }
-
                 let sick_cnt = outbreak_by_region.get(&wp.region_id).copied().unwrap_or(0);
                 if wp.kind == WorkplaceKind::Apothecary && sick_cnt > 0 {
                     wp.wage_offer = wp.wage_offer.saturating_add(8).min(45);

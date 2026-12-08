@@ -241,10 +241,10 @@ impl WorkplaceKind {
         match self {
             WorkplaceKind::Bakery => (Some("grain"), "bread"),
             WorkplaceKind::Foundry => (Some("iron_ore"), "iron_ingot"),
-            WorkplaceKind::Apothecary => (Some("herbs"), "herbal_tonic"),
+            WorkplaceKind::Apothecary => (Some("grain"), "herbal_tonic"),
             WorkplaceKind::MineShaft => (None, "iron_ore"),
             WorkplaceKind::Sawmill => (None, "timber"),
-            WorkplaceKind::Workshop => (Some("timber"), "tools"),
+            WorkplaceKind::Workshop => (Some("iron_ingot"), "tools"),
             WorkplaceKind::Kiln => (Some("clay"), "clay_brick"),
             WorkplaceKind::ScribeHall => (None, "scrolls"),
             WorkplaceKind::OilDerrick => (None, "crude_oil"),

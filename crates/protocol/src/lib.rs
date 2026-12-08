@@ -1,6 +1,7 @@
 pub mod api;
 pub mod archive;
 pub mod city;
+pub mod commodities;
 pub mod conflict;
 pub mod economy;
 pub mod epistemic;
@@ -16,6 +17,7 @@ pub mod worldmap;
 pub use api::*;
 pub use archive::*;
 pub use city::*;
+pub use commodities::*;
 pub use conflict::*;
 pub use economy::*;
 pub use epistemic::*;

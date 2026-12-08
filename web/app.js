@@ -50,6 +50,11 @@ const state = {
   conflictLastFetchMs: 0,
   conflictLastTick: -1,
   conflictInFlight: false,
+  economyOverview: null, // latest /v1/spectator/economy (v2.2 closed physical economy)
+  economyLastFetchMs: 0,
+  economyLastTick: -1,
+  economyInFlight: false,
+  mintWarehouseRegionId: "all",
   asciiMap: null,
   asciiSite: null,
   townDetail: null, // latest /v1/spectator/town response when zoomed into a living town
@@ -1087,6 +1092,49 @@ async function fetchConflictOverview(force = false) {
   }
 }
 
+async function fetchEconomyOverview(force = false) {
+  const now = performance.now();
+  const currentTick = Number(state.world?.tick ?? -1);
+  if (state.economyInFlight) return state.economyOverview;
+  if (
+    !force &&
+    state.economyOverview &&
+    currentTick >= 0 &&
+    currentTick === state.economyLastTick &&
+    now - state.economyLastFetchMs < 4000
+  ) {
+    return state.economyOverview;
+  }
+  if (!force && state.economyOverview && now - state.economyLastFetchMs < 2400) {
+    return state.economyOverview;
+  }
+  state.economyInFlight = true;
+  try {
+    const headers = {};
+    if (state.token) {
+      headers.Authorization = `Bearer ${state.token}`;
+    }
+    const qs = state.replayTick != null ? `?tick=${state.replayTick}` : "";
+    const res = await fetch(`/v1/spectator/economy${qs}`, { headers });
+    if (res.status === 404 || !res.ok) {
+      return state.economyOverview;
+    }
+    const data = await res.json();
+    if (data && typeof data === "object") {
+      state.economyOverview = data;
+      state.economyLastFetchMs = performance.now();
+      state.economyLastTick = Number(data.tick ?? currentTick);
+      worldViewport?.setEconomyData?.(data);
+      renderMintTab();
+    }
+    return data;
+  } catch {
+    return state.economyOverview;
+  } finally {
+    state.economyInFlight = false;
+  }
+}
+
 async function fetchWorkplaceDetail(workplaceId) {
   const wid = Number(workplaceId);
   if (!Number.isFinite(wid)) return null;
@@ -1522,6 +1570,11 @@ function switchTab(name) {
       fetchConflictOverview(true);
     }
     renderWarTab();
+  } else if (name === "mint") {
+    if (!state.economyOverview) {
+      fetchEconomyOverview(true);
+    }
+    renderMintTab();
   }
 }
 
@@ -1534,6 +1587,12 @@ function openTechTab() {
 function openWarTab() {
   switchTab("war");
   const el = $("tab-war");
+  if (el) el.scrollTop = 0;
+}
+
+function openMintTab() {
+  switchTab("mint");
+  const el = $("tab-mint");
   if (el) el.scrollTop = 0;
 }
 
@@ -1853,6 +1912,7 @@ async function refreshAll() {
     fetchWorldOverview(firstConnect || state.replayTick != null);
     fetchTechOverview(firstConnect || state.replayTick != null);
     fetchConflictOverview(firstConnect || state.replayTick != null);
+    fetchEconomyOverview(firstConnect || state.replayTick != null);
     if (state.selectedWorkplaceId != null) {
       const wid = state.selectedWorkplaceId;
       fetchWorkplaceDetail(wid).then((d) => {
@@ -2946,11 +3006,32 @@ function renderWorldHoverCard(feature, transient = false) {
         <div>${esc(fc.summary || "Historic first contact between isolated civilizations.")}</div>
         <div>Beacon: <b>(${Math.round(fc.x ?? 0)}, ${Math.round(fc.y ?? 0)})</b>${fc.discovered_region_id != null ? ` · Region: <b>${esc(regionName(fc.discovered_region_id))}</b>` : ""}</div>
       </div>`;
+  } else if (feature.kind === "trade_convoy" && feature.convoy) {
+    const cv = feature.convoy;
+    const mInfo = warSupplyModeMeta(cv.mode);
+    const seller = cv.seller_actor_id != null ? actorShortName(cv.seller_actor_id) : "Free Merchant";
+    const commLabel = cv.commodity_label || String(cv.commodity || "Cargo").replaceAll("_", " ");
+    const stTxt = cv.intercepted ? "INTERCEPTED" : "IN TRANSIT";
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:${esc(feature.color || econCommodityColor(cv.commodity))}"></span>
+        <span class="wm-fc-title">📦 ${fmtInt(cv.qty ?? 0)} ${esc(commLabel)}</span>
+        <span class="wm-fc-tag">${esc(stTxt)}</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>Seller: <b>${esc(seller)}</b> · Mode: <b>${mInfo.icon} ${esc(mInfo.label)}</b></div>
+        <div>Pos: <b>(${Math.round(cv.x ?? 0)}, ${Math.round(cv.y ?? 0)})</b>${!transient ? ` · <button type="button" class="jump-link" data-wm-open-mint="1">[◈ Open MINT Tab]</button>` : " · click to pin / [MINT] desk"}</div>
+      </div>`;
   }
 
   const warBtn = $("btn-wm-fc-war");
   if (warBtn) {
     warBtn.onclick = () => openWarTab();
+  }
+  const mintBtn = el.querySelector("[data-wm-open-mint]");
+  if (mintBtn) {
+    mintBtn.onclick = () => openMintTab();
   }
 
   const closeBtn = $("btn-wm-fc-close");
@@ -3073,6 +3154,28 @@ function ensureWorldViewport() {
             `<span class="hb-name">${mInfo.icon} ${esc(mInfo.label)}</span>` +
             ` · ${fmtInt(tr.cargo_rations ?? 0)} rations${flag}` +
             `<span style="color:var(--dim)"> · click to pin</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "trade_convoy" && hit.convoy) {
+        const cv = hit.convoy;
+        const mInfo = warSupplyModeMeta(cv.mode);
+        const seller = cv.seller_actor_id != null ? actorShortName(cv.seller_actor_id) : "Merchant";
+        const commLabel = cv.commodity_label || String(cv.commodity || "Cargo").replaceAll("_", " ");
+        const flag = cv.intercepted ? " · <b style=\"color:#ff6b6b\">INTERCEPTED</b>" : "";
+        if (!state.worldFeatureCard) {
+          renderWorldHoverCard({
+            kind: "trade_convoy",
+            convoy: cv,
+            color: cv.intercepted ? "#ff4d45" : hit.color || econCommodityColor(cv.commodity),
+          }, true);
+        }
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">📦 ${fmtInt(cv.qty ?? 0)} ${esc(commLabel)}</span>` +
+            ` · <b>${esc(seller)}</b> · ${mInfo.icon} ${esc(mInfo.label)}${flag}` +
+            `<span style="color:var(--dim)"> · click to pin / [MINT]</span>`;
         }
         return;
       }
@@ -5933,7 +6036,28 @@ function renderArchivesTab() {
   if (prevScroll > 12) el.scrollTop = prevScroll;
 }
 
-// === [MINT] TAB: SOVEREIGN & SYNDICATE MINTS, CUSTOMS, MERCENARIES & BAZAAR ===
+// === [MINT] TAB: SOVEREIGN & SYNDICATE MINTS, CLOSED ECONOMY, CLEARING HOUSES, FUTURES & BAZAAR ===
+function econCommodityColor(raw) {
+  const s = String(raw || "").toLowerCase().replace(/[^a-z0-9_]+/g, "");
+  if (s === "salvage_alloy" || s.includes("salvage")) return "#5cf2e8";
+  if (s === "copper_ore" || s === "copper_wire" || s.includes("copper")) return "#3ce0c2";
+  if (s === "coal" || s.includes("coal")) return "#8f7e6a";
+  if (s === "crude_oil" || s === "refined_fuel" || s.includes("oil") || s.includes("fuel")) return "#f5a623";
+  if (s === "iron_ore" || s === "iron_ingot" || s.includes("iron")) return "#d4724a";
+  if (s === "grain" || s === "bread" || s.includes("grain") || s.includes("bread")) return "#f0c451";
+  if (s === "timber" || s.includes("timber") || s.includes("wood")) return "#b8733d";
+  if (s.includes("tool")) return "#52d8e8";
+  if (s.includes("herb") || s.includes("med")) return "#3ee888";
+  return "#d4b97c";
+}
+
+function fmtEconQty(v) {
+  const n = Number(v ?? 0);
+  if (!Number.isFinite(n)) return "0";
+  if (Math.abs(n) >= 1000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
+  return Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, "");
+}
+
 function renderMintTab() {
   const el = $("tab-mint");
   const w = state.world;
@@ -6110,7 +6234,281 @@ function renderMintTab() {
       </tr>`;
   }).join("");
 
-  const mintHint = renderTabHintHtml("mint", "Compare tarnishing coin purity, FX vs salvage, Syndicate customs seizures, mercenary retainers, and sortable street prices across the basin.");
+  const mintHint = renderTabHintHtml("mint", "Inspect coin purity, physical mass conservation, bilateral clearing houses & FX cross-rates, regional commodity warehouses, metal-backed minting, and speculative futures.");
+
+  // === v2.2 Closed Physical Economy, Clearing Houses, Warehouses, Metal Minting & Futures ===
+  const econ = state.economyOverview;
+  let econSectionsHtml = "";
+  if (econ && typeof econ === "object") {
+    const cons = econ.conservation || {};
+    const clearing = Array.isArray(econ.clearing_houses) ? econ.clearing_houses : [];
+    const warehouses = Array.isArray(econ.warehouses) ? econ.warehouses : [];
+    const econConvoys = Array.isArray(econ.convoys) ? econ.convoys : [];
+    const futures = Array.isArray(econ.futures) ? econ.futures : [];
+    const mintLedger = Array.isArray(econ.minting_ledger) ? econ.minting_ledger : [];
+
+    // 2a. Mass Conservation Ledger Strip
+    const consHtml = `
+      <div class="card">
+        <div class="card-head-row">
+          <h3>⚖ Mass Conservation Ledger</h3>
+          <span class="rail-count">zero thin-air goods · T${fmtInt(econ.tick ?? curTick)}</span>
+        </div>
+        <div class="econ-conservation-strip">
+          <div class="econ-cons-pill" title="Raw mass physically extracted from mineral seams, farms, and forests">
+            <span class="econ-cons-lbl">Extracted</span>
+            <strong class="econ-cons-val sem-ok">${fmtEconQty(cons.extracted)}</strong>
+          </div>
+          <div class="econ-cons-pill" title="Raw inputs transformed into refined goods by real workplaces">
+            <span class="econ-cons-lbl">Processed</span>
+            <strong class="econ-cons-val">${fmtEconQty(cons.processed_in)}→${fmtEconQty(cons.processed_out)}</strong>
+          </div>
+          <div class="econ-cons-pill" title="Physical sinks: food eaten, coal/fuel burned in boilers & engines, tools worn">
+            <span class="econ-cons-lbl">Consumed</span>
+            <strong class="econ-cons-val sem-warn">${fmtEconQty(cons.sunk_consumed)}</strong>
+          </div>
+          <div class="econ-cons-pill" title="Physical metal smelted into backed sovereign coinage">
+            <span class="econ-cons-lbl">Minted Metal</span>
+            <strong class="econ-cons-val" style="color:#ffe078">${fmtEconQty(cons.minted_metal)}</strong>
+          </div>
+          <div class="econ-cons-pill" title="Cargo currently riding blazed corridors inside active trade convoys">
+            <span class="econ-cons-lbl">In-Transit</span>
+            <strong class="econ-cons-val" style="color:#5ce8a4">${fmtEconQty(cons.in_transit)}</strong>
+          </div>
+        </div>
+      </div>`;
+
+    // 2b. Bilateral Clearing Houses & Live FX Cross-Rates
+    const clearingHtml = clearing.length
+      ? clearing.map((ch) => {
+          const colA = ch.actor_a != null ? actorColor(ch.actor_a) : "var(--ochre)";
+          const colB = ch.actor_b != null ? actorColor(ch.actor_b) : "var(--copper)";
+          const netA = Number(ch.net_balance_a ?? 0);
+          const netCls = netA > 0.05 ? "clearing-net-surplus" : netA < -0.05 ? "clearing-net-deficit" : "clearing-net-even";
+          const netSign = netA > 0 ? "+" : "";
+          const netLbl = netA > 0.05 ? "surplus" : netA < -0.05 ? "deficit" : "balanced";
+          const fxCross = Number(ch.fx_a_per_b ?? 1);
+          return `
+            <div class="clearing-card">
+              <div class="clearing-head">
+                <div class="clearing-pair">
+                  <strong style="color:${colA}">${esc(ch.actor_a_name || actorShortName(ch.actor_a))}</strong>
+                  <span class="clearing-arrows">↔</span>
+                  <strong style="color:${colB}">${esc(ch.actor_b_name || actorShortName(ch.actor_b))}</strong>
+                </div>
+                <span class="clearing-fx" title="Live bilateral FX cross-rate">FX ${fxCross.toFixed(2)}</span>
+              </div>
+              <div class="clearing-regions">
+                <span>${esc(ch.region_a_name || "—")} ↔ ${esc(ch.region_b_name || "—")}</span>
+                <span class="${netCls}">${netSign}${fmtEconQty(netA)} ${netLbl}</span>
+              </div>
+              <div class="clearing-metrics">
+                <span>A→B <b>${fmtEconQty(ch.gross_a_to_b)}</b></span>
+                <span>B→A <b>${fmtEconQty(ch.gross_b_to_a)}</b></span>
+                <span>Shipments <b>${fmtInt(ch.total_shipments ?? 0)}</b></span>
+                <span>Tariffs <b>${fmtEconQty(ch.total_tariffs)}c</b></span>
+                ${ch.last_settlement_tick ? `<span class="clearing-tick">T${fmtInt(ch.last_settlement_tick)}</span>` : ""}
+              </div>
+            </div>`;
+        }).join("")
+      : `<div class="empty-hint">No bilateral clearing settlements recorded yet — blaze corridors after First Contact to open cross-realm trade.</div>`;
+
+    const clearingCardHtml = `
+      <div class="card">
+        <div class="card-head-row">
+          <h3>⇄ Bilateral Clearing Houses &amp; FX</h3>
+          <span class="rail-count">${clearing.length} corridor${clearing.length === 1 ? "" : "s"}</span>
+        </div>
+        <div class="clearing-list">${clearingHtml}</div>
+      </div>`;
+
+    // 2c. Regional Commodity Markets, Warehouses & Active Trade Convoys
+    let selWhId = state.mintWarehouseRegionId ?? "all";
+    if (selWhId !== "all" && !warehouses.some((wh) => String(wh.region_id) === String(selWhId))) {
+      selWhId = "all";
+      state.mintWarehouseRegionId = "all";
+    }
+    const whTabsHtml = warehouses.length > 1
+      ? `<div class="econ-wh-tabs">
+          <button type="button" class="chip ${selWhId === "all" ? "active" : ""}" data-econ-wh="all">[ALL ${warehouses.length}]</button>
+          ${warehouses.map((wh) => `
+            <button type="button" class="chip ${String(selWhId) === String(wh.region_id) ? "active" : ""}" data-econ-wh="${wh.region_id}">
+              ${esc(wh.region_name || `e${wh.region_id}`)}
+            </button>`).join("")}
+        </div>`
+      : "";
+
+    const shownWarehouses = selWhId === "all"
+      ? warehouses
+      : warehouses.filter((wh) => String(wh.region_id) === String(selWhId));
+
+    const whCardsHtml = shownWarehouses.length
+      ? shownWarehouses.map((wh) => {
+          const col = wh.actor_id != null ? actorColor(wh.actor_id) : "var(--ochre)";
+          const allQuotes = Array.isArray(wh.quotes) ? wh.quotes.slice() : [];
+          // Sort: show most volatile/scarce & highest-stock commodities first when showing ALL, full list when single region selected
+          allQuotes.sort((a, b) => {
+            const scoreA = Math.abs(Number(a.trend_pct ?? 0)) * 2 + (Number(a.stock ?? 0) > 0 ? 5 : 0) + (a.is_metal || a.is_fuel ? 3 : 0);
+            const scoreB = Math.abs(Number(b.trend_pct ?? 0)) * 2 + (Number(b.stock ?? 0) > 0 ? 5 : 0) + (b.is_metal || b.is_fuel ? 3 : 0);
+            return scoreB - scoreA || (Number(b.spot_price ?? 0) - Number(a.spot_price ?? 0));
+          });
+          const limit = selWhId === "all" ? 6 : 16;
+          const quotes = allQuotes.slice(0, limit);
+          const rowsHtml = quotes.length
+            ? quotes.map((q) => {
+                const trend = Number(q.trend_pct ?? 0);
+                const tCls = trend > 0.5 ? "comm-trend-up" : trend < -0.5 ? "comm-trend-down" : "comm-trend-flat";
+                const tArrow = trend > 0.5 ? `▲+${trend.toFixed(0)}%` : trend < -0.5 ? `▼${trend.toFixed(0)}%` : "—0%";
+                const stockVal = Number(q.stock ?? 0);
+                const stockCls = stockVal <= 2 ? "sem-crit" : stockVal <= 8 ? "sem-warn" : "";
+                const swatch = econCommodityColor(q.code || q.label);
+                const bidAskTip = `Bid $${Number(q.bid_price ?? 0).toFixed(2)} / Ask $${Number(q.ask_price ?? 0).toFixed(2)}`;
+                return `
+                  <div class="commodity-tape-row" title="${esc(bidAskTip)}">
+                    <span class="comm-name">
+                      <i class="comm-swatch" style="background:${swatch}"></i>
+                      <span>${esc(q.label || q.code)}</span>
+                      ${q.is_metal ? `<span class="comm-tag-metal">M</span>` : ""}
+                      ${q.is_fuel ? `<span class="comm-tag-fuel">F</span>` : ""}
+                    </span>
+                    <span class="comm-stock ${stockCls}">${fmtEconQty(stockVal)}</span>
+                    <span class="comm-spot">$${Number(q.spot_price ?? 0).toFixed(2)}</span>
+                    <span class="comm-trend ${tCls}">${tArrow}</span>
+                  </div>`;
+              }).join("")
+            : `<div class="empty-hint">No quotes posted yet.</div>`;
+
+          return `
+            <div class="econ-wh-card" style="border-left-color:${col}">
+              <div class="econ-wh-head">
+                <span class="econ-wh-title">
+                  <strong style="color:${col}">${esc(wh.region_name || `e${wh.region_id}`)}</strong>
+                  <span class="econ-wh-actor">${esc(wh.actor_name || actorShortName(wh.actor_id))}</span>
+                </span>
+                ${regionById(wh.region_id) ? `<button type="button" class="jump-link" data-jump-region="${wh.region_id}">[→ Town]</button>` : ""}
+              </div>
+              <div class="econ-wh-totals">
+                <span>Ext <b>${fmtEconQty(wh.extracted_total)}</b></span>
+                <span>Proc <b>${fmtEconQty(wh.processed_total)}</b></span>
+                <span>Sink <b>${fmtEconQty(wh.consumed_total)}</b></span>
+                <span>Imp <b>${fmtEconQty(wh.imported_total)}</b></span>
+                <span>Exp <b>${fmtEconQty(wh.exported_total)}</b></span>
+              </div>
+              <div class="commodity-tape-list">${rowsHtml}</div>
+            </div>`;
+        }).join("")
+      : `<div class="empty-hint">No regional commodity warehouses reported yet.</div>`;
+
+    const convoysHtml = econConvoys.length
+      ? `<div class="econ-convoys-block">
+          <div class="econ-subhead">📦 Active Commodity Convoys in Transit (${econConvoys.length})</div>
+          ${econConvoys.slice(0, 8).map((cv) => {
+            const mInfo = warSupplyModeMeta(cv.mode);
+            const sellerCol = cv.seller_actor_id != null ? actorColor(cv.seller_actor_id) : "var(--copper)";
+            const swatch = econCommodityColor(cv.commodity || cv.commodity_label);
+            return `
+              <div class="econ-convoy-row ${cv.intercepted ? "is-intercepted" : ""}">
+                <span class="econ-convoy-main">
+                  <i class="comm-swatch" style="background:${swatch}"></i>
+                  <strong>${fmtEconQty(cv.qty)} ${esc(cv.commodity_label || cv.commodity)}</strong>
+                  <span style="color:${sellerCol}">${esc(actorShortName(cv.seller_actor_id))}</span>
+                  <span class="econ-convoy-mode">${mInfo.icon} ${esc(mInfo.label)}</span>
+                  ${cv.intercepted ? `<span class="badge deceived">RAIDED</span>` : ""}
+                </span>
+                ${cv.x != null && cv.y != null ? `<button type="button" class="jump-link" data-fly-convoy="${cv.x},${cv.y}" data-fly-label="${esc(`${fmtEconQty(cv.qty)} ${cv.commodity_label || cv.commodity}`)}">[⌖ Map]</button>` : ""}
+              </div>`;
+          }).join("")}
+        </div>`
+      : "";
+
+    const warehousesCardHtml = `
+      <div class="card">
+        <div class="card-head-row">
+          <h3>📦 Regional Commodity Markets &amp; Warehouses</h3>
+          <span class="rail-count">${warehouses.length} hub${warehouses.length === 1 ? "" : "s"} · ${econConvoys.length} in transit</span>
+        </div>
+        ${whTabsHtml}
+        <div class="econ-wh-list">${whCardsHtml}</div>
+        ${convoysHtml}
+      </div>`;
+
+    // 2d. Metal Minting Ledger & Speculative Futures Desk
+    const ledgerHtml = mintLedger.length
+      ? mintLedger.slice().reverse().slice(0, 8).map((ml) => {
+          const col = ml.actor_id != null ? actorColor(ml.actor_id) : "#ffe078";
+          const swatch = econCommodityColor(ml.metal || ml.metal_label);
+          const purityAfter = Math.round(Number(ml.purity_after ?? 1) * 100);
+          return `
+            <div class="mint-ledger-row">
+              <div class="mint-ledger-top">
+                <span class="mint-ledger-tick">T${fmtInt(ml.tick ?? 0)}</span>
+                <strong style="color:${col}">${esc(ml.actor_name || actorShortName(ml.actor_id))}</strong>
+                <span class="mint-ledger-reg">${esc(ml.region_name || "")}</span>
+              </div>
+              <div class="mint-ledger-flow">
+                <span><i class="comm-swatch" style="background:${swatch}"></i><b>${fmtEconQty(ml.metal_consumed)} ${esc(ml.metal_label || ml.metal)}</b></span>
+                <span class="mint-ledger-arrow">→</span>
+                <strong style="color:#ffe27a">${fmtInt(ml.coins_minted ?? 0)}c</strong>
+                <span class="mint-ledger-meta">Purity ${purityAfter}% · FX ${Number(ml.fx_after ?? 1).toFixed(2)}</span>
+              </div>
+            </div>`;
+        }).join("")
+      : `<div class="empty-hint">No physical metal-for-coin minting recorded yet (use <code>! mint_coin</code>).</div>`;
+
+    const sortedFutures = futures.slice().sort((a, b) => {
+      const sa = a.settled ? 1 : 0;
+      const sb = b.settled ? 1 : 0;
+      if (sa !== sb) return sa - sb;
+      return (b.created_tick ?? 0) - (a.created_tick ?? 0);
+    });
+    const futuresHtml = sortedFutures.length
+      ? sortedFutures.slice(0, 10).map((ft) => {
+          const isLong = Boolean(ft.is_long);
+          const sideCls = isLong ? "futures-side-long" : "futures-side-short";
+          const sideTxt = isLong ? "LONG" : "SHORT";
+          const col = ft.actor_id != null ? actorColor(ft.actor_id) : "var(--amber)";
+          const swatch = econCommodityColor(ft.commodity || ft.commodity_label);
+          const settled = Boolean(ft.settled);
+          const pnl = Number(ft.settlement_pnl ?? 0);
+          const pnlCls = pnl > 0 ? "futures-pnl-pos" : pnl < 0 ? "futures-pnl-neg" : "";
+          const pnlStr = settled
+            ? `<span class="${pnlCls}">PnL ${pnl >= 0 ? "+" : ""}${fmtEconQty(pnl)}c</span>`
+            : `<span class="futures-mat">Mat T${fmtInt(ft.maturity_tick ?? 0)}</span>`;
+          return `
+            <div class="futures-card ${settled ? "is-settled" : ""}">
+              <div class="futures-head">
+                <span class="futures-side ${sideCls}">${sideTxt}</span>
+                <span class="futures-comm"><i class="comm-swatch" style="background:${swatch}"></i><strong>${fmtEconQty(ft.qty)} ${esc(ft.commodity_label || ft.commodity)}</strong></span>
+                <span class="futures-strike">@ $${Number(ft.strike_price ?? 0).toFixed(2)}</span>
+                ${ft.is_speculative_npc ? `<span class="futures-npc-pill" title="Autonomous Merchant Guild / Syndicate Speculator">NPC SPEC</span>` : ""}
+              </div>
+              <div class="futures-foot">
+                <span><strong style="color:${col}">${esc(ft.actor_name || actorShortName(ft.actor_id))}</strong> · ${esc(ft.region_name || "")}</span>
+                <span>${settled ? `<span class="futures-settled-tag">SETTLED</span> ` : ""}${pnlStr}</span>
+              </div>
+            </div>`;
+        }).join("")
+      : `<div class="empty-hint">No active or settled commodity futures contracts yet (use <code>! future</code>).</div>`;
+
+    const mintFuturesCardHtml = `
+      <div class="card">
+        <div class="card-head-row">
+          <h3>⚒ Physical Metal Minting Ledger</h3>
+          <span class="rail-count">${mintLedger.length} strike${mintLedger.length === 1 ? "" : "s"}</span>
+        </div>
+        <div class="mint-ledger-list">${ledgerHtml}</div>
+      </div>
+      <div class="card">
+        <div class="card-head-row">
+          <h3>📈 Speculative Commodity Futures Tape</h3>
+          <span class="rail-count">${futures.filter((f) => !f.settled).length} open · ${futures.filter((f) => f.settled).length} settled</span>
+        </div>
+        <div class="futures-list">${futuresHtml}</div>
+      </div>`;
+
+    econSectionsHtml = consHtml + clearingCardHtml + warehousesCardHtml + mintFuturesCardHtml;
+  }
+
   el.innerHTML = `
     ${mintHint}
     <div class="card">
@@ -6120,6 +6518,7 @@ function renderMintTab() {
       </div>
       <div class="mint-list">${mintRowsHtml}</div>
     </div>
+    ${econSectionsHtml}
     <div class="card">
       <div class="card-head-row">
         <h3><span class="tip-term" data-tip="customs_seized">⚖ Active Customs Seizures</span></h3>
@@ -6175,6 +6574,20 @@ function renderMintTab() {
   }
   for (const jBtn of el.querySelectorAll("[data-jump-region]")) {
     jBtn.onclick = () => jumpToRegion(Number(jBtn.dataset.jumpRegion), { openInspect: true });
+  }
+  for (const whBtn of el.querySelectorAll("[data-econ-wh]")) {
+    whBtn.onclick = () => {
+      state.mintWarehouseRegionId = whBtn.dataset.econWh || "all";
+      renderMintTab();
+    };
+  }
+  for (const flyBtn of el.querySelectorAll("[data-fly-convoy]")) {
+    flyBtn.onclick = () => {
+      const [fx, fy] = String(flyBtn.dataset.flyConvoy || "").split(",").map(Number);
+      if (Number.isFinite(fx) && Number.isFinite(fy)) {
+        flyToWorld(fx, fy, 1.35, flyBtn.dataset.flyLabel || "Trade Convoy");
+      }
+    };
   }
   bindDismissableHints(el);
   if (prevScroll > 12) el.scrollTop = prevScroll;
@@ -7845,6 +8258,7 @@ window.SiltApp = {
   flyToWorld: (x, y, zoom, label, regionId, personId, workplaceId = null) =>
     flyToWorld(x, y, zoom, label, regionId, personId, workplaceId),
   openWorkplace: (workplaceId) => selectWorkplace(workplaceId, { fly: true }),
+  openMintTab: () => openMintTab(),
   openTechTab: () => openTechTab(),
   openWarTab: () => openWarTab(),
   openLangLibrary: () => openLangLibrary(),

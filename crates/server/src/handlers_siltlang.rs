@@ -467,7 +467,7 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             if rows.is_empty() {
                 lines.push("(0 rows)".into());
             } else {
-                for row in rows {
+                for row in &rows {
                     let cells: Vec<String> = cols
                         .iter()
                         .map(|f| format_field_cell(w, aid, selector.collection, row, f))
@@ -489,7 +489,7 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                     None => rows.len(),
                     Some(f) => rows
                         .iter()
-                        .filter(|&&row| get_field_value(w, aid, selector.collection, row, f).is_some())
+                        .filter(|row| get_field_value(w, aid, selector.collection, row, f).is_some())
                         .count(),
                 };
                 return Ok(count.to_string());
@@ -498,7 +498,7 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             let f = field.as_deref().unwrap_or("");
             let mut vals = Vec::new();
             for row in &rows {
-                if let Some(v) = get_field_value(w, aid, selector.collection, *row, f)
+                if let Some(v) = get_field_value(w, aid, selector.collection, row, f)
                     .and_then(|fv| fv.as_f64())
                 {
                     vals.push(v);
@@ -765,7 +765,7 @@ fn exec_agenda(w: &mut WorldState, aid: ActorId, op: AgendaOp) -> Result<String,
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RowRef {
     Entity(EntityId),
     Pop { site_id: SiteId, idx: usize },
@@ -781,6 +781,9 @@ enum RowRef {
     Supply(usize),
     Scout(usize),
     Contact(usize),
+    Good(RegionId, CommodityKind),
+    Clearing(String),
+    Future(usize),
 }
 
 fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
@@ -828,79 +831,93 @@ fn json_to_field_value<T: serde::Serialize>(v: &T) -> Option<FieldValue> {
 
 impl RowRef {
     fn entity_id(&self) -> EntityId {
-        match *self {
-            RowRef::Entity(id) => id,
-            RowRef::Pop { site_id, .. } => site_id,
-            RowRef::Fsm { actor_id, .. } => actor_id,
-            RowRef::Seam { id, .. } => EntityId(id as u64),
-            RowRef::Herd { id, .. } => EntityId(id as u64),
-            RowRef::Workplace { id, .. } => EntityId(id as u64),
-            RowRef::Skill { id, .. } => EntityId(id as u64),
-            RowRef::Tech(idx) => EntityId((idx as u64) + 1),
-            RowRef::Grid(rid) => rid,
-            RowRef::Ideology(rid) => rid,
-            RowRef::Levy(idx) => EntityId((idx as u64) + 1),
-            RowRef::Supply(idx) => EntityId((idx as u64) + 1),
-            RowRef::Scout(idx) => EntityId((idx as u64) + 1),
-            RowRef::Contact(idx) => EntityId((idx as u64) + 1),
+        match self {
+            RowRef::Entity(id) => *id,
+            RowRef::Pop { site_id, .. } => *site_id,
+            RowRef::Fsm { actor_id, .. } => *actor_id,
+            RowRef::Seam { id, .. } => EntityId(*id as u64),
+            RowRef::Herd { id, .. } => EntityId(*id as u64),
+            RowRef::Workplace { id, .. } => EntityId(*id as u64),
+            RowRef::Skill { id, .. } => EntityId(*id as u64),
+            RowRef::Tech(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Grid(rid) => *rid,
+            RowRef::Ideology(rid) => *rid,
+            RowRef::Levy(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Supply(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Scout(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Contact(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Good(rid, _) => *rid,
+            RowRef::Clearing(_) => EntityId(0),
+            RowRef::Future(idx) => EntityId((*idx as u64) + 1),
         }
     }
 
     fn ledger_entity(&self, w: &WorldState) -> EntityId {
-        match *self {
-            RowRef::Entity(id) => id,
+        match self {
+            RowRef::Entity(id) => *id,
             RowRef::Pop { site_id, idx } => w
                 .pops
-                .get(&site_id)
-                .and_then(|v| v.get(idx))
+                .get(site_id)
+                .and_then(|v| v.get(*idx))
                 .map(|c| c.region_id)
-                .unwrap_or(site_id),
-            RowRef::Fsm { actor_id, .. } => actor_id,
+                .unwrap_or(*site_id),
+            RowRef::Fsm { actor_id, .. } => *actor_id,
             RowRef::Seam { id, idx } => w
                 .worldmap
                 .seams
-                .get(idx)
+                .get(*idx)
                 .and_then(|s| s.nearest_region)
-                .unwrap_or(EntityId(id as u64)),
+                .unwrap_or(EntityId(*id as u64)),
             RowRef::Herd { id, idx } => w
                 .worldmap
                 .herds
-                .get(idx)
+                .get(*idx)
                 .and_then(|h| h.domesticated_by)
-                .unwrap_or(EntityId(id as u64)),
+                .unwrap_or(EntityId(*id as u64)),
             RowRef::Workplace { id, idx } => w
                 .workplaces
-                .get(idx)
+                .get(*idx)
                 .map(|wp| wp.region_id)
-                .unwrap_or(EntityId(id as u64)),
-            RowRef::Skill { id, .. } => EntityId(id as u64),
+                .unwrap_or(EntityId(*id as u64)),
+            RowRef::Skill { id, .. } => EntityId(*id as u64),
             RowRef::Tech(idx) => w
                 .tech_blueprints
-                .get(idx)
+                .get(*idx)
                 .map(|bp| bp.origin_region_id)
-                .unwrap_or(EntityId((idx as u64) + 1)),
-            RowRef::Grid(rid) => rid,
-            RowRef::Ideology(rid) => rid,
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Grid(rid) => *rid,
+            RowRef::Ideology(rid) => *rid,
             RowRef::Levy(idx) => w
                 .levies
-                .get(idx)
+                .get(*idx)
                 .map(|l| l.home_region_id)
-                .unwrap_or(EntityId((idx as u64) + 1)),
+                .unwrap_or(EntityId((*idx as u64) + 1)),
             RowRef::Supply(idx) => w
                 .supply_trains
-                .get(idx)
+                .get(*idx)
                 .map(|s| s.origin_region_id)
-                .unwrap_or(EntityId((idx as u64) + 1)),
+                .unwrap_or(EntityId((*idx as u64) + 1)),
             RowRef::Scout(idx) => w
                 .scout_parties
-                .get(idx)
+                .get(*idx)
                 .map(|s| s.origin_region_id)
-                .unwrap_or(EntityId((idx as u64) + 1)),
+                .unwrap_or(EntityId((*idx as u64) + 1)),
             RowRef::Contact(idx) => w
                 .first_contacts
-                .get(idx)
+                .get(*idx)
                 .and_then(|fc| json_to_opt_entity(&fc.discovered_region_id))
-                .unwrap_or(EntityId((idx as u64) + 1)),
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Good(rid, _) => *rid,
+            RowRef::Clearing(pair_key) => w
+                .clearing_houses
+                .get(pair_key)
+                .map(|ch| ch.region_a)
+                .unwrap_or(EntityId(0)),
+            RowRef::Future(idx) => w
+                .futures_contracts
+                .get(*idx)
+                .map(|fc| fc.region_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
         }
     }
 }
@@ -911,7 +928,7 @@ fn resolve_selector(w: &WorldState, aid: ActorId, sel: &Selector) -> Vec<RowRef>
         None => candidates,
         Some(f) => candidates
             .into_iter()
-            .filter(|&row| eval_filter(w, aid, sel.collection, row, f))
+            .filter(|row| eval_filter(w, aid, sel.collection, row, f))
             .collect(),
     }
 }
@@ -1103,6 +1120,42 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .filter(|(_, fc)| fc.actor_a == aid || fc.actor_b == aid)
             .map(|(idx, _)| RowRef::Contact(idx))
             .collect(),
+        Collection::Goods => {
+            let mut out = Vec::new();
+            for &rid in w.graph.regions.keys() {
+                if !w.actor_knows_region(aid, rid) {
+                    continue;
+                }
+                let inv = w.region_inventories.get(&rid);
+                let mkt = w.commodity_markets.get(&rid);
+                for &c in CommodityKind::all() {
+                    let stock = inv.map(|i| i.get(c)).unwrap_or(0);
+                    let has_quote = mkt.map(|m| m.contains_key(&c)).unwrap_or(false);
+                    if stock > 0 || has_quote {
+                        out.push(RowRef::Good(rid, c));
+                    }
+                }
+            }
+            out
+        }
+        Collection::Clearing => w
+            .clearing_houses
+            .iter()
+            .filter(|(_, ch)| {
+                ch.actor_a == aid
+                    || ch.actor_b == aid
+                    || (w.actor_knows_actor(aid, ch.actor_a)
+                        && w.actor_knows_actor(aid, ch.actor_b))
+            })
+            .map(|(k, _)| RowRef::Clearing(k.clone()))
+            .collect(),
+        Collection::Futures => w
+            .futures_contracts
+            .iter()
+            .enumerate()
+            .filter(|(_, fc)| fc.actor_id == aid || w.actor_knows_region(aid, fc.region_id))
+            .map(|(idx, _)| RowRef::Future(idx))
+            .collect(),
     }
 }
 
@@ -1110,7 +1163,7 @@ fn eval_filter(
     w: &WorldState,
     aid: ActorId,
     col: Collection,
-    row: RowRef,
+    row: &RowRef,
     expr: &FilterExpr,
 ) -> bool {
     let ledger = w.ledgers.get(&aid);
@@ -1126,59 +1179,77 @@ fn eval_filter(
         FilterExpr::Not(inner) => !eval_filter(w, aid, col, row, inner),
         FilterExpr::Id(target) => match row {
             RowRef::Pop { site_id, idx } => {
-                site_id == *target
+                *site_id == *target
                     || w.pops
-                        .get(&site_id)
-                        .and_then(|v| v.get(idx))
+                        .get(site_id)
+                        .and_then(|v| v.get(*idx))
                         .map(|c| c.region_id == *target)
                         .unwrap_or(false)
             }
-            RowRef::Fsm { actor_id, .. } => actor_id == *target,
-            RowRef::Seam { id, .. } => target.0 == id as u64,
-            RowRef::Herd { id, .. } => target.0 == id as u64,
-            RowRef::Workplace { id, .. } => target.0 == id as u64,
-            RowRef::Skill { id, .. } => target.0 == id as u64,
+            RowRef::Fsm { actor_id, .. } => *actor_id == *target,
+            RowRef::Seam { id, .. } => target.0 == *id as u64,
+            RowRef::Herd { id, .. } => target.0 == *id as u64,
+            RowRef::Workplace { id, .. } => target.0 == *id as u64,
+            RowRef::Skill { id, .. } => target.0 == *id as u64,
             RowRef::Tech(idx) => w
                 .tech_blueprints
-                .get(idx)
+                .get(*idx)
                 .map(|bp| target.0 == bp.id as u64)
                 .unwrap_or(false),
             RowRef::Grid(rid) => {
-                rid == *target || w.graph.region_primary_site(rid) == Some(*target)
+                *rid == *target || w.graph.region_primary_site(*rid) == Some(*target)
             }
             RowRef::Ideology(rid) => {
-                rid == *target || w.graph.region_primary_site(rid) == Some(*target)
+                *rid == *target || w.graph.region_primary_site(*rid) == Some(*target)
             }
             RowRef::Levy(idx) => w
                 .levies
-                .get(idx)
+                .get(*idx)
                 .map(|l| target.0 == l.id as u64)
                 .unwrap_or(false),
             RowRef::Supply(idx) => w
                 .supply_trains
-                .get(idx)
+                .get(*idx)
                 .map(|s| target.0 == s.id as u64)
                 .unwrap_or(false),
             RowRef::Scout(idx) => w
                 .scout_parties
-                .get(idx)
+                .get(*idx)
                 .map(|s| target.0 == s.id as u64)
                 .unwrap_or(false),
             RowRef::Contact(idx) => w
                 .first_contacts
-                .get(idx)
+                .get(*idx)
                 .map(|fc| {
                     fc.actor_a == *target
                         || fc.actor_b == *target
                         || json_to_opt_entity(&fc.discovered_region_id) == Some(*target)
                 })
                 .unwrap_or(false),
+            RowRef::Good(rid, _) => {
+                *rid == *target || w.graph.region_primary_site(*rid) == Some(*target)
+            }
+            RowRef::Clearing(pair_key) => w
+                .clearing_houses
+                .get(pair_key)
+                .map(|ch| {
+                    ch.actor_a == *target
+                        || ch.actor_b == *target
+                        || ch.region_a == *target
+                        || ch.region_b == *target
+                })
+                .unwrap_or(false),
+            RowRef::Future(idx) => w
+                .futures_contracts
+                .get(*idx)
+                .map(|fc| target.0 == fc.id as u64)
+                .unwrap_or(false),
             RowRef::Entity(id) => {
-                id == *target
+                *id == *target
                     || (matches!(
                         col,
                         Collection::Markets | Collection::Districts | Collection::Biosphere
-                    ) && w.graph.region_primary_site(id) == Some(*target))
+                    ) && w.graph.region_primary_site(*id) == Some(*target))
             }
         },
         FilterExpr::Own => match col {
@@ -1221,7 +1292,7 @@ fn eval_filter(
                 RowRef::Seam { idx, .. } => w
                     .worldmap
                     .seams
-                    .get(idx)
+                    .get(*idx)
                     .and_then(|s| s.nearest_region)
                     .and_then(|rid| w.graph.region_controller.get(&rid).copied().flatten())
                     == Some(aid),
@@ -1231,7 +1302,7 @@ fn eval_filter(
                 RowRef::Herd { idx, .. } => w
                     .worldmap
                     .herds
-                    .get(idx)
+                    .get(*idx)
                     .and_then(|h| h.domesticated_by)
                     == Some(aid),
                 _ => false,
@@ -1239,7 +1310,7 @@ fn eval_filter(
             Collection::Workplaces => match row {
                 RowRef::Workplace { idx, .. } => w
                     .workplaces
-                    .get(idx)
+                    .get(*idx)
                     .and_then(|wp| w.graph.region_controller.get(&wp.region_id).copied().flatten())
                     == Some(aid),
                 _ => false,
@@ -1248,7 +1319,7 @@ fn eval_filter(
             Collection::Techs => match row {
                 RowRef::Tech(idx) => w
                     .tech_blueprints
-                    .get(idx)
+                    .get(*idx)
                     .map(|bp| {
                         bp.origin_actor_id == Some(aid)
                             || bp.known_by_actors.contains(&aid)
@@ -1264,20 +1335,20 @@ fn eval_filter(
             },
             Collection::Grids => match row {
                 RowRef::Grid(rid) => {
-                    w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
+                    w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
                 }
                 _ => false,
             },
             Collection::Ideologies => match row {
                 RowRef::Ideology(rid) => {
-                    w.graph.region_controller.get(&rid).copied().flatten() == Some(aid)
+                    w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
                 }
                 _ => false,
             },
             Collection::Levies => match row {
                 RowRef::Levy(idx) => w
                     .levies
-                    .get(idx)
+                    .get(*idx)
                     .map(|l| l.actor_id == aid)
                     .unwrap_or(false),
                 _ => false,
@@ -1285,7 +1356,7 @@ fn eval_filter(
             Collection::Supplies => match row {
                 RowRef::Supply(idx) => w
                     .supply_trains
-                    .get(idx)
+                    .get(*idx)
                     .map(|s| s.actor_id == aid)
                     .unwrap_or(false),
                 _ => false,
@@ -1293,7 +1364,7 @@ fn eval_filter(
             Collection::Scouts => match row {
                 RowRef::Scout(idx) => w
                     .scout_parties
-                    .get(idx)
+                    .get(*idx)
                     .map(|s| s.actor_id == aid)
                     .unwrap_or(false),
                 _ => false,
@@ -1301,8 +1372,30 @@ fn eval_filter(
             Collection::Contacts => match row {
                 RowRef::Contact(idx) => w
                     .first_contacts
-                    .get(idx)
+                    .get(*idx)
                     .map(|fc| fc.actor_a == aid || fc.actor_b == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Goods => match row {
+                RowRef::Good(rid, _) => {
+                    w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
+                }
+                _ => false,
+            },
+            Collection::Clearing => match row {
+                RowRef::Clearing(pair_key) => w
+                    .clearing_houses
+                    .get(pair_key)
+                    .map(|ch| ch.actor_a == aid || ch.actor_b == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Futures => match row {
+                RowRef::Future(idx) => w
+                    .futures_contracts
+                    .get(*idx)
+                    .map(|fc| fc.actor_id == aid)
                     .unwrap_or(false),
                 _ => false,
             },
@@ -1564,6 +1657,40 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
         ],
         Collection::Scouts => &["id", "region", "x", "y", "tx", "ty", "status", "discoveries"],
         Collection::Contacts => &["actor_a", "actor_b", "tick", "x", "y", "region", "summary"],
+        Collection::Goods => &[
+            "region",
+            "commodity",
+            "stock",
+            "spot",
+            "bid",
+            "ask",
+            "trend",
+            "supply",
+            "demand",
+        ],
+        Collection::Clearing => &[
+            "pair",
+            "actor_a",
+            "actor_b",
+            "gross_ab",
+            "gross_ba",
+            "net_a",
+            "fx_ab",
+            "shipments",
+            "tariffs",
+        ],
+        Collection::Futures => &[
+            "id",
+            "actor",
+            "region",
+            "commodity",
+            "side",
+            "qty",
+            "strike",
+            "maturity",
+            "settled",
+            "pnl",
+        ],
     }
 }
 
@@ -1571,7 +1698,7 @@ fn get_field_value(
     w: &WorldState,
     aid: ActorId,
     col: Collection,
-    row: RowRef,
+    row: &RowRef,
     raw_field: &str,
 ) -> Option<FieldValue> {
     let f = raw_field.trim().to_ascii_lowercase();
@@ -1940,7 +2067,7 @@ fn get_field_value(
             let RowRef::Pop { site_id, idx } = row else {
                 return None;
             };
-            let c = w.pops.get(&site_id)?.get(idx)?;
+            let c = w.pops.get(site_id)?.get(*idx)?;
             match f.as_str() {
                 "id" | "site" | "site_id" => Some(FieldValue::Entity(c.site_id)),
                 "region" | "region_id" => Some(FieldValue::Entity(c.region_id)),
@@ -2121,7 +2248,7 @@ fn get_field_value(
             let RowRef::Fsm { actor_id, idx } = row else {
                 return None;
             };
-            let fsm = w.actor_fsms.get(&actor_id)?.get(idx)?;
+            let fsm = w.actor_fsms.get(actor_id)?.get(*idx)?;
             match f.as_str() {
                 "name" | "id" => Some(FieldValue::Text(fsm.name.clone())),
                 "init" | "init_state" => Some(FieldValue::Text(fsm.init_state.clone())),
@@ -2189,7 +2316,7 @@ fn get_field_value(
             let RowRef::Seam { idx, .. } = row else {
                 return None;
             };
-            let s = w.worldmap.seams.get(idx)?;
+            let s = w.worldmap.seams.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(s.id as i64)),
                 "name" => Some(FieldValue::Text(s.name.clone())),
@@ -2209,7 +2336,7 @@ fn get_field_value(
             let RowRef::Herd { idx, .. } = row else {
                 return None;
             };
-            let h = w.worldmap.herds.get(idx)?;
+            let h = w.worldmap.herds.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(h.id as i64)),
                 "species" | "species_name" => Some(FieldValue::Text(h.species_name().to_string())),
@@ -2227,7 +2354,7 @@ fn get_field_value(
             let RowRef::Workplace { idx, .. } = row else {
                 return None;
             };
-            let wp = w.workplaces.get(idx)?;
+            let wp = w.workplaces.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(wp.id as i64)),
                 "name" => Some(FieldValue::Text(wp.name.clone())),
@@ -2264,7 +2391,7 @@ fn get_field_value(
             let RowRef::Skill { idx, .. } = row else {
                 return None;
             };
-            let s = w.skill_registry.skills.get(idx)?;
+            let s = w.skill_registry.skills.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(s.id as i64)),
                 "code" => Some(FieldValue::Text(s.code.clone())),
@@ -2283,7 +2410,7 @@ fn get_field_value(
             let RowRef::Tech(idx) = row else {
                 return None;
             };
-            let bp = w.tech_blueprints.get(idx)?;
+            let bp = w.tech_blueprints.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(bp.id as i64)),
                 "code" => Some(FieldValue::Text(bp.code.clone())),
@@ -2326,7 +2453,7 @@ fn get_field_value(
             let RowRef::Grid(rid) = row else {
                 return None;
             };
-            let g = w.power_grids.get(&rid)?;
+            let g = w.power_grids.get(rid)?;
             match f.as_str() {
                 "id" | "region" | "region_id" => Some(FieldValue::Entity(g.region_id)),
                 "name" => w
@@ -2359,7 +2486,7 @@ fn get_field_value(
             let RowRef::Ideology(rid) = row else {
                 return None;
             };
-            let st = w.region_ideologies.get(&rid)?;
+            let st = w.region_ideologies.get(rid)?;
             match f.as_str() {
                 "id" | "region" | "region_id" => Some(FieldValue::Entity(st.region_id)),
                 "name" | "region_name" => w
@@ -2397,7 +2524,7 @@ fn get_field_value(
             let RowRef::Levy(idx) = row else {
                 return None;
             };
-            let l = w.levies.get(idx)?;
+            let l = w.levies.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(l.id as i64)),
                 "name" => Some(FieldValue::Text(l.name.clone())),
@@ -2435,7 +2562,7 @@ fn get_field_value(
             let RowRef::Supply(idx) = row else {
                 return None;
             };
-            let s = w.supply_trains.get(idx)?;
+            let s = w.supply_trains.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(s.id as i64)),
                 "levy" | "levy_id" => Some(FieldValue::Int(s.levy_id as i64)),
@@ -2459,7 +2586,7 @@ fn get_field_value(
             let RowRef::Scout(idx) = row else {
                 return None;
             };
-            let s = w.scout_parties.get(idx)?;
+            let s = w.scout_parties.get(*idx)?;
             match f.as_str() {
                 "id" => Some(FieldValue::Int(s.id as i64)),
                 "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(s.actor_id)),
@@ -2480,7 +2607,7 @@ fn get_field_value(
             let RowRef::Contact(idx) = row else {
                 return None;
             };
-            let fc = w.first_contacts.get(idx)?;
+            let fc = w.first_contacts.get(*idx)?;
             match f.as_str() {
                 "actor_a" => Some(FieldValue::Entity(fc.actor_a)),
                 "actor_b" => Some(FieldValue::Entity(fc.actor_b)),
@@ -2498,6 +2625,101 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Goods => {
+            let RowRef::Good(rid, commodity) = row else {
+                return None;
+            };
+            let rid = *rid;
+            let commodity = *commodity;
+            let inv = w.region_inventories.get(&rid);
+            let quote = w.commodity_markets.get(&rid).and_then(|m| m.get(&commodity));
+            let stock = inv
+                .map(|i| i.get(commodity))
+                .or_else(|| quote.map(|q| q.stock))
+                .unwrap_or(0);
+            let spot = quote
+                .map(|q| q.spot_price)
+                .unwrap_or_else(|| commodity.base_price());
+            let bid = quote.map(|q| q.bid_price).unwrap_or(spot * 0.95);
+            let ask = quote.map(|q| q.ask_price).unwrap_or(spot * 1.05);
+            match f.as_str() {
+                "id" | "region" | "region_id" => Some(FieldValue::Entity(rid)),
+                "name" | "region_name" => w
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "commodity" | "good" | "code" => {
+                    Some(FieldValue::Text(commodity.code().to_string()))
+                }
+                "label" => Some(FieldValue::Text(commodity.label().to_string())),
+                "stock" | "qty" => Some(FieldValue::Int(stock as i64)),
+                "spot" | "price" | "spot_price" => Some(FieldValue::Float(spot)),
+                "bid" | "bid_price" => Some(FieldValue::Float(bid)),
+                "ask" | "ask_price" => Some(FieldValue::Float(ask)),
+                "trend" | "trend_pct" | "price_trend_pct" => {
+                    Some(FieldValue::Float(quote.map(|q| q.price_trend_pct).unwrap_or(0.0)))
+                }
+                "supply" | "supply_per_cycle" => Some(FieldValue::Int(
+                    quote.map(|q| q.supply_per_cycle).unwrap_or(0) as i64,
+                )),
+                "demand" | "demand_per_cycle" => Some(FieldValue::Int(
+                    quote.map(|q| q.demand_per_cycle).unwrap_or(0) as i64,
+                )),
+                "is_metal" | "metal" => Some(FieldValue::Bool(commodity.is_metal())),
+                "is_fuel" | "fuel" => Some(FieldValue::Bool(commodity.is_fuel())),
+                _ => None,
+            }
+        }
+        Collection::Clearing => {
+            let RowRef::Clearing(pair_key) = row else {
+                return None;
+            };
+            let ch = w.clearing_houses.get(pair_key)?;
+            match f.as_str() {
+                "pair" | "pair_key" | "id" => Some(FieldValue::Text(ch.pair_key.clone())),
+                "actor_a" => Some(FieldValue::Entity(ch.actor_a)),
+                "actor_b" => Some(FieldValue::Entity(ch.actor_b)),
+                "region_a" => Some(FieldValue::Entity(ch.region_a)),
+                "region_b" => Some(FieldValue::Entity(ch.region_b)),
+                "gross_ab" | "gross_a_to_b" => Some(FieldValue::Float(ch.gross_a_to_b)),
+                "gross_ba" | "gross_b_to_a" => Some(FieldValue::Float(ch.gross_b_to_a)),
+                "net_a" | "net_balance_a" => Some(FieldValue::Float(ch.net_balance_a)),
+                "fx_ab" | "fx" | "fx_a_per_b" => Some(FieldValue::Float(ch.fx_a_per_b)),
+                "shipments" | "total_shipments" => Some(FieldValue::Int(ch.total_shipments as i64)),
+                "tariffs" | "total_tariffs" => Some(FieldValue::Float(ch.total_tariffs)),
+                "tick" | "last_settlement_tick" => {
+                    Some(FieldValue::Int(ch.last_settlement_tick as i64))
+                }
+                _ => None,
+            }
+        }
+        Collection::Futures => {
+            let RowRef::Future(idx) = row else {
+                return None;
+            };
+            let fc = w.futures_contracts.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(fc.id as i64)),
+                "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(fc.actor_id)),
+                "region" | "region_id" => Some(FieldValue::Entity(fc.region_id)),
+                "commodity" | "good" | "code" => {
+                    Some(FieldValue::Text(fc.commodity.code().to_string()))
+                }
+                "side" => Some(FieldValue::Text(
+                    if fc.is_long { "long" } else { "short" }.to_string(),
+                )),
+                "is_long" => Some(FieldValue::Bool(fc.is_long)),
+                "qty" | "quantity" => Some(FieldValue::Int(fc.qty as i64)),
+                "strike" | "strike_price" => Some(FieldValue::Float(fc.strike_price)),
+                "created" | "created_tick" => Some(FieldValue::Int(fc.created_tick as i64)),
+                "maturity" | "maturity_tick" => Some(FieldValue::Int(fc.maturity_tick as i64)),
+                "settled" => Some(FieldValue::Bool(fc.settled)),
+                "pnl" | "settlement_pnl" => Some(FieldValue::Float(fc.settlement_pnl)),
+                "npc" | "is_speculative_npc" => Some(FieldValue::Bool(fc.is_speculative_npc)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -2505,7 +2727,7 @@ fn format_field_cell(
     w: &WorldState,
     aid: ActorId,
     col: Collection,
-    row: RowRef,
+    row: &RowRef,
     raw_field: &str,
 ) -> String {
     let f = raw_field.trim().to_ascii_lowercase();
@@ -2596,6 +2818,12 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .first_contacts
             .get(eid.0.saturating_sub(1) as usize)
             .and_then(|fc| json_to_opt_entity(&fc.discovered_region_id)),
+        Collection::Goods => Some(eid),
+        Collection::Futures => w
+            .futures_contracts
+            .get(eid.0.saturating_sub(1) as usize)
+            .or_else(|| w.futures_contracts.iter().find(|f| f.id as u64 == eid.0))
+            .map(|f| f.region_id),
         _ => None,
     }
 }
@@ -3980,8 +4208,568 @@ fn build_order_from_action(
             params.insert("to".into(), FieldValue::Entity(to_id));
             Ok(("build_corridor".into(), params))
         }
+        "mint_coin" | "mint" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_i64 = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+            let mut metal_raw = named_arg(&["metal", "commodity", "good"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut amount = named_arg(&["amount", "amt", "qty"]).and_then(extract_i64);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if region.is_none() {
+                if let Some(sr) = sel_region {
+                    if pos.len() >= 3 && extract_explicit_entity(&pos[0].value).is_some() {
+                        region = extract_explicit_entity(&pos[0].value);
+                        idx = 1;
+                    } else {
+                        region = Some(sr);
+                    }
+                } else if let Some(first) = pos.first() {
+                    if let Some(r) = extract_entity(&first.value) {
+                        region = Some(r);
+                        idx = 1;
+                    }
+                }
+            }
+            if metal_raw.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        metal_raw = Some(s.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            if amount.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    amount = extract_i64(&a.value);
+                }
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "mint_coin requires a region, e.g. `! mint_coin(e1, salvage_alloy, 4)` or `@r[id=e1] ! mint_coin(copper_wire, 6)`"
+                    .to_string()
+            })?;
+            let raw_metal = metal_raw.ok_or_else(|| {
+                "mint_coin requires a metal commodity (salvage_alloy|copper_wire|copper_ore|iron_ingot)"
+                    .to_string()
+            })?;
+            let ck = CommodityKind::parse(&raw_metal).ok_or_else(|| {
+                format!(
+                    "unknown metal commodity '{raw_metal}' in mint_coin (expected salvage_alloy, copper_wire, copper_ore, or iron_ingot)"
+                )
+            })?;
+            let amt = amount.ok_or_else(|| {
+                "mint_coin requires a positive amount, e.g. `! mint_coin(e1, salvage_alloy, 4)`"
+                    .to_string()
+            })?;
+            if amt <= 0 {
+                return Err("mint_coin amount must be positive".to_string());
+            }
+
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("metal".into(), FieldValue::Text(ck.code().to_string()));
+            params.insert("amount".into(), FieldValue::Int(amt));
+            Ok(("mint_coin".into(), params))
+        }
+        "tariff_good" => {
+            let comm_raw = arg_str(&act.args, 0, &["commodity", "good"]).ok_or_else(|| {
+                "tariff_good requires a commodity, e.g. `! tariff_good(copper_ore, 0.25)`"
+                    .to_string()
+            })?;
+            let ck = CommodityKind::parse(comm_raw).ok_or_else(|| {
+                format!("unknown commodity '{comm_raw}' in tariff_good")
+            })?;
+            let rate = arg_f64(&act.args, 1, &["rate", "tariff"]).ok_or_else(|| {
+                "tariff_good requires a numeric rate, e.g. `! tariff_good(copper_ore, 0.25)`"
+                    .to_string()
+            })?;
+            if !rate.is_finite() || rate < 0.0 {
+                return Err("tariff_good rate must be a non-negative number".to_string());
+            }
+
+            params.insert("commodity".into(), FieldValue::Text(ck.code().to_string()));
+            params.insert("rate".into(), FieldValue::Float(rate));
+            Ok(("tariff_good".into(), params))
+        }
+        "embargo" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let is_lift_word = |s: &str| -> bool {
+                matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "lift" | "clear" | "remove" | "end" | "off" | "unembargo"
+                )
+            };
+
+            let mut target = named_arg(&["target", "actor", "target_actor"]).and_then(|v| {
+                extract_entity(v).or_else(|| v.as_str().and_then(|s| resolve_actor_ref(w, s)))
+            });
+            let mut commodity_raw = named_arg(&["commodity", "good"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut lift = named_arg(&["lift", "clear", "remove"]).and_then(|v| match v {
+                ValueLit::Bool(b) => Some(*b),
+                ValueLit::Ident(s) | ValueLit::Str(s) => Some(is_lift_word(s)),
+                _ => None,
+            });
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if target.is_none() {
+                if let Some(first) = pos.first() {
+                    target = extract_entity(&first.value)
+                        .or_else(|| first.value.as_str().and_then(|s| resolve_actor_ref(w, s)));
+                    idx = 1;
+                }
+            }
+            for arg in &pos[idx..] {
+                match &arg.value {
+                    ValueLit::Bool(b) => {
+                        if lift.is_none() {
+                            lift = Some(*b);
+                        }
+                    }
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        if is_lift_word(s) {
+                            lift = Some(true);
+                        } else if commodity_raw.is_none() {
+                            commodity_raw = Some(s.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let target_id = target.ok_or_else(|| {
+                "embargo requires a target actor id or name, e.g. `! embargo(e84, crude_oil)` or `! embargo(e84, all)`"
+                    .to_string()
+            })?;
+            params.insert("target".into(), FieldValue::Entity(target_id));
+
+            if let Some(raw_c) = commodity_raw {
+                let norm = raw_c.trim().to_ascii_lowercase();
+                if !norm.is_empty() && norm != "all" && norm != "*" {
+                    let ck = CommodityKind::parse(&raw_c).ok_or_else(|| {
+                        format!("unknown commodity '{raw_c}' in embargo (or use `all`)")
+                    })?;
+                    params.insert("commodity".into(), FieldValue::Text(ck.code().to_string()));
+                }
+            }
+            if let Some(l) = lift {
+                params.insert("lift".into(), FieldValue::Bool(l));
+            }
+            Ok(("embargo".into(), params))
+        }
+        "export_floor" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_i64 = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+            let mut commodity_raw = named_arg(&["commodity", "good"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut min_stock =
+                named_arg(&["min_stock", "min", "floor", "stock", "amount", "qty"])
+                    .and_then(extract_i64);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if region.is_none() {
+                if let Some(sr) = sel_region {
+                    if pos.len() >= 3 && extract_explicit_entity(&pos[0].value).is_some() {
+                        region = extract_explicit_entity(&pos[0].value);
+                        idx = 1;
+                    } else {
+                        region = Some(sr);
+                    }
+                } else if let Some(first) = pos.first() {
+                    if let Some(r) = extract_entity(&first.value) {
+                        region = Some(r);
+                        idx = 1;
+                    }
+                }
+            }
+            if commodity_raw.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        commodity_raw = Some(s.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            if min_stock.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    min_stock = extract_i64(&a.value);
+                }
+            }
+
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "export_floor requires a region, e.g. `! export_floor(e1, coal, 20)`".to_string()
+            })?;
+            let raw_c = commodity_raw.ok_or_else(|| {
+                "export_floor requires a commodity, e.g. `! export_floor(e1, coal, 20)`".to_string()
+            })?;
+            let ck = CommodityKind::parse(&raw_c).ok_or_else(|| {
+                format!("unknown commodity '{raw_c}' in export_floor")
+            })?;
+            let floor = min_stock.ok_or_else(|| {
+                "export_floor requires a non-negative min_stock, e.g. `! export_floor(e1, coal, 20)`"
+                    .to_string()
+            })?;
+            if floor < 0 {
+                return Err("export_floor min_stock must be non-negative".to_string());
+            }
+
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("commodity".into(), FieldValue::Text(ck.code().to_string()));
+            params.insert("min_stock".into(), FieldValue::Int(floor));
+            Ok(("export_floor".into(), params))
+        }
+        "ship_good" | "ship" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_i64 = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut from_r =
+                named_arg(&["from", "from_region", "origin"]).and_then(extract_entity);
+            let mut to_r =
+                named_arg(&["to", "to_region", "dest", "target"]).and_then(extract_entity);
+            let mut commodity_raw = named_arg(&["commodity", "good"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut qty = named_arg(&["qty", "amount", "amt", "quantity"]).and_then(extract_i64);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if sel_region.is_some() {
+                if from_r.is_none() && to_r.is_none() && pos.len() >= 4 {
+                    from_r = extract_entity(&pos[0].value);
+                    to_r = extract_entity(&pos[1].value);
+                    idx = 2;
+                } else {
+                    if from_r.is_none() {
+                        from_r = sel_region;
+                    }
+                    if to_r.is_none() {
+                        if let Some(a) = pos.get(idx) {
+                            to_r = extract_entity(&a.value);
+                            idx += 1;
+                        }
+                    }
+                }
+            } else {
+                if from_r.is_none() {
+                    if let Some(a) = pos.get(idx) {
+                        from_r = extract_entity(&a.value);
+                        idx += 1;
+                    }
+                }
+                if to_r.is_none() {
+                    if let Some(a) = pos.get(idx) {
+                        to_r = extract_entity(&a.value);
+                        idx += 1;
+                    }
+                }
+            }
+            if commodity_raw.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        commodity_raw = Some(s.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            if qty.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    qty = extract_i64(&a.value);
+                }
+            }
+
+            let from_id = from_r.ok_or_else(|| {
+                "ship_good requires origin and destination regions, e.g. `! ship_good(e1, e7, grain, 40)`"
+                    .to_string()
+            })?;
+            let to_id = to_r.ok_or_else(|| {
+                "ship_good requires a destination region, e.g. `! ship_good(e1, e7, grain, 40)`"
+                    .to_string()
+            })?;
+            if from_id == to_id {
+                return Err("ship_good requires two distinct regions".to_string());
+            }
+            let raw_c = commodity_raw.ok_or_else(|| {
+                "ship_good requires a commodity, e.g. `! ship_good(e1, e7, grain, 40)`".to_string()
+            })?;
+            let ck = CommodityKind::parse(&raw_c).ok_or_else(|| {
+                format!("unknown commodity '{raw_c}' in ship_good")
+            })?;
+            let q = qty.ok_or_else(|| {
+                "ship_good requires a positive qty, e.g. `! ship_good(e1, e7, grain, 40)`"
+                    .to_string()
+            })?;
+            if q <= 0 {
+                return Err("ship_good qty must be positive".to_string());
+            }
+
+            params.insert("from".into(), FieldValue::Entity(from_id));
+            params.insert("to".into(), FieldValue::Entity(to_id));
+            params.insert("commodity".into(), FieldValue::Text(ck.code().to_string()));
+            params.insert("qty".into(), FieldValue::Int(q));
+            Ok(("ship_good".into(), params))
+        }
+        "future" | "speculate" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_i64 = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut side_raw = named_arg(&["side", "dir", "position"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+            let mut commodity_raw = named_arg(&["commodity", "good"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut qty = named_arg(&["qty", "amount", "amt", "quantity"]).and_then(extract_i64);
+            let mut maturity =
+                named_arg(&["maturity", "ticks", "horizon", "expiry"]).and_then(extract_i64);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if side_raw.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        side_raw = Some(s.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            if region.is_none() {
+                if let Some(sr) = sel_region {
+                    if pos
+                        .get(idx)
+                        .and_then(|a| extract_explicit_entity(&a.value))
+                        .is_some()
+                    {
+                        region = extract_explicit_entity(&pos[idx].value);
+                        idx += 1;
+                    } else {
+                        region = Some(sr);
+                    }
+                } else if let Some(a) = pos.get(idx) {
+                    if let Some(r) = extract_entity(&a.value) {
+                        region = Some(r);
+                        idx += 1;
+                    }
+                }
+            }
+            if commodity_raw.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        commodity_raw = Some(s.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            if qty.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(q) = extract_i64(&a.value) {
+                        qty = Some(q);
+                        idx += 1;
+                    }
+                }
+            }
+            if maturity.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    maturity = extract_i64(&a.value);
+                }
+            }
+
+            let raw_side = side_raw.ok_or_else(|| {
+                "future requires a side (buy|sell|long|short), e.g. `! future(buy, e1, coal, 20, 48)`"
+                    .to_string()
+            })?;
+            let side = match raw_side.trim().to_ascii_lowercase().as_str() {
+                "buy" | "long" | "bid" => "buy",
+                "sell" | "short" | "ask" => "sell",
+                other => {
+                    return Err(format!(
+                        "unknown future side '{other}' (expected buy, sell, long, or short)"
+                    ));
+                }
+            };
+            let rid = region.or(sel_region).ok_or_else(|| {
+                "future requires a region, e.g. `! future(buy, e1, coal, 20, 48)`".to_string()
+            })?;
+            let raw_c = commodity_raw.ok_or_else(|| {
+                "future requires a commodity, e.g. `! future(buy, e1, coal, 20, 48)`".to_string()
+            })?;
+            let ck = CommodityKind::parse(&raw_c).ok_or_else(|| {
+                format!("unknown commodity '{raw_c}' in future")
+            })?;
+            let q = qty.ok_or_else(|| {
+                "future requires a positive qty, e.g. `! future(buy, e1, coal, 20, 48)`".to_string()
+            })?;
+            if q <= 0 {
+                return Err("future qty must be positive".to_string());
+            }
+            if let Some(m) = maturity {
+                if m <= 0 {
+                    return Err("future maturity must be positive".to_string());
+                }
+            }
+
+            params.insert("side".into(), FieldValue::Text(side.to_string()));
+            params.insert("region".into(), FieldValue::Entity(rid));
+            params.insert("commodity".into(), FieldValue::Text(ck.code().to_string()));
+            params.insert("qty".into(), FieldValue::Int(q));
+            if let Some(m) = maturity {
+                params.insert("maturity".into(), FieldValue::Int(m));
+            }
+            Ok(("future".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good(eFrom,eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]))"
         )),
     }
 }
@@ -4901,6 +5689,15 @@ mod tests {
                     }
                 }
             }
+            {
+                let inv = rt.engine.world.region_inventories.entry(own_rid).or_default();
+                inv.add(CommodityKind::IronIngot, 40);
+                inv.add(CommodityKind::Coal, 40);
+                inv.add(CommodityKind::CopperOre, 40);
+                inv.add(CommodityKind::CopperWire, 20);
+                inv.add(CommodityKind::Timber, 40);
+                inv.add(CommodityKind::Stone, 40);
+            }
         }
 
         // 1. Default @tech and @grid queries return exact TSV headers
@@ -5469,5 +6266,280 @@ mod tests {
             .query_library(&sim_core::SiltLangLibraryFilter::default(), "world")
             .expect("query per-world library");
         assert_eq!(world_lib.total_recorded, 4);
+    }
+
+    #[test]
+    fn siltlang_exec_goods_clearing_mint_ship_embargo_and_futures() {
+        let (state, bundle) =
+            AppState::bootstrap("trade_v2_siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let mut actors_iter = bundle.actors.values();
+        let aid = actors_iter.next().expect("first sovereign").actor_id;
+        let other_aid = actors_iter.next().expect("second sovereign").actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 20;
+
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        let other_rid = rt.engine.world.graph.actor_regions(other_aid)[0];
+        let own_set: BTreeSet<RegionId> = rt.engine.world.graph.actor_regions(aid).into_iter().collect();
+        let hidden_rid = rt
+            .engine
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|r| !own_set.contains(r) && *r != other_rid);
+
+        // Seed physical commodity stocks, quotes, clearing house, and futures contract
+        {
+            let inv = rt.engine.world.region_inventories.entry(own_rid).or_default();
+            inv.add(CommodityKind::SalvageAlloy, 20);
+            inv.add(CommodityKind::CopperWire, 25);
+            inv.add(CommodityKind::Coal, 60);
+            inv.add(CommodityKind::Grain, 80);
+            inv.add(CommodityKind::CrudeOil, 30);
+        }
+        if let Some(hrid) = hidden_rid {
+            rt.engine
+                .world
+                .region_inventories
+                .entry(hrid)
+                .or_default()
+                .add(CommodityKind::IronIngot, 99);
+        }
+        rt.engine
+            .world
+            .commodity_markets
+            .entry(own_rid)
+            .or_default()
+            .insert(
+                CommodityKind::Coal,
+                CommodityQuote {
+                    commodity: CommodityKind::Coal,
+                    stock: 60,
+                    spot_price: 3.4,
+                    bid_price: 3.2,
+                    ask_price: 3.6,
+                    supply_per_cycle: 12,
+                    demand_per_cycle: 8,
+                    price_trend_pct: 4.5,
+                },
+            );
+        rt.engine.world.record_first_contact(
+            aid,
+            other_aid,
+            0,
+            64,
+            64,
+            other_rid,
+            "Test trade contact".into(),
+        );
+        rt.engine.world.record_region_discovery(aid, other_rid);
+        if let Some(hrid) = hidden_rid {
+            if let Some(known) = rt.engine.world.known_regions_by_actor.get_mut(&aid) {
+                known.remove(&hrid);
+            }
+        }
+        rt.engine.world.built_corridors.insert((own_rid, other_rid));
+        rt.engine.world.built_corridors.insert((other_rid, own_rid));
+
+        let pair_key = format!("{aid}-{other_aid}");
+        rt.engine.world.clearing_houses.insert(
+            pair_key.clone(),
+            ClearingHouseRecord {
+                pair_key: pair_key.clone(),
+                actor_a: aid,
+                actor_b: other_aid,
+                region_a: own_rid,
+                region_b: other_rid,
+                gross_a_to_b: 140.0,
+                gross_b_to_a: 95.0,
+                net_balance_a: 45.0,
+                fx_a_per_b: 1.05,
+                total_shipments: 3,
+                total_tariffs: 12.5,
+                last_settlement_tick: 1,
+            },
+        );
+        rt.engine.world.futures_contracts.push(FuturesContract {
+            id: 1,
+            actor_id: aid,
+            region_id: own_rid,
+            commodity: CommodityKind::Coal,
+            is_long: true,
+            qty: 15,
+            strike_price: 3.25,
+            created_tick: 0,
+            maturity_tick: 48,
+            settled: false,
+            settlement_pnl: 0.0,
+            is_speculative_npc: false,
+        });
+
+        // 1. Query @goods (with trailing/double commas), @clearing, and @futures
+        let goods_q = parse_siltlang_stmt("@goods").expect("parse @goods");
+        let goods_out = exec_stmt(&mut rt, aid, goods_q).expect("exec @goods");
+        assert_eq!(
+            goods_out.lines().next().unwrap_or(""),
+            "region\tcommodity\tstock\tspot\tbid\task\ttrend\tsupply\tdemand"
+        );
+        assert!(goods_out.contains("coal"));
+        if let Some(hrid) = hidden_rid {
+            if !rt.engine.world.actor_knows_region(aid, hrid) {
+                assert!(
+                    !goods_out.contains(&format!("{hrid}\t")),
+                    "unknown region {hrid} goods must be hidden by First-Contact fog"
+                );
+            }
+        }
+
+        let goods_trailing =
+            parse_siltlang_stmt("@goods[own]{region, , commodity, stock, spot, }")
+                .expect("parse trailing-comma @goods");
+        let goods_trailing_out = exec_stmt(&mut rt, aid, goods_trailing).expect("exec trailing @goods");
+        assert_eq!(
+            goods_trailing_out.lines().next().unwrap_or(""),
+            "region\tcommodity\tstock\tspot"
+        );
+
+        let clear_q = parse_siltlang_stmt("@clearing").expect("parse @clearing");
+        let clear_out = exec_stmt(&mut rt, aid, clear_q).expect("exec @clearing");
+        assert_eq!(
+            clear_out.lines().next().unwrap_or(""),
+            "pair\tactor_a\tactor_b\tgross_ab\tgross_ba\tnet_a\tfx_ab\tshipments\ttariffs"
+        );
+        assert!(clear_out.contains(&pair_key));
+
+        let fut_q = parse_siltlang_stmt("@futures[!settled]").expect("parse @futures");
+        let fut_out = exec_stmt(&mut rt, aid, fut_q).expect("exec @futures");
+        assert_eq!(
+            fut_out.lines().next().unwrap_or(""),
+            "id\tactor\tregion\tcommodity\tside\tqty\tstrike\tmaturity\tsettled\tpnl"
+        );
+        assert!(fut_out.contains("long\t15\t3.25\t48\tfalse"));
+
+        // 2. Execute all v2.2 trade/mint/futures orders
+        let prog = format!(
+            concat!(
+                "! mint_coin({own_rid}, salvage_alloy, 4); ",
+                "@r[id={own_rid}] ! mint_coin(copper_wire, 6); ",
+                "! tariff_good(copper_ore, 0.25); ",
+                "! embargo({other_aid}, crude_oil); ",
+                "! embargo({other_aid}, crude_oil, lift); ",
+                "! embargo({other_aid}, all); ",
+                "! export_floor({own_rid}, coal, 20); ",
+                "! ship_good({own_rid}, {other_rid}, grain, 15); ",
+                "! future(buy, {own_rid}, coal, 10, 48); ",
+                "speculate(sell, {own_rid}, grain, 8)"
+            ),
+            own_rid = own_rid,
+            other_rid = other_rid,
+            other_aid = other_aid,
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse trade_v2 stmt");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec trade_v2 stmt");
+            assert!(out.contains("queued"), "expected queued order, got {out}");
+        }
+
+        let mint_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "mint_coin")
+            .collect();
+        assert_eq!(mint_orders.len(), 2);
+        assert_eq!(mint_orders[0].params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(
+            mint_orders[0].params.get("metal"),
+            Some(&FieldValue::Text("salvage_alloy".into()))
+        );
+        assert_eq!(mint_orders[0].params.get("amount"), Some(&FieldValue::Int(4)));
+        assert_eq!(mint_orders[1].params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(
+            mint_orders[1].params.get("metal"),
+            Some(&FieldValue::Text("copper_wire".into()))
+        );
+        assert_eq!(mint_orders[1].params.get("amount"), Some(&FieldValue::Int(6)));
+
+        let tariff_order = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .find(|o| o.verb == "tariff_good")
+            .expect("tariff_good order queued");
+        assert_eq!(
+            tariff_order.params.get("commodity"),
+            Some(&FieldValue::Text("copper_ore".into()))
+        );
+        assert_eq!(tariff_order.params.get("rate"), Some(&FieldValue::Float(0.25)));
+
+        let embargo_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "embargo")
+            .collect();
+        assert_eq!(embargo_orders.len(), 3);
+        assert_eq!(
+            embargo_orders[0].params.get("target"),
+            Some(&FieldValue::Entity(other_aid))
+        );
+        assert_eq!(
+            embargo_orders[0].params.get("commodity"),
+            Some(&FieldValue::Text("crude_oil".into()))
+        );
+        assert_eq!(embargo_orders[1].params.get("lift"), Some(&FieldValue::Bool(true)));
+        assert!(embargo_orders[2].params.get("commodity").is_none());
+
+        let floor_order = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .find(|o| o.verb == "export_floor")
+            .expect("export_floor order queued");
+        assert_eq!(floor_order.params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(
+            floor_order.params.get("commodity"),
+            Some(&FieldValue::Text("coal".into()))
+        );
+        assert_eq!(floor_order.params.get("min_stock"), Some(&FieldValue::Int(20)));
+
+        let ship_order = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .find(|o| o.verb == "ship_good")
+            .expect("ship_good order queued");
+        assert_eq!(ship_order.params.get("from"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(ship_order.params.get("to"), Some(&FieldValue::Entity(other_rid)));
+        assert_eq!(
+            ship_order.params.get("commodity"),
+            Some(&FieldValue::Text("grain".into()))
+        );
+        assert_eq!(ship_order.params.get("qty"), Some(&FieldValue::Int(15)));
+
+        let fut_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "future")
+            .collect();
+        assert_eq!(fut_orders.len(), 2);
+        assert_eq!(fut_orders[0].params.get("side"), Some(&FieldValue::Text("buy".into())));
+        assert_eq!(fut_orders[0].params.get("region"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(fut_orders[0].params.get("commodity"), Some(&FieldValue::Text("coal".into())));
+        assert_eq!(fut_orders[0].params.get("qty"), Some(&FieldValue::Int(10)));
+        assert_eq!(fut_orders[0].params.get("maturity"), Some(&FieldValue::Int(48)));
+        assert_eq!(fut_orders[1].params.get("side"), Some(&FieldValue::Text("sell".into())));
+        assert!(fut_orders[1].params.get("maturity").is_none());
+
+        rt.engine.step_n(1);
     }
 }
