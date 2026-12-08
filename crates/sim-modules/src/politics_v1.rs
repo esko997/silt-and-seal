@@ -1036,7 +1036,7 @@ impl SimModule for PoliticsV1 {
             }
         }
 
-        // 3. Resolve Coups & Splinter / Exile Transitions!
+        // 3. Resolve Domestic Palace Crises & Civic Revolts (no NPC Freehold faction spawning!)
         for (conspirator_id, old_owner, rid) in pending_coups {
             let owned_regions = ctx.world.graph.actor_regions(old_owner);
             if !owned_regions.contains(&rid) {
@@ -1050,34 +1050,19 @@ impl SimModule for PoliticsV1 {
                 .get(&rid)
                 .map(|r| r.name.clone())
                 .unwrap_or_else(|| rid.to_string());
-            let new_actor_id = ctx.world.graph.alloc_id();
             let cap_site = ctx.world.graph.region_primary_site(rid);
-            ctx.world.graph.actors.insert(
-                new_actor_id,
-                Actor {
-                    id: new_actor_id,
-                    name: format!("Freehold of {cname}"),
-                    actor_kind: ActorKind::Sovereign,
-                    active: true,
-                    capital_site_id: cap_site,
-                    doctrine_tags: vec!["usurper_charter".into()],
-                },
-            );
-            ctx.world.ledgers.insert(new_actor_id, EpistemicLedger::new(new_actor_id));
-            ctx.world.graph.region_controller.insert(rid, Some(new_actor_id));
-            for &sid in &ctx.world.graph.regions[&rid].site_ids.clone() {
-                ctx.world.graph.site_controller.insert(sid, Some(new_actor_id));
-            }
+
+            // Drain conspirator's secret food stash into local public/rebel hands, record LedCoup
+            // memory, and drop loyalty to 0.15 (flagging them for `! purge` or reform).
             let mut stash = 0i64;
             if let Some(ch) = ctx.world.graph.characters.get_mut(&conspirator_id) {
-                ch.home_actor_id = new_actor_id;
-                ch.loyalty = 0.90;
+                ch.loyalty = 0.15;
                 ch.plotting_coup = false;
                 ch.push_memory(
                     ctx.tick,
                     MemoryKind::LedCoup,
                     Some(rid),
-                    format!("Led coup in {}", rname),
+                    format!("Instigated palace crisis and civic revolt in {}", rname),
                 );
                 if ch.secret_food_stash > 0 {
                     stash = ch.secret_food_stash;
@@ -1092,80 +1077,50 @@ impl SimModule for PoliticsV1 {
                 }
             }
 
-            // Spawn physical Coup Banner Army funded by the conspirator's stashed reserves
-            let coup_army_id = ctx.world.graph.alloc_id();
-            let coup_army_loc = match cap_site {
-                Some(sid) => EntityLocation::AtSite {
-                    site_id: sid,
-                    region_id: rid,
-                },
-                None => EntityLocation::InRegion { region_id: rid },
-            };
-            let coup_strength = (65 + (stash / 2).min(85)).max(65);
-            let coup_food = (120 + stash).min(400);
-            ctx.world.graph.armies.insert(
-                coup_army_id,
-                Army {
-                    id: coup_army_id,
-                    name: format!("{cname}'s Coup Banner"),
-                    owner_actor_id: new_actor_id,
-                    commander_char_id: Some(conspirator_id),
-                    location: coup_army_loc,
-                    path: Vec::new(),
-                    strength: coup_strength,
-                    morale: 0.80,
-                    food_supply: coup_food,
-                    water_supply: 180,
-                    active: true,
-                    biography: vec![ProvenanceEvent {
-                        tick: ctx.tick,
-                        actor: Some(new_actor_id),
-                        action: "coup_mustered".into(),
-                        detail: format!("Raised by {cname} in coup (funded by {stash} skimmed food)"),
-                    }],
-                },
-            );
+            // Reduce sovereign treasury/tax collection by 45 coin
+            if let Some(curr) = ctx.world.currencies.get_mut(&old_owner) {
+                curr.treasury_coin = (curr.treasury_coin - 45.0).max(0.0);
+            }
 
-            // Reset local unrest & enforce post-revolution grace window
-            self.region_coup_cooldown.insert(rid, ctx.tick + 90);
+            // Spike region unrest (+0.22, capped at 0.95) & shake estate loyalty
             for est in ctx.world.graph.estates.values_mut() {
                 if est.region_id == rid {
-                    est.unrest = 0.18;
-                    est.loyalty = 0.78;
+                    est.unrest = (est.unrest + 0.22).min(0.95);
+                    est.loyalty = (est.loyalty - 0.12).max(0.10);
                 }
             }
+
+            // Damage local infrastructure slightly (sluice/site integrity -= 0.08)
+            let site_ids = ctx.world.graph.regions[&rid].site_ids.clone();
+            for sid in site_ids {
+                if let Some(site) = ctx.world.graph.sites.get_mut(&sid) {
+                    if matches!(site.site_kind, SiteKind::Sluice | SiteKind::Settlement) {
+                        site.integrity = (site.integrity - 0.08).max(0.10);
+                    }
+                }
+            }
+
+            // Enforce post-crisis cooldown so a single governor doesn't fire every tick
+            self.region_coup_cooldown.insert(rid, ctx.tick + 90);
 
             ctx.bus.emit(
                 ctx.tick,
                 "politics.v1",
                 EventKind::CoupLaunched,
                 rid,
-                vec![conspirator_id, old_owner, new_actor_id],
+                vec![conspirator_id, old_owner],
                 serde_json::json!({
+                    "kind": "palace_crisis",
                     "conspirator": cname,
-                    "seceded_from": old_owner,
-                    "new_actor": new_actor_id,
+                    "owner": old_owner,
+                    "treasury_loss": 45.0,
+                    "stash_dispersed": stash,
+                    "summary": format!(
+                        "Palace crisis in {rname}: {cname} incited a civic revolt (-45 coin, +0.22 unrest, sluice integrity -0.08)"
+                    ),
                 }),
                 ChronicleTier::Historic,
             );
-
-            // If old sovereign lost their last territory, transition to Exile (non-state actor!)
-            if ctx.world.graph.actor_regions(old_owner).is_empty() {
-                if let Some(act) = ctx.world.graph.actors.get_mut(&old_owner) {
-                    act.actor_kind = ActorKind::Exile;
-                    act.capital_site_id = None;
-                }
-                self.exile_since_tick.insert(old_owner, ctx.tick);
-                ctx.bus.emit(
-                    ctx.tick,
-                    "politics.v1",
-                    EventKind::SovereignExiled,
-                    old_owner,
-                    vec![rid],
-                    serde_json::json!({ "reason": "lost_final_region_to_coup" }),
-                    ChronicleTier::Historic,
-                );
-            }
         }
 
         // 4. Playable Exile timeout: dissolve exile courts after 180 ticks without a hold

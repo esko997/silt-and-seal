@@ -71,7 +71,16 @@ impl SimModule for WorldmapV2Module {
                 },
             ],
             symptoms: vec![],
-            order_verbs: vec![],
+            order_verbs: vec![
+                OrderVerbSpec {
+                    verb: "scout".into(),
+                    summary: "Dispatch a ranging scout party across the 256x256 world (region?, dir?|target_x,target_y)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "build_corridor".into(),
+                    summary: "Blaze a 4-connected road and river-bridge corridor to a known region (from, to)".into(),
+                },
+            ],
             policy_predicates: vec![],
             policy_actions: vec![],
         }
@@ -640,6 +649,447 @@ impl SimModule for WorldmapV2Module {
                     }
                 }
             }
+        }
+
+        // 5. Step active ScoutParties (2.5 tiles/tick, quantized to 1/16 tile) & resolve First Contact
+        if !ctx.world.scout_parties.is_empty() {
+            let max_x = ctx.world.worldmap.width.saturating_sub(2).max(1) as f32;
+            let max_y = ctx.world.worldmap.height.saturating_sub(2).max(1) as f32;
+            let scout_count = ctx.world.scout_parties.len();
+
+            for idx in 0..scout_count {
+                let status = ctx.world.scout_parties[idx].status.clone();
+                if status != "exploring" && status != "returning" {
+                    continue;
+                }
+
+                let actor_id = ctx.world.scout_parties[idx].actor_id;
+                let origin_rid = ctx.world.scout_parties[idx].origin_region_id;
+                let home_xy = ctx
+                    .world
+                    .worldmap
+                    .settlement_anchor(origin_rid)
+                    .map(|s| (s.x as f32, s.y as f32))
+                    .unwrap_or((128.0, 128.0));
+
+                let (goal_x, goal_y) = if status == "exploring" {
+                    (
+                        ctx.world.scout_parties[idx].target_x as f32,
+                        ctx.world.scout_parties[idx].target_y as f32,
+                    )
+                } else {
+                    home_xy
+                };
+
+                let cur_x = ctx.world.scout_parties[idx].x;
+                let cur_y = ctx.world.scout_parties[idx].y;
+                let dx = goal_x - cur_x;
+                let dy = goal_y - cur_y;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let step_len = 2.5f32;
+                let arrived = dist <= step_len;
+
+                let (new_x, new_y) = if arrived {
+                    (goal_x.clamp(1.0, max_x), goal_y.clamp(1.0, max_y))
+                } else {
+                    let nx = cur_x + (dx / dist) * step_len;
+                    let ny = cur_y + (dy / dist) * step_len;
+                    let qx = ((nx * 16.0).round() / 16.0).clamp(1.0, max_x);
+                    let qy = ((ny * 16.0).round() / 16.0).clamp(1.0, max_y);
+                    (if qx == 0.0 { 0.0 } else { qx }, if qy == 0.0 { 0.0 } else { qy })
+                };
+
+                ctx.world.scout_parties[idx].x = new_x;
+                ctx.world.scout_parties[idx].y = new_y;
+                ctx.world.scout_parties[idx].ticks_active =
+                    ctx.world.scout_parties[idx].ticks_active.saturating_add(1);
+
+                // Discover settlements within 28 tiles
+                let seen_settlements: Vec<(RegionId, String, u16, u16, Option<ActorId>)> = ctx
+                    .world
+                    .worldmap
+                    .settlements
+                    .iter()
+                    .filter(|s| {
+                        let sdx = s.x as f32 - new_x;
+                        let sdy = s.y as f32 - new_y;
+                        sdx * sdx + sdy * sdy <= 28.0 * 28.0
+                    })
+                    .map(|s| (s.region_id, s.name.clone(), s.x, s.y, s.controller_actor))
+                    .collect();
+
+                for (s_rid, s_name, sx, sy, s_owner) in seen_settlements {
+                    if !ctx.world.actor_knows_region(actor_id, s_rid) {
+                        ctx.world.record_region_discovery(actor_id, s_rid);
+                        let note = format!("Discovered settlement {s_name} at ({sx},{sy})");
+                        if !ctx.world.scout_parties[idx].discoveries.contains(&note) {
+                            ctx.world.scout_parties[idx].discoveries.push(note);
+                        }
+                    }
+                    if let Some(other_aid) = s_owner {
+                        if other_aid != actor_id && !ctx.world.actor_knows_actor(actor_id, other_aid)
+                        {
+                            let my_name = ctx
+                                .world
+                                .graph
+                                .actors
+                                .get(&actor_id)
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| actor_id.to_string());
+                            let other_name = ctx
+                                .world
+                                .graph
+                                .actors
+                                .get(&other_aid)
+                                .map(|a| a.name.clone())
+                                .unwrap_or_else(|| other_aid.to_string());
+                            let summary = format!(
+                                "First Contact! Scouts of {my_name} reached {s_name} ({other_name}) at ({sx},{sy})"
+                            );
+                            let recorded = ctx.world.record_first_contact(
+                                actor_id,
+                                other_aid,
+                                tick,
+                                sx,
+                                sy,
+                                s_rid,
+                                summary.clone(),
+                            );
+                            // Mutually reveal the scout's home border so diplomatic couriers can immediately reply
+                            ctx.world.record_region_discovery(other_aid, origin_rid);
+                            if recorded {
+                                let fc_note = format!(
+                                    "First Contact with {other_name} at {s_name} ({sx},{sy})"
+                                );
+                                if !ctx.world.scout_parties[idx].discoveries.contains(&fc_note) {
+                                    ctx.world.scout_parties[idx].discoveries.push(fc_note);
+                                }
+                                ctx.bus.emit(
+                                    tick,
+                                    "worldmap_v2",
+                                    EventKind::CitizenMilestone,
+                                    s_rid,
+                                    vec![actor_id, other_aid],
+                                    serde_json::json!({
+                                        "kind": "first_contact",
+                                        "actor_a": actor_id,
+                                        "actor_b": other_aid,
+                                        "discovered_region_id": s_rid,
+                                        "x": sx,
+                                        "y": sy,
+                                        "summary": summary,
+                                    }),
+                                    ChronicleTier::Historic,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Discover geological ResourceSeams within 20 tiles
+                let seen_seams: Vec<String> = ctx
+                    .world
+                    .worldmap
+                    .seams
+                    .iter()
+                    .filter(|sm| {
+                        let sdx = sm.x as f32 - new_x;
+                        let sdy = sm.y as f32 - new_y;
+                        sdx * sdx + sdy * sdy <= 20.0 * 20.0
+                    })
+                    .map(|sm| format!("Found {} ({}) at ({},{})", sm.name, sm.kind_name(), sm.x, sm.y))
+                    .collect();
+
+                for note in seen_seams {
+                    if !ctx.world.scout_parties[idx].discoveries.contains(&note) {
+                        ctx.world.scout_parties[idx].discoveries.push(note);
+                    }
+                }
+
+                if arrived {
+                    if status == "exploring" {
+                        ctx.world.scout_parties[idx].status = "returning".to_string();
+                    } else {
+                        ctx.world.scout_parties[idx].status = "completed".to_string();
+                    }
+                }
+            }
+
+            // Retain at most 20 scout parties (pruning oldest completed entries first)
+            while ctx.world.scout_parties.len() > 20 {
+                if let Some(pos) = ctx
+                    .world
+                    .scout_parties
+                    .iter()
+                    .position(|s| s.status == "completed")
+                {
+                    ctx.world.scout_parties.remove(pos);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
+        match order.verb.as_str() {
+            "scout" => {
+                if !ctx.world.worldmap.is_initialized() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "worldmap is not initialized".into(),
+                    });
+                }
+                let origin_rid = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .filter(|rid| ctx.world.graph.regions.contains_key(rid))
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next());
+
+                let Some(origin_rid) = origin_rid else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "scout requires a controlled origin region".into(),
+                    });
+                };
+
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&origin_rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("actor does not control origin region {origin_rid}"),
+                    });
+                }
+
+                let active_scouts = ctx
+                    .world
+                    .scout_parties
+                    .iter()
+                    .filter(|s| {
+                        s.actor_id == order.actor_id
+                            && (s.status == "exploring" || s.status == "returning")
+                    })
+                    .count();
+                if active_scouts >= 3 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "maximum 3 active scout parties per realm (wait for a scout to return)".into(),
+                    });
+                }
+
+                let (sx, sy) = ctx
+                    .world
+                    .worldmap
+                    .settlement_anchor(origin_rid)
+                    .map(|a| (a.x, a.y))
+                    .unwrap_or((128, 128));
+
+                let (tx, ty) = if let (Some(px), Some(py)) = (
+                    order.params.get("target_x").and_then(|v| v.as_i64()),
+                    order.params.get("target_y").and_then(|v| v.as_i64()),
+                ) {
+                    (px.clamp(12, 244) as u16, py.clamp(12, 244) as u16)
+                } else if let Some(dir_raw) = order.params.get("dir").and_then(|v| v.as_str()) {
+                    let dir = dir_raw.trim().to_ascii_lowercase();
+                    match dir.as_str() {
+                        "center" | "centre" | "c" | "mid" | "middle" => (128, 128),
+                        "nw" | "northwest" => (48, 48),
+                        "ne" | "northeast" => (208, 48),
+                        "sw" | "southwest" => (48, 208),
+                        "se" | "southeast" => (208, 208),
+                        "n" | "north" => (sx, (sy as i32 - 165).clamp(24, 232) as u16),
+                        "s" | "south" => (sx, (sy as i32 + 165).clamp(24, 232) as u16),
+                        "e" | "east" => ((sx as i32 + 165).clamp(24, 232) as u16, sy),
+                        "w" | "west" => ((sx as i32 - 165).clamp(24, 232) as u16, sy),
+                        _ => {
+                            return Some(OrderOutcome::Rejected {
+                                reason: format!(
+                                    "unknown scout direction '{dir_raw}' (use n|s|e|w|ne|nw|se|sw|center or target_x,target_y)"
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    (128, 128)
+                };
+
+                let scout_id = ctx
+                    .world
+                    .scout_parties
+                    .iter()
+                    .map(|s| s.id)
+                    .max()
+                    .unwrap_or(0)
+                    .saturating_add(1);
+
+                ctx.world.scout_parties.push(ScoutParty {
+                    id: scout_id,
+                    actor_id: order.actor_id,
+                    origin_region_id: origin_rid,
+                    x: sx as f32,
+                    y: sy as f32,
+                    target_x: tx,
+                    target_y: ty,
+                    status: "exploring".to_string(),
+                    ticks_active: 0,
+                    discoveries: Vec::new(),
+                });
+
+                let origin_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&origin_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| origin_rid.to_string());
+
+                Some(OrderOutcome::Accepted {
+                    note: format!(
+                        "Dispatched scout party #{scout_id} from {origin_name} ({sx},{sy}) toward ({tx},{ty})"
+                    ),
+                })
+            }
+            "build_corridor" => {
+                if !ctx.world.worldmap.is_initialized() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "worldmap is not initialized".into(),
+                    });
+                }
+                let from_rid = order
+                    .params
+                    .get("from")
+                    .or_else(|| order.params.get("from_region"))
+                    .and_then(|v| v.as_entity())
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id));
+                let to_rid = order
+                    .params
+                    .get("to")
+                    .or_else(|| order.params.get("to_region"))
+                    .and_then(|v| v.as_entity());
+
+                let (Some(from_rid), Some(to_rid)) = (from_rid, to_rid) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "build_corridor requires valid 'from' and 'to' region ids".into(),
+                    });
+                };
+                if from_rid == to_rid {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "build_corridor requires two distinct regions".into(),
+                    });
+                }
+                if !ctx.world.graph.regions.contains_key(&from_rid)
+                    || !ctx.world.graph.regions.contains_key(&to_rid)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "build_corridor references an unknown region".into(),
+                    });
+                }
+
+                let from_owner = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&from_rid)
+                    .copied()
+                    .flatten();
+                let to_owner = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&to_rid)
+                    .copied()
+                    .flatten();
+                if from_owner != Some(order.actor_id) && to_owner != Some(order.actor_id) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor must control either 'from' or 'to' region to build a corridor".into(),
+                    });
+                }
+
+                if !ctx.world.actor_knows_region(order.actor_id, from_rid)
+                    || !ctx.world.actor_knows_region(order.actor_id, to_rid)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "destination region is still unexplored — dispatch a '! scout' party first".into(),
+                    });
+                }
+
+                let from_name = ctx.world.graph.regions[&from_rid].name.clone();
+                let to_name = ctx.world.graph.regions[&to_rid].name.clone();
+                if ctx.world.built_corridors.contains(&(from_rid, to_rid)) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("corridor between {from_name} and {to_name} is already built"),
+                    });
+                }
+
+                let bend_seed = ctx.world.seed
+                    ^ ctx.tick.wrapping_mul(0x517C_C1B7)
+                    ^ from_rid.0.wrapping_mul(0xA11C_E001)
+                    ^ to_rid.0;
+                let Some(corr) = sim_core::stamp_road_corridor(
+                    &mut ctx.world.worldmap,
+                    bend_seed,
+                    from_rid,
+                    to_rid,
+                    RouteKind::Road,
+                ) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "missing settlement anchor on worldmap for corridor endpoints".into(),
+                    });
+                };
+
+                ctx.world.built_corridors.insert((from_rid, to_rid));
+                ctx.world.built_corridors.insert((to_rid, from_rid));
+
+                if ctx.world.graph.route_between(from_rid, to_rid).is_none() {
+                    let route_id = ctx.world.graph.alloc_id();
+                    ctx.world.graph.routes.insert(
+                        route_id,
+                        Route {
+                            id: route_id,
+                            name: format!("{from_name}–{to_name} Road"),
+                            from_region: from_rid,
+                            to_region: to_rid,
+                            route_kind: RouteKind::Road,
+                            base_travel_ticks: 3,
+                        },
+                    );
+                }
+
+                let bridges = corr
+                    .tiles
+                    .iter()
+                    .filter(|&&(x, y)| ctx.world.worldmap.get_structure(x, y) == STRUCT_BRIDGE)
+                    .count();
+                let summary = format!(
+                    "Blazed {}-tile road corridor linking {from_name} and {to_name} ({bridges} river bridges)",
+                    corr.length
+                );
+
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    from_rid,
+                    vec![order.actor_id, to_rid],
+                    serde_json::json!({
+                        "kind": "corridor_built",
+                        "from_region": from_rid,
+                        "to_region": to_rid,
+                        "length": corr.length,
+                        "bridges": bridges,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            _ => None,
         }
     }
 

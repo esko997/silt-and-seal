@@ -748,6 +748,15 @@ pub async fn post_courier_send(
 ) -> Result<Json<OrderSubmitResponse>, (StatusCode, Json<ApiErrorBody>)> {
     let aid = auth_actor(&state, &headers).await?;
     let mut rt = state.inner.write().await;
+    if req.to_actor != aid && !rt.engine.world.actor_knows_actor(aid, req.to_actor) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "no_first_contact".into(),
+                message: "No first contact established with that faction yet — send scouts (! scout) to discover them first.".into(),
+            }),
+        ));
+    }
     // Diplomatic correspondence never gets blocked by the physical order decree cap.
     let used = rt.wake_trackers.get(&aid).map(|t| t.decrees_used_season).unwrap_or(0);
     let limit = rt.wakeup_cfg.decree_bandwidth_per_season;

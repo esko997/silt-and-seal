@@ -1,6 +1,6 @@
 use crate::world::WorldState;
 use protocol::*;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 const MAP_W: u16 = DEFAULT_WORLD_CHUNKS_X * WORLD_CHUNK_SIZE;
 const MAP_H: u16 = DEFAULT_WORLD_CHUNKS_Y * WORLD_CHUNK_SIZE;
@@ -63,43 +63,50 @@ struct SeamSpec {
     primary_biome: u8,
     alt_biome: u8,
     target_tiles: u16,
+    x0: u16,
+    y0: u16,
+    x1: u16,
+    y1: u16,
 }
 
 const SEAM_SPECS: &[SeamSpec] = &[
-    // Highland iron, copper, coal, limestone (NW & NE ridges)
-    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Rediron Ridge", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 18 },
-    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Rustvein Crag", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 15 },
-    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Ferric Escarpment", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Slag-Iron Spur", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_ARID_OIL_BASIN, target_tiles: 13 },
-    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Verdigris Cut", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 15 },
-    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Malachite Ledge", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Greenwire Vein", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 12 },
-    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Blackseam Hollow", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 20 },
-    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Anthracite Shelf", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_HIGHLAND_STONE, target_tiles: 16 },
-    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Cinderbed Seam", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Chalkcliff Quarry", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 19 },
-    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Tufa Terrace", primary_biome: BIOME_GRASSLAND_PASTURE, alt_biome: BIOME_HIGHLAND_STONE, target_tiles: 16 },
-    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Whitekarst Shelf", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Marlstone Ridge", primary_biome: BIOME_GRASSLAND_PASTURE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 13 },
-    // Alluvial & marsh clay
-    SeamSpec { kind: DEPOSIT_CLAY, name: "Ochre Claybank", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 18 },
-    SeamSpec { kind: DEPOSIT_CLAY, name: "Silt-Potter Flats", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 15 },
-    SeamSpec { kind: DEPOSIT_CLAY, name: "Redmarl Bend", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_CLAY, name: "Kiln-Mud Reach", primary_biome: BIOME_COASTAL_MARSH, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 13 },
-    // SE arid basin oil, salt, silica
-    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Pitchwell Basin", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 18 },
-    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Tar-Sump Flats", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 16 },
-    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Blackseep Sink", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Bitumen Arroyo", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 12 },
-    SeamSpec { kind: DEPOSIT_BRINE_SALT, name: "Alkali Pan", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 17 },
-    SeamSpec { kind: DEPOSIT_BRINE_SALT, name: "Saltcrust Sink", primary_biome: BIOME_COASTAL_MARSH, alt_biome: BIOME_ARID_OIL_BASIN, target_tiles: 15 },
-    SeamSpec { kind: DEPOSIT_BRINE_SALT, name: "Brine-Glass Flat", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 12 },
-    SeamSpec { kind: DEPOSIT_SILICA_SAND, name: "Vitrified Dune", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 16 },
-    SeamSpec { kind: DEPOSIT_SILICA_SAND, name: "Quartz-Blow Reach", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_ARID_OIL_BASIN, target_tiles: 14 },
-    // Ancient far-future salvage ruins
-    SeamSpec { kind: DEPOSIT_ANCIENT_SALVAGE, name: "Glass-Slag Vault", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_ARID_OIL_BASIN, target_tiles: 16 },
-    SeamSpec { kind: DEPOSIT_ANCIENT_SALVAGE, name: "Rebar-Spire Field", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_HIGHLAND_STONE, target_tiles: 14 },
-    SeamSpec { kind: DEPOSIT_ANCIENT_SALVAGE, name: "Precursor Conduit", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 13 },
+    // NW Corner (Fertile River Delta: rich clay, salt, limestone — NO iron/coal/copper/oil)
+    SeamSpec { kind: DEPOSIT_CLAY, name: "Ochre Claybank", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 18, x0: 22, y0: 22, x1: 74, y1: 74 },
+    SeamSpec { kind: DEPOSIT_CLAY, name: "Silt-Potter Flats", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 15, x0: 22, y0: 22, x1: 74, y1: 74 },
+    SeamSpec { kind: DEPOSIT_BRINE_SALT, name: "Delta Salt-Pan", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 16, x0: 22, y0: 22, x1: 74, y1: 74 },
+    SeamSpec { kind: DEPOSIT_BRINE_SALT, name: "Brine-Reed Marsh", primary_biome: BIOME_ALLUVIAL_PLAIN, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 14, x0: 22, y0: 22, x1: 74, y1: 74 },
+    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Tufa Terrace", primary_biome: BIOME_GRASSLAND_PASTURE, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 15, x0: 22, y0: 22, x1: 74, y1: 74 },
+    // NE Corner (Iron/Coal Highlands: rich iron_ore + coal + limestone — NO copper/oil)
+    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Rediron Ridge", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 18, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Rustvein Crag", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 16, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Ferric Escarpment", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 14, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Blackseam Hollow", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 20, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Anthracite Shelf", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 16, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Cinderbed Seam", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 14, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Chalkcliff Quarry", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 18, x0: 182, y0: 22, x1: 234, y1: 74 },
+    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Whitekarst Shelf", primary_biome: BIOME_HIGHLAND_STONE, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 14, x0: 182, y0: 22, x1: 234, y1: 74 },
+    // SW Corner (Forest/Copper Foothills: rich copper_ore + timber + limestone + clay — NO coal/oil/iron)
+    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Verdigris Cut", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 17, x0: 22, y0: 182, x1: 74, y1: 234 },
+    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Malachite Ledge", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 15, x0: 22, y0: 182, x1: 74, y1: 234 },
+    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Cuprite Hollow", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 14, x0: 22, y0: 182, x1: 74, y1: 234 },
+    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Marlstone Ridge", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 15, x0: 22, y0: 182, x1: 74, y1: 234 },
+    SeamSpec { kind: DEPOSIT_LIMESTONE, name: "Mosskarst Bench", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 13, x0: 22, y0: 182, x1: 74, y1: 234 },
+    SeamSpec { kind: DEPOSIT_CLAY, name: "Kiln-Mud Reach", primary_biome: BIOME_COASTAL_MARSH, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 14, x0: 22, y0: 182, x1: 74, y1: 234 },
+    // SE Corner (Oil/Salt/Salvage Basin: rich crude_oil + salvage_alloy + silica_sand + salt — NO iron/coal/copper)
+    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Pitchwell Basin", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 18, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Tar-Sump Flats", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 16, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Bitumen Arroyo", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 14, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_ANCIENT_SALVAGE, name: "Glass-Slag Vault", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_ARID_OIL_BASIN, target_tiles: 16, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_ANCIENT_SALVAGE, name: "Rebar-Spire Field", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_ARID_OIL_BASIN, target_tiles: 14, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_SILICA_SAND, name: "Vitrified Dune", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 16, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_SILICA_SAND, name: "Quartz-Blow Reach", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 14, x0: 182, y0: 182, x1: 234, y1: 234 },
+    SeamSpec { kind: DEPOSIT_BRINE_SALT, name: "Alkali Pan", primary_biome: BIOME_ARID_OIL_BASIN, alt_biome: BIOME_COASTAL_MARSH, target_tiles: 16, x0: 182, y0: 182, x1: 234, y1: 234 },
+    // Central Wilderness (contested high-value seams rewarding scouting & expansion!)
+    SeamSpec { kind: DEPOSIT_IRON_ORE, name: "Slag-Iron Spur", primary_biome: BIOME_GRASSLAND_PASTURE, alt_biome: BIOME_HIGHLAND_STONE, target_tiles: 16, x0: 102, y0: 102, x1: 154, y1: 154 },
+    SeamSpec { kind: DEPOSIT_COAL_SEAM, name: "Heartland Coalbed", primary_biome: BIOME_HARDWOOD_FOREST, alt_biome: BIOME_GRASSLAND_PASTURE, target_tiles: 16, x0: 102, y0: 102, x1: 154, y1: 154 },
+    SeamSpec { kind: DEPOSIT_COPPER_ORE, name: "Greenwire Vein", primary_biome: BIOME_GRASSLAND_PASTURE, alt_biome: BIOME_HARDWOOD_FOREST, target_tiles: 15, x0: 102, y0: 102, x1: 154, y1: 154 },
+    SeamSpec { kind: DEPOSIT_CRUDE_OIL_SEEP, name: "Blackseep Sink", primary_biome: BIOME_GRASSLAND_PASTURE, alt_biome: BIOME_ANCIENT_RUIN_FIELD, target_tiles: 15, x0: 102, y0: 102, x1: 154, y1: 154 },
+    SeamSpec { kind: DEPOSIT_ANCIENT_SALVAGE, name: "Precursor Conduit", primary_biome: BIOME_ANCIENT_RUIN_FIELD, alt_biome: BIOME_ALLUVIAL_PLAIN, target_tiles: 15, x0: 102, y0: 102, x1: 154, y1: 154 },
 ];
 
 /// Generate the contiguous 256x256 (16x16 chunk) Far-Future Living Earth world map deterministically.
@@ -120,49 +127,54 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             let detail_n = hash2d(seed, xi, yi, 0x3003);
             let ruin_n = fbm_2d(seed, xi, yi, 0x4004) as i32;
 
-            // NW & NE highland massifs
-            let nw_high = if xi < 108 && yi < 96 {
-                let dx = (108 - xi).min(90);
-                let dy = (96 - yi).min(80);
-                ((dx * dy) / 72).min(115)
+            // NE Iron/Coal highland massif (keep NW as fertile alluvial river delta!)
+            let ne_high = if xi > 136 && yi < 108 {
+                let dx = (xi - 136).min(104);
+                let dy = (108 - yi).min(92);
+                ((dx * dy) / 62).min(126)
             } else {
                 0
             };
-            let ne_high = if xi > 144 && yi < 100 {
-                let dx = (xi - 144).min(96);
-                let dy = (100 - yi).min(84);
-                ((dx * dy) / 74).min(118)
-            } else {
-                0
-            };
-            let north_ridge = if yi < 32 { (32 - yi) * 2 } else { 0 };
+            let north_ridge = if yi < 22 && xi > 118 { (22 - yi) * 2 } else { 0 };
 
-            // Southern coastal slope
-            let coast_line = 216 + ((elev_n - 128) / 11);
-            let south_drop = if yi > 188 { (yi - 188) * 2 } else { 0 };
+            // Southern coastal slope (recedes slightly in SE arid basin so SE corner stays dry basin)
+            let coast_base = if xi > 154 { 236 } else if xi < 96 { 228 } else { 216 };
+            let coast_line = coast_base + ((elev_n - 128) / 14);
+            let south_drop = if yi > 192 && xi <= 154 { (yi - 192) * 2 } else { 0 };
 
             // Base elevation 15..248
-            let base_elev = (72 + (elev_n - 128) / 2 + nw_high + ne_high + north_ridge - south_drop)
+            let base_elev = (72 + (elev_n - 128) / 2 + ne_high + north_ridge - south_drop)
                 .clamp(14, 246);
 
-            // SE arid far-future basin factor
-            let se_arid_score = if xi > 134 && yi > 106 && yi < coast_line {
-                let dx = (xi - 134).min(100);
-                let dy = (yi - 106).min(96);
-                (dx + dy) / 2 + (128 - moist_n) / 2
+            // SE arid far-future oil/salvage basin factor
+            let se_arid_score = if xi > 136 && yi > 122 && yi < coast_line {
+                let dx = (xi - 136).min(104);
+                let dy = (yi - 122).min(104);
+                (dx + dy) / 2 + (140 - moist_n) / 2
             } else {
                 0
             };
+
+            let nw_delta = xi < 104 && yi < 104;
+            let sw_forest = xi < 108 && yi > 144 && yi < coast_line;
 
             let biome = if yi >= coast_line {
                 BIOME_COASTAL_MARSH
-            } else if base_elev >= 155 {
+            } else if base_elev >= 150 {
                 BIOME_HIGHLAND_STONE
-            } else if se_arid_score > 72 {
-                if ruin_n > 158 {
+            } else if se_arid_score > 64 {
+                if ruin_n > 152 {
                     BIOME_ANCIENT_RUIN_FIELD
                 } else {
                     BIOME_ARID_OIL_BASIN
+                }
+            } else if sw_forest && moist_n > 72 {
+                BIOME_HARDWOOD_FOREST
+            } else if nw_delta && base_elev < 126 {
+                if moist_n > 96 {
+                    BIOME_ALLUVIAL_PLAIN
+                } else {
+                    BIOME_GRASSLAND_PASTURE
                 }
             } else if ruin_n > 202 && xi > 100 && yi > 80 && yi < 205 {
                 BIOME_ANCIENT_RUIN_FIELD
@@ -290,7 +302,7 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     let mut bfs_queue: VecDeque<(u16, u16)> = VecDeque::new();
 
     let river_specs: [(i32, i32, i32, u64); 3] = [
-        (52 + ((hash2d(seed, 1, 1, 0x5100) % 20) as i32), 14, 74, 0x5101),
+        (46 + ((hash2d(seed, 1, 1, 0x5100) % 14) as i32), 14, 62, 0x5101),
         (118 + ((hash2d(seed, 2, 2, 0x5200) % 24) as i32), 12, 128, 0x5202),
         (192 + ((hash2d(seed, 3, 3, 0x5300) % 22) as i32), 16, 178, 0x5303),
     ];
@@ -410,23 +422,25 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
         }
     }
 
-    // 3. Stamp 30 clustered geological ResourceSeams matching biomes
+    // 3. Stamp 32 asymmetric quadrant & central-wilderness geological ResourceSeams
     let mut seams: Vec<ResourceSeam> = Vec::with_capacity(SEAM_SPECS.len());
     for (idx, spec) in SEAM_SPECS.iter().enumerate() {
         let mut chosen: Option<(u16, u16)> = None;
+        let box_w = spec.x1.saturating_sub(spec.x0).max(1);
+        let box_h = spec.y1.saturating_sub(spec.y0).max(1);
 
-        // Pass 1: primary biome, well-spaced from same deposit kind
-        // Pass 2: alt biome
-        // Pass 3: any non-water tile fallback
+        // Pass 1: primary biome inside quadrant box, well-spaced from same deposit kind
+        // Pass 2: alt biome inside quadrant box
+        // Pass 3: any non-water tile inside quadrant box
         for pass in 0..3u8 {
-            for attempt in 0..90u64 {
+            for attempt in 0..120u64 {
                 let h = splitmix64(
                     seed ^ ((idx as u64).wrapping_mul(0x9E37_79B9))
                         ^ ((pass as u64) << 40)
                         ^ attempt.wrapping_mul(0xBF58_476D),
                 );
-                let cx = 14 + ((h & 0xFFFF) as u16 % (MAP_W - 28));
-                let cy = 14 + (((h >> 16) & 0xFFFF) as u16 % (MAP_H - 28));
+                let cx = spec.x0 + ((h & 0xFFFF) as u16 % box_w);
+                let cy = spec.y0 + (((h >> 16) & 0xFFFF) as u16 % box_h);
                 let b = map.get_biome(cx, cy);
                 if b == BIOME_RIVER_WATER {
                     continue;
@@ -439,7 +453,12 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
                 if !biome_ok {
                     continue;
                 }
-                let min_dist_sq: i32 = if pass < 2 { 16 * 16 } else { 8 * 8 };
+                let min_dist_sq: i32 = match pass {
+                    0 => 12 * 12,
+                    1 => 8 * 8,
+                    _ => 4 * 4,
+                };
+                let other_min_sq: i32 = if pass < 2 { 6 * 6 } else { 3 * 3 };
                 let too_close = seams.iter().any(|prev| {
                     let dx = prev.x as i32 - cx as i32;
                     let dy = prev.y as i32 - cy as i32;
@@ -447,7 +466,7 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
                     if prev.kind == spec.kind {
                         d2 < min_dist_sq
                     } else {
-                        d2 < 7 * 7
+                        d2 < other_min_sq
                     }
                 });
                 if too_close {
@@ -465,7 +484,7 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             continue;
         };
 
-        // Grow coherent multi-tile vein via deterministic walk
+        // Grow coherent multi-tile vein via deterministic walk clamped within its quadrant box
         let mut wx = sx as i32;
         let mut wy = sy as i32;
         let mut stamped_tiles: u16 = 0;
@@ -475,8 +494,8 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
             if stamped_tiles >= spec.target_tiles {
                 break;
             }
-            let tx = wx.clamp(4, MAP_W_I32 - 5) as u16;
-            let ty = wy.clamp(4, MAP_H_I32 - 5) as u16;
+            let tx = wx.clamp(spec.x0 as i32, spec.x1 as i32) as u16;
+            let ty = wy.clamp(spec.y0 as i32, spec.y1 as i32) as u16;
             if map.get_biome(tx, ty) != BIOME_RIVER_WATER
                 && map.get_deposit_kind(tx, ty) == DEPOSIT_NONE
             {
@@ -489,7 +508,6 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
                 richness_total += rich.max(105) as u32;
             }
             let dir_h = splitmix64(seed ^ ((idx as u64) << 16) ^ step.wrapping_mul(0x94D0_49BB));
-            // Pull back to center occasionally so vein stays clustered
             if step % 5 == 4 {
                 wx = sx as i32 + ((dir_h % 3) as i32 - 1);
                 wy = sy as i32 + (((dir_h >> 4) % 3) as i32 - 1);
@@ -520,8 +538,21 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
         }
     }
 
-    // 4. Place each Region's SettlementAnchor at well-spaced dry coordinates (24..=232)
+    // 4. Place each Region's SettlementAnchor at isolated 4-corner anchors (with central frontier wilds)
     let region_ids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+    let mut sovereign_set: BTreeSet<ActorId> = BTreeSet::new();
+    for a in world.graph.actors.values() {
+        if a.active && a.actor_kind == ActorKind::Sovereign {
+            sovereign_set.insert(a.id);
+        }
+    }
+    for &owner in world.graph.region_controller.values() {
+        if let Some(aid) = owner {
+            sovereign_set.insert(aid);
+        }
+    }
+    let sovereign_actors: Vec<ActorId> = sovereign_set.into_iter().collect();
+
     let (mut min_rx, mut max_rx) = (i32::MAX, i32::MIN);
     let (mut min_ry, mut max_ry) = (i32::MAX, i32::MIN);
     for &rid in &region_ids {
@@ -534,11 +565,76 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
     let span_x = (max_rx - min_rx).max(1);
     let span_y = (max_ry - min_ry).max(1);
 
+    // Precompute deterministic preferred coordinates:
+    // - When >= 2 sovereigns exist, isolate each sovereign in its own corner quadrant:
+    //   Actor 0 -> NW (44, 44), Actor 1 -> NE (212, 44), Actor 2 -> SW (44, 212), Actor 3 -> SE (212, 212),
+    //   extra sovereigns around perimeter; unclaimed frontier regions cluster in central wilds around (128, 128).
+    let mut pref_by_region: BTreeMap<RegionId, (i32, i32)> = BTreeMap::new();
+    if sovereign_actors.len() >= 2 {
+        const CORNER_ANCHORS: [(i32, i32); 8] = [
+            (44, 44),
+            (212, 44),
+            (44, 212),
+            (212, 212),
+            (128, 36),
+            (128, 220),
+            (36, 128),
+            (220, 128),
+        ];
+        for (a_idx, &aid) in sovereign_actors.iter().enumerate() {
+            let (ax, ay) = CORNER_ANCHORS[a_idx % CORNER_ANCHORS.len()];
+            let sx_dir: i32 = if ax < 128 { 1 } else { -1 };
+            let sy_dir: i32 = if ay < 128 { 1 } else { -1 };
+            let offsets: [(i32, i32); 6] = [
+                (0, 0),
+                (sx_dir * 36, -sy_dir * 6),
+                (-sx_dir * 6, sy_dir * 36),
+                (sx_dir * 36, sy_dir * 36),
+                (sx_dir * 68, 0),
+                (0, sy_dir * 68),
+            ];
+            let cap_rid = world.graph.actor_capital_region(aid);
+            let mut owned = world.graph.actor_regions(aid);
+            owned.sort_by_key(|&rid| (if Some(rid) == cap_rid { 0u8 } else { 1u8 }, rid));
+            for (t_idx, rid) in owned.into_iter().enumerate() {
+                let (ox, oy) = offsets[t_idx % offsets.len()];
+                pref_by_region.insert(
+                    rid,
+                    ((ax + ox).clamp(28, 228), (ay + oy).clamp(28, 228)),
+                );
+            }
+        }
+        const FRONTIER_SPOTS: [(i32, i32); 8] = [
+            (108, 108),
+            (148, 108),
+            (108, 148),
+            (148, 148),
+            (128, 84),
+            (128, 172),
+            (84, 128),
+            (172, 128),
+        ];
+        let mut f_idx = 0usize;
+        for &rid in &region_ids {
+            if !pref_by_region.contains_key(&rid) {
+                let (fx, fy) = FRONTIER_SPOTS[f_idx % FRONTIER_SPOTS.len()];
+                pref_by_region.insert(rid, (fx, fy));
+                f_idx += 1;
+            }
+        }
+    } else {
+        for &rid in &region_ids {
+            let reg = &world.graph.regions[&rid];
+            let pref_x = 34 + ((reg.coords.0 - min_rx) * 188) / span_x;
+            let pref_y = 34 + ((reg.coords.1 - min_ry) * 182) / span_y;
+            pref_by_region.insert(rid, (pref_x, pref_y));
+        }
+    }
+
     let mut settlements: Vec<SettlementAnchor> = Vec::with_capacity(region_ids.len());
     for (r_idx, &rid) in region_ids.iter().enumerate() {
         let reg = &world.graph.regions[&rid];
-        let pref_x = 34 + ((reg.coords.0 - min_rx) * 188) / span_x;
-        let pref_y = 34 + ((reg.coords.1 - min_ry) * 182) / span_y;
+        let (pref_x, pref_y) = pref_by_region.get(&rid).copied().unwrap_or((128, 128));
 
         let mut best_pos: Option<(u16, u16)> = None;
         let mut best_score = i32::MIN;
@@ -579,15 +675,15 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
 
                     let b = map.get_biome(gx as u16, gy as u16);
                     let dist_pref = (gx - pref_x).abs() + (gy - pref_y).abs();
-                    let biome_bonus = settlement_biome_affinity(&reg.biome_tag, b);
-                    let fert_bonus = (map.get_fertility(gx as u16, gy as u16) as i32) / 6;
+                    let biome_bonus = settlement_biome_affinity(&reg.biome_tag, b) / 2;
+                    let fert_bonus = (map.get_fertility(gx as u16, gy as u16) as i32) / 10;
                     let river_bonus = match river_dist[(gy as usize) * (MAP_W as usize) + (gx as usize)] {
-                        3..=6 => 22,
-                        7 => 10,
+                        3..=6 => 16,
+                        7 => 8,
                         _ => 0,
                     };
                     let tie_break = ((hash2d(seed, gx, gy, 0x7000 ^ (r_idx as u64)) & 7) as i32) - 3;
-                    let score = biome_bonus + fert_bonus + river_bonus - dist_pref * 2 + tie_break;
+                    let score = biome_bonus + fert_bonus + river_bonus - dist_pref * 4 + tie_break;
                     if score > best_score {
                         best_score = score;
                         best_pos = Some((gx as u16, gy as u16));
@@ -673,8 +769,9 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
         }
     }
 
-    // 7. Trace inter-city RoadCorridors for every Route (auto-placing Bridges over RiverWater!)
-    let mut corridors: Vec<RoadCorridor> = Vec::with_capacity(world.graph.routes.len());
+    // 7. Trace ONLY intra-faction home-corner RoadCorridors at Tick 0 (no pre-built inter-faction roads!).
+    world.built_corridors.clear();
+    let mut corridors: Vec<RoadCorridor> = Vec::new();
     for route in world.graph.routes.values() {
         let Some(a) = settlements.iter().find(|s| s.region_id == route.from_region) else {
             continue;
@@ -682,64 +779,48 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
         let Some(b) = settlements.iter().find(|s| s.region_id == route.to_region) else {
             continue;
         };
-
-        // Compute gentle deterministic curved midpoint
-        let mid_x = (a.x as i32 + b.x as i32) / 2;
-        let mid_y = (a.y as i32 + b.y as i32) / 2;
-        let dx = b.x as i32 - a.x as i32;
-        let dy = b.y as i32 - a.y as i32;
-        let h = splitmix64(seed ^ route.id.0.wrapping_mul(0xA11C_E001));
-        let bend = ((h % 13) as i32) - 6; // -6..+6 tiles lateral curve
-        let (px, py) = if dx.abs() >= dy.abs() {
-            (mid_x, (mid_y + bend).clamp(10, MAP_H_I32 - 11))
-        } else {
-            ((mid_x + bend).clamp(10, MAP_W_I32 - 11), mid_y)
-        };
-
-        let mut full_path: Vec<(u16, u16)> = Vec::new();
-        trace_4connected((a.x, a.y), (px as u16, py as u16), &mut full_path);
-        trace_4connected((px as u16, py as u16), (b.x, b.y), &mut full_path);
-        full_path.dedup();
-
-        let mut waypoints: Vec<(u16, u16)> = Vec::new();
-        let total_len = full_path.len();
-        for (i, &(tx, ty)) in full_path.iter().enumerate() {
-            let cur_s = map.get_structure(tx, ty);
-            let cur_b = map.get_biome(tx, ty);
-            let is_bridge = if cur_b == BIOME_RIVER_WATER {
-                map.set_structure(tx, ty, STRUCT_BRIDGE);
-                true
-            } else {
-                if !is_protected_civic_building(cur_s) {
-                    let near_town = i < 8 || i + 8 >= total_len;
-                    let road_struct = match route.route_kind {
-                        RouteKind::Canal if cur_s != STRUCT_PAVED_ROAD && cur_s != STRUCT_BRIDGE => {
-                            STRUCT_CANAL
-                        }
-                        RouteKind::Road => STRUCT_PAVED_ROAD,
-                        _ if near_town => STRUCT_PAVED_ROAD,
-                        _ => STRUCT_DIRT_PATH,
-                    };
-                    if cur_s == STRUCT_NONE || cur_s == STRUCT_DIRT_PATH {
-                        map.set_structure(tx, ty, road_struct);
-                    }
-                }
-                false
-            };
-
-            if i == 0 || i + 1 == total_len || i % 6 == 0 || is_bridge {
-                if waypoints.last().copied() != Some((tx, ty)) {
-                    waypoints.push((tx, ty));
+        if a.controller_actor.is_none() || a.controller_actor != b.controller_actor {
+            continue;
+        }
+        let corr = stamp_road_corridor_between(
+            &mut map,
+            seed ^ route.id.0.wrapping_mul(0xA11C_E001),
+            route.from_region,
+            (a.x, a.y),
+            route.to_region,
+            (b.x, b.y),
+            route.route_kind,
+        );
+        corridors.push(corr);
+        world.built_corridors.insert((route.from_region, route.to_region));
+        world.built_corridors.insert((route.to_region, route.from_region));
+    }
+    // Guarantee every multi-town faction has its home-corner towns connected at Tick 0
+    for &aid in &sovereign_actors {
+        let owned_anchors: Vec<(RegionId, u16, u16)> = settlements
+            .iter()
+            .filter(|s| s.controller_actor == Some(aid))
+            .map(|s| (s.region_id, s.x, s.y))
+            .collect();
+        if owned_anchors.len() >= 2 {
+            let (home_rid, hx, hy) = owned_anchors[0];
+            for &(other_rid, ox, oy) in &owned_anchors[1..] {
+                if !world.built_corridors.contains(&(home_rid, other_rid)) {
+                    let corr = stamp_road_corridor_between(
+                        &mut map,
+                        seed ^ home_rid.0.wrapping_mul(0xA11C_E001) ^ other_rid.0,
+                        home_rid,
+                        (hx, hy),
+                        other_rid,
+                        (ox, oy),
+                        RouteKind::Road,
+                    );
+                    corridors.push(corr);
+                    world.built_corridors.insert((home_rid, other_rid));
+                    world.built_corridors.insert((other_rid, home_rid));
                 }
             }
         }
-
-        corridors.push(RoadCorridor {
-            from_region: route.from_region,
-            to_region: route.to_region,
-            tiles: waypoints,
-            length: total_len.min(u16::MAX as usize) as u16,
-        });
     }
 
     // 8. Place 28 living LivestockHerds (12 DraftOxen, 10 WoolGoats, 6 MarshWaterfowl)
@@ -899,6 +980,110 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
 
     // 10. Seed citizen aptitudes, home world coords, initial workplaces, practiced skills & titles
     seed_uninitialized_citizens(world);
+
+    // 11. Initialize Fog of First Contact: each sovereign starts knowing ONLY its own regions & itself.
+    world.known_regions_by_actor.clear();
+    world.known_actors_by_actor.clear();
+    world.scout_parties.clear();
+    world.first_contacts.clear();
+    for &aid in &sovereign_actors {
+        let own_regs: BTreeSet<RegionId> = world.graph.actor_regions(aid).into_iter().collect();
+        world.known_regions_by_actor.insert(aid, own_regs);
+        let mut self_set = BTreeSet::new();
+        self_set.insert(aid);
+        world.known_actors_by_actor.insert(aid, self_set);
+    }
+}
+
+/// Trace and stamp a 4-connected road/canal corridor with river bridges directly onto `map`.
+pub fn stamp_road_corridor_between(
+    map: &mut ContiguousWorldMap,
+    bend_seed: u64,
+    from_region: RegionId,
+    from_xy: (u16, u16),
+    to_region: RegionId,
+    to_xy: (u16, u16),
+    route_kind: RouteKind,
+) -> RoadCorridor {
+    let mid_x = (from_xy.0 as i32 + to_xy.0 as i32) / 2;
+    let mid_y = (from_xy.1 as i32 + to_xy.1 as i32) / 2;
+    let dx = to_xy.0 as i32 - from_xy.0 as i32;
+    let dy = to_xy.1 as i32 - from_xy.1 as i32;
+    let h = splitmix64(bend_seed);
+    let bend = ((h % 13) as i32) - 6; // -6..+6 tiles lateral curve
+    let (px, py) = if dx.abs() >= dy.abs() {
+        (mid_x, (mid_y + bend).clamp(10, MAP_H_I32 - 11))
+    } else {
+        ((mid_x + bend).clamp(10, MAP_W_I32 - 11), mid_y)
+    };
+
+    let mut full_path: Vec<(u16, u16)> = Vec::new();
+    trace_4connected(from_xy, (px as u16, py as u16), &mut full_path);
+    trace_4connected((px as u16, py as u16), to_xy, &mut full_path);
+    full_path.dedup();
+
+    let mut waypoints: Vec<(u16, u16)> = Vec::new();
+    let total_len = full_path.len();
+    for (i, &(tx, ty)) in full_path.iter().enumerate() {
+        let cur_s = map.get_structure(tx, ty);
+        let cur_b = map.get_biome(tx, ty);
+        let is_bridge = if cur_b == BIOME_RIVER_WATER {
+            map.set_structure(tx, ty, STRUCT_BRIDGE);
+            true
+        } else {
+            if !is_protected_civic_building(cur_s) {
+                let near_town = i < 8 || i + 8 >= total_len;
+                let road_struct = match route_kind {
+                    RouteKind::Canal if cur_s != STRUCT_PAVED_ROAD && cur_s != STRUCT_BRIDGE => {
+                        STRUCT_CANAL
+                    }
+                    RouteKind::Road => STRUCT_PAVED_ROAD,
+                    _ if near_town => STRUCT_PAVED_ROAD,
+                    _ => STRUCT_DIRT_PATH,
+                };
+                if cur_s == STRUCT_NONE || cur_s == STRUCT_DIRT_PATH {
+                    map.set_structure(tx, ty, road_struct);
+                }
+            }
+            false
+        };
+
+        if i == 0 || i + 1 == total_len || i % 6 == 0 || is_bridge {
+            if waypoints.last().copied() != Some((tx, ty)) {
+                waypoints.push((tx, ty));
+            }
+        }
+    }
+
+    RoadCorridor {
+        from_region,
+        to_region,
+        tiles: waypoints,
+        length: total_len.min(u16::MAX as usize) as u16,
+    }
+}
+
+/// Stamp a new `RoadCorridor` between two settlements on `map` and record it in `map.corridors`.
+pub fn stamp_road_corridor(
+    map: &mut ContiguousWorldMap,
+    bend_seed: u64,
+    from_region: RegionId,
+    to_region: RegionId,
+    route_kind: RouteKind,
+) -> Option<RoadCorridor> {
+    let from_xy = map.settlement_anchor(from_region).map(|s| (s.x, s.y))?;
+    let to_xy = map.settlement_anchor(to_region).map(|s| (s.x, s.y))?;
+    let corr = stamp_road_corridor_between(
+        map,
+        bend_seed,
+        from_region,
+        from_xy,
+        to_region,
+        to_xy,
+        route_kind,
+    );
+    map.corridors.push(corr.clone());
+    Some(corr)
 }
 
 fn settlement_biome_affinity(biome_tag: &str, tile_biome: u8) -> i32 {
@@ -1365,7 +1550,7 @@ pub fn seed_uninitialized_citizens(world: &mut WorldState) {
             .map(|s| s.primary_aptitude)
             .unwrap_or(APT_WIT);
         let base_lvl = (((p.skill as u16) + (p.aptitudes.get(primary_apt) as u16)) / 2)
-            .clamp(18, 65) as u8;
+            .clamp(18, 38) as u8;
         p.set_skill_level(primary_skill_id, base_lvl);
 
         if !skill_ids.is_empty() {

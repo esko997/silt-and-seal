@@ -97,6 +97,19 @@ const state = {
   calloutsPrimed: false,
   meetCitizenIdx: 0,
   dfLayout: { cellW: 8, cellH: 14, offX: 0, offY: 0 },
+  langLibrary: {
+    open: false,
+    loading: false,
+    scope: "global",
+    kind: "",
+    onlyErrors: false,
+    model: "",
+    q: "",
+    data: null,
+    error: null,
+    knownModels: [],
+    searchTimer: null,
+  },
 };
 
 let isoViewport = null;
@@ -2900,6 +2913,37 @@ function renderWorldHoverCard(feature, transient = false) {
         <div>${esc(sk.summary || "Battle at chokepoint.")}</div>
         <div>Site: <b>(${Math.round(sk.x ?? 0)}, ${Math.round(sk.y ?? 0)})</b>${!transient ? ` · <button type="button" class="jump-link" id="btn-wm-fc-war">[⚔ Open WAR Tab]</button>` : ""}</div>
       </div>`;
+  } else if (feature.kind === "scout" && feature.scout) {
+    const sc = feature.scout;
+    const stLbl = String(sc.status || "exploring").toUpperCase();
+    const faction = sc.actor_id != null ? actorShortName(sc.actor_id) : "Frontier";
+    const origin = sc.origin_region_id != null ? regionName(sc.origin_region_id) : "Wilderness";
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:${esc(feature.color || "#f0c451")}"></span>
+        <span class="wm-fc-title">🧭 ${esc(faction)} Scout #${fmtInt(sc.id ?? 0)}</span>
+        <span class="wm-fc-tag">${esc(stLbl)}</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>Origin: <b>${esc(origin)}</b> · Discoveries: <b>${fmtInt(sc.discoveries ?? 0)}</b></div>
+        <div>Pos: <b>(${Math.round(sc.x ?? 0)}, ${Math.round(sc.y ?? 0)})</b> → Target: <b>(${Math.round(sc.target_x ?? sc.x ?? 0)}, ${Math.round(sc.target_y ?? sc.y ?? 0)})</b></div>
+      </div>`;
+  } else if (feature.kind === "first_contact" && feature.contact) {
+    const fc = feature.contact;
+    const nameA = fc.actor_a_name || actorShortName(fc.actor_a);
+    const nameB = fc.actor_b_name || actorShortName(fc.actor_b);
+    el.innerHTML = `
+      <div class="wm-fc-head">
+        <span class="wm-fc-dot" style="background:#f0c451"></span>
+        <span class="wm-fc-title">★ First Contact · ${esc(nameA)} ↔ ${esc(nameB)}</span>
+        <span class="wm-fc-tag">T${esc(fc.tick ?? "?")}</span>
+        ${!transient ? `<button type="button" class="wm-fc-close" id="btn-wm-fc-close" title="Close">✕</button>` : ""}
+      </div>
+      <div class="wm-fc-body">
+        <div>${esc(fc.summary || "Historic first contact between isolated civilizations.")}</div>
+        <div>Beacon: <b>(${Math.round(fc.x ?? 0)}, ${Math.round(fc.y ?? 0)})</b>${fc.discovered_region_id != null ? ` · Region: <b>${esc(regionName(fc.discovered_region_id))}</b>` : ""}</div>
+      </div>`;
   }
 
   const warBtn = $("btn-wm-fc-war");
@@ -3039,6 +3083,38 @@ function ensureWorldViewport() {
             `<span class="hb-name">⚔ Skirmish T${esc(sk.tick ?? "?")}</span>` +
             `${sk.terrain_note ? ` · <b>${esc(sk.terrain_note)}</b>` : ""}` +
             `${sk.summary ? ` · ${esc(sk.summary)}` : ""}`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "scout" && hit.scout) {
+        const sc = hit.scout;
+        const faction = sc.actor_id != null ? actorShortName(sc.actor_id) : "Frontier";
+        const stLbl = String(sc.status || "exploring").toUpperCase();
+        if (!state.worldFeatureCard) {
+          renderWorldHoverCard({ kind: "scout", scout: sc, color: actorColor(sc.actor_id) }, true);
+        }
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">🧭 ${esc(faction)} Scout #${fmtInt(sc.id ?? 0)}</span>` +
+            ` · <b>${esc(stLbl)}</b> · (${Math.round(sc.x ?? 0)}, ${Math.round(sc.y ?? 0)}) → (${Math.round(sc.target_x ?? sc.x ?? 0)}, ${Math.round(sc.target_y ?? sc.y ?? 0)})` +
+            ` · Discoveries: <b>${fmtInt(sc.discoveries ?? 0)}</b>` +
+            `<span style="color:var(--dim)"> · click to pin</span>`;
+        }
+        return;
+      }
+
+      if (hit?.kind === "first_contact" && hit.contact) {
+        const fc = hit.contact;
+        const nameA = fc.actor_a_name || actorShortName(fc.actor_a);
+        const nameB = fc.actor_b_name || actorShortName(fc.actor_b);
+        if (!state.worldFeatureCard) renderWorldHoverCard({ kind: "first_contact", contact: fc }, true);
+        if (bar) {
+          bar.innerHTML =
+            `<span class="hb-name">★ FIRST CONTACT · T${esc(fc.tick ?? "?")}</span>` +
+            ` · <b>${esc(nameA)} ↔ ${esc(nameB)}</b>` +
+            `${fc.summary ? ` · ${esc(fc.summary)}` : ""}` +
+            `<span style="color:var(--dim)"> · click to pin</span>`;
         }
         return;
       }
@@ -6992,6 +7068,10 @@ window.addEventListener("keydown", (ev) => {
   const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 
   if (ev.key === "Escape") {
+    if (isLangLibraryOpen()) {
+      closeLangLibrary();
+      return;
+    }
     if (window.SiltFinder?.isOpen?.()) {
       window.SiltFinder.close();
       return;
@@ -7190,6 +7270,9 @@ if ($("btn-cinema-follow")) {
 if ($("btn-open-tale")) {
   $("btn-open-tale").onclick = () => window.SiltTale?.open();
 }
+if ($("btn-lang-library")) {
+  $("btn-lang-library").onclick = () => openLangLibrary();
+}
 if ($("btn-open-tour")) {
   $("btn-open-tour").onclick = () => openTour(0);
 }
@@ -7340,6 +7423,418 @@ initOnboarding({
   },
 });
 
+// === Cross-Civ [📚 LANG] SiltLang Program Library Modal ===
+function isLangLibraryOpen() {
+  const modal = $("lang-library-modal");
+  return Boolean(modal && !modal.hidden && state.langLibrary.open);
+}
+
+function updateLangLibraryControls() {
+  const ll = state.langLibrary;
+  const gBtn = $("btn-lang-scope-global");
+  const wBtn = $("btn-lang-scope-world");
+  if (gBtn) gBtn.classList.toggle("active", ll.scope !== "world");
+  if (wBtn) wBtn.classList.toggle("active", ll.scope === "world");
+
+  const chipsWrap = $("lang-kind-chips");
+  if (chipsWrap) {
+    for (const btn of chipsWrap.querySelectorAll("button")) {
+      if (btn.dataset.langErrors === "true") {
+        btn.classList.toggle("active", Boolean(ll.onlyErrors));
+      } else {
+        const k = btn.dataset.langKind ?? "";
+        const isActive = k === "" ? (ll.kind === "" && !ll.onlyErrors) : ll.kind === k;
+        btn.classList.toggle("active", isActive);
+      }
+    }
+  }
+
+  const sel = $("lang-model-filter");
+  if (sel) sel.value = ll.model || "";
+  const inp = $("lang-search-input");
+  if (inp && document.activeElement !== inp) inp.value = ll.q || "";
+}
+
+function syncLangModelSelect(byModel) {
+  const sel = $("lang-model-filter");
+  if (!sel) return;
+  const ll = state.langLibrary;
+  const merged = new Set(ll.knownModels || []);
+  for (const row of byModel || []) {
+    if (row?.model) merged.add(String(row.model));
+  }
+  if (ll.model) merged.add(ll.model);
+  ll.knownModels = [...merged].sort((a, b) => a.localeCompare(b));
+
+  const prevVal = ll.model || "";
+  sel.innerHTML =
+    `<option value="">All Models</option>` +
+    ll.knownModels
+      .map((m) => `<option value="${esc(m)}">${esc(m)}</option>`)
+      .join("");
+  sel.value = prevVal;
+}
+
+function renderLangAnalytics(data) {
+  const el = $("lang-analytics");
+  if (!el) return;
+  const ll = state.langLibrary;
+
+  if (ll.loading && !data) {
+    el.innerHTML = `<div class="empty-hint">Querying SiltLang program corpus…</div>`;
+    return;
+  }
+  if (ll.error && !data) {
+    el.innerHTML = `<div class="lang-err-banner">Failed to load SiltLang library: ${esc(ll.error)}</div>`;
+    return;
+  }
+  if (!data) {
+    el.innerHTML = `<div class="empty-hint">No SiltLang telemetry recorded yet.</div>`;
+    return;
+  }
+
+  const total = Number(data.total_recorded ?? 0);
+  const worlds = Number(data.total_worlds ?? 0);
+  const okTotal = Number(data.total_ok ?? 0);
+  const errTotal = Number(data.total_errors ?? 0);
+  const denom = okTotal + errTotal;
+  const passRate = denom > 0 ? ((okTotal / denom) * 100).toFixed(1) : (total > 0 ? "100.0" : "—");
+  const passCls = denom === 0 ? "mid" : (okTotal / denom) >= 0.9 ? "ok" : (okTotal / denom) >= 0.75 ? "warn" : "crit";
+
+  const byModel = Array.isArray(data.by_model) ? data.by_model : [];
+  const topErrors = Array.isArray(data.top_errors) ? data.top_errors : [];
+  const topVerbs = Array.isArray(data.top_verbs) ? data.top_verbs : [];
+  const topColls = Array.isArray(data.top_collections) ? data.top_collections : [];
+
+  const summaryHtml = `
+    <div class="lang-summary-pills">
+      <div class="lang-stat-pill">
+        <span class="lang-stat-lbl">TOTAL PROGRAMS</span>
+        <span class="lang-stat-val">${fmtInt(total)}</span>
+      </div>
+      <div class="lang-stat-pill">
+        <span class="lang-stat-lbl">WORLDS</span>
+        <span class="lang-stat-val">${fmtInt(worlds)}</span>
+      </div>
+      <div class="lang-stat-pill sem-${passCls}">
+        <span class="lang-stat-lbl">PASS RATE</span>
+        <span class="lang-stat-val">${passRate === "—" ? "—" : `${passRate}%`}</span>
+      </div>
+      <div class="lang-stat-pill ${errTotal > 0 ? "sem-crit" : "sem-ok"}">
+        <span class="lang-stat-lbl">ERRORS</span>
+        <span class="lang-stat-val">${fmtInt(errTotal)}</span>
+      </div>
+    </div>`;
+
+  const modelRowsHtml = byModel.length
+    ? byModel
+        .map((m) => {
+          const mName = String(m.model || "unknown");
+          const errRate = Number(m.error_rate_pct ?? 0);
+          const rateCls = errRate <= 5 ? "sem-ok" : errRate <= 20 ? "sem-warn" : "sem-crit";
+          const isSelected = ll.model === mName;
+          return `
+            <tr class="lang-model-row${isSelected ? " active" : ""}" data-lang-pick-model="${esc(mName)}" title="Click to filter by ${esc(mName)}">
+              <td class="lang-model-cell">${esc(mName)}</td>
+              <td>${fmtInt(m.total ?? 0)}</td>
+              <td class="sem-ok">${fmtInt(m.ok_programs ?? 0)}</td>
+              <td class="${(m.err_programs ?? 0) > 0 ? "sem-crit" : "muted"}">${fmtInt(m.err_programs ?? 0)}</td>
+              <td class="${rateCls}">${errRate.toFixed(1)}%</td>
+              <td>${fmtInt(m.fsm_count ?? 0)}</td>
+              <td>${fmtInt(m.policy_count ?? 0)}</td>
+            </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="7" class="muted">No model telemetry in current scope.</td></tr>`;
+
+  const errorsHtml = topErrors.length
+    ? topErrors
+        .slice(0, 10)
+        .map((e) => {
+          const lbl = String(e.label || "error");
+          const active = ll.q === lbl && ll.onlyErrors;
+          const shortLbl = lbl.length > 52 ? `${lbl.slice(0, 51)}…` : lbl;
+          return `<button type="button" class="lang-err-chip${active ? " active" : ""}" data-lang-err-filter="${esc(lbl)}" title="Click to filter programs matching: ${esc(lbl)}"><span class="lang-chip-text">${esc(shortLbl)}</span><span class="lang-chip-cnt">×${fmtInt(e.count ?? 0)}</span></button>`;
+        })
+        .join("")
+    : `<span class="muted">Zero syntax or runtime errors in this slice.</span>`;
+
+  const verbsHtml = topVerbs.length
+    ? topVerbs
+        .slice(0, 12)
+        .map((v) => {
+          const lbl = String(v.label || "");
+          const active = ll.q === lbl;
+          return `<button type="button" class="lang-token-pill lang-verb-pill${active ? " active" : ""}" data-lang-token-filter="${esc(lbl)}" title="Filter by verb ${esc(lbl)}">! ${esc(lbl)} <span>${fmtInt(v.count ?? 0)}</span></button>`;
+        })
+        .join("")
+    : `<span class="muted">—</span>`;
+
+  const collsHtml = topColls.length
+    ? topColls
+        .slice(0, 12)
+        .map((c) => {
+          const lbl = String(c.label || "");
+          const active = ll.q === lbl;
+          return `<button type="button" class="lang-token-pill lang-coll-pill${active ? " active" : ""}" data-lang-token-filter="${esc(lbl)}" title="Filter by collection ${esc(lbl)}">${esc(lbl)} <span>${fmtInt(c.count ?? 0)}</span></button>`;
+        })
+        .join("")
+    : `<span class="muted">—</span>`;
+
+  el.innerHTML = `
+    ${summaryHtml}
+    <div class="lang-analytics-grid">
+      <div class="lang-panel">
+        <div class="lang-panel-head">PER-MODEL RELIABILITY</div>
+        <div class="lang-table-wrap">
+          <table class="lang-model-table">
+            <thead>
+              <tr>
+                <th>Model</th>
+                <th>Total</th>
+                <th>OK</th>
+                <th>Err</th>
+                <th>Error %</th>
+                <th>FSMs</th>
+                <th>Policies</th>
+              </tr>
+            </thead>
+            <tbody>${modelRowsHtml}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="lang-panel lang-chips-panel">
+        <div class="lang-panel-head">TOP SYNTAX / RUNTIME ERRORS <span class="muted">(click to filter)</span></div>
+        <div class="lang-chip-list">${errorsHtml}</div>
+        <div class="lang-panel-head lang-sub-head">TOP VERBS &amp; COLLECTIONS</div>
+        <div class="lang-chip-list">${verbsHtml}${collsHtml}</div>
+      </div>
+    </div>`;
+
+  for (const row of el.querySelectorAll("[data-lang-pick-model]")) {
+    row.onclick = () => {
+      const m = row.dataset.langPickModel || "";
+      state.langLibrary.model = state.langLibrary.model === m ? "" : m;
+      updateLangLibraryControls();
+      fetchSiltLangLibrary();
+    };
+  }
+  for (const chip of el.querySelectorAll("[data-lang-err-filter]")) {
+    chip.onclick = () => {
+      const errTxt = chip.dataset.langErrFilter || "";
+      if (state.langLibrary.q === errTxt && state.langLibrary.onlyErrors) {
+        state.langLibrary.q = "";
+        state.langLibrary.onlyErrors = false;
+      } else {
+        state.langLibrary.q = errTxt;
+        state.langLibrary.onlyErrors = true;
+      }
+      const inp = $("lang-search-input");
+      if (inp) inp.value = state.langLibrary.q;
+      updateLangLibraryControls();
+      fetchSiltLangLibrary();
+    };
+  }
+  for (const pill of el.querySelectorAll("[data-lang-token-filter]")) {
+    pill.onclick = () => {
+      const tok = pill.dataset.langTokenFilter || "";
+      state.langLibrary.q = state.langLibrary.q === tok ? "" : tok;
+      const inp = $("lang-search-input");
+      if (inp) inp.value = state.langLibrary.q;
+      updateLangLibraryControls();
+      fetchSiltLangLibrary();
+    };
+  }
+}
+
+function renderLangProgramList(data) {
+  const el = $("lang-program-list");
+  if (!el) return;
+  const ll = state.langLibrary;
+
+  if (ll.loading && !data) {
+    el.innerHTML = `<div class="empty-hint">Loading SiltLang programs…</div>`;
+    return;
+  }
+  if (ll.error && !data) {
+    el.innerHTML = `<div class="empty-hint">Unable to query /v1/spectator/siltlang-library (${esc(ll.error)}).</div>`;
+    return;
+  }
+
+  const programs = Array.isArray(data?.programs) ? data.programs : [];
+  if (!programs.length) {
+    el.innerHTML = `<div class="empty-hint">No SiltLang programs match the current filters.</div>`;
+    return;
+  }
+
+  el.innerHTML = programs
+    .map((prog) => {
+      const rawKind = String(prog.kind || "exec").toLowerCase();
+      const kindCls =
+        rawKind === "fsm" ? "kind-fsm" : rawKind === "policy" ? "kind-policy" : "kind-exec";
+      const kindLabel =
+        rawKind === "fsm" ? "FSM" : rawKind === "policy" ? "POLICY" : "EXEC";
+      const errCount = Number(prog.err_count ?? 0);
+      const okCount = Number(prog.ok_count ?? 0);
+      const hasErr = errCount > 0 || Boolean(prog.first_error);
+      const trig = Number(prog.trigger_count ?? 0);
+      const showFired = rawKind === "fsm" || rawKind === "policy" || trig > 0;
+      const actColor = prog.actor_id != null ? actorColor(prog.actor_id) : "var(--ochre)";
+      const actorDisp = prog.actor_name || (prog.actor_id != null ? actorShortName(prog.actor_id) : "Unknown");
+      const nameHtml = prog.name ? `<span class="lang-prog-name">${esc(prog.name)}</span>` : "";
+      const modelHtml = prog.model
+        ? `<span class="lang-model-pill" title="${esc(prog.model)}">${esc(prog.model)}</span>`
+        : "";
+      const worldTick = `${prog.world_id || "world"} · T${prog.tick ?? "?"}`;
+      const statusPill = hasErr
+        ? `<span class="lang-status-pill is-err">ERR${errCount > 1 ? ` ×${errCount}` : ""}</span>`
+        : `<span class="lang-status-pill is-ok">OK${okCount > 1 ? ` ×${okCount}` : ""}</span>`;
+      const firedPill = showFired
+        ? `<span class="lang-fired-pill">fired ×${fmtInt(trig)}</span>`
+        : "";
+      const errBanner = hasErr
+        ? `<div class="lang-err-banner">⚠ ${esc(prog.first_error || `${errCount} statement error(s)`)}</div>`
+        : "";
+      const verbs = Array.isArray(prog.verbs_used) ? prog.verbs_used : [];
+      const colls = Array.isArray(prog.collections_used) ? prog.collections_used : [];
+      const footTags = [...colls.map((c) => `<span class="lang-meta-chip coll">${esc(c)}</span>`), ...verbs.map((v) => `<span class="lang-meta-chip verb">! ${esc(v)}</span>`)];
+      const footHtml = footTags.length ? `<div class="lang-card-foot">${footTags.join("")}</div>` : "";
+
+      return `
+        <article class="lang-program-card${hasErr ? " has-error" : ""}">
+          <div class="lang-card-head">
+            <div class="lang-card-left">
+              <span class="lang-kind-badge ${kindCls}">${kindLabel}</span>
+              ${nameHtml}
+              <span class="lang-actor-name" style="color:${esc(actColor)}">${esc(actorDisp)}</span>
+              ${modelHtml}
+            </div>
+            <div class="lang-card-right">
+              <span class="lang-world-tick">${esc(worldTick)}</span>
+              ${firedPill}
+              ${statusPill}
+            </div>
+          </div>
+          <pre class="lang-code"><code>${esc(prog.source || "")}</code></pre>
+          ${errBanner}
+          ${footHtml}
+        </article>`;
+    })
+    .join("");
+}
+
+async function fetchSiltLangLibrary() {
+  const ll = state.langLibrary;
+  ll.loading = true;
+  ll.error = null;
+  if (!ll.data) {
+    renderLangAnalytics(null);
+    renderLangProgramList(null);
+  }
+
+  const params = new URLSearchParams();
+  params.set("scope", ll.scope === "world" ? "world" : "global");
+  if (ll.kind) params.set("kind", ll.kind);
+  if (ll.model) params.set("model", ll.model);
+  params.set("only_errors", ll.onlyErrors ? "true" : "false");
+  if (ll.q) params.set("q", ll.q);
+
+  try {
+    const data = await apiGet(`/v1/spectator/siltlang-library?${params.toString()}`);
+    ll.data = data;
+    ll.loading = false;
+    syncLangModelSelect(data?.by_model || []);
+    renderLangAnalytics(data);
+    renderLangProgramList(data);
+  } catch (err) {
+    ll.loading = false;
+    ll.error = err?.message || String(err);
+    renderLangAnalytics(ll.data);
+    renderLangProgramList(ll.data);
+  }
+}
+
+function openLangLibrary() {
+  const modal = $("lang-library-modal");
+  if (!modal) return;
+  state.langLibrary.open = true;
+  modal.hidden = false;
+  updateLangLibraryControls();
+  fetchSiltLangLibrary();
+}
+
+function closeLangLibrary() {
+  const modal = $("lang-library-modal");
+  if (modal) modal.hidden = true;
+  state.langLibrary.open = false;
+}
+
+if ($("btn-lang-close")) {
+  $("btn-lang-close").onclick = () => closeLangLibrary();
+}
+if ($("lang-library-modal")) {
+  $("lang-library-modal").addEventListener("click", (ev) => {
+    if (ev.target === $("lang-library-modal")) closeLangLibrary();
+  });
+}
+if ($("btn-lang-scope-global")) {
+  $("btn-lang-scope-global").onclick = () => {
+    state.langLibrary.scope = "global";
+    updateLangLibraryControls();
+    fetchSiltLangLibrary();
+  };
+}
+if ($("btn-lang-scope-world")) {
+  $("btn-lang-scope-world").onclick = () => {
+    state.langLibrary.scope = "world";
+    updateLangLibraryControls();
+    fetchSiltLangLibrary();
+  };
+}
+if ($("lang-kind-chips")) {
+  for (const chip of $("lang-kind-chips").querySelectorAll("button")) {
+    chip.onclick = () => {
+      if (chip.dataset.langErrors === "true") {
+        state.langLibrary.onlyErrors = !state.langLibrary.onlyErrors;
+      } else {
+        const k = chip.dataset.langKind ?? "";
+        if (k === "") {
+          state.langLibrary.kind = "";
+          state.langLibrary.onlyErrors = false;
+        } else {
+          state.langLibrary.kind = state.langLibrary.kind === k ? "" : k;
+        }
+      }
+      updateLangLibraryControls();
+      fetchSiltLangLibrary();
+    };
+  }
+}
+if ($("lang-model-filter")) {
+  $("lang-model-filter").onchange = (ev) => {
+    state.langLibrary.model = ev.target.value || "";
+    updateLangLibraryControls();
+    fetchSiltLangLibrary();
+  };
+}
+if ($("lang-search-input")) {
+  $("lang-search-input").oninput = (ev) => {
+    state.langLibrary.q = ev.target.value.trim();
+    clearTimeout(state.langLibrary.searchTimer);
+    state.langLibrary.searchTimer = setTimeout(() => fetchSiltLangLibrary(), 220);
+  };
+  $("lang-search-input").onkeydown = (ev) => {
+    if (ev.key === "Enter") {
+      clearTimeout(state.langLibrary.searchTimer);
+      state.langLibrary.q = ev.target.value.trim();
+      fetchSiltLangLibrary();
+    }
+  };
+}
+if ($("btn-lang-refresh")) {
+  $("btn-lang-refresh").onclick = () => fetchSiltLangLibrary();
+}
+
 // === Public Hook for Valley Chronicle Storybook (web/tale.js) ===
 window.__SILT_STATE__ = state;
 window.SiltApp = {
@@ -7350,6 +7845,7 @@ window.SiltApp = {
   openWorkplace: (workplaceId) => selectWorkplace(workplaceId, { fly: true }),
   openTechTab: () => openTechTab(),
   openWarTab: () => openWarTab(),
+  openLangLibrary: () => openLangLibrary(),
   getChunkWorkplaces: () => worldViewport?.chunkWorkplaces || [],
   getApiHeaders: () => {
     const headers = {};

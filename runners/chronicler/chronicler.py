@@ -44,9 +44,9 @@ factions, citizens, technologies, pathogens, battles, or numbers that are not in
 alongside physical tech breakthroughs, power grids, ideological drift, levies/supply convoys, ecology, \
 or steward diplomacy.
 - ANTI-BOILERPLATE: Avoid repetitive "harvest failed again" / "grain shortages loom" phrasing \
-unless a genuine new famine crisis occurred in this exact window. Spotlight inventions & blueprints, \
-power grids, guilds, ideologies, conscription & chokepoint skirmishes, ecology, civic works, Codex-Chips, \
-and personal human stories.
+unless a genuine new famine crisis occurred in this exact window. Spotlight wilderness scouting & \
+historic First Contacts, inventions & blueprints, power grids, guilds, ideologies, conscription & \
+chokepoint skirmishes, ecology, civic works, Codex-Chips, and personal human stories.
 - DO NOT repeat or closely paraphrase the headlines or framing of the previous dispatches listed \
 in PREVIOUS DISPATCH HEADLINES.
 - Respond with STRICT JSON ONLY matching this exact schema (no prose before or after):
@@ -58,7 +58,7 @@ in PREVIOUS DISPATCH HEADLINES.
   "tags": ["tech", "civic"]
 }
 - `spotlight_region` must be one of the exact region IDs listed in VALID REGIONS (e.g. "e1") or null.
-- `tags` must be 1-4 short lowercase topic tags (e.g. "tech", "power", "guild", "ideology", "levy", "skirmish", "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
+- `tags` must be 1-4 short lowercase topic tags (e.g. "exploration", "first_contact", "tech", "power", "guild", "ideology", "levy", "skirmish", "ecology", "outbreak", "civic", "festival", "sect", "scar", "codex", "intrigue", "mutiny", "exile", "finance", "refugees", "war", "diplomacy", "famine").
 """
 
 
@@ -724,6 +724,47 @@ def fetch_window_dossier(
             for sk in skirms[-4:]:
                 lines.append(
                     f"- [skirmish t{sk.get('tick', '?')}] {sk.get('terrain_note', '?')}: {sk.get('summary', '')}"
+                )
+
+    # v2.1 Wilderness Scouting & Historic First Contacts
+    try:
+        wm_overview = api_request(f"{base}/v1/spectator/worldmap/overview", token=gm_token, timeout=15.0)
+    except Exception:
+        wm_overview = {}
+    if isinstance(wm_overview, dict):
+        scouts = wm_overview.get("scouts") or []
+        first_contacts = wm_overview.get("first_contacts") or []
+        if first_contacts or scouts:
+            lines.append("")
+            lines.append("FIRST CONTACTS & WILDERNESS SCOUTING:")
+            for fc in first_contacts[-8:]:
+                if not isinstance(fc, dict):
+                    continue
+                name_a = fc.get("actor_a_name") or actor_names.get(fc.get("actor_a"), f"e{fc.get('actor_a', '?')}")
+                name_b = fc.get("actor_b_name") or actor_names.get(fc.get("actor_b"), f"e{fc.get('actor_b', '?')}")
+                drid = fc.get("discovered_region_id")
+                dr_note = ""
+                if drid is not None:
+                    dr_int = parse_spotlight_region(drid, valid_region_ids)
+                    dr_name = region_names.get(dr_int, f"e{drid}") if dr_int is not None else f"e{drid}"
+                    dr_note = f" near {dr_name}"
+                summary = str(fc.get("summary") or "").strip()
+                lines.append(
+                    f"- [FIRST CONTACT t{fc.get('tick', '?')}] {name_a} <-> {name_b} "
+                    f"at ({fc.get('x', '?')}, {fc.get('y', '?')}){dr_note}"
+                    f"{f': {summary}' if summary else ''}"
+                )
+            for sc in scouts[:10]:
+                if not isinstance(sc, dict):
+                    continue
+                aname = actor_names.get(sc.get("actor_id"), f"e{sc.get('actor_id', '?')}")
+                orid = sc.get("origin_region_id")
+                or_int = parse_spotlight_region(orid, valid_region_ids) if orid is not None else None
+                orname = region_names.get(or_int, f"e{orid}") if or_int is not None else (f"e{orid}" if orid is not None else "frontier")
+                lines.append(
+                    f"- [scout #{sc.get('id', '?')}] {aname} from {orname} ({sc.get('status', '?')}): "
+                    f"at ({sc.get('x', '?')}, {sc.get('y', '?')}) -> ({sc.get('target_x', '?')}, {sc.get('target_y', '?')}), "
+                    f"discoveries={sc.get('discoveries', 0)}"
                 )
 
     # Physical Codex-Chips in archives

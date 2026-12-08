@@ -1,7 +1,7 @@
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 fn push_workplace_log(wp: &mut Workplace, entry: String) {
     wp.recent_log.push(entry);
@@ -26,20 +26,20 @@ fn deposit_to_material(kind: u8) -> Option<MaterialKind> {
     }
 }
 
-/// Inspect local seams (within 42 tiles), nearby biomes/vegetation, herds, and workplaces
-/// to determine which physical materials are locally accessible to a settlement.
-pub fn local_available_materials(world: &WorldState, rid: RegionId) -> BTreeSet<MaterialKind> {
+/// Inspect strictly local seams (within 44 tiles), nearby biomes/vegetation, herds, and workplaces
+/// for a single settlement without cross-corridor trade.
+fn raw_local_materials(world: &WorldState, rid: RegionId) -> BTreeSet<MaterialKind> {
     let mut mats = BTreeSet::new();
 
     if let Some(anchor) = world.worldmap.settlement_anchor(rid) {
         let ax = anchor.x as i32;
         let ay = anchor.y as i32;
 
-        // 1. Geological resource seams within 42 tiles or assigned to this region
+        // 1. Geological resource seams strictly within 44 tiles (enforces corner scarcity!)
         for seam in &world.worldmap.seams {
             let dx = seam.x as i32 - ax;
             let dy = seam.y as i32 - ay;
-            if seam.nearest_region == Some(rid) || dx * dx + dy * dy <= 42 * 42 {
+            if dx * dx + dy * dy <= 44 * 44 {
                 if let Some(m) = deposit_to_material(seam.kind) {
                     mats.insert(m);
                 }
@@ -114,7 +114,8 @@ pub fn local_available_materials(world: &WorldState, rid: RegionId) -> BTreeSet<
         }
     }
 
-    // 4. Local workplaces guarantee access to their handled raw materials
+    // 4. Local non-ore workplaces provide access to renewable/quarried local materials.
+    //    Strategic ores (Iron, Copper, Coal) MUST come from real seams within 44 tiles or trade!
     for wp in &world.workplaces {
         if wp.region_id != rid {
             continue;
@@ -128,9 +129,6 @@ pub fn local_available_materials(world: &WorldState, rid: RegionId) -> BTreeSet<
             }
             WorkplaceKind::Kiln => {
                 mats.insert(MaterialKind::Clay);
-            }
-            WorkplaceKind::MineShaft | WorkplaceKind::Foundry => {
-                mats.insert(MaterialKind::Iron);
             }
             WorkplaceKind::OilDerrick => {
                 mats.insert(MaterialKind::CrudeOil);
@@ -146,6 +144,215 @@ pub fn local_available_materials(world: &WorldState, rid: RegionId) -> BTreeSet<
     }
 
     mats
+}
+
+/// Inspect strictly local seams (within 44 tiles) PLUS materials accessible from settlements
+/// connected by a physically built corridor (`world.built_corridors`) or active trade with a
+/// contacted realm (`world.actor_knows_actor`).
+pub fn local_available_materials(world: &WorldState, rid: RegionId) -> BTreeSet<MaterialKind> {
+    let mut mats = raw_local_materials(world, rid);
+    let my_owner = world.graph.region_controller.get(&rid).copied().flatten();
+
+    // BFS across built_corridors through owned or contacted-actor regions
+    if !world.built_corridors.is_empty() {
+        let mut visited: BTreeSet<RegionId> = BTreeSet::new();
+        let mut queue: VecDeque<RegionId> = VecDeque::new();
+        visited.insert(rid);
+        queue.push_back(rid);
+
+        while let Some(cur) = queue.pop_front() {
+            for &(a, b) in &world.built_corridors {
+                if a != cur || visited.contains(&b) {
+                    continue;
+                }
+                let other_owner = world.graph.region_controller.get(&b).copied().flatten();
+                let allowed = match (my_owner, other_owner) {
+                    (Some(me), Some(other)) => me == other || world.actor_knows_actor(me, other),
+                    (Some(me), None) => world.actor_knows_region(me, b),
+                    (None, _) => false,
+                };
+                if allowed {
+                    visited.insert(b);
+                    for m in raw_local_materials(world, b) {
+                        mats.insert(m);
+                    }
+                    queue.push_back(b);
+                }
+            }
+        }
+    }
+
+    // Active trade caravans belonging to this realm or a contacted partner also share destination materials
+    if let Some(me) = my_owner {
+        for car in world.graph.caravans.values() {
+            if !car.active {
+                continue;
+            }
+            let dest_rid = world.graph.sites.get(&car.dest_site_id).map(|s| s.region_id);
+            let cur_rid = car.location.current_region();
+            let touches_me = cur_rid == rid || dest_rid == Some(rid);
+            if !touches_me {
+                continue;
+            }
+            if car.owner_actor_id == me || world.actor_knows_actor(me, car.owner_actor_id) {
+                for partner_rid in [Some(cur_rid), dest_rid].into_iter().flatten() {
+                    if partner_rid != rid {
+                        let p_owner = world.graph.region_controller.get(&partner_rid).copied().flatten();
+                        let ok = p_owner
+                            .map(|po| po == me || world.actor_knows_actor(me, po))
+                            .unwrap_or(false);
+                        if ok {
+                            for m in raw_local_materials(world, partner_rid) {
+                                mats.insert(m);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    mats
+}
+
+/// Highest practiced level of `skill_code` among alive citizens currently living in `rid`.
+pub fn max_local_skill(world: &WorldState, rid: RegionId, skill_code: &str) -> u8 {
+    let Some(def) = world.skill_registry.find_by_code(skill_code) else {
+        return 0;
+    };
+    let sid = def.id;
+    world
+        .people
+        .iter()
+        .filter(|p| p.alive && p.region_id == rid)
+        .map(|p| p.skill_level(sid))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Enforce real material access (local + corridor-traded) and practiced citizen craft mastery
+/// prerequisites before a blueprint can be prototyped or organically invented.
+pub fn check_mastery_prerequisites(
+    world: &WorldState,
+    rid: RegionId,
+    eval: &TechPhysicsEval,
+) -> Result<(), String> {
+    let mats = local_available_materials(world, rid);
+    let rname = world
+        .graph
+        .regions
+        .get(&rid)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| rid.to_string());
+
+    // 1. Every material referenced by the coupler graph must be locally or corridor-accessible
+    for &m in &eval.required_materials {
+        if !mats.contains(&m) {
+            return Err(format!(
+                "Requires {} access in {rname} (scout or build a trade corridor with a {}-bearing region)",
+                m.label(),
+                m.label().to_ascii_lowercase()
+            ));
+        }
+    }
+
+    // 2. Domain-specific strategic resources & practiced citizen skill mastery gates
+    match eval.domain {
+        TechDomain::Hauling
+        | TechDomain::Toolcraft
+        | TechDomain::Preservation
+        | TechDomain::HydroMechanical => {
+            let carp = max_local_skill(world, rid, "wood_carpentry");
+            let quar = max_local_skill(world, rid, "stone_quarrying");
+            let farm = max_local_skill(world, rid, "grain_farming");
+            let best = carp.max(quar).max(farm);
+            if best < 30 {
+                return Err(format!(
+                    "Requires base craft mastery (Wood Carpentry, Stone Quarrying, or Grain Farming) >= 30 in {rname} (current max: {best})"
+                ));
+            }
+        }
+        TechDomain::ThermalSmelting | TechDomain::FluidConduit | TechDomain::SteamPower => {
+            if eval.domain == TechDomain::SteamPower {
+                if !mats.contains(&MaterialKind::Iron) {
+                    return Err(format!(
+                        "Requires Iron access in {rname} (scout or trade with an iron-bearing region)"
+                    ));
+                }
+                if !mats.contains(&MaterialKind::Coal) {
+                    return Err(format!(
+                        "Requires Coal access in {rname} (scout or trade with a coal-bearing region)"
+                    ));
+                }
+            }
+            let smelt = max_local_skill(world, rid, "metal_smelting");
+            let kiln = max_local_skill(world, rid, "kiln_firing");
+            if smelt < 52 {
+                return Err(format!(
+                    "Requires Metal Smelting mastery >= 52 in {rname} (current max: {smelt})"
+                ));
+            }
+            if kiln < 45 {
+                return Err(format!(
+                    "Requires Kiln Firing mastery >= 45 in {rname} (current max: {kiln})"
+                ));
+            }
+        }
+        TechDomain::ElectricalGrid => {
+            if !mats.contains(&MaterialKind::Copper) {
+                return Err(format!(
+                    "Requires Copper access in {rname} (scout or trade with a copper-bearing region)"
+                ));
+            }
+            let mill = max_local_skill(world, rid, "millwrighting");
+            let boil = max_local_skill(world, rid, "boiler_fitting");
+            let smelt = max_local_skill(world, rid, "metal_smelting");
+            if mill < 45 && boil < 50 && smelt < 58 {
+                return Err(format!(
+                    "Requires Millwrighting >= 45, Boiler-Fitting >= 50, or Metal Smelting >= 58 in {rname} (current: mill={mill}, boiler={boil}, smelt={smelt})"
+                ));
+            }
+        }
+        TechDomain::Refining => {
+            if !mats.contains(&MaterialKind::CrudeOil) {
+                return Err(format!(
+                    "Requires Crude Oil access in {rname} (scout or trade with an oil-bearing region)"
+                ));
+            }
+            let oil = max_local_skill(world, rid, "oil_extraction");
+            if oil < 48 {
+                return Err(format!(
+                    "Requires Oil Extraction mastery >= 48 in {rname} (current max: {oil})"
+                ));
+            }
+        }
+        TechDomain::InternalCombustion => {
+            if !mats.contains(&MaterialKind::CrudeOil) {
+                return Err(format!(
+                    "Requires Crude Oil access in {rname} (scout or trade with an oil-bearing region)"
+                ));
+            }
+            if !mats.contains(&MaterialKind::Iron) && !mats.contains(&MaterialKind::SalvageAlloy) {
+                return Err(format!(
+                    "Requires Iron or Salvage Alloy access in {rname} (scout or trade with a metal-bearing region)"
+                ));
+            }
+            let refn = max_local_skill(world, rid, "fractional_refining");
+            let smelt = max_local_skill(world, rid, "metal_smelting");
+            if refn < 50 {
+                return Err(format!(
+                    "Requires Fractional Refining mastery >= 50 in {rname} (current max: {refn})"
+                ));
+            }
+            if smelt < 62 {
+                return Err(format!(
+                    "Requires Metal Smelting mastery >= 62 in {rname} (current max: {smelt})"
+                ));
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// True when any `BIOME_RIVER_WATER` tile lies within 18 tiles of the settlement anchor.
@@ -552,7 +759,9 @@ fn upgrade_region_workplaces(
     bp_name: &str,
     power_watts: u32,
     target_kinds: &[WorkplaceKind],
+    max_workplaces: usize,
 ) -> (u32, Vec<u32>) {
+    let cap = max_workplaces.max(1);
     // Prefer matching kinds without active_tech_name yet, then any matching kind, then any workplace in rid
     let mut matched_indices: Vec<usize> = world
         .workplaces
@@ -566,14 +775,14 @@ fn upgrade_region_workplaces(
         .map(|(i, _)| i)
         .collect();
 
-    if matched_indices.len() < 2 {
+    if matched_indices.len() < cap {
         for (i, wp) in world.workplaces.iter().enumerate() {
             if wp.region_id == rid
                 && target_kinds.contains(&wp.kind)
                 && !matched_indices.contains(&i)
             {
                 matched_indices.push(i);
-                if matched_indices.len() >= 2 {
+                if matched_indices.len() >= cap {
                     break;
                 }
             }
@@ -589,7 +798,7 @@ fn upgrade_region_workplaces(
             matched_indices.push(i);
         }
     }
-    matched_indices.truncate(2);
+    matched_indices.truncate(cap);
 
     let mut worker_ids: Vec<u32> = Vec::new();
     for &idx in &matched_indices {
@@ -705,6 +914,7 @@ pub fn adopt_blueprint_in_region(
         &bp_name,
         bp_power,
         &eval.target_workplaces,
+        2,
     );
 
     let stamped_pos = stamp_domain_structure(world, rid, actor_id, bp_domain, bp_grid);
@@ -808,13 +1018,14 @@ pub fn install_blueprint_in_region(
         tick,
     );
 
-    let (upgraded_cnt, workers) = upgrade_region_workplaces(
+    let (_upgraded_cnt, workers) = upgrade_region_workplaces(
         world,
         tick,
         rid,
         &eval.emergent_name,
         eval.power_watts,
         &eval.target_workplaces,
+        1,
     );
 
     let stamped_pos = stamp_domain_structure(world, rid, actor_id, eval.domain, eval.grid_watts);
@@ -853,7 +1064,7 @@ pub fn install_blueprint_in_region(
         efficiency_pct: eval.efficiency_pct,
         reliability_pct: eval.reliability_pct,
         rolling_factor_x10: eval.rolling_factor_x10,
-        adopted_workplaces: upgraded_cnt.max(1),
+        adopted_workplaces: 1,
         codex_archive_id: None,
         known_by_actors: actor_id.into_iter().collect(),
     };
@@ -1227,12 +1438,12 @@ impl SimModule for TechV2Module {
             }
         }
 
-        // 2. Every 18 ticks (starting at tick 18): bottom-up citizen tinkering
-        //    Paced to at most 1 new organic invention across the world per 36 ticks,
-        //    and at most 3 organic blueprints per settlement.
-        if tick >= 18 && tick % 18 == 0 {
+        // 2. Every 90 ticks (starting at tick 90): paced bottom-up citizen tinkering
+        //    At most 1 organic invention globally per 180 ticks and at most 3 per settlement,
+        //    subject to the exact same local/traded material access & real craft mastery gates.
+        if tick >= 90 && tick % 90 == 0 {
             let cooldown_clear = self.last_organic_invention_tick == 0
-                || tick.saturating_sub(self.last_organic_invention_tick) >= 36;
+                || tick.saturating_sub(self.last_organic_invention_tick) >= 180;
             if !cooldown_clear {
                 return;
             }
@@ -1254,7 +1465,7 @@ impl SimModule for TechV2Module {
                 *origin_counts.entry(bp.origin_region_id).or_insert(0) += 1;
             }
 
-            let start = ((tick / 18) as usize) % region_ids.len();
+            let start = ((tick / 90) as usize) % region_ids.len();
             for offset in 0..region_ids.len() {
                 let rid = region_ids[(start + offset) % region_ids.len()];
                 if origin_counts.get(&rid).copied().unwrap_or(0) >= 3 {
@@ -1276,7 +1487,7 @@ impl SimModule for TechV2Module {
                         continue;
                     }
                     let eval = evaluate_blueprint(&couplers);
-                    if eval.viable {
+                    if eval.viable && check_mastery_prerequisites(ctx.world, rid, &eval).is_ok() {
                         chosen = Some((couplers, eval));
                         break;
                     }
@@ -1375,6 +1586,33 @@ impl SimModule for TechV2Module {
                             .failure_reason
                             .unwrap_or_else(|| "prototype failed physical evaluation".into()),
                     });
+                }
+
+                if let Err(reason) = check_mastery_prerequisites(ctx.world, rid, &eval) {
+                    return Some(OrderOutcome::Rejected { reason });
+                }
+
+                // Consume modest real workplace output stock (6 units from local Workshop/Foundry/Sawmill)
+                let mut to_consume = 6u32;
+                for kind in [
+                    WorkplaceKind::Workshop,
+                    WorkplaceKind::Foundry,
+                    WorkplaceKind::Sawmill,
+                ] {
+                    for wp in &mut ctx.world.workplaces {
+                        if to_consume == 0 {
+                            break;
+                        }
+                        if wp.region_id == rid && wp.kind == kind && wp.output_stock > 0 {
+                            let take = wp.output_stock.min(to_consume);
+                            wp.output_stock -= take;
+                            to_consume -= take;
+                            push_workplace_log(
+                                wp,
+                                format!("t{}: Supplied {take} {} to prototype {}", ctx.tick, wp.output_item, eval.emergent_name),
+                            );
+                        }
+                    }
                 }
 
                 let (inv_pid, inv_name) = pick_lead_artisan(ctx.world, rid);

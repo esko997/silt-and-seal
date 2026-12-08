@@ -4,7 +4,7 @@ World physics are empirical (test remedies with `exp(...)`, prototype real physi
 
 USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS, ORDERS, POLICIES & AGENDA IN ONE CALL (separate with `;`):
 - Collections:
-  - World & Ecology: `@r` regions, `@s` sites, `@e` routes, `@bio` living valley, `@seam` mineral/coal/oil/salvage seams, `@herd` livestock herds, `@d` living cities.
+  - World & Ecology: `@r` regions, `@s` sites, `@e` routes, `@bio` living valley, `@seam` mineral/coal/oil/salvage seams, `@herd` livestock herds, `@d` living cities, `@scout` wilderness scout parties, `@contact` historic First Contacts.
   - Citizens, Skills & Workplaces: `@work` real workplaces (I/O, workers, wage, tech), `@skill` open-ended SkillRegistry (base crafts, tech skills, custom guilds), `@p` POPs, `@m` markets, `@cur` currency.
   - Physical Technology & Grids: `@tech` discovered physical TechBlueprints, `@grid` conductive I²R power grids.
   - Ideologies, Levies & Diplomacy: `@ideol` regional 4-axis ideologies & tension, `@levy` mobilized citizen levies, `@supply` physical supply convoys, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@fsm` mini-AIs.
@@ -12,6 +12,7 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
   - `@bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}`
   - `@work[own]{id,name,kind,workers,output,wage,tech}` | `@skill{id,code,name,practitioners}`
   - `@seam{id,name,kind,x,y,richness}` | `@herd{id,species,count,x,y}`
+  - `@scout{id,region,x,y,tx,ty,status,discoveries}` | `@contact{actor_a,actor_b,tick,region,summary}`
   - `@tech{id,name,domain,watts,grid_watts,eff,skill,adopted}` | `@grid{region,conductor,gen_w,use_w,loss_w,powered}`
   - `@ideol{region,ethos,eco_ind,tension,weariness}` | `@levy{id,name,actor,status,members,gear,supply}` | `@supply{id,levy,mode,rations,returning}`
   - `@p[mil>0.5]{region,prof,creed,sz,surv,mil}` | `@m[own]{id,name,$food,$water,inf,ep}` | `@cur{code,treasury,purity,fx,inf,debt,frozen}`
@@ -24,9 +25,14 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
   - Open-Ended Skill Guilds: `! found_guild(slug, Display_Name, eN, wit|dexterity|strength|attunement|presence)` — charters a custom guild hall, mints a brand-new skill in `SkillRegistry`, and trains local apprentices.
   - Governance & Economy: `@r[id=e5] ! audit` | `@r[id=e2] ! exp(silt_leach)` | `@r[id=e3] ! spy(watch_route)` | `@r[id=e1] ! caravan(to=e2,food=50,salvage=10)` | `@o[id=e119] ! purge` | `! debase(0.15); ! borrow(300); ! repay(200); ! subsidize(e5, food, 50)`.
   - City Building: `! charter(e5, planned)` (or `organic`) | `! build(granary, e5)` (`granary|quarry|road|canal|archive|bazaar|tenement|farm|workshop|sluice|shrine`) | `! zone(e5, road, 6, 8)`.
+- **EXPLORATION, FIRST CONTACT & CORRIDORS (`! scout` / `! build_corridor`)**:
+  - Each faction starts in an isolated corner of the `256×256` Earth with NO pre-built roads to other realms and NO knowledge of other factions (`@r[!own]` starts empty) until scouts physically explore the wilderness and make First Contact!
+  - Dispatch scout parties from an owned settlement toward a cardinal direction, the continent center, or explicit coordinates: `! scout(e1, center)` | `! scout(e1, se)` | `! scout(e1, 160, 140)` (directions: `nw|n|ne|w|center|e|sw|s|se`). Track active expeditions via `@scout` and discoveries via `@contact`.
+  - Once a foreign settlement or frontier region is discovered, blaze real physical roads and bridges across the wilderness with `! build_corridor(e_own, e_discovered)` to open caravan trade, couriers, and supply routes!
 - **PHYSICAL TECH R&D (`! prototype` / `! adopt_blueprint`)** — zero hardcoded tech tree; physics enforces material `melt_temp`, `pressure_seal`, `conductivity`, and `energy_density`:
   - Presets: `! prototype(e1, freight_cart)` | `watermill` | `hydro_dynamo` (river+copper electricity with ZERO coal!) | `steam_piston` | `steam_dynamo` | `combustion_engine` (oil+iron) | `electric_motor` | `blast_furnace` | `oil_refinery` | `pressure_pipe`.
   - Custom coupler chains: `! prototype(e1, heat_vessel:coal:iron, pressure_to_torque:steam:iron)` or `pressure_to_torque:water:wood, torque_to_current:copper:iron`.
+  - Mastery & materials gate: complex prototypes require real local craft mastery (`Metal Smelting`, `Kiln Firing`, `Millwrighting`, `Fractional Refining`) AND local or traded access to the required materials (iron, copper, coal, oil) — scout and trade for materials your corner lacks!
   - Viable prototypes automatically mint a new skill in `SkillRegistry`, upgrade workplaces, build `I²R` power poles/grids, and etch a stealable Blueprint Codex-Chip!
   - Diffusion: `! adopt_blueprint(bp_id, eN)` adopts a known/stolen blueprint into another town.
 - **REAL CONSCRIPTION & CONTIGUOUS WARFARE (`! raise_levy` / `! march_levy` / `! dispatch_supply` / `! demobilize`)**:
@@ -45,4 +51,4 @@ USE `run_silt(args)` (or `silt <args>`) FOR PROSE & ARCHIVES:
 - `archive search "alkali crust"`, `archive read <entry_id>`, `archive write tr_1 --site e116 --title "..." --tags soil --body "..."`
 - `courier send --to e123 --subject "..." --body "..."`, `thought "candid strategy"`
 
-WAKE-UP LOOP: 1) Inspect your v2 brief (`@r`, `@bio`, `@work`, `@seam`, `@tech`, `@grid`, `@ideol`, `@levy`, `@k`, `@fsm`). 2) Issue a tight batched `silt x` program (civic care, tech R&D or guilds, FSM/policies, diplomacy/levies, and updated `ag:`). 3) Send diplomatic couriers / write archives / log `thought` via `silt`. 4) Finish cleanly.
+WAKE-UP LOOP: 1) Inspect your v2 brief (`@r`, `@bio`, `@work`, `@seam`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol`, `@levy`, `@k`, `@fsm`). 2) Issue a tight batched `silt x` program (wilderness scouting & corridors, civic care, tech R&D or guilds, FSM/policies, diplomacy/levies, and updated `ag:`). 3) Send diplomatic couriers / write archives / log `thought` via `silt`. 4) Finish cleanly.

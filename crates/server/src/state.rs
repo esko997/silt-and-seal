@@ -117,6 +117,8 @@ pub struct ServerRuntime {
 #[derive(Clone)]
 pub struct AppState {
     pub inner: Arc<RwLock<ServerRuntime>>,
+    pub siltlang_library: Option<Arc<SiltLangLibraryStore>>,
+    pub world_seed: u64,
 }
 
 impl AppState {
@@ -213,9 +215,16 @@ impl AppState {
         Ok((
             Self {
                 inner: Arc::new(RwLock::new(rt)),
+                siltlang_library: None,
+                world_seed: seed,
             },
             bundle,
         ))
+    }
+
+    pub fn with_siltlang_library(mut self, library: Arc<SiltLangLibraryStore>) -> Self {
+        self.siltlang_library = Some(library);
+        self
     }
 
     pub async fn set_public_spectator(&self, enabled: bool) {

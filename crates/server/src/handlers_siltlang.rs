@@ -4,12 +4,15 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use policy_dsl::{
     canonical_metric, canonical_symptom, parse_entity_str, parse_siltlang_stmt, split_statements,
-    AgendaOp, Arg, Collection, CompOp, FilterExpr, ReduceOp, Selector, SiltAction, SiltStmt,
-    ValueLit,
+    AgendaOp, Arg, Collection, CompOp, FilterExpr, ReduceOp, ScopeExpr, Selector, SiltAction,
+    SiltStmt, ValueLit,
 };
 use protocol::*;
 use serde::Deserialize;
-use sim_core::{EntityLocation, MemoryKind, RelationKind, WorldState};
+use sim_core::{
+    EntityLocation, MemoryKind, RelationKind, SiltLangLibraryStore, SiltLangProgramRecord,
+    WorldState,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -42,6 +45,100 @@ async fn auth_actor(
     })
 }
 
+fn scope_collection_tag(scope: &ScopeExpr) -> &'static str {
+    match scope {
+        ScopeExpr::OwnRegions | ScopeExpr::NamedRegion(_) => "@r",
+        ScopeExpr::OwnSites | ScopeExpr::NamedSite(_) => "@s",
+        ScopeExpr::OwnRoutes | ScopeExpr::BorderRoutes | ScopeExpr::NamedRoute(_) => "@e",
+        ScopeExpr::OwnEstates => "@t",
+        ScopeExpr::OwnArmies => "@a",
+        ScopeExpr::OwnCaravans => "@c",
+        ScopeExpr::OwnArchives => "@arc",
+    }
+}
+
+fn collect_stmt_metadata(
+    raw: &str,
+    stmt: &SiltStmt,
+    verbs: &mut BTreeSet<String>,
+    collections: &mut BTreeSet<String>,
+) {
+    match stmt {
+        SiltStmt::Query { selector, .. } | SiltStmt::Reduce { selector, .. } => {
+            collections.insert(selector.collection.tag().to_string());
+        }
+        SiltStmt::Action { selector, actions } => {
+            if raw.trim_start().starts_with('@') {
+                collections.insert(selector.collection.tag().to_string());
+            }
+            for act in actions {
+                verbs.insert(act.name.to_ascii_lowercase());
+            }
+        }
+        SiltStmt::PolicySet { ast, .. } => {
+            collections.insert(scope_collection_tag(&ast.scope).to_string());
+            for act in &ast.actions {
+                verbs.insert(act.name.to_ascii_lowercase());
+            }
+        }
+        SiltStmt::PolicyRemove { .. } => {
+            verbs.insert("policy_rm".to_string());
+        }
+        SiltStmt::FsmSet(fsm) => {
+            collections.insert(scope_collection_tag(&fsm.scope).to_string());
+            for tr in &fsm.transitions {
+                for act in &tr.actions {
+                    verbs.insert(act.name.to_ascii_lowercase());
+                }
+            }
+        }
+        SiltStmt::FsmRemove { .. } => {
+            verbs.insert("fsm_rm".to_string());
+        }
+        SiltStmt::Agenda(_) => {
+            verbs.insert("agenda".to_string());
+        }
+    }
+}
+
+/// Sync live FSM and standing policy trigger counts from `WorldState` into both
+/// the per-world `SqliteStore` and the optional cross-experiment `SiltLangLibraryStore`.
+pub fn sync_live_siltlang_triggers(rt: &ServerRuntime, lib: Option<&SiltLangLibraryStore>) {
+    let w = &rt.engine.world;
+    let world_id = w.world_id.as_str();
+
+    for (&aid, fsms) in &w.actor_fsms {
+        for fsm in fsms {
+            let triggers = fsm.trigger_count as i64;
+            if triggers > 0 {
+                let _ = rt
+                    .store
+                    .update_trigger_count(world_id, aid.0, "fsm", &fsm.name, triggers);
+                if let Some(store) = lib {
+                    let _ = store.update_trigger_count(world_id, aid.0, "fsm", &fsm.name, triggers);
+                }
+            }
+        }
+    }
+
+    let mut policy_fires: BTreeMap<(ActorId, String), i64> = BTreeMap::new();
+    for tr in &w.policy_traces {
+        if !tr.is_fsm && tr.outcome == "fired" {
+            *policy_fires
+                .entry((tr.actor_id, tr.rule_name.clone()))
+                .or_insert(0) += 1;
+        }
+    }
+    for ((aid, rule_name), fires) in policy_fires {
+        let _ = rt
+            .store
+            .update_trigger_count(world_id, aid.0, "policy", &rule_name, fires);
+        if let Some(store) = lib {
+            let _ = store.update_trigger_count(world_id, aid.0, "policy", &rule_name, fires);
+        }
+    }
+}
+
 /// Execute one or more semicolon-separated SiltLang statements strictly against the actor's
 /// `EpistemicLedger` (never `TruthRegistry`; all `DeceptionTrace` and secret fields redacted).
 pub async fn post_siltlang_exec(
@@ -65,27 +162,148 @@ pub async fn post_siltlang_exec(
     }
 
     let mut results = Vec::with_capacity(raw_stmts.len());
-    for raw in raw_stmts {
+    let mut batch_verbs: BTreeSet<String> = BTreeSet::new();
+    let mut batch_cols: BTreeSet<String> = BTreeSet::new();
+    let mut ok_count: i64 = 0;
+    let mut err_count: i64 = 0;
+    let mut first_error = String::new();
+    let mut installed_programs: Vec<(&'static str, String, String, Vec<String>, Vec<String>)> =
+        Vec::new();
+
+    for raw in &raw_stmts {
         match parse_siltlang_stmt(raw) {
             Err(err) => {
+                let msg = format!("syntax_error: {err}");
+                err_count += 1;
+                if first_error.is_empty() {
+                    first_error = msg.clone();
+                }
                 results.push(SiltLangStmtOutput {
-                    stmt: raw.to_string(),
+                    stmt: (*raw).to_string(),
                     ok: false,
-                    output: format!("syntax_error: {err}"),
+                    output: msg,
                 });
             }
-            Ok(stmt) => match exec_stmt(&mut rt, aid, stmt) {
-                Ok(out) => results.push(SiltLangStmtOutput {
-                    stmt: raw.to_string(),
-                    ok: true,
-                    output: out,
-                }),
-                Err(err) => results.push(SiltLangStmtOutput {
-                    stmt: raw.to_string(),
-                    ok: false,
-                    output: err,
-                }),
-            },
+            Ok(stmt) => {
+                let mut stmt_verbs = BTreeSet::new();
+                let mut stmt_cols = BTreeSet::new();
+                collect_stmt_metadata(raw, &stmt, &mut stmt_verbs, &mut stmt_cols);
+                batch_verbs.extend(stmt_verbs.iter().cloned());
+                batch_cols.extend(stmt_cols.iter().cloned());
+
+                let dedicated = match &stmt {
+                    SiltStmt::PolicySet { ast, .. } => Some(("policy", ast.name.clone())),
+                    SiltStmt::FsmSet(fsm) => Some(("fsm", fsm.name.clone())),
+                    _ => None,
+                };
+
+                match exec_stmt(&mut rt, aid, stmt) {
+                    Ok(out) => {
+                        ok_count += 1;
+                        if let Some((kind, name)) = dedicated {
+                            installed_programs.push((
+                                kind,
+                                name,
+                                (*raw).to_string(),
+                                stmt_verbs.into_iter().collect(),
+                                stmt_cols.into_iter().collect(),
+                            ));
+                        }
+                        results.push(SiltLangStmtOutput {
+                            stmt: (*raw).to_string(),
+                            ok: true,
+                            output: out,
+                        });
+                    }
+                    Err(err) => {
+                        err_count += 1;
+                        if first_error.is_empty() {
+                            first_error = err.clone();
+                        }
+                        results.push(SiltLangStmtOutput {
+                            stmt: (*raw).to_string(),
+                            ok: false,
+                            output: err,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Auto-record every executed SiltLang batch and every successfully installed policy/FSM
+    let world_id = rt.engine.world.world_id.clone();
+    let seed = rt.engine.world.seed;
+    let timestamp_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let actor_name = rt
+        .engine
+        .world
+        .graph
+        .actors
+        .get(&aid)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| aid.to_string());
+    let model = rt
+        .actor_activities
+        .get(&aid)
+        .and_then(|a| a.model.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unknown")
+        .to_string();
+
+    let batch_rec = SiltLangProgramRecord {
+        id: 0,
+        world_id: world_id.clone(),
+        seed,
+        tick,
+        timestamp_ms,
+        actor_id: aid.0,
+        actor_name: actor_name.clone(),
+        model: model.clone(),
+        kind: "exec_batch".into(),
+        name: String::new(),
+        source: req.program.clone(),
+        stmt_count: raw_stmts.len() as i64,
+        ok_count,
+        err_count,
+        first_error,
+        verbs_used: batch_verbs.into_iter().collect(),
+        collections_used: batch_cols.into_iter().collect(),
+        trigger_count: 0,
+    };
+    let _ = rt.store.record_program(&batch_rec);
+    if let Some(lib) = &state.siltlang_library {
+        let _ = lib.record_program(&batch_rec);
+    }
+
+    for (kind, name, source, verbs_used, collections_used) in installed_programs {
+        let rec = SiltLangProgramRecord {
+            id: 0,
+            world_id: world_id.clone(),
+            seed,
+            tick,
+            timestamp_ms,
+            actor_id: aid.0,
+            actor_name: actor_name.clone(),
+            model: model.clone(),
+            kind: kind.into(),
+            name,
+            source,
+            stmt_count: 1,
+            ok_count: 1,
+            err_count: 0,
+            first_error: String::new(),
+            verbs_used,
+            collections_used,
+            trigger_count: 0,
+        };
+        let _ = rt.store.record_program(&rec);
+        if let Some(lib) = &state.siltlang_library {
+            let _ = lib.record_program(&rec);
         }
     }
 
@@ -561,6 +779,51 @@ enum RowRef {
     Ideology(RegionId),
     Levy(usize),
     Supply(usize),
+    Scout(usize),
+    Contact(usize),
+}
+
+fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|jv| jv.as_u64())
+        .map(EntityId)
+}
+
+fn json_to_string_label<T: serde::Serialize + std::fmt::Debug>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        Ok(other) => other.to_string(),
+        Err(_) => format!("{v:?}"),
+    }
+}
+
+fn json_to_field_value<T: serde::Serialize>(v: &T) -> Option<FieldValue> {
+    match serde_json::to_value(v).ok()? {
+        serde_json::Value::Null => None,
+        serde_json::Value::Bool(b) => Some(FieldValue::Bool(b)),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Some(FieldValue::Int(i))
+            } else {
+                n.as_f64().map(FieldValue::Float)
+            }
+        }
+        serde_json::Value::String(s) => Some(FieldValue::Text(s)),
+        serde_json::Value::Array(arr) => {
+            let items: Vec<String> = arr
+                .into_iter()
+                .map(|x| match x {
+                    serde_json::Value::String(s) => s,
+                    other => other.to_string(),
+                })
+                .collect();
+            Some(FieldValue::List(items))
+        }
+        serde_json::Value::Object(_) => Some(FieldValue::Text(
+            serde_json::to_string(v).unwrap_or_default(),
+        )),
+    }
 }
 
 impl RowRef {
@@ -578,6 +841,8 @@ impl RowRef {
             RowRef::Ideology(rid) => rid,
             RowRef::Levy(idx) => EntityId((idx as u64) + 1),
             RowRef::Supply(idx) => EntityId((idx as u64) + 1),
+            RowRef::Scout(idx) => EntityId((idx as u64) + 1),
+            RowRef::Contact(idx) => EntityId((idx as u64) + 1),
         }
     }
 
@@ -626,6 +891,16 @@ impl RowRef {
                 .get(idx)
                 .map(|s| s.origin_region_id)
                 .unwrap_or(EntityId((idx as u64) + 1)),
+            RowRef::Scout(idx) => w
+                .scout_parties
+                .get(idx)
+                .map(|s| s.origin_region_id)
+                .unwrap_or(EntityId((idx as u64) + 1)),
+            RowRef::Contact(idx) => w
+                .first_contacts
+                .get(idx)
+                .and_then(|fc| json_to_opt_entity(&fc.discovered_region_id))
+                .unwrap_or(EntityId((idx as u64) + 1)),
         }
     }
 }
@@ -644,7 +919,14 @@ fn resolve_selector(w: &WorldState, aid: ActorId, sel: &Selector) -> Vec<RowRef>
 fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<RowRef> {
     let ledger = w.ledgers.get(&aid);
     match col {
-        Collection::Regions => w.graph.regions.keys().copied().map(RowRef::Entity).collect(),
+        Collection::Regions => w
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .filter(|&rid| w.actor_knows_region(aid, rid))
+            .map(RowRef::Entity)
+            .collect(),
         Collection::Sites => w.graph.sites.keys().copied().map(RowRef::Entity).collect(),
         Collection::Routes => w.graph.routes.keys().copied().map(RowRef::Entity).collect(),
         Collection::Caravans => w
@@ -807,6 +1089,20 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .collect(),
         Collection::Levies => (0..w.levies.len()).map(RowRef::Levy).collect(),
         Collection::Supplies => (0..w.supply_trains.len()).map(RowRef::Supply).collect(),
+        Collection::Scouts => w
+            .scout_parties
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.actor_id == aid)
+            .map(|(idx, _)| RowRef::Scout(idx))
+            .collect(),
+        Collection::Contacts => w
+            .first_contacts
+            .iter()
+            .enumerate()
+            .filter(|(_, fc)| fc.actor_a == aid || fc.actor_b == aid)
+            .map(|(idx, _)| RowRef::Contact(idx))
+            .collect(),
     }
 }
 
@@ -862,6 +1158,20 @@ fn eval_filter(
                 .supply_trains
                 .get(idx)
                 .map(|s| target.0 == s.id as u64)
+                .unwrap_or(false),
+            RowRef::Scout(idx) => w
+                .scout_parties
+                .get(idx)
+                .map(|s| target.0 == s.id as u64)
+                .unwrap_or(false),
+            RowRef::Contact(idx) => w
+                .first_contacts
+                .get(idx)
+                .map(|fc| {
+                    fc.actor_a == *target
+                        || fc.actor_b == *target
+                        || json_to_opt_entity(&fc.discovered_region_id) == Some(*target)
+                })
                 .unwrap_or(false),
             RowRef::Entity(id) => {
                 id == *target
@@ -977,6 +1287,22 @@ fn eval_filter(
                     .supply_trains
                     .get(idx)
                     .map(|s| s.actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Scouts => match row {
+                RowRef::Scout(idx) => w
+                    .scout_parties
+                    .get(idx)
+                    .map(|s| s.actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Contacts => match row {
+                RowRef::Contact(idx) => w
+                    .first_contacts
+                    .get(idx)
+                    .map(|fc| fc.actor_a == aid || fc.actor_b == aid)
                     .unwrap_or(false),
                 _ => false,
             },
@@ -1236,6 +1562,8 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "x",
             "y",
         ],
+        Collection::Scouts => &["id", "region", "x", "y", "tx", "ty", "status", "discoveries"],
+        Collection::Contacts => &["actor_a", "actor_b", "tick", "x", "y", "region", "summary"],
     }
 }
 
@@ -2127,6 +2455,49 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Scouts => {
+            let RowRef::Scout(idx) = row else {
+                return None;
+            };
+            let s = w.scout_parties.get(idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(s.id as i64)),
+                "actor" | "actor_id" | "owner" => Some(FieldValue::Entity(s.actor_id)),
+                "region" | "origin" | "origin_region" | "origin_region_id" => {
+                    Some(FieldValue::Entity(s.origin_region_id))
+                }
+                "x" => Some(FieldValue::Float(s.x as f64)),
+                "y" => Some(FieldValue::Float(s.y as f64)),
+                "tx" | "target_x" => Some(FieldValue::Int(s.target_x as i64)),
+                "ty" | "target_y" => Some(FieldValue::Int(s.target_y as i64)),
+                "status" => Some(FieldValue::Text(json_to_string_label(&s.status))),
+                "ticks" | "ticks_active" => Some(FieldValue::Int(s.ticks_active as i64)),
+                "discoveries" | "found" => json_to_field_value(&s.discoveries),
+                _ => None,
+            }
+        }
+        Collection::Contacts => {
+            let RowRef::Contact(idx) = row else {
+                return None;
+            };
+            let fc = w.first_contacts.get(idx)?;
+            match f.as_str() {
+                "actor_a" => Some(FieldValue::Entity(fc.actor_a)),
+                "actor_b" => Some(FieldValue::Entity(fc.actor_b)),
+                "other" | "partner" => {
+                    let other = if fc.actor_a == aid { fc.actor_b } else { fc.actor_a };
+                    Some(FieldValue::Entity(other))
+                }
+                "tick" => Some(FieldValue::Int(fc.tick as i64)),
+                "x" => Some(FieldValue::Int(fc.x as i64)),
+                "y" => Some(FieldValue::Int(fc.y as i64)),
+                "region" | "region_id" | "discovered_region" | "discovered_region_id" => {
+                    json_to_opt_entity(&fc.discovered_region_id).map(FieldValue::Entity)
+                }
+                "summary" => Some(FieldValue::Text(fc.summary.clone())),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -2143,7 +2514,8 @@ fn format_field_cell(
             "ep" => "ep:blind".into(),
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
             | "kin" | "input" | "input_item" | "tech" | "active_tech" | "codex"
-            | "codex_archive_id" | "target" | "target_region" | "target_region_id" => "-".into(),
+            | "codex_archive_id" | "target" | "target_region" | "target_region_id"
+            | "discoveries" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -2215,6 +2587,15 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .get(eid.0.saturating_sub(1) as usize)
             .or_else(|| w.supply_trains.iter().find(|s| s.id as u64 == eid.0))
             .map(|s| s.origin_region_id),
+        Collection::Scouts => w
+            .scout_parties
+            .get(eid.0.saturating_sub(1) as usize)
+            .or_else(|| w.scout_parties.iter().find(|s| s.id as u64 == eid.0))
+            .map(|s| s.origin_region_id),
+        Collection::Contacts => w
+            .first_contacts
+            .get(eid.0.saturating_sub(1) as usize)
+            .and_then(|fc| json_to_opt_entity(&fc.discovered_region_id)),
         _ => None,
     }
 }
@@ -3421,8 +3802,186 @@ fn build_order_from_action(
             params.insert("levy_id".into(), FieldValue::Int(lid));
             Ok(("dispatch_supply".into(), params))
         }
+        "scout" | "range" => {
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s)
+                        if s.starts_with('e') || s.starts_with('E') =>
+                    {
+                        parse_entity_str(s)
+                    }
+                    _ => None,
+                }
+            };
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let extract_coord = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) => Some(*n),
+                    ValueLit::Float(f) => Some(f.round() as i64),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut region = named_arg(&["region", "from", "origin"]).and_then(extract_entity);
+            let mut dir = named_arg(&["dir", "direction"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let mut target_x = named_arg(&["target_x", "tx", "x"]).and_then(extract_coord);
+            let mut target_y = named_arg(&["target_y", "ty", "y"]).and_then(extract_coord);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut idx = 0usize;
+            if region.is_none() {
+                if let Some(first) = pos.first() {
+                    if let Some(r) = extract_explicit_entity(&first.value) {
+                        region = Some(r);
+                        idx = 1;
+                    }
+                }
+            }
+            if region.is_none() {
+                region = sel_region;
+            }
+
+            let rem = &pos[idx..];
+            if rem.len() >= 2 && target_x.is_none() && target_y.is_none() {
+                if let (Some(tx), Some(ty)) = (
+                    extract_coord(&rem[0].value),
+                    extract_coord(&rem[1].value),
+                ) {
+                    target_x = Some(tx);
+                    target_y = Some(ty);
+                }
+            }
+            if dir.is_none() && target_x.is_none() {
+                if let Some(first_rem) = rem.first() {
+                    if let Some(dest_r) = extract_explicit_entity(&first_rem.value) {
+                        if let Some(anchor) = w.worldmap.settlement_anchor(dest_r) {
+                            target_x = Some(anchor.x as i64);
+                            target_y = Some(anchor.y as i64);
+                        } else {
+                            dir = Some(dest_r.to_string());
+                        }
+                    } else if let Some(s) = first_rem.value.as_str() {
+                        let t = s.trim().to_ascii_lowercase();
+                        if !t.is_empty() {
+                            dir = Some(t);
+                        }
+                    }
+                }
+            }
+
+            if let Some(rid) = region {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            if let Some(d) = dir {
+                params.insert("dir".into(), FieldValue::Text(d));
+            }
+            if let Some(tx) = target_x {
+                params.insert("target_x".into(), FieldValue::Int(tx));
+            }
+            if let Some(ty) = target_y {
+                params.insert("target_y".into(), FieldValue::Int(ty));
+            }
+            Ok(("scout".into(), params))
+        }
+        "build_corridor" | "blaze_road" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut from_r = named_arg(&["from", "from_region", "origin", "region"])
+                .and_then(extract_entity);
+            let mut to_r =
+                named_arg(&["to", "to_region", "dest", "target"]).and_then(extract_entity);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if sel_region.is_some() {
+                if from_r.is_none() && to_r.is_none() && pos.len() >= 2 {
+                    from_r = extract_entity(&pos[0].value);
+                    to_r = extract_entity(&pos[1].value);
+                } else {
+                    if from_r.is_none() {
+                        from_r = sel_region;
+                    }
+                    if to_r.is_none() {
+                        if let Some(first) = pos.first() {
+                            to_r = extract_entity(&first.value);
+                        }
+                    }
+                }
+            } else {
+                let mut pos_idx = 0usize;
+                if from_r.is_none() {
+                    if let Some(first) = pos.get(pos_idx) {
+                        from_r = extract_entity(&first.value);
+                        pos_idx += 1;
+                    }
+                }
+                if to_r.is_none() {
+                    if let Some(next) = pos.get(pos_idx) {
+                        to_r = extract_entity(&next.value);
+                    }
+                }
+            }
+
+            let from_id = from_r.ok_or_else(|| {
+                "build_corridor requires origin and destination regions, e.g. `! build_corridor(e1, e3)` or `@r[id=e1] ! build_corridor(e3)`"
+                    .to_string()
+            })?;
+            let to_id = to_r.ok_or_else(|| {
+                "build_corridor requires a destination region, e.g. `! build_corridor(e1, e3)` or `@r[id=e1] ! build_corridor(e3)`"
+                    .to_string()
+            })?;
+            if from_id == to_id {
+                return Err("build_corridor requires two distinct regions".to_string());
+            }
+
+            params.insert("from".into(), FieldValue::Entity(from_id));
+            params.insert("to".into(), FieldValue::Entity(to_id));
+            Ok(("build_corridor".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo))"
         )),
     }
 }
@@ -4308,6 +4867,41 @@ mod tests {
         let own_rid = own_regions[0];
         let second_rid = own_regions.get(1).copied().unwrap_or(own_rid);
 
+        // Seed v2.1 craft mastery & local iron/coal/copper seams at own_rid so steam_piston & hydro_dynamo succeed
+        {
+            let (ax, ay) = rt
+                .engine
+                .world
+                .worldmap
+                .settlement_anchor(own_rid)
+                .map(|s| (s.x, s.y))
+                .unwrap_or((44, 44));
+            let base_id = rt.engine.world.worldmap.seams.len() as u32 + 100;
+            for (idx, dep) in [
+                (0u32, protocol::DEPOSIT_IRON_ORE),
+                (1u32, protocol::DEPOSIT_COAL_SEAM),
+                (2u32, protocol::DEPOSIT_COPPER_ORE),
+            ] {
+                rt.engine.world.worldmap.seams.push(protocol::ResourceSeam {
+                    id: base_id + idx,
+                    name: format!("Test Seam {idx}"),
+                    kind: dep,
+                    x: ax.saturating_add(idx as u16 + 1),
+                    y: ay,
+                    tiles: 12,
+                    richness_total: 5000,
+                    nearest_region: Some(own_rid),
+                });
+            }
+            for code in ["metal_smelting", "kiln_firing", "wood_carpentry"] {
+                if let Some(sk) = rt.engine.world.skill_registry.find_by_code(code).map(|s| s.id) {
+                    if let Some(p) = rt.engine.world.people.iter_mut().find(|p| p.alive && p.region_id == own_rid) {
+                        p.set_skill_level(sk, 70);
+                    }
+                }
+            }
+        }
+
         // 1. Default @tech and @grid queries return exact TSV headers
         let tech_q = parse_siltlang_stmt("@tech").expect("parse @tech");
         let tech_out = exec_stmt(&mut rt, aid, tech_q).expect("exec @tech");
@@ -4643,5 +5237,236 @@ mod tests {
 
         // 4. Step simulation to verify dispatch_supply / demobilize execute cleanly
         rt.engine.step_n(1);
+    }
+
+    #[tokio::test]
+    async fn siltlang_library_records_programs_and_scout_contact() {
+        let lib = std::sync::Arc::new(
+            sim_core::SiltLangLibraryStore::open_in_memory().expect("open in-memory lib"),
+        );
+        let (state, bundle) =
+            AppState::bootstrap("siltlang_lib_unit", 42, None, 1000, true).expect("bootstrap");
+        let state = state.with_siltlang_library(lib.clone());
+        let a1 = bundle.actors.values().next().expect("first sovereign").clone();
+
+        let (own_rid, foreign_rid) = {
+            let mut rt = state.inner.write().await;
+            rt.wakeup_cfg.decree_bandwidth_per_season = 20;
+            rt.actor_activities.insert(
+                a1.actor_id,
+                crate::state::ActorActivity {
+                    actor_id: a1.actor_id,
+                    state: "tool".into(),
+                    detail: "siltlang test".into(),
+                    step: Some(1),
+                    max_steps: Some(8),
+                    model: Some("qwen3:30b".into()),
+                    tick: 0,
+                    updated_at_epoch: 0,
+                    error_count: 0,
+                },
+            );
+            let own_regions = rt.engine.world.graph.actor_regions(a1.actor_id);
+            let own_set: BTreeSet<RegionId> = own_regions.iter().copied().collect();
+            let own_rid = own_regions[0];
+            let foreign_rid = rt
+                .engine
+                .world
+                .graph
+                .regions
+                .keys()
+                .copied()
+                .find(|r| !own_set.contains(r))
+                .expect("expected at least one non-owned region");
+            (own_rid, foreign_rid)
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", a1.token).parse().unwrap(),
+        );
+
+        // 1. Execute mixed SiltLang batch: @r query, standing policy, FSM, scout variants, build_corridor variants, and 1 error
+        let program = format!(
+            concat!(
+                "@r{{id,name}}; ",
+                "p:scout_guard @r[own & food_d<20] -> ration(.75); ",
+                "fsm:granary @r[own] init=CALM :: CALM: food_d<18 -> ration(.7) => ALERT :: ALERT: food_d>=25 -> ration(1.0) => CALM; ",
+                "! scout({own_rid}, se); ",
+                "! scout(center); ",
+                "! scout({own_rid}, 160, 140); ",
+                "@r[id={own_rid}] ! scout(nw); ",
+                "! build_corridor({own_rid}, {foreign_rid}); ",
+                "@r[id={own_rid}] ! build_corridor({foreign_rid}); ",
+                "! bogus_action(e1)"
+            ),
+            own_rid = own_rid,
+            foreign_rid = foreign_rid,
+        );
+
+        let Json(resp) = post_siltlang_exec(
+            State(state.clone()),
+            headers.clone(),
+            Json(SiltLangExecRequest { program }),
+        )
+        .await
+        .expect("post_siltlang_exec should return 200");
+
+        assert_eq!(resp.results.len(), 10);
+        assert!(resp.results[0].ok, "@r query should succeed");
+        assert!(resp.results[1].ok, "p:scout_guard should install");
+        assert!(resp.results[2].ok, "fsm:granary should install");
+        for idx in 3..=6 {
+            assert!(
+                resp.results[idx].ok && resp.results[idx].output.contains("scout"),
+                "scout stmt {idx} should queue: {:?}",
+                resp.results[idx]
+            );
+        }
+        for idx in 7..=8 {
+            assert!(
+                resp.results[idx].ok && resp.results[idx].output.contains("build_corridor"),
+                "build_corridor stmt {idx} should queue: {:?}",
+                resp.results[idx]
+            );
+        }
+        assert!(!resp.results[9].ok, "bogus_action should fail");
+
+        // 2. Verify queued order params and First-Contact fog on @r
+        {
+            let mut rt = state.inner.write().await;
+            let scout_orders: Vec<_> = rt
+                .engine
+                .world
+                .pending_orders
+                .iter()
+                .filter(|o| o.verb == "scout")
+                .collect();
+            assert_eq!(scout_orders.len(), 4);
+            assert_eq!(
+                scout_orders[0].params.get("region"),
+                Some(&FieldValue::Entity(own_rid))
+            );
+            assert_eq!(
+                scout_orders[0].params.get("dir"),
+                Some(&FieldValue::Text("se".into()))
+            );
+            assert_eq!(
+                scout_orders[1].params.get("dir"),
+                Some(&FieldValue::Text("center".into()))
+            );
+            assert_eq!(
+                scout_orders[2].params.get("target_x"),
+                Some(&FieldValue::Int(160))
+            );
+            assert_eq!(
+                scout_orders[2].params.get("target_y"),
+                Some(&FieldValue::Int(140))
+            );
+            assert_eq!(
+                scout_orders[3].params.get("region"),
+                Some(&FieldValue::Entity(own_rid))
+            );
+            assert_eq!(
+                scout_orders[3].params.get("dir"),
+                Some(&FieldValue::Text("nw".into()))
+            );
+
+            let corr_orders: Vec<_> = rt
+                .engine
+                .world
+                .pending_orders
+                .iter()
+                .filter(|o| o.verb == "build_corridor")
+                .collect();
+            assert_eq!(corr_orders.len(), 2);
+            for co in corr_orders {
+                assert_eq!(co.params.get("from"), Some(&FieldValue::Entity(own_rid)));
+                assert_eq!(co.params.get("to"), Some(&FieldValue::Entity(foreign_rid)));
+            }
+
+            // Fog of First Contact: if foreign_rid is not known, @r must hide it; once known, @r reveals it
+            if !rt.engine.world.actor_knows_region(a1.actor_id, foreign_rid) {
+                assert!(
+                    !resp.results[0].output.contains(&format!("{foreign_rid}\t")),
+                    "unknown foreign region {foreign_rid} should be hidden by First-Contact fog in @r"
+                );
+                rt.engine
+                    .world
+                    .known_regions_by_actor
+                    .entry(a1.actor_id)
+                    .or_default()
+                    .insert(foreign_rid);
+                let q_after = exec_stmt(
+                    &mut rt,
+                    a1.actor_id,
+                    parse_siltlang_stmt("@r{id,name}").unwrap(),
+                )
+                .unwrap();
+                assert!(
+                    q_after.contains(&format!("{foreign_rid}\t")),
+                    "discovered foreign region {foreign_rid} should appear in @r"
+                );
+            }
+
+            // Step engine so scout orders materialize into ScoutParty entries
+            rt.engine.step_n(1);
+        }
+
+        // 3. Query @scout and @contact collections via post_siltlang_exec
+        let Json(sc_resp) = post_siltlang_exec(
+            State(state.clone()),
+            headers,
+            Json(SiltLangExecRequest {
+                program: "@scout; @contact".into(),
+            }),
+        )
+        .await
+        .expect("@scout and @contact query should succeed");
+        assert_eq!(sc_resp.results.len(), 2);
+        assert!(sc_resp.results[0].ok);
+        assert_eq!(
+            sc_resp.results[0].output.lines().next().unwrap_or(""),
+            "id\tregion\tx\ty\ttx\tty\tstatus\tdiscoveries"
+        );
+        assert!(sc_resp.results[1].ok);
+        assert_eq!(
+            sc_resp.results[1].output.lines().next().unwrap_or(""),
+            "actor_a\tactor_b\ttick\tx\ty\tregion\tsummary"
+        );
+
+        // 4. Verify auto-recording into both per-world SqliteStore and cross-experiment SiltLangLibraryStore
+        let global = lib
+            .query_library(&sim_core::SiltLangLibraryFilter::default(), "global")
+            .expect("query global library");
+        assert_eq!(
+            global.total_recorded, 4,
+            "expected 2 exec_batch + 1 policy + 1 fsm records"
+        );
+        assert_eq!(global.total_errors, 1);
+        assert!(global
+            .programs
+            .iter()
+            .any(|p| p.kind == "policy" && p.name == "scout_guard" && p.model == "qwen3:30b"));
+        assert!(global
+            .programs
+            .iter()
+            .any(|p| p.kind == "fsm" && p.name == "granary" && p.model == "qwen3:30b"));
+        assert!(global
+            .top_errors
+            .iter()
+            .any(|e| e.label.contains("bogus_action")));
+        assert!(global.top_verbs.iter().any(|v| v.label == "scout"));
+        assert!(global.top_verbs.iter().any(|v| v.label == "build_corridor"));
+        assert!(global.top_collections.iter().any(|c| c.label == "@scout"));
+        assert!(global.top_collections.iter().any(|c| c.label == "@contact"));
+
+        let rt = state.inner.read().await;
+        let world_lib = rt
+            .store
+            .query_library(&sim_core::SiltLangLibraryFilter::default(), "world")
+            .expect("query per-world library");
+        assert_eq!(world_lib.total_recorded, 4);
     }
 }

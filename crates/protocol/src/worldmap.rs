@@ -293,6 +293,34 @@ pub struct RoadCorridor {
     pub length: u16,
 }
 
+/// Ranging scout party exploring the contiguous 256x256 world map to uncover settlements, seams, and realms.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScoutParty {
+    pub id: u32,
+    pub actor_id: ActorId,
+    pub origin_region_id: RegionId,
+    pub x: f32,
+    pub y: f32,
+    pub target_x: u16,
+    pub target_y: u16,
+    pub status: String, // "exploring", "returning", "completed"
+    pub ticks_active: u32,
+    #[serde(default)]
+    pub discoveries: Vec<String>,
+}
+
+/// Historic first-contact record logged when two isolated realms discover one another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FirstContactRecord {
+    pub actor_a: ActorId,
+    pub actor_b: ActorId,
+    pub tick: u64,
+    pub x: u16,
+    pub y: u16,
+    pub discovered_region_id: RegionId,
+    pub summary: String,
+}
+
 /// Downsampled continent-zoom overview snapshot of the contiguous world map.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorldmapOverview {

@@ -574,25 +574,27 @@ fn pick_default_target_region(
     best_rival.or(best_any).map(|(_, rid)| rid)
 }
 
-fn strategic_seams_near(world: &WorldState, rid: RegionId) -> (bool, bool, bool) {
+fn strategic_seams_near(world: &WorldState, rid: RegionId) -> (bool, bool, bool, bool) {
     let (ax, ay) = settlement_coords(world, rid);
     let mut has_iron = false;
     let mut has_coal = false;
+    let mut has_copper = false;
     let mut has_oil = false;
 
     for sm in &world.worldmap.seams {
         let dx = sm.x as i32 - ax as i32;
         let dy = sm.y as i32 - ay as i32;
-        if sm.nearest_region == Some(rid) || dx * dx + dy * dy <= 48 * 48 {
+        if dx * dx + dy * dy <= 44 * 44 {
             match sm.kind {
                 DEPOSIT_IRON_ORE => has_iron = true,
                 DEPOSIT_COAL_SEAM => has_coal = true,
+                DEPOSIT_COPPER_ORE => has_copper = true,
                 DEPOSIT_CRUDE_OIL_SEEP => has_oil = true,
                 _ => {}
             }
         }
     }
-    (has_iron, has_coal, has_oil)
+    (has_iron, has_coal, has_copper, has_oil)
 }
 
 fn step_axis(cur: i8, target: i32, is_seed: bool) -> i8 {
@@ -605,10 +607,12 @@ fn step_axis(cur: i8, target: i32, is_seed: bool) -> i8 {
     if diff == 0 {
         return cur;
     }
-    let delta = if diff.abs() <= 2 {
+    let delta = if diff.abs() <= 3 {
         diff
+    } else if diff.abs() <= 12 {
+        diff.signum() * diff.abs().clamp(3, 6)
     } else {
-        (diff / 2).clamp(-16, 16)
+        (diff / 2).clamp(-18, 18)
     };
     (cur_i + delta).clamp(-100, 100) as i8
 }
@@ -766,9 +770,10 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
             }
         }
 
-        let (has_iron, has_coal, has_oil) = strategic_seams_near(world, rid);
-        let seam_ind_bonus =
-            (if has_iron { 8 } else { 0 }) + (if has_coal { 8 } else { 0 }) + (if has_oil { 10 } else { 0 });
+        let (has_iron, has_coal, has_copper, has_oil) = strategic_seams_near(world, rid);
+        let seam_ind_bonus = (if has_iron { 16 } else { 0 })
+            + (if has_coal { 16 } else { 0 })
+            + (if has_oil { 18 } else { 0 });
         let corridor_cnt = world
             .worldmap
             .corridors
@@ -813,21 +818,30 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
         // Compute target axis values (-95..=95)
         // 1. ecology_vs_industry (- Ecology, + Industry)
         let biome_ei = match anchor_biome {
-            BIOME_HIGHLAND_STONE => 10,
-            BIOME_ARID_OIL_BASIN => 12,
-            BIOME_ANCIENT_RUIN_FIELD => 10,
-            BIOME_ALLUVIAL_PLAIN => -10,
-            BIOME_COASTAL_MARSH => -12,
-            BIOME_HARDWOOD_FOREST => -8,
-            BIOME_GRASSLAND_PASTURE => -8,
+            BIOME_HIGHLAND_STONE => 18,
+            BIOME_ARID_OIL_BASIN => 20,
+            BIOME_ANCIENT_RUIN_FIELD => 18,
+            BIOME_ALLUVIAL_PLAIN => -24,
+            BIOME_COASTAL_MARSH => -22,
+            BIOME_HARDWOOD_FOREST => -16,
+            BIOME_GRASSLAND_PASTURE => -12,
             _ => 0,
         };
-        let ind_push =
-            foundry_cnt * 18 + mine_cnt * 14 + oil_cnt * 16 + kiln_cnt * 6 + industrial_tech_push + seam_ind_bonus;
-        let eco_push = farm_cnt * 12
-            + pasture_cnt * 8
+        let active_mine_ind = if has_iron || has_coal || has_oil {
+            mine_cnt * 14
+        } else {
+            0
+        };
+        let ind_push = foundry_cnt * 12
+            + active_mine_ind
+            + oil_cnt * 18
+            + kiln_cnt * 5
+            + industrial_tech_push
+            + seam_ind_bonus;
+        let eco_push = farm_cnt * 14
+            + pasture_cnt * 10
             + apoth_cnt * 14
-            + well_cnt * 6
+            + well_cnt * 8
             + if avg_salinity > 90 {
                 ((avg_salinity - 80) / 2).min(38)
             } else {
@@ -843,31 +857,48 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
         // 2. commons_vs_guild (- Commons, + Guild)
         let guild_push = ((avg_wage - 14).max(0) * 5).min(32)
             + scribe_cnt * 14
-            + workshop_cnt * 12
+            + workshop_cnt * 14
             + foundry_cnt * 8
             + bazaar_cnt * 6
-            + if !has_iron { 8 } else { 0 };
+            + if has_copper { 26 } else { 0 }
+            + if !has_iron && has_copper { 10 } else { 0 };
         let food_stress_push = if avg_hunger > 40 {
             ((avg_hunger - 35) / 2).min(28)
         } else {
             0
         } + if food_stock < 12 { 14 } else { 0 };
-        let broad_farm_push = farm_cnt * 10
-            + pasture_cnt * 6
+        let broad_farm_push = farm_cnt * 14
+            + pasture_cnt * 8
+            + if matches!(anchor_biome, BIOME_ALLUVIAL_PLAIN | BIOME_COASTAL_MARSH) {
+                18
+            } else {
+                0
+            }
             + if total_workers > 0 && farm_workers * 3 >= total_workers {
-                10
+                12
             } else {
                 0
             };
         let target_cg = guild_push - food_stress_push - broad_farm_push;
 
         // 3. open_vs_secret (- Open, + Secret)
-        let secret_push = (exclusive_bp_cnt * 18).min(54) + scribe_cnt * 6;
-        let open_push = (shared_bp_cnt * 16).min(48) + bazaar_cnt * 12 + (corridor_cnt * 4).min(16);
+        let basin_secret_push = if matches!(anchor_biome, BIOME_ARID_OIL_BASIN | BIOME_ANCIENT_RUIN_FIELD)
+            || has_oil
+        {
+            26
+        } else {
+            0
+        };
+        let secret_push = (exclusive_bp_cnt * 18).min(54) + scribe_cnt * 8 + basin_secret_push;
+        let open_push = (shared_bp_cnt * 16).min(48)
+            + bazaar_cnt * 12
+            + (corridor_cnt * 5).min(20)
+            + if has_copper { 12 } else { 0 };
         let target_os = secret_push - open_push;
 
         // 4. autonomy_vs_state (- Autonomy, + State)
-        let state_push = (if is_capital { 20 } else { 0 })
+        let state_push = (if is_capital { 22 } else { 0 })
+            + if has_iron && has_coal { 14 } else { 0 }
             + if treasury >= 250.0 {
                 18
             } else if treasury >= 140.0 {
@@ -883,7 +914,7 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
             } else {
                 0
             }
-            + if !is_capital { 10 } else { 0 };
+            + if !is_capital { 12 } else { 0 };
         let target_as = state_push - autonomy_push;
 
         let cur_prof = existing.as_ref().map(|e| e.profile).unwrap_or_default();
@@ -963,63 +994,124 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
         );
     }
 
-    // Pass 2: compute per-region tension_score (0..=100) from rival ideological distance,
-    // strategic resource asymmetry, recent skirmishes, and war weariness.
+    // Pass 2: compute per-region tension_score (0..=100).
+    // Before First Contact: calm (5..=18).
+    // After First Contact: sharp ideological divergence (tension_with * 1.3),
+    // missing strategic resource gaps (+15 per Iron/Coal/Copper/Oil held by a contacted rival),
+    // border/unrest pressure, skirmishes, and war weariness.
     let profiles_snap: BTreeMap<RegionId, IdeologyProfile> = world
         .region_ideologies
         .iter()
         .map(|(&rid, st)| (rid, st.profile))
         .collect();
-    let seams_snap: BTreeMap<RegionId, (bool, bool, bool)> = region_ids
+    let seams_snap: BTreeMap<RegionId, (bool, bool, bool, bool)> = region_ids
         .iter()
         .map(|&rid| (rid, strategic_seams_near(world, rid)))
         .collect();
 
+    // Aggregate strategic resource holdings per actor across all owned regions
+    let mut actor_seams: BTreeMap<ActorId, (bool, bool, bool, bool)> = BTreeMap::new();
+    for (&rid, &s) in &seams_snap {
+        if let Some(aid) = world.graph.region_controller.get(&rid).copied().flatten() {
+            let entry = actor_seams.entry(aid).or_insert((false, false, false, false));
+            entry.0 |= s.0;
+            entry.1 |= s.1;
+            entry.2 |= s.2;
+            entry.3 |= s.3;
+        }
+    }
+
     for &rid in &region_ids {
         let my_owner = world.graph.region_controller.get(&rid).copied().flatten();
         let my_prof = profiles_snap.get(&rid).copied().unwrap_or_default();
-        let my_seams = seams_snap.get(&rid).copied().unwrap_or((false, false, false));
         let (ax, ay) = settlement_coords(world, rid);
 
-        // Gather rival neighbor regions (or fall back to nearest rival region)
-        let mut rival_rids: Vec<RegionId> = world
-            .graph
-            .neighbor_regions(rid)
-            .into_iter()
-            .filter(|nb| {
-                let nb_owner = world.graph.region_controller.get(nb).copied().flatten();
-                nb_owner != my_owner
-            })
-            .collect();
-
-        if rival_rids.is_empty() {
-            if let Some(other) = region_ids.iter().copied().find(|&o| {
-                o != rid && world.graph.region_controller.get(&o).copied().flatten() != my_owner
-            }) {
-                rival_rids.push(other);
+        // Local unrest for border/civic pressure
+        let mut unrest_sum = 0.0f64;
+        let mut est_cnt = 0usize;
+        for est in world.graph.estates.values() {
+            if est.region_id == rid {
+                unrest_sum += est.unrest;
+                est_cnt += 1;
             }
         }
+        let avg_unrest = if est_cnt > 0 {
+            unrest_sum / est_cnt as f64
+        } else {
+            0.20
+        };
+
+        // Determine contacted rival sovereigns via First Contact records
+        let mut contacted_rivals: BTreeSet<ActorId> = BTreeSet::new();
+        if !world.first_contacts.is_empty() {
+            if let Some(me) = my_owner {
+                for fc in &world.first_contacts {
+                    if fc.actor_a == me && fc.actor_b != me {
+                        contacted_rivals.insert(fc.actor_b);
+                    } else if fc.actor_b == me && fc.actor_a != me {
+                        contacted_rivals.insert(fc.actor_a);
+                    }
+                }
+            }
+        }
+
+        if contacted_rivals.is_empty() {
+            // Pre-contact calm isolation (5..=18)
+            if let Some(st) = world.region_ideologies.get_mut(&rid) {
+                let unrest_bump = (avg_unrest * 10.0).round() as u32;
+                let wear_bump = (st.war_weariness as u32) / 12;
+                st.tension_score = (6 + unrest_bump + wear_bump).clamp(5, 18) as u8;
+            }
+            continue;
+        }
+
+        let my_holdings = my_owner
+            .and_then(|aid| actor_seams.get(&aid).copied())
+            .unwrap_or_else(|| seams_snap.get(&rid).copied().unwrap_or((false, false, false, false)));
 
         let mut max_ideo_dist: u8 = 0;
-        let mut max_asym: u32 = 0;
-        for &rrid in &rival_rids {
-            if let Some(rprof) = profiles_snap.get(&rrid) {
-                max_ideo_dist = max_ideo_dist.max(my_prof.tension_with(rprof));
+        let mut max_gap_term: u32 = 0;
+        for &rival_aid in &contacted_rivals {
+            for &rrid in &region_ids {
+                if world.graph.region_controller.get(&rrid).copied().flatten() == Some(rival_aid) {
+                    if let Some(rprof) = profiles_snap.get(&rrid) {
+                        max_ideo_dist = max_ideo_dist.max(my_prof.tension_with(rprof));
+                    }
+                }
             }
-            if let Some(rseams) = seams_snap.get(&rrid) {
-                let mut asym = 0u32;
-                if my_seams.0 != rseams.0 {
-                    asym += 8;
-                }
-                if my_seams.1 != rseams.1 {
-                    asym += 8;
-                }
-                if my_seams.2 != rseams.2 {
-                    asym += 8;
-                }
-                max_asym = max_asym.max(asym);
+            let r_holdings = actor_seams
+                .get(&rival_aid)
+                .copied()
+                .unwrap_or((false, false, false, false));
+            let mut gap = 0u32;
+            if !my_holdings.0 && r_holdings.0 {
+                gap += 15; // missing Iron
             }
+            if !my_holdings.1 && r_holdings.1 {
+                gap += 15; // missing Coal
+            }
+            if !my_holdings.2 && r_holdings.2 {
+                gap += 15; // missing Copper
+            }
+            if !my_holdings.3 && r_holdings.3 {
+                gap += 15; // missing CrudeOil
+            }
+            max_gap_term = max_gap_term.max(gap);
         }
+
+        let has_rival_corridor = world.built_corridors.iter().any(|&(a, b)| {
+            a == rid
+                && world
+                    .graph
+                    .region_controller
+                    .get(&b)
+                    .copied()
+                    .flatten()
+                    .map(|o| contacted_rivals.contains(&o))
+                    .unwrap_or(false)
+        });
+        let border_term: u32 = if has_rival_corridor { 8 } else { 0 };
+        let unrest_term: u32 = ((avg_unrest * 18.0).round() as u32).min(14);
 
         let recent_skirmishes: u32 = world
             .skirmishes
@@ -1036,7 +1128,8 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
 
         if let Some(st) = world.region_ideologies.get_mut(&rid) {
             let weariness_term = (st.war_weariness as u32) / 4;
-            let raw = ((max_ideo_dist as u32) * 55) / 100 + max_asym + skirmish_term + weariness_term;
+            let ideo_term = ((max_ideo_dist as u32) * 130) / 100;
+            let raw = ideo_term + max_gap_term + border_term + unrest_term + skirmish_term + weariness_term;
             st.tension_score = raw.min(100) as u8;
         }
     }

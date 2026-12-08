@@ -443,6 +443,14 @@ export class ContiguousWorldViewport {
     this._chunkSkirmishes = [];
     this._overviewConflictTick = -1;
     this._chunkConflictTick = -1;
+    this.worldScouts = [];
+    this.worldFirstContacts = [];
+    this._overviewScouts = [];
+    this._overviewFirstContacts = [];
+    this._chunkScouts = [];
+    this._chunkFirstContacts = [];
+    this._overviewExploreTick = -1;
+    this._chunkExploreTick = -1;
     this._personInterp = new Map(); // personId -> { x, y, dx, dy }
 
     // Fly-to golden reticle
@@ -459,6 +467,8 @@ export class ContiguousWorldViewport {
     this._hitLevies = [];
     this._hitSupplyTrains = [];
     this._hitSkirmishes = [];
+    this._hitScouts = [];
+    this._hitFirstContacts = [];
 
     // Pointer / drag / touch pinch state
     this._dragging = false;
@@ -571,6 +581,20 @@ export class ContiguousWorldViewport {
     if (conflictUpdated) {
       this._overviewConflictTick = newTick;
       this._syncConflictWorldData();
+    }
+
+    let exploreUpdated = false;
+    if (Array.isArray(overview.scouts)) {
+      this._overviewScouts = overview.scouts;
+      exploreUpdated = true;
+    }
+    if (Array.isArray(overview.first_contacts)) {
+      this._overviewFirstContacts = overview.first_contacts;
+      exploreUpdated = true;
+    }
+    if (exploreUpdated) {
+      this._overviewExploreTick = newTick;
+      this._syncExplorationWorldData();
     }
 
     if (newTick !== prevTick || !this._continentCanvas) {
@@ -694,6 +718,40 @@ export class ContiguousWorldViewport {
     this.worldLevies = mergeById(this._overviewLevies, this._chunkLevies);
     this.worldSupplyTrains = mergeById(this._overviewSupplyTrains, this._chunkSupplyTrains);
     this.worldSkirmishes = mergeById(this._overviewSkirmishes, this._chunkSkirmishes);
+  }
+
+  _syncExplorationWorldData() {
+    const mergeEntries = (ovList, chList, keyFn) => {
+      const map = new Map();
+      for (const item of ovList || []) {
+        if (!item) continue;
+        map.set(keyFn(item), item);
+      }
+      if (this._chunkExploreTick >= this._overviewExploreTick || !map.size) {
+        for (const item of chList || []) {
+          if (!item) continue;
+          const key = keyFn(item);
+          const prev = map.get(key);
+          map.set(key, prev ? { ...prev, ...item } : item);
+        }
+      }
+      return [...map.values()];
+    };
+
+    this.worldScouts = mergeEntries(
+      this._overviewScouts,
+      this._chunkScouts,
+      (sc) => (sc.id != null ? String(sc.id) : `${sc.actor_id ?? ""},${sc.x},${sc.y}`)
+    );
+    this.worldFirstContacts = mergeEntries(
+      this._overviewFirstContacts,
+      this._chunkFirstContacts,
+      (fc) => {
+        const a = Math.min(Number(fc.actor_a ?? 0), Number(fc.actor_b ?? 0));
+        const b = Math.max(Number(fc.actor_a ?? 0), Number(fc.actor_b ?? 0));
+        return `${a}:${b}:${fc.tick ?? ""}:${fc.x ?? ""},${fc.y ?? ""}`;
+      }
+    );
   }
 
   toggleOverlay(mode) {
@@ -1332,6 +1390,20 @@ export class ContiguousWorldViewport {
       if (chunkConflictUpdated) {
         this._chunkConflictTick = respTick;
         this._syncConflictWorldData();
+      }
+
+      let chunkExploreUpdated = false;
+      if (Array.isArray(payload.scouts)) {
+        this._chunkScouts = payload.scouts;
+        chunkExploreUpdated = true;
+      }
+      if (Array.isArray(payload.first_contacts)) {
+        this._chunkFirstContacts = payload.first_contacts;
+        chunkExploreUpdated = true;
+      }
+      if (chunkExploreUpdated) {
+        this._chunkExploreTick = respTick;
+        this._syncExplorationWorldData();
       }
 
       for (const ch of payload.chunks) {
@@ -2694,6 +2766,8 @@ export class ContiguousWorldViewport {
     this._hitLevies = [];
     this._hitSupplyTrains = [];
     this._hitSkirmishes = [];
+    this._hitScouts = [];
+    this._hitFirstContacts = [];
 
     // Smoothly interpolate living citizen commute positions & track facing vector
     if (Array.isArray(this.visiblePeople) && this.visiblePeople.length) {
@@ -2769,6 +2843,9 @@ export class ContiguousWorldViewport {
 
     // 7b) Milestone 4 Conflict Layer: Marching Citizen Levies, Physical Supply Trains & Chokepoint Skirmishes (ALL 3 zoom tiers!)
     this._drawConflictLayer(ctx, now, tier);
+
+    // 7c) v2.1 Exploration Layer: Active Scout Parties & First Contact Beacons (ALL 3 zoom tiers!)
+    this._drawExplorationLayer(ctx, now, tier);
 
     // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
@@ -3718,6 +3795,283 @@ export class ContiguousWorldViewport {
     }
   }
 
+  _drawExplorationLayer(ctx, now, tier) {
+    const scouts = Array.isArray(this.worldScouts) ? this.worldScouts : [];
+    const contacts = Array.isArray(this.worldFirstContacts) ? this.worldFirstContacts : [];
+    if (!scouts.length && !contacts.length) return;
+
+    const z = this.cam.zoom;
+    const t = now * 0.001;
+    const pulse = 0.5 + 0.5 * Math.sin(now * 0.0055);
+    const sc = tier === 1 ? 0.92 : clamp(z * 0.78, 0.95, 1.55);
+
+    // Pass 1: Active Scout Parties (dashed amber/gold survey path, discovery halo at Tier 2+, ranger lantern marker)
+    for (const scout of scouts) {
+      if (!scout || scout.x == null || scout.y == null) continue;
+      const status = String(scout.status || "").toLowerCase();
+      if (status !== "exploring" && status !== "returning") continue;
+
+      const elev = this._sampleElevation(scout.x, scout.y);
+      const s = this.worldToScreen(scout.x + 0.5, scout.y + 0.5, elev);
+      const hasTarget = scout.target_x != null && scout.target_y != null;
+      const tElev = hasTarget ? this._sampleElevation(scout.target_x, scout.target_y) : elev;
+      const dst = hasTarget ? this.worldToScreen(scout.target_x + 0.5, scout.target_y + 0.5, tElev) : null;
+
+      const onScreen =
+        (s.x >= -110 && s.y >= -80 && s.x <= this.viewW + 110 && s.y <= this.viewH + 80) ||
+        (dst && dst.x >= -110 && dst.y >= -80 && dst.x <= this.viewW + 110 && dst.y <= this.viewH + 80);
+      if (!onScreen) continue;
+
+      const factionCol = scout.actor_id != null ? this.getActorColor(scout.actor_id) : "#f0c451";
+      const [fr, fg, fb] = hexToRgb(factionCol);
+      const isHovered = this.hoverHit?.kind === "scout" && this.hoverHit.scout?.id === scout.id;
+      const isReturning = status === "returning";
+
+      ctx.save();
+
+      // Dashed amber/gold survey route from (x, y) to (target_x, target_y)
+      if (dst && Math.hypot(dst.x - s.x, dst.y - s.y) > 4) {
+        ctx.strokeStyle = isReturning
+          ? "rgba(240, 196, 81, 0.58)"
+          : isHovered
+          ? "rgba(255, 224, 120, 0.94)"
+          : "rgba(240, 178, 68, 0.78)";
+        ctx.lineWidth = isHovered ? 2.1 : 1.5;
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = -(now * 0.022);
+        ctx.beginPath();
+        ctx.moveTo(s.x, s.y);
+        ctx.lineTo(dst.x, dst.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Tiny target compass diamond at survey destination
+        const tr = isHovered ? 4.5 : 3.2;
+        ctx.fillStyle = "rgba(240, 196, 81, 0.32)";
+        ctx.strokeStyle = "rgba(255, 222, 122, 0.85)";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(dst.x, dst.y - tr);
+        ctx.lineTo(dst.x + tr, dst.y);
+        ctx.lineTo(dst.x, dst.y + tr);
+        ctx.lineTo(dst.x - tr, dst.y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.stroke();
+      }
+
+      // Subtle pulsing discovery radius halo at Tier 2+
+      if (tier >= 2) {
+        const haloPulse = 0.88 + 0.12 * Math.sin(now * 0.004 + Number(scout.id ?? 0));
+        const rx = clamp(44 * z * haloPulse, 18, 96);
+        const ry = rx * 0.52;
+        ctx.fillStyle = `rgba(240, 196, 81, ${(0.055 + pulse * 0.035).toFixed(3)})`;
+        ctx.strokeStyle = `rgba(240, 196, 81, ${(0.28 + pulse * 0.18).toFixed(3)})`;
+        ctx.lineWidth = 1.05;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 1, rx, ry, 0, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+
+      // Ground shadow under ranger marker
+      ctx.fillStyle = "rgba(6, 5, 4, 0.65)";
+      ctx.beginPath();
+      ctx.ellipse(s.x, s.y + 2.2 * sc, 5.5 * sc, 2.8 * sc, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Warm lantern glow aura
+      const lanternX = Math.round(s.x + 3.6 * sc);
+      const lanternY = Math.round(s.y - 4.6 * sc);
+      const lg = ctx.createRadialGradient(lanternX, lanternY, 0.5, lanternX, lanternY, 9.5 * sc);
+      lg.addColorStop(0, `rgba(255, 232, 140, ${(0.72 + pulse * 0.22).toFixed(3)})`);
+      lg.addColorStop(0.5, `rgba(240, 178, 62, ${(0.28 + pulse * 0.14).toFixed(3)})`);
+      lg.addColorStop(1, "rgba(240, 178, 62, 0)");
+      ctx.fillStyle = lg;
+      ctx.beginPath();
+      ctx.arc(lanternX, lanternY, 9.5 * sc, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Crisp pixel ranger / lantern marker colored by faction heraldry
+      const px = Math.max(1.5, Math.round(sc * 1.4));
+      const rx0 = Math.round(s.x - px * 2);
+      const ry0 = Math.round(s.y - px * 6);
+
+      // Dark pixel outline / boots
+      ctx.fillStyle = "#120d08";
+      ctx.fillRect(rx0 - 1, ry0 - 1, px * 4 + 2, px * 6 + 2);
+      // Cloak body in faction heraldry color
+      ctx.fillStyle = factionCol;
+      ctx.fillRect(rx0, ry0 + px * 2, px * 4, px * 3);
+      // Hood & shoulders highlight
+      ctx.fillStyle = rgbCss(Math.min(255, fr + 38), Math.min(255, fg + 38), Math.min(255, fb + 38), 1);
+      ctx.fillRect(rx0 + px * 0.5, ry0, px * 3, px * 2);
+      // Face / visor slit
+      ctx.fillStyle = "#e6cfa8";
+      ctx.fillRect(rx0 + px, ry0 + px, px * 2, px);
+      // Boots
+      ctx.fillStyle = "#3a2b1d";
+      ctx.fillRect(rx0 + px * 0.5, ry0 + px * 5, px, px);
+      ctx.fillRect(rx0 + px * 2.5, ry0 + px * 5, px, px);
+      // Brass lantern staff + glowing core
+      ctx.fillStyle = "#9c7532";
+      ctx.fillRect(lanternX - 1, ry0 + px, 1.5, px * 5);
+      ctx.fillStyle = "#fff4bd";
+      ctx.fillRect(lanternX - 1.5, lanternY - 1.5, 3.2, 3.2);
+
+      // Compact tag `🧭 SCOUT` (with discovery count when > 0)
+      const disc = Number(scout.discoveries ?? 0);
+      const tagText = disc > 0 ? `🧭 SCOUT · ${disc}` : isReturning ? "🧭 SCOUT ↩" : "🧭 SCOUT";
+      ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+      const tw = ctx.measureText(tagText).width;
+      const bw = tw + 11;
+      const bh = 14;
+      const bx = Math.round(s.x - bw * 0.5);
+      const by = Math.round(ry0 - bh - 5);
+
+      ctx.fillStyle = isHovered ? "rgba(38, 28, 12, 0.96)" : "rgba(18, 14, 10, 0.90)";
+      ctx.fillRect(bx, by, bw, bh);
+      ctx.strokeStyle = isHovered ? "#ffe27a" : "#d9a23b";
+      ctx.lineWidth = isHovered ? 1.4 : 1.0;
+      ctx.strokeRect(bx, by, bw, bh);
+      ctx.fillStyle = factionCol;
+      ctx.fillRect(bx + 1, by + 1, 3, bh - 2);
+      ctx.fillStyle = "#ffefc2";
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(tagText, bx + 6, by + bh * 0.5 + 0.5);
+
+      ctx.restore();
+
+      this._hitScouts.push({
+        kind: "scout",
+        scout,
+        bx,
+        by,
+        bw,
+        bh,
+        sx: s.x,
+        sy: s.y - 3 * sc,
+        r: Math.max(13, 11 * sc),
+      });
+    }
+
+    // Pass 2: First Contact Beacons (pulsing golden twin-star/handshake diamond + compact plate)
+    for (let idx = 0; idx < contacts.length; idx++) {
+      const fc = contacts[idx];
+      if (!fc || fc.x == null || fc.y == null) continue;
+      const elev = this._sampleElevation(fc.x, fc.y);
+      const s = this.worldToScreen(fc.x + 0.5, fc.y + 0.5, elev);
+      if (s.x < -120 || s.y < -70 || s.x > this.viewW + 120 || s.y > this.viewH + 70) continue;
+
+      const isHovered =
+        this.hoverHit?.kind === "first_contact" &&
+        this.hoverHit.contact?.tick === fc.tick &&
+        this.hoverHit.contact?.x === fc.x &&
+        this.hoverHit.contact?.y === fc.y;
+
+      const colA = fc.actor_a != null ? this.getActorColor(fc.actor_a) : "#f0c451";
+      const colB = fc.actor_b != null ? this.getActorColor(fc.actor_b) : "#52b2a5";
+
+      const wave = (t * 0.65 + idx * 0.31) % 1;
+      const rOuter = (11 + wave * 19) * (tier === 1 ? 0.92 : clamp(z * 0.78, 0.92, 1.45));
+      const br = isHovered ? 12 : 9.5 + pulse * 1.4;
+
+      ctx.save();
+
+      // Expanding golden twin-star beacon ripple
+      ctx.strokeStyle = `rgba(248, 206, 92, ${((1 - wave) * 0.76).toFixed(3)})`;
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - rOuter * 0.6);
+      ctx.lineTo(s.x + rOuter, s.y);
+      ctx.lineTo(s.x, s.y + rOuter * 0.6);
+      ctx.lineTo(s.x - rOuter, s.y);
+      ctx.closePath();
+      ctx.stroke();
+
+      // Glowing obsidian-and-gold beacon diamond
+      ctx.fillStyle = isHovered ? "rgba(44, 32, 10, 0.96)" : "rgba(26, 20, 9, 0.93)";
+      ctx.beginPath();
+      ctx.moveTo(s.x, s.y - br);
+      ctx.lineTo(s.x + br, s.y);
+      ctx.lineTo(s.x, s.y + br);
+      ctx.lineTo(s.x - br, s.y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.strokeStyle = isHovered ? "#fff2a6" : "#f0c451";
+      ctx.lineWidth = isHovered ? 2.0 : 1.5;
+      ctx.stroke();
+
+      // Twin faction heraldry dots on left/right points of the diamond
+      ctx.fillStyle = colA;
+      ctx.beginPath();
+      ctx.arc(s.x - br * 0.56, s.y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = colB;
+      ctx.beginPath();
+      ctx.arc(s.x + br * 0.56, s.y, 2.4, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Golden star core glyph
+      ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, sans-serif';
+      ctx.fillStyle = "#fff1a8";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.fillText("★", s.x, s.y + 0.5);
+
+      // Crisp compact plate `★ FIRST CONTACT · T{tick}` when hovered or at Tier 1/2
+      let bx = Math.round(s.x - br);
+      let by = Math.round(s.y - br);
+      let bw = Math.round(br * 2);
+      let bh = Math.round(br * 2);
+
+      if (isHovered || tier === 1 || tier === 2) {
+        const lbl = isHovered && fc.actor_a_name && fc.actor_b_name
+          ? `★ FIRST CONTACT · T${fc.tick ?? "?"} · ${fc.actor_a_name} ↔ ${fc.actor_b_name}`
+          : `★ FIRST CONTACT · T${fc.tick ?? "?"}`;
+        ctx.font = '700 8.8px "JetBrains Mono", ui-monospace, monospace';
+        const tw = ctx.measureText(lbl).width;
+        bw = tw + 12;
+        bh = 15;
+        bx = Math.round(s.x - bw * 0.5);
+        by = Math.round(s.y - br - bh - 5);
+
+        ctx.fillStyle = isHovered ? "rgba(42, 30, 10, 0.96)" : "rgba(22, 16, 8, 0.91)";
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.strokeStyle = isHovered ? "#fff0a6" : "#e6b446";
+        ctx.lineWidth = isHovered ? 1.4 : 1.05;
+        ctx.strokeRect(bx, by, bw, bh);
+        // Twin heraldry edge ticks
+        ctx.fillStyle = colA;
+        ctx.fillRect(bx + 1, by + 1, 2.5, bh - 2);
+        ctx.fillStyle = colB;
+        ctx.fillRect(bx + bw - 3.5, by + 1, 2.5, bh - 2);
+
+        ctx.fillStyle = "#ffe89e";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(lbl, s.x, by + bh * 0.5 + 0.5);
+      }
+
+      ctx.restore();
+
+      this._hitFirstContacts.push({
+        kind: "first_contact",
+        contact: fc,
+        bx,
+        by,
+        bw,
+        bh,
+        sx: s.x,
+        sy: s.y,
+        r: Math.max(14, br + 4),
+      });
+    }
+  }
+
   _drawWorkplacesLayer(ctx, now, tier) {
     if (!Array.isArray(this.chunkWorkplaces) || !this.chunkWorkplaces.length) return;
 
@@ -4583,6 +4937,26 @@ export class ContiguousWorldViewport {
       if (dx * dx + dy * dy <= h.r * h.r) return h;
     }
 
+    // 2c. v2.1 Exploration layer: First Contact Beacons & Active Scout Parties
+    for (let i = this._hitFirstContacts.length - 1; i >= 0; i--) {
+      const h = this._hitFirstContacts[i];
+      if (
+        (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) ||
+        (mx - h.sx) * (mx - h.sx) + (my - h.sy) * (my - h.sy) <= h.r * h.r
+      ) {
+        return h;
+      }
+    }
+    for (let i = this._hitScouts.length - 1; i >= 0; i--) {
+      const h = this._hitScouts[i];
+      if (
+        (mx >= h.bx && mx <= h.bx + h.bw && my >= h.by && my <= h.by + h.bh) ||
+        (mx - h.sx) * (mx - h.sx) + (my - h.sy) * (my - h.sy) <= h.r * h.r
+      ) {
+        return h;
+      }
+    }
+
     // 3. Clickable Workplaces (Tier 2 & Tier 3)
     if (this.cam.zoom >= TIER2_ZOOM && this._hitWorkplaces.length) {
       let bestWp = null;
@@ -4944,6 +5318,34 @@ export class ContiguousWorldViewport {
         color: "#ff5a4c",
         x: sk.x,
         y: sk.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "scout" && hit.scout) {
+      const sc = hit.scout;
+      this.selectedFeature = {
+        kind: "scout",
+        scout: sc,
+        title: `Scout Party #${sc.id ?? ""}`.trim(),
+        color: sc.actor_id != null ? this.getActorColor(sc.actor_id) : "#f0c451",
+        x: sc.x,
+        y: sc.y,
+      };
+      this.onSelectFeature(this.selectedFeature);
+      return;
+    }
+
+    if (hit.kind === "first_contact" && hit.contact) {
+      const fc = hit.contact;
+      this.selectedFeature = {
+        kind: "first_contact",
+        contact: fc,
+        title: `First Contact · T${fc.tick ?? "?"}`,
+        color: "#f0c451",
+        x: fc.x,
+        y: fc.y,
       };
       this.onSelectFeature(this.selectedFeature);
     }

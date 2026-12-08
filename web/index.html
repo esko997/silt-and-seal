@@ -44,6 +44,7 @@
     <div class="top-right">
       <button id="btn-open-finder" class="tbtn finder-topbtn" title="World Finder (Ctrl+K)">[🔍 FIND]</button>
       <button id="btn-open-tale" class="tbtn tale-topbtn" data-tip="valley_tale" title="Open Illustrated Valley Chronicle Storybook &amp; HTML Export">[📖 TALE]</button>
+      <button id="btn-lang-library" class="tbtn lang-topbtn" title="Open Cross-Civ SiltLang Program Library &amp; Model Reliability Analytics">[📚 LANG]</button>
       <button id="btn-open-tour" class="tbtn" title="Start 5-step interactive guided tour">[? TOUR]</button>
       <button id="btn-open-guide" class="tbtn" title="Open Illustrated Pixel Field Guide &amp; shortcuts">[? GUIDE]</button>
       <span class="top-sep">│</span>
@@ -311,6 +312,50 @@
       </div>
       <div class="finder-status" id="finder-status">Searching 256×256 world…</div>
       <div class="finder-results" id="finder-results" role="listbox" aria-label="Search Results"></div>
+    </div>
+  </div>
+
+  <div id="lang-library-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="lang-library-title" hidden>
+    <div class="lang-modal-sheet">
+      <div class="lang-modal-head">
+        <div class="lang-head-left">
+          <span class="lang-seal-glyph">📚</span>
+          <h2 id="lang-library-title" class="lang-modal-title">SILTLANG PROGRAM LIBRARY · CROSS-CIV &amp; EXPERIMENTS</h2>
+        </div>
+        <button type="button" id="btn-lang-close" class="tbtn" title="Close SiltLang Program Library [Esc]">[✕ CLOSE]</button>
+      </div>
+      <div class="lang-toolbar">
+        <div class="lang-toolbar-row">
+          <div class="lang-scope-group" role="group" aria-label="Library Scope">
+            <button type="button" id="btn-lang-scope-global" class="chip active" data-lang-scope="global">[ALL EXPERIMENTS]</button>
+            <button type="button" id="btn-lang-scope-world" class="chip" data-lang-scope="world">[THIS WORLD]</button>
+          </div>
+          <span class="tsep">│</span>
+          <div class="lang-kind-chips" id="lang-kind-chips" role="group" aria-label="Program Kind Filter">
+            <button type="button" class="chip active" data-lang-kind="">[ALL]</button>
+            <button type="button" class="chip" data-lang-kind="fsm">[FSM AUTOMATA]</button>
+            <button type="button" class="chip" data-lang-kind="policy">[POLICIES]</button>
+            <button type="button" class="chip" data-lang-kind="exec">[EXEC BATCHES]</button>
+            <button type="button" class="chip lang-err-toggle" data-lang-errors="true">[ERRORS ONLY]</button>
+          </div>
+        </div>
+        <div class="lang-toolbar-row lang-filter-controls">
+          <label class="inline-ctrl">
+            <span>MODEL</span>
+            <select id="lang-model-filter">
+              <option value="">All Models</option>
+            </select>
+          </label>
+          <input id="lang-search-input" class="lang-search-input" type="text" placeholder="Filter by source, actor, world, verb, collection, or error…" autocomplete="off" spellcheck="false" />
+          <button type="button" id="btn-lang-refresh" class="tbtn accent" title="Refresh SiltLang program archive">[↻ REFRESH]</button>
+        </div>
+      </div>
+      <div id="lang-analytics" class="lang-analytics">
+        <div class="empty-hint">Loading SiltLang cross-civ telemetry…</div>
+      </div>
+      <div id="lang-program-list" class="lang-program-list">
+        <div class="empty-hint">Awaiting recorded SiltLang programs…</div>
+      </div>
     </div>
   </div>
 

@@ -4,7 +4,7 @@ use policy_dsl::{CompiledFsm, CompiledPolicy, PolicyCooldowns, PolicyTraceEntry}
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Per-seed randomized black-box ecology & weird-physics couplings.
 /// Hidden from agents so they must discover causal laws empirically.
@@ -237,6 +237,21 @@ pub struct WorldState {
     /// Rolling log of contiguous chokepoint skirmishes.
     #[serde(default)]
     pub skirmishes: Vec<ChokepointSkirmish>,
+    /// Per-actor discovered/known regions (Fog of First Contact).
+    #[serde(default)]
+    pub known_regions_by_actor: BTreeMap<ActorId, BTreeSet<RegionId>>,
+    /// Per-actor discovered/contacted actors (Fog of First Contact).
+    #[serde(default)]
+    pub known_actors_by_actor: BTreeMap<ActorId, BTreeSet<ActorId>>,
+    /// Active and recent scouting/ranging parties exploring the 256x256 world.
+    #[serde(default)]
+    pub scout_parties: Vec<ScoutParty>,
+    /// Historic first-contact records between isolated realms.
+    #[serde(default)]
+    pub first_contacts: Vec<FirstContactRecord>,
+    /// Bidirectional set of region pairs connected by a physically built road corridor.
+    #[serde(default)]
+    pub built_corridors: BTreeSet<(RegionId, RegionId)>,
 }
 
 impl WorldState {
@@ -291,6 +306,11 @@ impl WorldState {
             levies: Vec::new(),
             supply_trains: Vec::new(),
             skirmishes: Vec::new(),
+            known_regions_by_actor: BTreeMap::new(),
+            known_actors_by_actor: BTreeMap::new(),
+            scout_parties: Vec::new(),
+            first_contacts: Vec::new(),
+            built_corridors: BTreeSet::new(),
         }
     }
 
@@ -312,6 +332,116 @@ impl WorldState {
 
     pub fn bureaucratic_capacity(&self, actor_id: ActorId) -> usize {
         6 + (self.actor_avg_literacy(actor_id) * 8.0).floor() as usize
+    }
+
+    pub fn actor_knows_region(&self, aid: ActorId, rid: RegionId) -> bool {
+        if self.known_regions_by_actor.is_empty() {
+            return true;
+        }
+        if self.graph.region_controller.get(&rid).copied().flatten() == Some(aid) {
+            return true;
+        }
+        self.known_regions_by_actor
+            .get(&aid)
+            .map(|s| s.contains(&rid))
+            .unwrap_or(false)
+    }
+
+    pub fn actor_knows_actor(&self, aid: ActorId, other: ActorId) -> bool {
+        if aid == other || self.known_actors_by_actor.is_empty() {
+            return true;
+        }
+        self.known_actors_by_actor
+            .get(&aid)
+            .map(|s| s.contains(&other))
+            .unwrap_or(false)
+    }
+
+    pub fn record_region_discovery(&mut self, aid: ActorId, rid: RegionId) -> bool {
+        self.known_regions_by_actor
+            .entry(aid)
+            .or_default()
+            .insert(rid)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_first_contact(
+        &mut self,
+        a: ActorId,
+        b: ActorId,
+        tick: u64,
+        x: u16,
+        y: u16,
+        rid: RegionId,
+        summary: String,
+    ) -> bool {
+        if a == b {
+            return false;
+        }
+        let already_contacted = self
+            .first_contacts
+            .iter()
+            .any(|fc| (fc.actor_a == a && fc.actor_b == b) || (fc.actor_a == b && fc.actor_b == a))
+            || (self
+                .known_actors_by_actor
+                .get(&a)
+                .map(|s| s.contains(&b))
+                .unwrap_or(false)
+                && self
+                    .known_actors_by_actor
+                    .get(&b)
+                    .map(|s| s.contains(&a))
+                    .unwrap_or(false));
+
+        self.known_actors_by_actor.entry(a).or_default().insert(b);
+        self.known_actors_by_actor.entry(b).or_default().insert(a);
+        self.known_actors_by_actor.entry(a).or_default().insert(a);
+        self.known_actors_by_actor.entry(b).or_default().insert(b);
+
+        self.record_region_discovery(a, rid);
+        self.record_region_discovery(b, rid);
+
+        // Reveal each actor's nearby controlled settlements around the contact zone (within 64 tiles)
+        let nearby_a: Vec<RegionId> = self
+            .worldmap
+            .settlements
+            .iter()
+            .filter(|s| {
+                s.controller_actor == Some(a)
+                    && (s.x as i32 - x as i32).pow(2) + (s.y as i32 - y as i32).pow(2) <= 64 * 64
+            })
+            .map(|s| s.region_id)
+            .collect();
+        let nearby_b: Vec<RegionId> = self
+            .worldmap
+            .settlements
+            .iter()
+            .filter(|s| {
+                s.controller_actor == Some(b)
+                    && (s.x as i32 - x as i32).pow(2) + (s.y as i32 - y as i32).pow(2) <= 64 * 64
+            })
+            .map(|s| s.region_id)
+            .collect();
+        for ra in nearby_a {
+            self.record_region_discovery(b, ra);
+        }
+        for rb in nearby_b {
+            self.record_region_discovery(a, rb);
+        }
+
+        if already_contacted {
+            return false;
+        }
+        self.first_contacts.push(FirstContactRecord {
+            actor_a: a,
+            actor_b: b,
+            tick,
+            x,
+            y,
+            discovered_region_id: rid,
+            summary,
+        });
+        true
     }
 
     /// Deterministic SHA-256 hash of canonical JSON state (for replay parity tests).
@@ -363,6 +493,16 @@ impl WorldState {
             hasher.update((st.cargo_rations as u64).to_le_bytes());
         }
         hasher.update((self.skirmishes.len() as u64).to_le_bytes());
+        hasher.update((self.scout_parties.len() as u64).to_le_bytes());
+        for sp in &self.scout_parties {
+            let qx = (sp.x * 16.0).round() as i64;
+            let qy = (sp.y * 16.0).round() as i64;
+            hasher.update((sp.id as u64).to_le_bytes());
+            hasher.update(qx.to_le_bytes());
+            hasher.update(qy.to_le_bytes());
+        }
+        hasher.update((self.first_contacts.len() as u64).to_le_bytes());
+        hasher.update((self.built_corridors.len() as u64).to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

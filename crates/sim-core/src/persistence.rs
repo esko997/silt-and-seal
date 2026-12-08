@@ -5,10 +5,469 @@ use flate2::Compression;
 use protocol::WorldEvent;
 use rusqlite::types::{Type, ValueRef};
 use rusqlite::{params, Connection};
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiltLangProgramRecord {
+    pub id: i64,
+    pub world_id: String,
+    pub seed: u64,
+    pub tick: u64,
+    pub timestamp_ms: i64,
+    pub actor_id: u64,
+    pub actor_name: String,
+    pub model: String,
+    pub kind: String,
+    pub name: String,
+    pub source: String,
+    pub stmt_count: i64,
+    pub ok_count: i64,
+    pub err_count: i64,
+    pub first_error: String,
+    pub verbs_used: Vec<String>,
+    pub collections_used: Vec<String>,
+    pub trigger_count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiltLangLibraryFilter {
+    pub world_id: Option<String>,
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub only_errors: bool,
+    pub query: Option<String>,
+    pub limit: usize,
+}
+
+impl Default for SiltLangLibraryFilter {
+    fn default() -> Self {
+        Self {
+            world_id: None,
+            kind: None,
+            model: None,
+            only_errors: false,
+            query: None,
+            limit: 200,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelLangStats {
+    pub model: String,
+    pub total: i64,
+    pub ok_programs: i64,
+    pub err_programs: i64,
+    pub error_rate_pct: f64,
+    pub fsm_count: i64,
+    pub policy_count: i64,
+    pub total_triggers: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountItem {
+    pub label: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SiltLangLibraryResponse {
+    pub scope: String,
+    pub total_recorded: i64,
+    pub total_worlds: i64,
+    pub total_ok: i64,
+    pub total_errors: i64,
+    pub by_model: Vec<ModelLangStats>,
+    pub top_errors: Vec<CountItem>,
+    pub top_verbs: Vec<CountItem>,
+    pub top_collections: Vec<CountItem>,
+    pub programs: Vec<SiltLangProgramRecord>,
+}
+
+const SILTLANG_SCHEMA_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS siltlang_programs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    world_id TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    tick INTEGER NOT NULL,
+    timestamp_ms INTEGER NOT NULL,
+    actor_id INTEGER NOT NULL,
+    actor_name TEXT NOT NULL,
+    model TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    source TEXT NOT NULL,
+    stmt_count INTEGER NOT NULL,
+    ok_count INTEGER NOT NULL,
+    err_count INTEGER NOT NULL,
+    first_error TEXT NOT NULL,
+    verbs_json TEXT NOT NULL,
+    collections_json TEXT NOT NULL,
+    trigger_count INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_siltlang_world ON siltlang_programs(world_id);
+CREATE INDEX IF NOT EXISTS idx_siltlang_kind ON siltlang_programs(kind);
+CREATE INDEX IF NOT EXISTS idx_siltlang_model ON siltlang_programs(model);
+CREATE INDEX IF NOT EXISTS idx_siltlang_actor_kind_name ON siltlang_programs(world_id, actor_id, kind, name);
+"#;
+
+fn init_siltlang_schema(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SILTLANG_SCHEMA_SQL)
+}
+
+fn normalize_error_label(raw: &str) -> String {
+    let cleaned = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    cleaned.chars().take(120).collect()
+}
+
+fn record_program_conn(conn: &Connection, rec: &SiltLangProgramRecord) -> Result<i64, String> {
+    let verbs_json = serde_json::to_string(&rec.verbs_used).unwrap_or_else(|_| "[]".into());
+    let cols_json = serde_json::to_string(&rec.collections_used).unwrap_or_else(|_| "[]".into());
+    let model = if rec.model.trim().is_empty() {
+        "unknown"
+    } else {
+        rec.model.trim()
+    };
+    conn.execute(
+        "INSERT INTO siltlang_programs (
+            world_id, seed, tick, timestamp_ms, actor_id, actor_name, model,
+            kind, name, source, stmt_count, ok_count, err_count, first_error,
+            verbs_json, collections_json, trigger_count
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+        params![
+            rec.world_id,
+            rec.seed as i64,
+            rec.tick as i64,
+            rec.timestamp_ms,
+            rec.actor_id as i64,
+            rec.actor_name,
+            model,
+            rec.kind,
+            rec.name,
+            rec.source,
+            rec.stmt_count,
+            rec.ok_count,
+            rec.err_count,
+            rec.first_error,
+            verbs_json,
+            cols_json,
+            rec.trigger_count,
+        ],
+    )
+    .map_err(|e| format!("failed to insert siltlang program: {e}"))?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn update_trigger_count_conn(
+    conn: &Connection,
+    world_id: &str,
+    actor_id: u64,
+    kind: &str,
+    name: &str,
+    triggers: i64,
+) -> Result<(), String> {
+    conn.execute(
+        "UPDATE siltlang_programs
+         SET trigger_count = MAX(trigger_count, ?1)
+         WHERE id = (
+             SELECT id FROM siltlang_programs
+             WHERE world_id = ?2 AND actor_id = ?3 AND kind = ?4 AND name = ?5
+             ORDER BY id DESC LIMIT 1
+         )",
+        params![triggers, world_id, actor_id as i64, kind, name],
+    )
+    .map_err(|e| format!("failed to update siltlang trigger_count: {e}"))?;
+    Ok(())
+}
+
+fn query_library_conn(
+    conn: &Connection,
+    filter: &SiltLangLibraryFilter,
+    scope: &str,
+) -> Result<SiltLangLibraryResponse, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, world_id, seed, tick, timestamp_ms, actor_id, actor_name, model,
+                    kind, name, source, stmt_count, ok_count, err_count, first_error,
+                    verbs_json, collections_json, trigger_count
+             FROM siltlang_programs
+             ORDER BY id DESC",
+        )
+        .map_err(|e| format!("failed to prepare siltlang library query: {e}"))?;
+
+    let rows = stmt
+        .query_map([], |r| {
+            let verbs_s: String = r.get(15)?;
+            let cols_s: String = r.get(16)?;
+            Ok(SiltLangProgramRecord {
+                id: r.get(0)?,
+                world_id: r.get(1)?,
+                seed: r.get::<_, i64>(2)? as u64,
+                tick: r.get::<_, i64>(3)? as u64,
+                timestamp_ms: r.get(4)?,
+                actor_id: r.get::<_, i64>(5)? as u64,
+                actor_name: r.get(6)?,
+                model: r.get(7)?,
+                kind: r.get(8)?,
+                name: r.get(9)?,
+                source: r.get(10)?,
+                stmt_count: r.get(11)?,
+                ok_count: r.get(12)?,
+                err_count: r.get(13)?,
+                first_error: r.get(14)?,
+                verbs_used: serde_json::from_str(&verbs_s).unwrap_or_default(),
+                collections_used: serde_json::from_str(&cols_s).unwrap_or_default(),
+                trigger_count: r.get(17)?,
+            })
+        })
+        .map_err(|e| format!("failed to query siltlang library: {e}"))?;
+
+    let world_filter = filter
+        .world_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let kind_filter = filter
+        .kind
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let model_filter = filter
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all"));
+    let query_filter = filter
+        .query
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let limit = if filter.limit == 0 {
+        200
+    } else {
+        filter.limit.clamp(1, 2000)
+    };
+
+    let mut total_recorded: i64 = 0;
+    let mut worlds: BTreeSet<String> = BTreeSet::new();
+    let mut total_ok: i64 = 0;
+    let mut total_errors: i64 = 0;
+
+    let mut model_acc: BTreeMap<String, ModelLangStats> = BTreeMap::new();
+    let mut error_counts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut verb_counts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut col_counts: BTreeMap<String, i64> = BTreeMap::new();
+    let mut programs: Vec<SiltLangProgramRecord> = Vec::new();
+
+    for row in rows {
+        let rec = row.map_err(|e| format!("failed to read siltlang program row: {e}"))?;
+        if let Some(wf) = world_filter {
+            if rec.world_id != wf {
+                continue;
+            }
+        }
+        if let Some(kf) = kind_filter {
+            let matches_kind = if kf.eq_ignore_ascii_case("exec")
+                || kf.eq_ignore_ascii_case("exec_batch")
+            {
+                rec.kind.eq_ignore_ascii_case("exec")
+                    || rec.kind.eq_ignore_ascii_case("exec_batch")
+            } else {
+                rec.kind.eq_ignore_ascii_case(kf)
+            };
+            if !matches_kind {
+                continue;
+            }
+        }
+        if let Some(mf) = model_filter {
+            if !rec.model.eq_ignore_ascii_case(mf) {
+                continue;
+            }
+        }
+        if filter.only_errors && rec.err_count <= 0 {
+            continue;
+        }
+        if let Some(ref q) = query_filter {
+            let matched = rec.source.to_ascii_lowercase().contains(q)
+                || rec.name.to_ascii_lowercase().contains(q)
+                || rec.actor_name.to_ascii_lowercase().contains(q)
+                || rec.model.to_ascii_lowercase().contains(q)
+                || rec.world_id.to_ascii_lowercase().contains(q)
+                || rec.first_error.to_ascii_lowercase().contains(q)
+                || rec
+                    .verbs_used
+                    .iter()
+                    .any(|v| v.to_ascii_lowercase().contains(q))
+                || rec
+                    .collections_used
+                    .iter()
+                    .any(|c| c.to_ascii_lowercase().contains(q));
+            if !matched {
+                continue;
+            }
+        }
+
+        total_recorded += 1;
+        worlds.insert(rec.world_id.clone());
+        total_ok += rec.ok_count;
+        total_errors += rec.err_count;
+
+        let model_key = if rec.model.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            rec.model.trim().to_string()
+        };
+        let ms = model_acc.entry(model_key.clone()).or_insert_with(|| ModelLangStats {
+            model: model_key,
+            total: 0,
+            ok_programs: 0,
+            err_programs: 0,
+            error_rate_pct: 0.0,
+            fsm_count: 0,
+            policy_count: 0,
+            total_triggers: 0,
+        });
+        ms.total += 1;
+        if rec.err_count > 0 {
+            ms.err_programs += 1;
+        } else {
+            ms.ok_programs += 1;
+        }
+        if rec.kind.eq_ignore_ascii_case("policy") {
+            ms.policy_count += 1;
+        } else if rec.kind.eq_ignore_ascii_case("fsm") {
+            ms.fsm_count += 1;
+        }
+        ms.total_triggers += rec.trigger_count;
+
+        if rec.err_count > 0 && !rec.first_error.trim().is_empty() {
+            let label = normalize_error_label(&rec.first_error);
+            if !label.is_empty() {
+                *error_counts.entry(label).or_insert(0) += 1;
+            }
+        }
+        for v in &rec.verbs_used {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                *verb_counts.entry(trimmed.to_string()).or_insert(0) += 1;
+            }
+        }
+        for c in &rec.collections_used {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() {
+                *col_counts.entry(trimmed.to_string()).or_insert(0) += 1;
+            }
+        }
+
+        if programs.len() < limit {
+            programs.push(rec);
+        }
+    }
+
+    let mut by_model: Vec<ModelLangStats> = model_acc
+        .into_values()
+        .map(|mut ms| {
+            if ms.total > 0 {
+                ms.error_rate_pct =
+                    (((ms.err_programs as f64) * 100.0 / (ms.total as f64)) * 10.0).round() / 10.0;
+            }
+            ms
+        })
+        .collect();
+    by_model.sort_by(|a, b| b.total.cmp(&a.total).then_with(|| a.model.cmp(&b.model)));
+
+    let to_top_items = |map: BTreeMap<String, i64>, cap: usize| -> Vec<CountItem> {
+        let mut items: Vec<CountItem> = map
+            .into_iter()
+            .map(|(label, count)| CountItem { label, count })
+            .collect();
+        items.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.label.cmp(&b.label)));
+        items.truncate(cap);
+        items
+    };
+
+    Ok(SiltLangLibraryResponse {
+        scope: scope.to_string(),
+        total_recorded,
+        total_worlds: worlds.len() as i64,
+        total_ok,
+        total_errors,
+        by_model,
+        top_errors: to_top_items(error_counts, 20),
+        top_verbs: to_top_items(verb_counts, 25),
+        top_collections: to_top_items(col_counts, 25),
+        programs,
+    })
+}
+
+pub struct SiltLangLibraryStore {
+    conn: Mutex<Connection>,
+}
+
+impl SiltLangLibraryStore {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, String> {
+        let p = path.as_ref();
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("failed to create siltlang library dir: {e}"))?;
+            }
+        }
+        let conn = Connection::open(p)
+            .map_err(|e| format!("failed to open siltlang library sqlite: {e}"))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| format!("failed to set WAL mode on siltlang library: {e}"))?;
+        let _ = conn.busy_timeout(std::time::Duration::from_millis(5000));
+        init_siltlang_schema(&conn)
+            .map_err(|e| format!("failed to init siltlang library schema: {e}"))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn open_in_memory() -> Result<Self, String> {
+        let conn = Connection::open_in_memory()
+            .map_err(|e| format!("failed to open in-memory siltlang library: {e}"))?;
+        init_siltlang_schema(&conn)
+            .map_err(|e| format!("failed to init in-memory siltlang library schema: {e}"))?;
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn record_program(&self, rec: &SiltLangProgramRecord) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        record_program_conn(&conn, rec)
+    }
+
+    pub fn update_trigger_count(
+        &self,
+        world_id: &str,
+        actor_id: u64,
+        kind: &str,
+        name: &str,
+        triggers: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        update_trigger_count_conn(&conn, world_id, actor_id, kind, name, triggers)
+    }
+
+    pub fn query_library(
+        &self,
+        filter: &SiltLangLibraryFilter,
+        scope: &str,
+    ) -> Result<SiltLangLibraryResponse, String> {
+        let conn = self.conn.lock().unwrap();
+        query_library_conn(&conn, filter, scope)
+    }
+}
 
 fn compress_json(json: &str) -> rusqlite::Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
@@ -123,6 +582,7 @@ impl SqliteStore {
             );
             "#,
         )?;
+        init_siltlang_schema(&conn)?;
         Ok(())
     }
 
@@ -376,6 +836,32 @@ impl SqliteStore {
             Ok(None)
         }
     }
+
+    pub fn record_program(&self, rec: &SiltLangProgramRecord) -> Result<i64, String> {
+        let conn = self.conn.lock().unwrap();
+        record_program_conn(&conn, rec)
+    }
+
+    pub fn update_trigger_count(
+        &self,
+        world_id: &str,
+        actor_id: u64,
+        kind: &str,
+        name: &str,
+        triggers: i64,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().unwrap();
+        update_trigger_count_conn(&conn, world_id, actor_id, kind, name, triggers)
+    }
+
+    pub fn query_library(
+        &self,
+        filter: &SiltLangLibraryFilter,
+        scope: &str,
+    ) -> Result<SiltLangLibraryResponse, String> {
+        let conn = self.conn.lock().unwrap();
+        query_library_conn(&conn, filter, scope)
+    }
 }
 
 #[cfg(test)]
@@ -472,5 +958,186 @@ mod tests {
         assert_eq!(latest_world.seed, 9001);
         assert_eq!(latest_world.people.len(), world.people.len());
         assert!(latest_modules.is_empty());
+    }
+
+    #[test]
+    fn siltlang_library_records_cross_world_programs_and_error_analytics() {
+        let lib = SiltLangLibraryStore::open_in_memory().expect("open in-memory siltlang library");
+
+        // World 1: batch with 1 ok + 1 error, plus an installed FSM
+        let id1 = lib
+            .record_program(&SiltLangProgramRecord {
+                id: 0,
+                world_id: "exp_alpha".into(),
+                seed: 1001,
+                tick: 10,
+                timestamp_ms: 1_700_000_000_001,
+                actor_id: 1,
+                actor_name: "Salt-Lords".into(),
+                model: "qwen3:30b".into(),
+                kind: "exec_batch".into(),
+                name: String::new(),
+                source: "@r[own]{id,food_d}; ! bogus_verb(e1)".into(),
+                stmt_count: 2,
+                ok_count: 1,
+                err_count: 1,
+                first_error: "unknown SiltLang action 'bogus_verb'".into(),
+                verbs_used: vec!["bogus_verb".into()],
+                collections_used: vec!["@r".into()],
+                trigger_count: 0,
+            })
+            .expect("record world 1 batch");
+        assert!(id1 > 0);
+
+        lib.record_program(&SiltLangProgramRecord {
+            id: 0,
+            world_id: "exp_alpha".into(),
+            seed: 1001,
+            tick: 12,
+            timestamp_ms: 1_700_000_000_002,
+            actor_id: 1,
+            actor_name: "Salt-Lords".into(),
+            model: "qwen3:30b".into(),
+            kind: "fsm".into(),
+            name: "granary_guard".into(),
+            source: "fsm:granary_guard @r[own] init=CALM :: CALM: food_d<20 -> ration(.75) => ALERT"
+                .into(),
+            stmt_count: 1,
+            ok_count: 1,
+            err_count: 0,
+            first_error: String::new(),
+            verbs_used: vec!["set_ration".into()],
+            collections_used: vec!["@r".into()],
+            trigger_count: 0,
+        })
+        .expect("record world 1 fsm");
+
+        // World 2: same error from a different model + a standing policy
+        lib.record_program(&SiltLangProgramRecord {
+            id: 0,
+            world_id: "exp_beta".into(),
+            seed: 2002,
+            tick: 5,
+            timestamp_ms: 1_700_000_000_003,
+            actor_id: 2,
+            actor_name: "Reed-Keepers".into(),
+            model: "gemma3:27b".into(),
+            kind: "exec_batch".into(),
+            name: String::new(),
+            source: "@scout; ! scout(e1, se); ! bogus_verb(e2)".into(),
+            stmt_count: 3,
+            ok_count: 2,
+            err_count: 1,
+            first_error: "unknown SiltLang action 'bogus_verb'".into(),
+            verbs_used: vec!["scout".into(), "bogus_verb".into()],
+            collections_used: vec!["@scout".into()],
+            trigger_count: 0,
+        })
+        .expect("record world 2 batch");
+
+        lib.record_program(&SiltLangProgramRecord {
+            id: 0,
+            world_id: "exp_beta".into(),
+            seed: 2002,
+            tick: 8,
+            timestamp_ms: 1_700_000_000_004,
+            actor_id: 2,
+            actor_name: "Reed-Keepers".into(),
+            model: "gemma3:27b".into(),
+            kind: "policy".into(),
+            name: "drought_watch".into(),
+            source: "p:drought_watch @r[own & food_d<18] -> ration(.7)".into(),
+            stmt_count: 1,
+            ok_count: 1,
+            err_count: 0,
+            first_error: String::new(),
+            verbs_used: vec!["set_ration".into()],
+            collections_used: vec!["@r".into()],
+            trigger_count: 0,
+        })
+        .expect("record world 2 policy");
+
+        // Update live trigger counts for FSM & policy
+        lib.update_trigger_count("exp_alpha", 1, "fsm", "granary_guard", 7)
+            .expect("update fsm trigger count");
+        lib.update_trigger_count("exp_beta", 2, "policy", "drought_watch", 4)
+            .expect("update policy trigger count");
+
+        // Global cross-world query
+        let global = lib
+            .query_library(&SiltLangLibraryFilter::default(), "global")
+            .expect("query global library");
+        assert_eq!(global.scope, "global");
+        assert_eq!(global.total_recorded, 4);
+        assert_eq!(global.total_worlds, 2);
+        assert_eq!(global.total_ok, 5);
+        assert_eq!(global.total_errors, 2);
+        assert_eq!(global.by_model.len(), 2);
+
+        let qwen = global
+            .by_model
+            .iter()
+            .find(|m| m.model == "qwen3:30b")
+            .expect("qwen model stats");
+        assert_eq!(qwen.total, 2);
+        assert_eq!(qwen.ok_programs, 1);
+        assert_eq!(qwen.err_programs, 1);
+        assert!((qwen.error_rate_pct - 50.0).abs() < 1e-6);
+        assert_eq!(qwen.fsm_count, 1);
+        assert_eq!(qwen.total_triggers, 7);
+
+        let gemma = global
+            .by_model
+            .iter()
+            .find(|m| m.model == "gemma3:27b")
+            .expect("gemma model stats");
+        assert_eq!(gemma.total, 2);
+        assert_eq!(gemma.ok_programs, 1);
+        assert_eq!(gemma.err_programs, 1);
+        assert_eq!(gemma.policy_count, 1);
+        assert_eq!(gemma.total_triggers, 4);
+
+        // Verify `kind="exec"` alias matches `"exec_batch"`
+        let exec_only = lib
+            .query_library(
+                &SiltLangLibraryFilter {
+                    kind: Some("exec".into()),
+                    ..Default::default()
+                },
+                "global",
+            )
+            .expect("query exec alias");
+        assert_eq!(exec_only.total_recorded, 2);
+
+        assert_eq!(global.top_errors.len(), 1);
+        assert_eq!(
+            global.top_errors[0].label,
+            "unknown SiltLang action 'bogus_verb'"
+        );
+        assert_eq!(global.top_errors[0].count, 2);
+        assert!(global
+            .top_verbs
+            .iter()
+            .any(|v| v.label == "set_ration" && v.count == 2));
+        assert!(global
+            .top_collections
+            .iter()
+            .any(|c| c.label == "@r" && c.count == 3));
+
+        // Filtered query: only_errors + world_id
+        let errs = lib
+            .query_library(
+                &SiltLangLibraryFilter {
+                    world_id: Some("exp_beta".into()),
+                    only_errors: true,
+                    ..Default::default()
+                },
+                "world",
+            )
+            .expect("query filtered errors");
+        assert_eq!(errs.total_recorded, 1);
+        assert_eq!(errs.total_worlds, 1);
+        assert_eq!(errs.programs.len(), 1);
+        assert_eq!(errs.programs[0].actor_name, "Reed-Keepers");
     }
 }

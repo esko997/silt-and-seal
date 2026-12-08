@@ -227,6 +227,72 @@ pub async fn get_thoughts(
     Ok(Json(list))
 }
 
+#[derive(Deserialize)]
+pub struct SiltLangLibraryQuery {
+    pub scope: Option<String>,
+    pub world_id: Option<String>,
+    pub kind: Option<String>,
+    pub model: Option<String>,
+    pub only_errors: Option<bool>,
+    pub q: Option<String>,
+    pub limit: Option<usize>,
+    pub token: Option<String>,
+}
+
+/// Cross-civilization / cross-experiment SiltLang program library & error analytics
+/// (`GET /v1/spectator/siltlang-library`).
+pub async fn get_siltlang_library(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<SiltLangLibraryQuery>,
+) -> Result<Json<sim_core::SiltLangLibraryResponse>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    crate::handlers_siltlang::sync_live_siltlang_triggers(&rt, state.siltlang_library.as_deref());
+
+    let req_scope = q
+        .scope
+        .as_deref()
+        .unwrap_or("global")
+        .trim()
+        .to_ascii_lowercase();
+    let use_world_scope = req_scope == "world" || state.siltlang_library.is_none();
+
+    let filter = sim_core::SiltLangLibraryFilter {
+        world_id: if req_scope == "world" {
+            Some(rt.engine.world.world_id.clone())
+        } else {
+            q.world_id.filter(|s| !s.trim().is_empty())
+        },
+        kind: q.kind,
+        model: q.model,
+        only_errors: q.only_errors.unwrap_or(false),
+        query: q.q,
+        limit: q.limit.unwrap_or(200),
+    };
+
+    let res = if use_world_scope {
+        rt.store.query_library(&filter, "world")
+    } else {
+        state
+            .siltlang_library
+            .as_ref()
+            .unwrap()
+            .query_library(&filter, "global")
+    };
+
+    match res {
+        Ok(resp) => Ok(Json(resp)),
+        Err(err) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiErrorBody {
+                code: "db_error".into(),
+                message: err,
+            }),
+        )),
+    }
+}
+
 #[derive(Serialize)]
 pub struct NarratedEvent {
     #[serde(flatten)]
@@ -5745,6 +5811,42 @@ pub async fn get_worldmap_overview(
         })
         .collect();
 
+    let scouts: Vec<serde_json::Value> = w
+        .scout_parties
+        .iter()
+        .map(|sp| {
+            serde_json::json!({
+                "id": sp.id,
+                "actor_id": sp.actor_id,
+                "origin_region_id": sp.origin_region_id,
+                "x": sp.x,
+                "y": sp.y,
+                "target_x": sp.target_x,
+                "target_y": sp.target_y,
+                "status": sp.status,
+                "discoveries": sp.discoveries,
+            })
+        })
+        .collect();
+
+    let first_contacts: Vec<serde_json::Value> = w
+        .first_contacts
+        .iter()
+        .map(|fc| {
+            serde_json::json!({
+                "actor_a": fc.actor_a,
+                "actor_b": fc.actor_b,
+                "actor_a_name": resolve_actor_name(w, fc.actor_a),
+                "actor_b_name": resolve_actor_name(w, fc.actor_b),
+                "tick": fc.tick,
+                "x": fc.x,
+                "y": fc.y,
+                "discovered_region_id": fc.discovered_region_id,
+                "summary": fc.summary,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -5772,6 +5874,8 @@ pub async fn get_worldmap_overview(
         "levies": levies,
         "supply_trains": supply_trains,
         "skirmishes": skirmishes,
+        "scouts": scouts,
+        "first_contacts": first_contacts,
         "stats": {
             "total_tiles": total_tiles,
             "developed_tiles": developed_tiles,
@@ -5820,6 +5924,8 @@ pub async fn get_worldmap_chunks(
             "levies": Vec::<serde_json::Value>::new(),
             "supply_trains": Vec::<serde_json::Value>::new(),
             "skirmishes": Vec::<serde_json::Value>::new(),
+            "scouts": Vec::<serde_json::Value>::new(),
+            "first_contacts": Vec::<serde_json::Value>::new(),
         })));
     }
 
@@ -6050,6 +6156,50 @@ pub async fn get_worldmap_chunks(
         })
         .collect();
 
+    let scouts: Vec<serde_json::Value> = w
+        .scout_parties
+        .iter()
+        .filter(|sp| {
+            sp.x >= pad_min_x && sp.x <= pad_max_x && sp.y >= pad_min_y && sp.y <= pad_max_y
+        })
+        .map(|sp| {
+            serde_json::json!({
+                "id": sp.id,
+                "actor_id": sp.actor_id,
+                "origin_region_id": sp.origin_region_id,
+                "x": sp.x,
+                "y": sp.y,
+                "target_x": sp.target_x,
+                "target_y": sp.target_y,
+                "status": sp.status,
+                "discoveries": sp.discoveries,
+            })
+        })
+        .collect();
+
+    let first_contacts: Vec<serde_json::Value> = w
+        .first_contacts
+        .iter()
+        .filter(|fc| {
+            let fx = fc.x as f32;
+            let fy = fc.y as f32;
+            fx >= pad_min_x && fx <= pad_max_x && fy >= pad_min_y && fy <= pad_max_y
+        })
+        .map(|fc| {
+            serde_json::json!({
+                "actor_a": fc.actor_a,
+                "actor_b": fc.actor_b,
+                "actor_a_name": resolve_actor_name(w, fc.actor_a),
+                "actor_b_name": resolve_actor_name(w, fc.actor_b),
+                "tick": fc.tick,
+                "x": fc.x,
+                "y": fc.y,
+                "discovered_region_id": fc.discovered_region_id,
+                "summary": fc.summary,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -6067,6 +6217,8 @@ pub async fn get_worldmap_chunks(
         "levies": levies,
         "supply_trains": supply_trains,
         "skirmishes": skirmishes,
+        "scouts": scouts,
+        "first_contacts": first_contacts,
     })))
 }
 
@@ -7472,6 +7624,8 @@ mod tests {
                 "levies",
                 "supply_trains",
                 "skirmishes",
+                "scouts",
+                "first_contacts",
                 "stats",
             ] {
                 assert!(
@@ -7511,6 +7665,8 @@ mod tests {
                 "levies",
                 "supply_trains",
                 "skirmishes",
+                "scouts",
+                "first_contacts",
             ] {
                 assert!(
                     ch.get(key).is_some(),
@@ -7984,6 +8140,31 @@ mod tests {
                         "expected levy hit when searching '{levy_tok}'"
                     );
                 }
+            }
+
+            // 10. /v1/spectator/siltlang-library endpoint
+            let mut sl_resp = client
+                .get(&format!("{base}/v1/spectator/siltlang-library?scope=world"))
+                .call()
+                .unwrap();
+            assert_eq!(sl_resp.status().as_u16(), 200);
+            let sl_json: serde_json::Value = sl_resp.body_mut().read_json().unwrap();
+            for skey in [
+                "scope",
+                "total_recorded",
+                "total_worlds",
+                "total_ok",
+                "total_errors",
+                "by_model",
+                "top_errors",
+                "top_verbs",
+                "top_collections",
+                "programs",
+            ] {
+                assert!(
+                    sl_json.get(skey).is_some(),
+                    "missing key '{skey}' in /v1/spectator/siltlang-library"
+                );
             }
         });
 

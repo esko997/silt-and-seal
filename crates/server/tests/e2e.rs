@@ -20,6 +20,7 @@ async fn end_to_end_actor_gm_epistemic_redaction_and_wakeups() {
     let a2 = actor_iter.next().unwrap().clone();
     let gm_token = bundle.gm_token.clone();
 
+    let state_for_contact = state.clone();
     // Run blocking ureq HTTP calls on a dedicated thread so tokio runtime stays responsive
     let handle = tokio::task::spawn_blocking(move || {
         let cfg = ureq::Agent::config_builder()
@@ -64,7 +65,33 @@ async fn end_to_end_actor_gm_epistemic_redaction_and_wakeups() {
             .unwrap();
         assert_eq!(r.status().as_u16(), 400);
 
-        // 4. Actor 1 sends pure-prose diplomatic courier to Actor 2 and logs a private thought
+        // 4. Fog of First Contact: courier before contact returns HTTP 400; after contact returns 200
+        let r = client
+            .post(&format!("{base}/v1/actor/couriers/send"))
+            .header("Authorization", &format!("Bearer {}", a1.token))
+            .send_json(CourierSendRequest {
+                to_actor: a2.actor_id,
+                subject: "Pre-contact hail".into(),
+                body: "Should be blocked before first contact.".into(),
+                attach_entry: None,
+            })
+            .unwrap();
+        assert_eq!(r.status().as_u16(), 400);
+
+        {
+            let mut rt = state_for_contact.inner.blocking_write();
+            let a2_reg = rt.engine.world.graph.actor_regions(a2.actor_id)[0];
+            rt.engine.world.record_first_contact(
+                a1.actor_id,
+                a2.actor_id,
+                0,
+                128,
+                128,
+                a2_reg,
+                "E2E scout contact".into(),
+            );
+        }
+
         let r = client
             .post(&format!("{base}/v1/actor/couriers/send"))
             .header("Authorization", &format!("Bearer {}", a1.token))

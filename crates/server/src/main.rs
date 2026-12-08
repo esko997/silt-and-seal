@@ -27,6 +27,9 @@ struct Args {
     /// Directory containing static Web Spectator UI assets
     #[arg(long, default_value = "./web")]
     web_dir: PathBuf,
+    /// Shared cross-experiment SiltLang program library SQLite path (default: <data_dir>/../siltlang_library.sqlite)
+    #[arg(long)]
+    siltlang_library: Option<PathBuf>,
     /// Milliseconds per simulation tick
     #[arg(long, default_value_t = 10000)]
     tick_ms: u64,
@@ -58,6 +61,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         args.tick_ms,
         args.paused,
     )?;
+    let lib_path = args.siltlang_library.clone().unwrap_or_else(|| {
+        args.data_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("siltlang_library.sqlite"))
+            .unwrap_or_else(|| args.data_dir.join("..").join("siltlang_library.sqlite"))
+    });
+    let lib_store = sim_core::SiltLangLibraryStore::open(&lib_path)?;
+    let state = state.with_siltlang_library(std::sync::Arc::new(lib_store));
     state.set_public_spectator(args.public_spectator).await;
 
     let tokens_json = serde_json::to_string_pretty(&bundle)?;
@@ -87,6 +99,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.web_dir.exists() {
         println!("web spectator desk: http://{}/", args.bind);
     }
+    println!("siltlang program library: {}", lib_path.display());
     println!("tokens written to {}", tokens_path.display());
 
     axum::serve(listener, app).await?;

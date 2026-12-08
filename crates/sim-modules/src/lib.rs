@@ -2329,8 +2329,19 @@ mod tests {
             }
         }
 
-        assert_eq!(wm.corridors.len(), w.graph.routes.len());
-        assert!(wm.corridors.iter().all(|c| !c.tiles.is_empty() && c.length > 0));
+        // v2.1: Only intra-faction home-corner corridors are pre-built at Tick 0 (no inter-faction roads!)
+        assert!(
+            wm.corridors.len() >= 4 && wm.corridors.len() < w.graph.routes.len(),
+            "expected >=4 intra-faction corridors and strictly fewer than total routes ({} vs {})",
+            wm.corridors.len(),
+            w.graph.routes.len()
+        );
+        assert!(wm.corridors.iter().all(|c| {
+            let oa = w.graph.region_controller.get(&c.from_region).copied().flatten();
+            let ob = w.graph.region_controller.get(&c.to_region).copied().flatten();
+            !c.tiles.is_empty() && c.length > 0 && oa.is_some() && oa == ob
+        }));
+        assert_eq!(w.built_corridors.len(), wm.corridors.len() * 2);
         assert!(road_or_bridge_tiles > 200, "expected stamped road corridors");
 
         assert!(
@@ -2964,17 +2975,58 @@ mod tests {
         assert_eq!(hydro.skill_title_noun, "Electro-Wright");
     }
 
+    fn grant_test_tech_prereqs(
+        world: &mut WorldState,
+        rid: RegionId,
+        deposits: &[u8],
+        skills: &[(&str, u8)],
+    ) {
+        let (ax, ay) = world
+            .worldmap
+            .settlement_anchor(rid)
+            .map(|a| (a.x, a.y))
+            .unwrap_or((128, 128));
+        for &dk in deposits {
+            let next_id = world.worldmap.seams.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+            world.worldmap.seams.push(ResourceSeam {
+                id: next_id,
+                name: format!("Test Seam #{next_id}"),
+                kind: dk,
+                x: ax,
+                y: ay,
+                tiles: 8,
+                richness_total: 1200,
+                nearest_region: Some(rid),
+            });
+        }
+        for &(code, lvl) in skills {
+            let sid = world.skill_registry.register_or_get(
+                code,
+                code,
+                "Artisan",
+                APT_WIT,
+                SkillOrigin::BaseCraft,
+                0,
+            );
+            if let Some(p) = world.people.iter_mut().find(|p| p.alive && p.region_id == rid) {
+                if p.skill_level(sid) < lvl {
+                    p.set_skill_level(sid, lvl);
+                }
+            }
+        }
+    }
+
     #[test]
     fn bottom_up_tinkering_invents_tech_mints_skills_and_codex_chips() {
         let cfg = LegendsConfig::default();
         let (w1, b1) = LegendsGenerator::generate("tech_tinker_test", 55667, &cfg);
         let mut e1 = SimEngine::new(w1, b1, default_v1_modules());
-        e1.step_n(120);
+        e1.step_n(270);
 
         // Deterministic parity check
         let (w2, b2) = LegendsGenerator::generate("tech_tinker_test", 55667, &cfg);
         let mut e2 = SimEngine::new(w2, b2, default_v1_modules());
-        e2.step_n(120);
+        e2.step_n(270);
         assert_eq!(
             e1.state_hash(),
             e2.state_hash(),
@@ -2983,7 +3035,7 @@ mod tests {
 
         assert!(
             e1.world.tech_blueprints.len() >= 2,
-            "expected >= 2 organic inventions across 120 ticks, got {}",
+            "expected >= 2 organic inventions across 270 ticks, got {}",
             e1.world.tech_blueprints.len()
         );
 
@@ -3086,7 +3138,13 @@ mod tests {
             "expected OrderRejected for impossible prototype"
         );
 
-        // 2. Prototype Copper Hydro-Dynamo in r0
+        // 2. Prototype Copper Hydro-Dynamo in r0 (seed copper/iron & mastery prerequisites)
+        grant_test_tech_prereqs(
+            &mut engine.world,
+            r0,
+            &[DEPOSIT_COPPER_ORE, DEPOSIT_IRON_ORE],
+            &[("metal_smelting", 60)],
+        );
         let mut copper_params = BTreeMap::new();
         copper_params.insert("region".into(), FieldValue::Entity(r0));
         copper_params.insert("preset".into(), FieldValue::Text("hydro_dynamo".into()));
@@ -3125,6 +3183,12 @@ mod tests {
         assert!(saw_pole, "expected STRUCT_POWER_POLE stamped onto worldmap");
 
         // 3. Prototype Iron-coil Dynamo in r1 and verify higher conductive I^2R loss ratio than Copper
+        grant_test_tech_prereqs(
+            &mut engine.world,
+            r1,
+            &[DEPOSIT_COPPER_ORE, DEPOSIT_IRON_ORE],
+            &[("metal_smelting", 60)],
+        );
         let mut iron_params = BTreeMap::new();
         iron_params.insert("region".into(), FieldValue::Entity(r1));
         iron_params.insert(
@@ -3255,6 +3319,16 @@ mod tests {
             .map(|a| a.id)
             .expect("expected active sovereign");
         let rid = engine.world.graph.actor_regions(actor_id)[0];
+        grant_test_tech_prereqs(
+            &mut engine.world,
+            rid,
+            &[DEPOSIT_CRUDE_OIL_SEEP, DEPOSIT_COAL_SEAM, DEPOSIT_IRON_ORE],
+            &[
+                ("wood_carpentry", 35),
+                ("metal_smelting", 65),
+                ("fractional_refining", 55),
+            ],
+        );
 
         let mut cart_params = BTreeMap::new();
         cart_params.insert("region".into(), FieldValue::Entity(rid));
@@ -3381,6 +3455,16 @@ mod tests {
                 recent_log: Vec::new(),
             });
         }
+        grant_test_tech_prereqs(
+            &mut e1.world,
+            r_ind,
+            &[DEPOSIT_COAL_SEAM, DEPOSIT_IRON_ORE, DEPOSIT_CRUDE_OIL_SEEP],
+            &[
+                ("metal_smelting", 65),
+                ("kiln_firing", 50),
+                ("fractional_refining", 55),
+            ],
+        );
         let mut steam_p = BTreeMap::new();
         steam_p.insert("region".into(), FieldValue::Entity(r_ind));
         steam_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
@@ -3448,8 +3532,8 @@ mod tests {
             }
         }
 
-        // Advance across two 24-tick ideological drift cycles
-        e1.step_n(48);
+        // Advance across six 24-tick ideological drift cycles so heavy industry overcomes NW alluvial baseline
+        e1.step_n(144);
 
         let ind_state = e1
             .world
@@ -3856,6 +3940,12 @@ mod tests {
         let reg_b = engine.world.graph.actor_regions(actor_b)[0];
 
         // Give actor_a SteamPower + plenty of Workshop/Foundry stock -> PoweredKit (165%)
+        grant_test_tech_prereqs(
+            &mut engine.world,
+            reg_a,
+            &[DEPOSIT_COAL_SEAM, DEPOSIT_IRON_ORE],
+            &[("metal_smelting", 55), ("kiln_firing", 48)],
+        );
         let mut steam_p = BTreeMap::new();
         steam_p.insert("region".into(), FieldValue::Entity(reg_a));
         steam_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
@@ -4057,5 +4147,406 @@ mod tests {
             "expected bridge defender to beat equal attacker via +25% chokepoint defense bonus"
         );
         assert!(e2.world.skirmishes[0].terrain_note.contains("Bridge"));
+    }
+
+    #[test]
+    fn no_freehold_npcs_spawn_on_governor_coup() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v21_no_freehold_test", 88101, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actors_before = engine.world.graph.actors.len();
+
+        let (gov_id, owner_id, rid) = engine
+            .world
+            .graph
+            .office_assignment
+            .iter()
+            .find_map(|(&(rid, office), &cid)| {
+                if office != OfficeKind::Governor {
+                    return None;
+                }
+                let owner = engine.world.graph.region_controller.get(&rid).copied().flatten()?;
+                let cap = engine.world.graph.actor_capital_region(owner);
+                if Some(rid) == cap {
+                    return None;
+                }
+                let ch = engine.world.graph.characters.get(&cid)?;
+                if ch.alive && ch.home_actor_id == owner {
+                    Some((cid, owner, rid))
+                } else {
+                    None
+                }
+            })
+            .expect("expected a non-capital governor");
+
+        if let Some(curr) = engine.world.currencies.get_mut(&owner_id) {
+            curr.treasury_coin = 200.0;
+        }
+        let treasury_before = engine.world.currencies[&owner_id].treasury_coin;
+
+        if let Some(ch) = engine.world.graph.characters.get_mut(&gov_id) {
+            ch.loyalty = 0.08;
+            ch.ambition = 0.92;
+            ch.secret_food_stash = 40;
+        }
+        for est in engine.world.graph.estates.values_mut() {
+            if est.region_id == rid {
+                est.unrest = 0.85;
+                est.loyalty = 0.25;
+            }
+        }
+
+        // Step until CoupLaunched fires (progress builds ~0.0095/tick -> ~106 ticks)
+        let mut fired = false;
+        let mut treasury_dropped_on_crisis = false;
+        for _ in 0..160 {
+            if let Some(ch) = engine.world.graph.characters.get_mut(&gov_id) {
+                ch.loyalty = 0.08;
+                ch.ambition = 0.92;
+            }
+            for est in engine.world.graph.estates.values_mut() {
+                if est.region_id == rid && est.unrest < 0.80 {
+                    est.unrest = 0.82;
+                }
+            }
+            let prev_treasury = engine.world.currencies[&owner_id].treasury_coin;
+            engine.step_n(1);
+            if engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CoupLaunched && e.primary_entity == rid
+            }) {
+                fired = true;
+                let after_treasury = engine.world.currencies[&owner_id].treasury_coin;
+                treasury_dropped_on_crisis = after_treasury < prev_treasury;
+                break;
+            }
+        }
+
+        assert!(fired, "expected domestic CoupLaunched palace crisis to fire");
+        assert!(
+            treasury_dropped_on_crisis,
+            "expected sovereign treasury penalty on palace crisis tick (initial={treasury_before})"
+        );
+        assert_eq!(
+            engine.world.graph.actors.len(),
+            actors_before,
+            "coup must NEVER allocate a new Freehold NPC actor"
+        );
+        assert!(
+            engine
+                .world
+                .graph
+                .actors
+                .values()
+                .all(|a| !a.name.contains("Freehold")),
+            "expected zero Freehold NPC factions anywhere in world.graph.actors"
+        );
+        assert_eq!(
+            engine
+                .world
+                .graph
+                .region_controller
+                .get(&rid)
+                .copied()
+                .flatten(),
+            Some(owner_id),
+            "domestic palace crisis must NEVER strip region_controller from old_owner"
+        );
+        let gov = &engine.world.graph.characters[&gov_id];
+        assert!(
+            gov.loyalty <= 0.16,
+            "expected conspirator loyalty dropped to ~0.15, got {}",
+            gov.loyalty
+        );
+        assert_eq!(gov.secret_food_stash, 0, "expected conspirator stash drained");
+        assert!(
+            gov.memories.iter().any(|m| m.kind == MemoryKind::LedCoup),
+            "expected LedCoup memory recorded on conspirator"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CoupLaunched
+                    && e.primary_entity == rid
+                    && e.payload["kind"] == "palace_crisis"
+                    && e.payload["treasury_loss"] == 45.0
+            }),
+            "expected palace_crisis CoupLaunched payload with treasury_loss=45.0"
+        );
+    }
+
+    #[test]
+    fn four_corners_start_unconnected_and_scout_triggers_first_contact() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v21_four_corners_test", 88102, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert_eq!(sovereigns.len(), 4, "expected 4 sovereign corner realms");
+
+        let mut cap_coords = Vec::new();
+        for &aid in &sovereigns {
+            let cap_rid = engine
+                .world
+                .graph
+                .actor_capital_region(aid)
+                .expect("expected capital region");
+            let anchor = engine
+                .world
+                .worldmap
+                .settlement_anchor(cap_rid)
+                .expect("expected settlement anchor");
+            cap_coords.push((aid, cap_rid, anchor.x, anchor.y));
+        }
+
+        // Verify 4 distinct corners: NW, NE, SW, SE
+        assert!(cap_coords[0].2 < 110 && cap_coords[0].3 < 110, "Actor 0 should be in NW corner: {:?}", cap_coords[0]);
+        assert!(cap_coords[1].2 > 146 && cap_coords[1].3 < 110, "Actor 1 should be in NE corner: {:?}", cap_coords[1]);
+        assert!(cap_coords[2].2 < 110 && cap_coords[2].3 > 146, "Actor 2 should be in SW corner: {:?}", cap_coords[2]);
+        assert!(cap_coords[3].2 > 146 && cap_coords[3].3 > 146, "Actor 3 should be in SE corner: {:?}", cap_coords[3]);
+
+        // Verify Fog of First Contact & zero pre-built inter-faction corridors at Tick 0
+        assert!(engine.world.first_contacts.is_empty());
+        assert!(!engine.world.actor_knows_actor(sovereigns[0], sovereigns[1]));
+        assert!(!engine.world.actor_knows_region(sovereigns[0], cap_coords[1].1));
+        assert!(engine.world.worldmap.corridors.iter().all(|c| {
+            let oa = engine.world.graph.region_controller.get(&c.from_region).copied().flatten();
+            let ob = engine.world.graph.region_controller.get(&c.to_region).copied().flatten();
+            oa.is_some() && oa == ob
+        }));
+
+        // Step 1 tick: pre-contact tension_score must stay calm (5..=18)
+        engine.step_n(1);
+        let pre_tension = engine.world.region_ideologies[&cap_coords[0].1].tension_score;
+        assert!(
+            (5..=18).contains(&pre_tension),
+            "expected calm pre-contact tension_score (5..=18), got {pre_tension}"
+        );
+
+        // Dispatch scout east from NW toward NE
+        let mut scout_p = BTreeMap::new();
+        scout_p.insert("region".into(), FieldValue::Entity(cap_coords[0].1));
+        scout_p.insert("dir".into(), FieldValue::Text("e".into()));
+        engine.submit_order(sovereigns[0], "scout", scout_p);
+
+        engine.step_n(75);
+
+        assert!(
+            !engine.world.first_contacts.is_empty(),
+            "expected eastbound NW scout to trigger First Contact with NE realm"
+        );
+        assert!(engine.world.actor_knows_actor(sovereigns[0], sovereigns[1]));
+        assert!(engine.world.actor_knows_actor(sovereigns[1], sovereigns[0]));
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "first_contact"
+            }),
+            "expected Historic first_contact CitizenMilestone event"
+        );
+
+        // Advance to next 24-tick ideology refresh and verify post-contact tension escalates above calm
+        engine.step_n(24);
+        let post_tension = engine.world.region_ideologies[&cap_coords[0].1].tension_score;
+        assert!(
+            post_tension >= 30,
+            "expected post-contact ideological & scarcity tension to rise >= 30 (got {post_tension})"
+        );
+    }
+
+    #[test]
+    fn organic_tech_pacing_requires_real_skill_mastery_and_material_access() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v21_tech_pacing_test", 88103, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let nw_actor = sovereigns[0];
+        let ne_actor = sovereigns[1];
+        let nw_cap = engine.world.graph.actor_capital_region(nw_actor).unwrap();
+        let ne_cap = engine.world.graph.actor_capital_region(ne_actor).unwrap();
+
+        // 1. NW Corner lacks local Copper, Coal, CrudeOil, and Iron
+        let nw_mats = tech_v2::local_available_materials(&engine.world, nw_cap);
+        assert!(!nw_mats.contains(&MaterialKind::Copper), "NW must lack local Copper: {nw_mats:?}");
+        assert!(!nw_mats.contains(&MaterialKind::Coal), "NW must lack local Coal: {nw_mats:?}");
+        assert!(!nw_mats.contains(&MaterialKind::CrudeOil), "NW must lack local CrudeOil: {nw_mats:?}");
+
+        // Trying to prototype hydro_dynamo in NW must be rejected for missing material access
+        let mut hydro_p = BTreeMap::new();
+        hydro_p.insert("region".into(), FieldValue::Entity(nw_cap));
+        hydro_p.insert("preset".into(), FieldValue::Text("hydro_dynamo".into()));
+        engine.submit_order(nw_actor, "prototype", hydro_p);
+        engine.step_n(1);
+
+        assert!(engine.world.tech_blueprints.is_empty());
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == nw_actor
+                    && e.payload["verb"] == "prototype"
+                    && e.payload["reason"]
+                        .as_str()
+                        .map(|r| r.contains("Requires"))
+                        .unwrap_or(false)
+            }),
+            "expected prototype rejected for missing material access in NW"
+        );
+
+        // 2. NE Corner has Iron + Coal, but lacks Tick-0 Metal Smelting mastery >= 52 for Steam Power
+        let ne_mats = tech_v2::local_available_materials(&engine.world, ne_cap);
+        assert!(ne_mats.contains(&MaterialKind::Iron), "NE must have local Iron: {ne_mats:?}");
+        assert!(ne_mats.contains(&MaterialKind::Coal), "NE must have local Coal: {ne_mats:?}");
+
+        let mut steam_fail = BTreeMap::new();
+        steam_fail.insert("region".into(), FieldValue::Entity(ne_cap));
+        steam_fail.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        engine.submit_order(ne_actor, "prototype", steam_fail);
+        engine.step_n(1);
+
+        assert!(engine.world.tech_blueprints.is_empty());
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == ne_actor
+                    && e.payload["verb"] == "prototype"
+                    && e.payload["reason"]
+                        .as_str()
+                        .map(|r| r.contains("Metal Smelting") || r.contains("Kiln Firing"))
+                        .unwrap_or(false)
+            }),
+            "expected steam_piston rejected until citizens earn real Metal Smelting & Kiln Firing mastery"
+        );
+
+        // 3. Once NE artisans reach real mastery (smelting >= 52, kiln >= 45), steam_piston succeeds with adopted_workplaces = 1
+        grant_test_tech_prereqs(
+            &mut engine.world,
+            ne_cap,
+            &[],
+            &[("metal_smelting", 56), ("kiln_firing", 48)],
+        );
+        let mut steam_ok = BTreeMap::new();
+        steam_ok.insert("region".into(), FieldValue::Entity(ne_cap));
+        steam_ok.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        engine.submit_order(ne_actor, "prototype", steam_ok);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.tech_blueprints.len(), 1);
+        assert_eq!(engine.world.tech_blueprints[0].domain, TechDomain::SteamPower);
+        assert_eq!(engine.world.tech_blueprints[0].adopted_workplaces, 1);
+    }
+
+    #[test]
+    fn build_corridor_stamps_real_road_and_bridges_after_first_contact() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v21_corridor_test", 88104, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let nw_actor = sovereigns[0];
+        let ne_actor = sovereigns[1];
+        let nw_cap = engine.world.graph.actor_capital_region(nw_actor).unwrap();
+        let ne_cap = engine.world.graph.actor_capital_region(ne_actor).unwrap();
+        let (ne_x, ne_y) = engine
+            .world
+            .worldmap
+            .settlement_anchor(ne_cap)
+            .map(|s| (s.x, s.y))
+            .unwrap();
+
+        // 1. Before First Contact, build_corridor to unexplored NE capital must be rejected
+        let mut pre_corr = BTreeMap::new();
+        pre_corr.insert("from".into(), FieldValue::Entity(nw_cap));
+        pre_corr.insert("to".into(), FieldValue::Entity(ne_cap));
+        engine.submit_order(nw_actor, "build_corridor", pre_corr);
+        engine.step_n(1);
+
+        assert!(
+            !engine.world.built_corridors.contains(&(nw_cap, ne_cap)),
+            "must not build corridor to unexplored region before scouting"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.primary_entity == nw_actor
+                    && e.payload["verb"] == "build_corridor"
+            }),
+            "expected OrderRejected for build_corridor before First Contact"
+        );
+
+        // 2. Dispatch scout directly toward NE capital until discovered
+        let mut scout_p = BTreeMap::new();
+        scout_p.insert("region".into(), FieldValue::Entity(nw_cap));
+        scout_p.insert("target_x".into(), FieldValue::Int(ne_x as i64));
+        scout_p.insert("target_y".into(), FieldValue::Int(ne_y as i64));
+        engine.submit_order(nw_actor, "scout", scout_p);
+        engine.step_n(80);
+
+        assert!(
+            engine.world.actor_knows_region(nw_actor, ne_cap),
+            "expected NW scout to discover NE capital"
+        );
+        assert!(
+            engine.world.actor_knows_actor(nw_actor, ne_actor),
+            "expected First Contact between NW and NE"
+        );
+
+        // 3. Build corridor after First Contact -> stamps road + river bridges and unlocks traded Iron & Coal
+        let corridors_before = engine.world.worldmap.corridors.len();
+        let mut ok_corr = BTreeMap::new();
+        ok_corr.insert("from".into(), FieldValue::Entity(nw_cap));
+        ok_corr.insert("to".into(), FieldValue::Entity(ne_cap));
+        engine.submit_order(nw_actor, "build_corridor", ok_corr);
+        engine.step_n(1);
+
+        assert!(engine.world.built_corridors.contains(&(nw_cap, ne_cap)));
+        assert_eq!(engine.world.worldmap.corridors.len(), corridors_before + 1);
+        let new_corr = engine.world.worldmap.corridors.last().unwrap();
+        assert!(new_corr.length >= 100, "expected long inter-corner corridor, got {}", new_corr.length);
+        let has_bridge = new_corr
+            .tiles
+            .iter()
+            .any(|&(x, y)| engine.world.worldmap.get_structure(x, y) == STRUCT_BRIDGE);
+        assert!(has_bridge, "expected inter-corner corridor crossing rivers to stamp STRUCT_BRIDGE");
+        assert!(
+            engine.world.graph.route_between(nw_cap, ne_cap).is_some(),
+            "expected Route registered in EntityGraph"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "corridor_built"
+            }),
+            "expected Notable corridor_built CitizenMilestone event"
+        );
+
+        // Verify traded materials now flow across the built corridor!
+        let nw_mats_after = tech_v2::local_available_materials(&engine.world, nw_cap);
+        assert!(
+            nw_mats_after.contains(&MaterialKind::Iron) && nw_mats_after.contains(&MaterialKind::Coal),
+            "expected built corridor to NE to unlock traded Iron & Coal in NW: {nw_mats_after:?}"
+        );
     }
 }
