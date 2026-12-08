@@ -2272,6 +2272,7 @@ function renderFactionRail() {
 }
 
 function renderFreePowersRail() {
+  const section = $("free-powers-section");
   const rail = $("free-powers-rail");
   const countEl = $("free-powers-count");
   const w = state.world;
@@ -2279,9 +2280,10 @@ function renderFreePowersRail() {
 
   const freeActors = (w.actors || []).filter(isFreePowerActor);
   if (countEl) countEl.textContent = `${freeActors.length}`;
+  if (section) section.hidden = freeActors.length === 0;
 
   if (!freeActors.length) {
-    rail.innerHTML = `<div class="empty-hint">No autonomous free powers active.</div>`;
+    rail.innerHTML = "";
     return;
   }
 

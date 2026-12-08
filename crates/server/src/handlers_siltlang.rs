@@ -4347,6 +4347,7 @@ mod tests {
         let sov_b = actors_iter.next().expect("second sovereign").actor_id;
 
         let mut rt = state.inner.try_write().unwrap();
+        sim_core::legends::LegendsGenerator::seed_legacy_free_powers(&mut rt.engine.world);
         let merc_id = rt
             .engine
             .world

@@ -1027,7 +1027,21 @@ impl LegendsGenerator {
             }
         }
 
-        // 7. Seed Autonomous Non-State Actors (Merchant Syndicate, Mercenary Free-Company, Wandering Cult)
+        // 7. Generate contiguous 256x256 Far-Future Living Earth world map
+        // (v2.1 pure AI-vs-AI world: no pre-seeded NPC Free Powers; all politics, trade,
+        // guilds, and armies are driven strictly by the AI sovereign actors and their citizens.)
+        crate::worldmap_gen::generate_contiguous_worldmap(&mut world);
+
+        (world, bus)
+    }
+
+    /// Optional helper retained solely for legacy `NonStateV1` unit tests.
+    /// Default v2.1 worlds contain strictly the AI sovereign actors.
+    pub fn seed_legacy_free_powers(world: &mut WorldState) {
+        let region_ids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+        if region_ids.is_empty() {
+            return;
+        }
         let frontier_rid = region_ids
             .iter()
             .copied()
@@ -1035,7 +1049,7 @@ impl LegendsGenerator {
             .unwrap_or(region_ids[0]);
         let frontier_sid = world.graph.region_primary_site(frontier_rid);
 
-        // 7a. Merchant Syndicate (basin creditor & customs house)
+        // Merchant Syndicate
         let synd_id = world.graph.alloc_id();
         world.graph.actors.insert(
             synd_id,
@@ -1054,7 +1068,7 @@ impl LegendsGenerator {
         synd_cur.salvage_reserves = 180.0;
         world.currencies.insert(synd_id, synd_cur);
 
-        // 7b. Mercenary Free-Company with a standing contractable Army
+        // Mercenary Free-Company
         let merc_id = world.graph.alloc_id();
         world.graph.actors.insert(
             merc_id,
@@ -1106,7 +1120,7 @@ impl LegendsGenerator {
             },
         );
 
-        // 7c. Wandering Cult operating across borders
+        // Wandering Cult
         let cult_id = world.graph.alloc_id();
         world.graph.actors.insert(
             cult_id,
@@ -1120,10 +1134,5 @@ impl LegendsGenerator {
             },
         );
         world.ledgers.insert(cult_id, EpistemicLedger::new(cult_id));
-
-        // 8. Generate contiguous 256x256 Far-Future Living Earth world map
-        crate::worldmap_gen::generate_contiguous_worldmap(&mut world);
-
-        (world, bus)
     }
 }

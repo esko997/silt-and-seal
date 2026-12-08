@@ -872,7 +872,8 @@ mod tests {
     #[test]
     fn syndicate_seizes_customs_on_default() {
         let cfg = LegendsConfig::default();
-        let (w, b) = LegendsGenerator::generate("syndicate_test", 13579, &cfg);
+        let (mut w, b) = LegendsGenerator::generate("syndicate_test", 13579, &cfg);
+        LegendsGenerator::seed_legacy_free_powers(&mut w);
         let mut engine = SimEngine::new(w, b, default_v1_modules());
 
         let sovereign_id = engine
@@ -936,7 +937,8 @@ mod tests {
     #[test]
     fn mercenary_hire_and_defection_on_outbid() {
         let cfg = LegendsConfig::default();
-        let (w, b) = LegendsGenerator::generate("merc_test", 24680, &cfg);
+        let (mut w, b) = LegendsGenerator::generate("merc_test", 24680, &cfg);
+        LegendsGenerator::seed_legacy_free_powers(&mut w);
         let mut engine = SimEngine::new(w, b, default_v1_modules());
 
         let sovereigns: Vec<ActorId> = engine
@@ -1864,7 +1866,8 @@ mod tests {
     #[test]
     fn uncontracted_mercenary_does_not_starve_host_town() {
         let cfg = LegendsConfig::default();
-        let (w, b) = LegendsGenerator::generate("merc_host_test", 40404, &cfg);
+        let (mut w, b) = LegendsGenerator::generate("merc_host_test", 40404, &cfg);
+        LegendsGenerator::seed_legacy_free_powers(&mut w);
         let mut engine = SimEngine::new(w, b, default_v1_modules());
 
         let merc_id = engine
