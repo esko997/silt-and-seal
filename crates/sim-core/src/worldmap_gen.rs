@@ -532,8 +532,11 @@ pub fn generate_contiguous_worldmap(world: &mut WorldState) {
                 x: sx,
                 y: sy,
                 tiles: stamped_tiles,
-                richness_total,
+                richness_total: richness_total.saturating_mul(3),
                 nearest_region: None,
+                claimed_by_actor: None,
+                claimed_region: None,
+                deep_prospects: 0,
             });
         }
     }

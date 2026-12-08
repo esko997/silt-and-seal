@@ -549,6 +549,11 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                         }
                         continue;
                     }
+                    if act_lower == "ration" || act_lower == "set_ration" {
+                        let note = exec_set_ration(rt, aid, selector.collection, eid, act)?;
+                        notes.push(note);
+                        continue;
+                    }
                     let (verb, params) =
                         build_order_from_action(&rt.engine.world, selector.collection, eid, act)?;
                     let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
@@ -708,6 +713,122 @@ fn exec_adopt_codex(
     Ok(format!("adopted codex '{entry_id}'"))
 }
 
+fn exec_set_ration(
+    rt: &mut ServerRuntime,
+    aid: ActorId,
+    col: Collection,
+    eid: EntityId,
+    act: &SiltAction,
+) -> Result<String, String> {
+    let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+        match v {
+            ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+            ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+            _ => None,
+        }
+    };
+    let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+        match v {
+            ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+            _ => None,
+        }
+    };
+    let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+        for n in names {
+            if let Some(a) = act.args.iter().find(|a| {
+                a.name
+                    .as_deref()
+                    .map(|k| k.eq_ignore_ascii_case(n))
+                    .unwrap_or(false)
+            }) {
+                return Some(&a.value);
+            }
+        }
+        None
+    };
+
+    let sel_region = resolve_target_region(&rt.engine.world, col, eid);
+    let mut region = named_arg(&["region", "target"]).and_then(extract_entity);
+    let mut rate = named_arg(&["rate", "ratio", "ration", "value", "level"]).and_then(|v| v.as_f64());
+
+    let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+    let mut idx = 0usize;
+    if sel_region.is_some() {
+        if region.is_none() && pos.len() >= 2 && extract_explicit_entity(&pos[0].value).is_some() {
+            region = extract_explicit_entity(&pos[0].value);
+            idx = 1;
+        } else if region.is_none() {
+            region = sel_region;
+        }
+    } else if region.is_none()
+        && (pos.len() >= 2 || (pos.len() == 1 && rate.is_some()))
+    {
+        if let Some(r) = pos.first().and_then(|a| extract_entity(&a.value)) {
+            region = Some(r);
+            idx = 1;
+        }
+    }
+    if rate.is_none() {
+        rate = pos.get(idx).and_then(|a| a.value.as_f64());
+    }
+
+    let raw_rate = rate.ok_or_else(|| {
+        "set_ration requires a numeric rate (0.4..1.2), e.g. `@r[own] ! ration(0.75)` or `! ration(e1, 0.75)`"
+            .to_string()
+    })?;
+    if !raw_rate.is_finite() || raw_rate <= 0.0 {
+        return Err(
+            "set_ration rate must be a positive number (clamped to 0.4..1.2)".to_string(),
+        );
+    }
+    let clamped = raw_rate.clamp(0.4, 1.2);
+
+    if let Some(rid) = region {
+        if rt
+            .engine
+            .world
+            .graph
+            .region_controller
+            .get(&rid)
+            .copied()
+            .flatten()
+            != Some(aid)
+        {
+            return Err(format!(
+                "set_ration requires an owned region ({rid} is not controlled by you)"
+            ));
+        }
+        let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
+            format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+        })?;
+        rt.engine.world.region_rations.insert(rid, clamped);
+        Ok(format!(
+            "set_ration@{rid} = {clamped:.2} (decrees {used}/{limit})"
+        ))
+    } else if col == Collection::Currency {
+        let own_regions = rt.engine.world.graph.actor_regions(aid);
+        if own_regions.is_empty() {
+            return Err("set_ration requires at least one owned region".to_string());
+        }
+        let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
+            format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+        })?;
+        let labels: Vec<String> = own_regions.iter().map(|r| r.to_string()).collect();
+        for rid in own_regions {
+            rt.engine.world.region_rations.insert(rid, clamped);
+        }
+        Ok(format!(
+            "set_ration@{} = {clamped:.2} (decrees {used}/{limit})",
+            labels.join(",")
+        ))
+    } else {
+        Err(format!(
+            "set_ration requires a region selector or region id, got {}",
+            col.tag()
+        ))
+    }
+}
+
 fn clamp_str(s: String, max_chars: usize) -> String {
     s.trim().chars().take(max_chars).collect()
 }
@@ -784,6 +905,7 @@ enum RowRef {
     Good(RegionId, CommodityKind),
     Clearing(String),
     Future(usize),
+    Convoy(usize),
 }
 
 fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
@@ -849,6 +971,7 @@ impl RowRef {
             RowRef::Good(rid, _) => *rid,
             RowRef::Clearing(_) => EntityId(0),
             RowRef::Future(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Convoy(idx) => EntityId((*idx as u64) + 1),
         }
     }
 
@@ -917,6 +1040,11 @@ impl RowRef {
                 .futures_contracts
                 .get(*idx)
                 .map(|fc| fc.region_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Convoy(idx) => w
+                .trade_convoys
+                .get(*idx)
+                .map(|c| c.origin_region_id)
                 .unwrap_or(EntityId((*idx as u64) + 1)),
         }
     }
@@ -1156,6 +1284,18 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .filter(|(_, fc)| fc.actor_id == aid || w.actor_knows_region(aid, fc.region_id))
             .map(|(idx, _)| RowRef::Future(idx))
             .collect(),
+        Collection::Convoys => w
+            .trade_convoys
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| {
+                c.seller_actor_id == aid
+                    || c.buyer_actor_id == aid
+                    || w.actor_knows_actor(aid, c.seller_actor_id)
+                    || w.actor_knows_actor(aid, c.buyer_actor_id)
+            })
+            .map(|(idx, _)| RowRef::Convoy(idx))
+            .collect(),
     }
 }
 
@@ -1244,6 +1384,11 @@ fn eval_filter(
                 .get(*idx)
                 .map(|fc| target.0 == fc.id as u64)
                 .unwrap_or(false),
+            RowRef::Convoy(idx) => w
+                .trade_convoys
+                .get(*idx)
+                .map(|c| target.0 == c.id as u64)
+                .unwrap_or(false),
             RowRef::Entity(id) => {
                 *id == *target
                     || (matches!(
@@ -1293,9 +1438,15 @@ fn eval_filter(
                     .worldmap
                     .seams
                     .get(*idx)
-                    .and_then(|s| s.nearest_region)
-                    .and_then(|rid| w.graph.region_controller.get(&rid).copied().flatten())
-                    == Some(aid),
+                    .map(|s| {
+                        s.claimed_by_actor == Some(aid)
+                            || s.nearest_region
+                                .and_then(|rid| {
+                                    w.graph.region_controller.get(&rid).copied().flatten()
+                                })
+                                == Some(aid)
+                    })
+                    .unwrap_or(false),
                 _ => false,
             },
             Collection::Herds => match row {
@@ -1396,6 +1547,14 @@ fn eval_filter(
                     .futures_contracts
                     .get(*idx)
                     .map(|fc| fc.actor_id == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Convoys => match row {
+                RowRef::Convoy(idx) => w
+                    .trade_convoys
+                    .get(*idx)
+                    .map(|c| c.seller_actor_id == aid || c.buyer_actor_id == aid)
                     .unwrap_or(false),
                 _ => false,
             },
@@ -1690,6 +1849,17 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "maturity",
             "settled",
             "pnl",
+        ],
+        Collection::Convoys => &[
+            "id",
+            "commodity",
+            "qty",
+            "from",
+            "to",
+            "seller",
+            "buyer",
+            "mode",
+            "state",
         ],
     }
 }
@@ -2329,6 +2499,11 @@ fn get_field_value(
                 "region" | "region_id" | "nearest_region" => {
                     s.nearest_region.map(FieldValue::Entity)
                 }
+                "claimed_by" | "claimed_by_actor" | "owner" => {
+                    s.claimed_by_actor.map(FieldValue::Entity)
+                }
+                "claimed_region" => s.claimed_region.map(FieldValue::Entity),
+                "depth" | "deep_prospects" => Some(FieldValue::Int(s.deep_prospects as i64)),
                 _ => None,
             }
         }
@@ -2720,6 +2895,56 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Convoys => {
+            let RowRef::Convoy(idx) = row else {
+                return None;
+            };
+            let c = w.trade_convoys.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(c.id as i64)),
+                "commodity" | "good" | "code" => {
+                    Some(FieldValue::Text(c.commodity.code().to_string()))
+                }
+                "qty" | "quantity" | "amount" => Some(FieldValue::Int(c.qty as i64)),
+                "from" | "origin" | "origin_region" | "origin_region_id" => {
+                    Some(FieldValue::Entity(c.origin_region_id))
+                }
+                "to" | "dest" | "dest_region" | "dest_region_id" => {
+                    Some(FieldValue::Entity(c.dest_region_id))
+                }
+                "seller" | "seller_actor" | "seller_actor_id" => {
+                    Some(FieldValue::Entity(c.seller_actor_id))
+                }
+                "buyer" | "buyer_actor" | "buyer_actor_id" => {
+                    Some(FieldValue::Entity(c.buyer_actor_id))
+                }
+                "mode" => Some(FieldValue::Text(c.mode.code().to_string())),
+                "mode_label" => Some(FieldValue::Text(c.mode.label().to_string())),
+                "state" | "status" => {
+                    let st = if c.intercepted {
+                        "intercepted"
+                    } else {
+                        "en_route"
+                    };
+                    Some(FieldValue::Text(st.to_string()))
+                }
+                "kind" => {
+                    let k = if c.is_state_caravan {
+                        "state"
+                    } else {
+                        "merchant"
+                    };
+                    Some(FieldValue::Text(k.to_string()))
+                }
+                "is_state_caravan" => Some(FieldValue::Bool(c.is_state_caravan)),
+                "intercepted" => Some(FieldValue::Bool(c.intercepted)),
+                "x" => Some(FieldValue::Float(c.x as f64)),
+                "y" => Some(FieldValue::Float(c.y as f64)),
+                "tariff" | "tariff_paid" => Some(FieldValue::Float(c.tariff_paid)),
+                "price" | "unit_price" => Some(FieldValue::Float(c.unit_price)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -2737,7 +2962,7 @@ fn format_field_cell(
             "sym" | "symptoms" | "ctrl" | "controller" | "owner" | "attach" | "mem" | "memory"
             | "kin" | "input" | "input_item" | "tech" | "active_tech" | "codex"
             | "codex_archive_id" | "target" | "target_region" | "target_region_id"
-            | "discoveries" => "-".into(),
+            | "discoveries" | "claimed_by" | "claimed_by_actor" | "claimed_region" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -2824,6 +3049,11 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .get(eid.0.saturating_sub(1) as usize)
             .or_else(|| w.futures_contracts.iter().find(|f| f.id as u64 == eid.0))
             .map(|f| f.region_id),
+        Collection::Convoys => w
+            .trade_convoys
+            .get(eid.0.saturating_sub(1) as usize)
+            .or_else(|| w.trade_convoys.iter().find(|c| c.id as u64 == eid.0))
+            .map(|c| c.origin_region_id),
         _ => None,
     }
 }
@@ -4519,6 +4749,12 @@ fn build_order_from_action(
                     _ => None,
                 }
             };
+            let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
             let extract_i64 = |v: &ValueLit| -> Option<i64> {
                 match v {
                     ValueLit::Int(n) => Some(*n),
@@ -4568,11 +4804,40 @@ fn build_order_from_action(
                         }
                     }
                 }
-            } else {
-                if from_r.is_none() {
+            } else if from_r.is_none() && to_r.is_none() {
+                // Distinguish 4-arg `(from, to, commodity, qty)` from 3-arg `(to, commodity, qty)`.
+                let second_is_entity = pos
+                    .get(1)
+                    .map(|a| {
+                        extract_explicit_entity(&a.value).is_some()
+                            || (extract_entity(&a.value).is_some()
+                                && (pos.len() >= 4 || (commodity_raw.is_some() && qty.is_some())))
+                    })
+                    .unwrap_or(false);
+                if second_is_entity {
                     if let Some(a) = pos.get(idx) {
                         from_r = extract_entity(&a.value);
                         idx += 1;
+                    }
+                    if let Some(a) = pos.get(idx) {
+                        to_r = extract_entity(&a.value);
+                        idx += 1;
+                    }
+                } else if let Some(a) = pos.get(idx) {
+                    to_r = extract_entity(&a.value);
+                    idx += 1;
+                }
+            } else {
+                if from_r.is_none() {
+                    if let Some(a) = pos.get(idx) {
+                        if extract_explicit_entity(&a.value).is_some()
+                            || (extract_entity(&a.value).is_some()
+                                && commodity_raw.is_some()
+                                && qty.is_some())
+                        {
+                            from_r = extract_entity(&a.value);
+                            idx += 1;
+                        }
                     }
                 }
                 if to_r.is_none() {
@@ -4596,32 +4861,33 @@ fn build_order_from_action(
                 }
             }
 
-            let from_id = from_r.ok_or_else(|| {
-                "ship_good requires origin and destination regions, e.g. `! ship_good(e1, e7, grain, 40)`"
-                    .to_string()
-            })?;
             let to_id = to_r.ok_or_else(|| {
-                "ship_good requires a destination region, e.g. `! ship_good(e1, e7, grain, 40)`"
+                "ship_good requires a destination region, e.g. `! ship_good(e7, grain, 40)` or `! ship_good(e1, e7, grain, 40)`"
                     .to_string()
             })?;
-            if from_id == to_id {
-                return Err("ship_good requires two distinct regions".to_string());
+            if let Some(from_id) = from_r {
+                if from_id == to_id {
+                    return Err("ship_good requires two distinct regions".to_string());
+                }
             }
             let raw_c = commodity_raw.ok_or_else(|| {
-                "ship_good requires a commodity, e.g. `! ship_good(e1, e7, grain, 40)`".to_string()
+                "ship_good requires a commodity, e.g. `! ship_good(e7, grain, 40)` or `! ship_good(e1, e7, grain, 40)`"
+                    .to_string()
             })?;
             let ck = CommodityKind::parse(&raw_c).ok_or_else(|| {
                 format!("unknown commodity '{raw_c}' in ship_good")
             })?;
             let q = qty.ok_or_else(|| {
-                "ship_good requires a positive qty, e.g. `! ship_good(e1, e7, grain, 40)`"
+                "ship_good requires a positive qty, e.g. `! ship_good(e7, grain, 40)` or `! ship_good(e1, e7, grain, 40)`"
                     .to_string()
             })?;
             if q <= 0 {
                 return Err("ship_good qty must be positive".to_string());
             }
 
-            params.insert("from".into(), FieldValue::Entity(from_id));
+            if let Some(from_id) = from_r {
+                params.insert("from".into(), FieldValue::Entity(from_id));
+            }
             params.insert("to".into(), FieldValue::Entity(to_id));
             params.insert("commodity".into(), FieldValue::Text(ck.code().to_string()));
             params.insert("qty".into(), FieldValue::Int(q));
@@ -4768,8 +5034,82 @@ fn build_order_from_action(
             }
             Ok(("future".into(), params))
         }
+        "prospect" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let region = if let Some(v) = named_arg(&["region", "target", "from"]) {
+                let rid = extract_entity(v).ok_or_else(|| {
+                    "prospect requires a valid region entity id, e.g. `! prospect(e1)` or `! prospect(region=e1)`"
+                        .to_string()
+                })?;
+                Some(rid)
+            } else if let Some(first) = pos.first() {
+                let rid = extract_entity(&first.value).ok_or_else(|| {
+                    "prospect requires a valid region entity id, e.g. `! prospect(e1)` or `! prospect()`"
+                        .to_string()
+                })?;
+                Some(rid)
+            } else {
+                resolve_target_region(w, col, eid)
+            };
+            if let Some(rid) = region {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("prospect".into(), params))
+        }
+        "claim_seam" => {
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let seam_id = named_arg(&["seam_id", "seam", "id"])
+                .and_then(extract_seam_id)
+                .or_else(|| pos.first().and_then(|a| extract_seam_id(&a.value)))
+                .or_else(|| {
+                    if col == Collection::Seams && eid.0 > 0 {
+                        Some(eid.0 as i64)
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| {
+                    "claim_seam requires a positive seam id, e.g. `! claim_seam(14)` or `! claim_seam(seam=14)`"
+                        .to_string()
+                })?;
+            params.insert("seam_id".into(), FieldValue::Int(seam_id));
+            Ok(("claim_seam".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good(eFrom,eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id))"
         )),
     }
 }
@@ -4791,6 +5131,28 @@ fn extract_levy_id(v: &ValueLit) -> Option<i64> {
     match v {
         ValueLit::Int(n) if *n > 0 => Some(*n),
         ValueLit::Ident(s) | ValueLit::Str(s) => parse_levy_id_str(s),
+        _ => None,
+    }
+}
+
+fn parse_seam_id_str(raw: &str) -> Option<i64> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("seam:")
+        .or_else(|| trimmed.strip_prefix("SEAM:"))
+        .or_else(|| trimmed.strip_prefix("seam"))
+        .or_else(|| trimmed.strip_prefix("SEAM"))
+        .or_else(|| trimmed.strip_prefix('e'))
+        .or_else(|| trimmed.strip_prefix('E'))
+        .unwrap_or(trimmed);
+    stripped.parse::<i64>().ok().filter(|&n| n > 0)
+}
+
+fn extract_seam_id(v: &ValueLit) -> Option<i64> {
+    match v {
+        ValueLit::Int(n) if *n > 0 => Some(*n),
+        ValueLit::Float(f) if *f >= 1.0 => Some(f.round() as i64),
+        ValueLit::Ident(s) | ValueLit::Str(s) => parse_seam_id_str(s),
         _ => None,
     }
 }
@@ -5680,6 +6042,9 @@ mod tests {
                     tiles: 12,
                     richness_total: 5000,
                     nearest_region: Some(own_rid),
+                    claimed_by_actor: None,
+                    claimed_region: None,
+                    deep_prospects: 0,
                 });
             }
             for code in ["metal_smelting", "kiln_firing", "wood_carpentry"] {
@@ -6541,5 +6906,260 @@ mod tests {
         assert!(fut_orders[1].params.get("maturity").is_none());
 
         rt.engine.step_n(1);
+    }
+
+    #[test]
+    fn siltlang_v23_convoy_seam_ship_ration_prospect_and_claim_seam() {
+        let (state, bundle) =
+            AppState::bootstrap("v23_siltlang_unit", 42, None, 1000, true).expect("bootstrap");
+        let actors: Vec<ActorId> = bundle.actors.values().map(|a| a.actor_id).collect();
+        let aid = actors[0];
+        let known_aid = actors[1];
+        let unknown_aid = actors.get(2).copied().unwrap_or(known_aid);
+        let mut rt = state.inner.try_write().unwrap();
+        rt.wakeup_cfg.decree_bandwidth_per_season = 30;
+
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        let other_rid = rt.engine.world.graph.actor_regions(known_aid)[0];
+        let third_rid = rt.engine.world.graph.actor_regions(unknown_aid)[0];
+
+        // Configure epistemic visibility: aid knows known_aid, but not unknown_aid (when distinct)
+        rt.engine.world.record_first_contact(
+            aid,
+            known_aid,
+            0,
+            64,
+            64,
+            other_rid,
+            "Known trade partner".into(),
+        );
+        rt.engine.world.record_region_discovery(aid, other_rid);
+        if unknown_aid != known_aid {
+            if let Some(known) = rt.engine.world.known_actors_by_actor.get_mut(&aid) {
+                known.remove(&unknown_aid);
+            }
+        }
+
+        // Seed active trade convoys: own, known foreign, and (if 3+ actors) unknown foreign
+        rt.engine.world.trade_convoys.push(TradeConvoy {
+            id: 101,
+            origin_region_id: own_rid,
+            dest_region_id: other_rid,
+            seller_actor_id: aid,
+            buyer_actor_id: known_aid,
+            commodity: CommodityKind::Grain,
+            qty: 25,
+            unit_price: 2.5,
+            tariff_paid: 1.25,
+            mode: SupplyMode::FreightCarts,
+            x: 42.0,
+            y: 55.0,
+            route_tiles: vec![(42, 55), (43, 55)],
+            route_idx: 0,
+            is_state_caravan: true,
+            intercepted: false,
+        });
+        rt.engine.world.trade_convoys.push(TradeConvoy {
+            id: 102,
+            origin_region_id: other_rid,
+            dest_region_id: third_rid,
+            seller_actor_id: known_aid,
+            buyer_actor_id: known_aid,
+            commodity: CommodityKind::Coal,
+            qty: 18,
+            unit_price: 3.1,
+            tariff_paid: 0.0,
+            mode: SupplyMode::PackBearers,
+            x: 80.0,
+            y: 90.0,
+            route_tiles: vec![(80, 90)],
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: true,
+        });
+        if unknown_aid != known_aid {
+            rt.engine.world.trade_convoys.push(TradeConvoy {
+                id: 103,
+                origin_region_id: third_rid,
+                dest_region_id: third_rid,
+                seller_actor_id: unknown_aid,
+                buyer_actor_id: unknown_aid,
+                commodity: CommodityKind::IronOre,
+                qty: 9,
+                unit_price: 4.0,
+                tariff_paid: 0.0,
+                mode: SupplyMode::PackBearers,
+                x: 120.0,
+                y: 120.0,
+                route_tiles: vec![(120, 120)],
+                route_idx: 0,
+                is_state_caravan: false,
+                intercepted: false,
+            });
+        }
+
+        // 1. Query @convoy, @caravan, @convoy[own], @convoy[!own]
+        let convoy_out =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@convoy").unwrap()).expect("@convoy");
+        assert_eq!(
+            convoy_out.lines().next().unwrap_or(""),
+            "id\tcommodity\tqty\tfrom\tto\tseller\tbuyer\tmode\tstate"
+        );
+        assert!(convoy_out.contains("101\tgrain\t25\t"));
+        assert!(convoy_out.contains("102\tcoal\t18\t"));
+        assert!(convoy_out.contains("en_route"));
+        assert!(convoy_out.contains("intercepted"));
+        if unknown_aid != known_aid {
+            assert!(
+                !convoy_out.contains("103\tiron_ore"),
+                "unknown actor convoy must be hidden by epistemic fog:\n{convoy_out}"
+            );
+        }
+
+        let caravan_out = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@caravan[own]{id,commodity,kind,price,tariff,x,y}").unwrap(),
+        )
+        .expect("@caravan[own]");
+        assert!(caravan_out.contains("101\tgrain\tstate\t2.50\t1.25\t42.00\t55.00"));
+        assert!(!caravan_out.contains("102\tcoal"));
+
+        let foreign_out = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt("@convoy[!own]{id,commodity,kind,state}").unwrap(),
+        )
+        .expect("@convoy[!own]");
+        assert!(foreign_out.contains("102\tcoal\tmerchant\tintercepted"));
+        assert!(!foreign_out.contains("101\tgrain"));
+
+        // 2. Enriched @seam{id,name,claimed_by,claimed_region,depth}
+        assert!(!rt.engine.world.worldmap.seams.is_empty());
+        rt.engine.world.worldmap.seams[0].claimed_by_actor = Some(aid);
+        rt.engine.world.worldmap.seams[0].claimed_region = Some(own_rid);
+        rt.engine.world.worldmap.seams[0].deep_prospects = 2;
+        let seam0_id = rt.engine.world.worldmap.seams[0].id;
+        let seam0_name = rt.engine.world.worldmap.seams[0].name.clone();
+        let seam_out = exec_stmt(
+            &mut rt,
+            aid,
+            parse_siltlang_stmt(&format!(
+                "@seam[id={seam0_id}]{{id,name,claimed_by,claimed_region,depth}}"
+            ))
+            .unwrap(),
+        )
+        .expect("@seam enriched query");
+        assert_eq!(
+            seam_out.lines().next().unwrap_or(""),
+            "id\tname\tclaimed_by\tclaimed_region\tdepth"
+        );
+        assert!(
+            seam_out.contains(&format!("{seam0_id}\t{seam0_name}\t{aid}\t{own_rid}\t2")),
+            "expected claimed seam row, got:\n{seam_out}"
+        );
+
+        // 3. Flexible ! ship_good (3-arg, 4-arg, keyword with aliases), ration alias, ! prospect, ! claim_seam
+        let prog = format!(
+            concat!(
+                "! ship_good({other_rid}, grain, 12); ",
+                "! ship_good({own_rid}, {other_rid}, coal, 10); ",
+                "! ship_good(amount=14, good=grain, to={other_rid}); ",
+                "! ship_good(from={own_rid}, to={other_rid}, commodity=coal, qty=8); ",
+                "@r[id={own_rid}] ! ration(0.75); ",
+                "! prospect({own_rid}); ",
+                "! prospect(); ",
+                "! prospect(region={own_rid}); ",
+                "! claim_seam(14); ",
+                "! claim_seam(e14); ",
+                "! claim_seam(seam=14)"
+            ),
+            own_rid = own_rid,
+            other_rid = other_rid,
+        );
+        for raw in split_statements(&prog) {
+            let stmt = parse_siltlang_stmt(raw).expect("parse v2.3 stmt");
+            let out = exec_stmt(&mut rt, aid, stmt).expect("exec v2.3 stmt");
+            assert!(
+                out.contains("queued") || out.contains("set_ration@"),
+                "unexpected v2.3 output for `{raw}`: {out}"
+            );
+        }
+
+        // Verify region_rations updated by immediate ration alias
+        assert_eq!(rt.engine.world.region_rations.get(&own_rid), Some(&0.75));
+
+        // Verify ship_good orders: 3-arg and keyword-without-from omit `from`, 4-arg and keyword-with-from include `from`
+        let ship_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "ship_good")
+            .collect();
+        assert_eq!(ship_orders.len(), 4);
+        assert!(ship_orders[0].params.get("from").is_none());
+        assert_eq!(ship_orders[0].params.get("to"), Some(&FieldValue::Entity(other_rid)));
+        assert_eq!(
+            ship_orders[0].params.get("commodity"),
+            Some(&FieldValue::Text("grain".into()))
+        );
+        assert_eq!(ship_orders[0].params.get("qty"), Some(&FieldValue::Int(12)));
+
+        assert_eq!(ship_orders[1].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(ship_orders[1].params.get("to"), Some(&FieldValue::Entity(other_rid)));
+        assert_eq!(
+            ship_orders[1].params.get("commodity"),
+            Some(&FieldValue::Text("coal".into()))
+        );
+        assert_eq!(ship_orders[1].params.get("qty"), Some(&FieldValue::Int(10)));
+
+        assert!(ship_orders[2].params.get("from").is_none());
+        assert_eq!(ship_orders[2].params.get("to"), Some(&FieldValue::Entity(other_rid)));
+        assert_eq!(
+            ship_orders[2].params.get("commodity"),
+            Some(&FieldValue::Text("grain".into()))
+        );
+        assert_eq!(ship_orders[2].params.get("qty"), Some(&FieldValue::Int(14)));
+
+        assert_eq!(ship_orders[3].params.get("from"), Some(&FieldValue::Entity(own_rid)));
+        assert_eq!(ship_orders[3].params.get("to"), Some(&FieldValue::Entity(other_rid)));
+        assert_eq!(
+            ship_orders[3].params.get("commodity"),
+            Some(&FieldValue::Text("coal".into()))
+        );
+        assert_eq!(ship_orders[3].params.get("qty"), Some(&FieldValue::Int(8)));
+
+        // Verify prospect orders
+        let prospect_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "prospect")
+            .collect();
+        assert_eq!(prospect_orders.len(), 3);
+        assert_eq!(
+            prospect_orders[0].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+        assert!(prospect_orders[1].params.get("region").is_none());
+        assert_eq!(
+            prospect_orders[2].params.get("region"),
+            Some(&FieldValue::Entity(own_rid))
+        );
+
+        // Verify claim_seam orders (14, e14, seam=14 all produce Int(14))
+        let claim_orders: Vec<_> = rt
+            .engine
+            .world
+            .pending_orders
+            .iter()
+            .filter(|o| o.verb == "claim_seam")
+            .collect();
+        assert_eq!(claim_orders.len(), 3);
+        for co in claim_orders {
+            assert_eq!(co.params.get("seam_id"), Some(&FieldValue::Int(14)));
+        }
     }
 }

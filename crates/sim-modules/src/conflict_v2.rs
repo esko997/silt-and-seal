@@ -1662,6 +1662,87 @@ impl SimModule for ConflictV2Module {
             ctx.world.levies[li].strength_score = strength;
         }
 
+        // 3b. Contested Wilderness Seam Seizure: active CitizenLevy within 6.0 tiles seizes rival-claimed seam
+        if ctx.world.worldmap.is_initialized() && !ctx.world.worldmap.seams.is_empty() {
+            let active_levies: Vec<(u32, ActorId, f32, f32, String)> = ctx
+                .world
+                .levies
+                .iter()
+                .filter(|lv| {
+                    lv.status != LevyStatus::Demobilized && !lv.member_person_ids.is_empty()
+                })
+                .map(|lv| (lv.id, lv.actor_id, lv.x, lv.y, lv.name.clone()))
+                .collect();
+
+            if !active_levies.is_empty() {
+                let mut seizures: Vec<(usize, u32, ActorId, ActorId, String)> = Vec::new();
+                for (sidx, seam) in ctx.world.worldmap.seams.iter().enumerate() {
+                    if seam.richness_total == 0 {
+                        continue;
+                    }
+                    let Some(rival) = seam.claimed_by_actor else {
+                        continue;
+                    };
+                    for (lid, l_actor, lx, ly, lname) in &active_levies {
+                        if *l_actor != rival
+                            && dist_sq(*lx, *ly, seam.x as f32, seam.y as f32) <= 6.0 * 6.0
+                        {
+                            seizures.push((sidx, *lid, *l_actor, rival, lname.clone()));
+                            break;
+                        }
+                    }
+                }
+
+                for (sidx, lid, new_actor, prev_actor, lname) in seizures {
+                    let (sx, sy, seam_id, seam_name, seam_kind) = {
+                        let sm = &ctx.world.worldmap.seams[sidx];
+                        (sm.x, sm.y, sm.id, sm.name.clone(), sm.kind_name())
+                    };
+                    let owned_regions = ctx.world.graph.actor_regions(new_actor);
+                    let nearest_rid = owned_regions.iter().copied().min_by_key(|&rid| {
+                        let (ax, ay) = settlement_coords(ctx.world, rid);
+                        let dx = ax as i32 - sx as i32;
+                        let dy = ay as i32 - sy as i32;
+                        (dx * dx + dy * dy, rid)
+                    });
+                    ctx.world.worldmap.seams[sidx].claimed_by_actor = Some(new_actor);
+                    ctx.world.worldmap.seams[sidx].claimed_region = nearest_rid;
+                    ctx.world.worldmap.set_owner_actor(sx, sy, new_actor.0 as u16);
+                    if let Some(nrid) = nearest_rid {
+                        ctx.world
+                            .worldmap
+                            .set_controller_region(sx, sy, nrid.0 as u16);
+                    }
+                    let primary_ent = nearest_rid.unwrap_or(new_actor);
+                    let summary = format!(
+                        "{lname} seized seam #{seam_id} {seam_name} ({seam_kind}) at ({sx},{sy}) from {prev_actor}"
+                    );
+                    ctx.bus.emit(
+                        tick,
+                        "conflict_v2",
+                        EventKind::CitizenMilestone,
+                        primary_ent,
+                        vec![new_actor, prev_actor],
+                        serde_json::json!({
+                            "kind": "seam_seized",
+                            "seam_id": seam_id,
+                            "seam_name": seam_name,
+                            "seam_kind": seam_kind,
+                            "levy_id": lid,
+                            "levy_name": lname,
+                            "new_actor": new_actor,
+                            "prev_actor": prev_actor,
+                            "region_id": nearest_rid,
+                            "x": sx,
+                            "y": sy,
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                }
+            }
+        }
+
         // 4. Advance physical SupplyTrains, check enemy interception (<= 4.5 tiles), deliver & reload
         let train_count = ctx.world.supply_trains.len();
         for ti in 0..train_count {

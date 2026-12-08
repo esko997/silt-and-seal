@@ -829,7 +829,7 @@ impl SimModule for WorkplacesV2Module {
                             let inv = ctx.world.region_inventories.entry(wp_region).or_default();
                             let avail_cu = inv.get(CommodityKind::CopperOre);
                             let cur_wire = inv.get(CommodityKind::CopperWire);
-                            if avail_cu >= 2 && cur_wire < 12 {
+                            if avail_cu >= 2 && cur_wire < 80 {
                                 let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
                                     Some(CommodityKind::Coal)
                                 } else if inv.get(CommodityKind::Timber) > 0 {
@@ -839,7 +839,7 @@ impl SimModule for WorkplacesV2Module {
                                 };
                                 if let Some(fc) = fuel_comm {
                                     let fuel_avail = inv.get(fc);
-                                    let wire_room = 12u32.saturating_sub(cur_wire).max(1);
+                                    let wire_room = 80u32.saturating_sub(cur_wire).max(1);
                                     let made = desired
                                         .min(avail_cu)
                                         .min(fuel_avail.saturating_mul(2))
@@ -871,93 +871,178 @@ impl SimModule for WorkplacesV2Module {
                                 }
                             } else {
                                 let avail_ingot = inv.get(CommodityKind::IronIngot);
+                                let avail_ore = inv.get(CommodityKind::IronOre);
                                 let avail_timber = inv.get(CommodityKind::Timber);
-                                let made = desired.min(avail_ingot).min(avail_timber);
-                                if made > 0 {
-                                    inv.take_up_to(CommodityKind::IronIngot, made);
-                                    inv.take_up_to(CommodityKind::Timber, made);
-                                    inv.add(CommodityKind::Tools, made);
-                                    inv.processed_total =
-                                        inv.processed_total.saturating_add(made as u64);
-                                    ctx.world.global_conservation.processed_in = ctx
-                                        .world
-                                        .global_conservation
-                                        .processed_in
-                                        .saturating_add((made * 2) as u64);
-                                    ctx.world.global_conservation.processed_out = ctx
-                                        .world
-                                        .global_conservation
-                                        .processed_out
-                                        .saturating_add(made as u64);
-                                    produced = made;
-                                } else {
-                                    stall_msg =
-                                        Some("missing iron_ingot or timber for tools".to_string());
-                                }
-                            }
-                        }
-                        WorkplaceKind::Bakery => {
-                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
-                            let made = desired.min(inv.get(CommodityKind::Grain));
-                            if made > 0 {
-                                inv.take_up_to(CommodityKind::Grain, made);
-                                inv.add(CommodityKind::Bread, made);
-                                inv.processed_total =
-                                    inv.processed_total.saturating_add(made as u64);
-                                ctx.world.global_conservation.processed_in = ctx
-                                    .world
-                                    .global_conservation
-                                    .processed_in
-                                    .saturating_add(made as u64);
-                                ctx.world.global_conservation.processed_out = ctx
-                                    .world
-                                    .global_conservation
-                                    .processed_out
-                                    .saturating_add(made as u64);
-                                produced = made;
-                            } else {
-                                stall_msg = Some("missing grain".to_string());
-                            }
-                        }
-                        WorkplaceKind::Kiln => {
-                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
-                            let avail_clay = inv.get(CommodityKind::Clay);
-                            let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
-                                Some(CommodityKind::Coal)
-                            } else if inv.get(CommodityKind::Timber) > 0 {
-                                Some(CommodityKind::Timber)
-                            } else {
-                                None
-                            };
-                            if avail_clay > 0 {
-                                if let Some(fc) = fuel_comm {
-                                    let made = desired
-                                        .min(avail_clay)
-                                        .min(inv.get(fc).saturating_mul(2));
-                                    if made > 0 {
+                                let cur_tools = inv.get(CommodityKind::Tools);
+                                let avail_salvage = inv.get(CommodityKind::SalvageAlloy);
+
+                                if avail_ingot == 0 && avail_ore == 0 && avail_salvage >= 2 {
+                                    let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
+                                        Some(CommodityKind::Coal)
+                                    } else if avail_timber > 0 {
+                                        Some(CommodityKind::Timber)
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(fc) = fuel_comm {
+                                        let fuel_avail = inv.get(fc);
+                                        let max_by_salvage = (avail_salvage / 2).max(1);
+                                        let made = desired
+                                            .min(max_by_salvage)
+                                            .min(fuel_avail.saturating_mul(2))
+                                            .max(1)
+                                            .min(avail_salvage);
                                         let fuel_need = made.div_ceil(2);
-                                        inv.take_up_to(CommodityKind::Clay, made);
-                                        inv.take_up_to(fc, fuel_need);
-                                        inv.add(CommodityKind::ClayBrick, made);
+                                        if made > 0 && fuel_avail >= fuel_need {
+                                            inv.take_up_to(CommodityKind::SalvageAlloy, made);
+                                            inv.take_up_to(fc, fuel_need);
+                                            inv.add(CommodityKind::IronIngot, made);
+                                            inv.processed_total =
+                                                inv.processed_total.saturating_add(made as u64);
+                                            ctx.world.global_conservation.processed_in = ctx
+                                                .world
+                                                .global_conservation
+                                                .processed_in
+                                                .saturating_add((made + fuel_need) as u64);
+                                            ctx.world.global_conservation.processed_out = ctx
+                                                .world
+                                                .global_conservation
+                                                .processed_out
+                                                .saturating_add(made as u64);
+                                            produced = made;
+                                            custom_log = Some(format!(
+                                                "t{tick}: {active_workers} workers reclaimed {made} iron_ingot from salvage_alloy"
+                                            ));
+                                        }
+                                    } else {
+                                        stall_msg = Some(
+                                            "missing fuel for salvage reclamation".to_string(),
+                                        );
+                                    }
+                                } else if cur_tools >= 160 {
+                                    custom_log = Some(format!("t{tick}: warehouse tools full (160+)"));
+                                } else {
+                                    let tool_room = 160u32.saturating_sub(cur_tools);
+                                    let made =
+                                        desired.min(avail_ingot).min(avail_timber).min(tool_room);
+                                    if made > 0 {
+                                        inv.take_up_to(CommodityKind::IronIngot, made);
+                                        inv.take_up_to(CommodityKind::Timber, made);
+                                        inv.add(CommodityKind::Tools, made);
                                         inv.processed_total =
                                             inv.processed_total.saturating_add(made as u64);
                                         ctx.world.global_conservation.processed_in = ctx
                                             .world
                                             .global_conservation
                                             .processed_in
-                                            .saturating_add((made + fuel_need) as u64);
+                                            .saturating_add((made * 2) as u64);
                                         ctx.world.global_conservation.processed_out = ctx
                                             .world
                                             .global_conservation
                                             .processed_out
                                             .saturating_add(made as u64);
                                         produced = made;
+                                    } else {
+                                        stall_msg = Some(
+                                            "missing iron_ingot or timber for tools".to_string(),
+                                        );
                                     }
-                                } else {
-                                    stall_msg = Some("missing fuel (coal/timber)".to_string());
                                 }
+                            }
+                        }
+                        WorkplaceKind::Bakery => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let cur_bread = inv.get(CommodityKind::Bread);
+                            if cur_bread >= 350 {
+                                custom_log = Some(format!("t{tick}: warehouse bread full (350+)"));
                             } else {
-                                stall_msg = Some("missing clay".to_string());
+                                let raw_grain = inv.get(CommodityKind::Grain);
+                                let avail_grain = if cur_bread >= 20 {
+                                    raw_grain.saturating_sub(20)
+                                } else {
+                                    raw_grain
+                                };
+                                let room = 350u32.saturating_sub(cur_bread);
+                                let made = desired.min(avail_grain).min(room);
+                                if made > 0 {
+                                    inv.take_up_to(CommodityKind::Grain, made);
+                                    inv.add(CommodityKind::Bread, made);
+                                    inv.processed_total =
+                                        inv.processed_total.saturating_add(made as u64);
+                                    ctx.world.global_conservation.processed_in = ctx
+                                        .world
+                                        .global_conservation
+                                        .processed_in
+                                        .saturating_add(made as u64);
+                                    ctx.world.global_conservation.processed_out = ctx
+                                        .world
+                                        .global_conservation
+                                        .processed_out
+                                        .saturating_add(made as u64);
+                                    produced = made;
+                                } else if raw_grain == 0 {
+                                    stall_msg = Some("missing grain".to_string());
+                                } else {
+                                    custom_log = Some(format!(
+                                        "t{tick}: holding 20 grain reserve for apothecary/exports"
+                                    ));
+                                }
+                            }
+                        }
+                        WorkplaceKind::Kiln => {
+                            let inv = ctx.world.region_inventories.entry(wp_region).or_default();
+                            let cur_brick = inv.get(CommodityKind::ClayBrick);
+                            if cur_brick >= 350 {
+                                custom_log =
+                                    Some(format!("t{tick}: warehouse clay_brick full (350+)"));
+                            } else {
+                                let raw_clay = inv.get(CommodityKind::Clay);
+                                let avail_clay = if cur_brick >= 20 {
+                                    raw_clay.saturating_sub(12)
+                                } else {
+                                    raw_clay
+                                };
+                                let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
+                                    Some(CommodityKind::Coal)
+                                } else if inv.get(CommodityKind::Timber) > 0 {
+                                    Some(CommodityKind::Timber)
+                                } else {
+                                    None
+                                };
+                                if avail_clay > 0 {
+                                    if let Some(fc) = fuel_comm {
+                                        let room = 350u32.saturating_sub(cur_brick);
+                                        let made = desired
+                                            .min(avail_clay)
+                                            .min(inv.get(fc).saturating_mul(2))
+                                            .min(room);
+                                        if made > 0 {
+                                            let fuel_need = made.div_ceil(2);
+                                            inv.take_up_to(CommodityKind::Clay, made);
+                                            inv.take_up_to(fc, fuel_need);
+                                            inv.add(CommodityKind::ClayBrick, made);
+                                            inv.processed_total =
+                                                inv.processed_total.saturating_add(made as u64);
+                                            ctx.world.global_conservation.processed_in = ctx
+                                                .world
+                                                .global_conservation
+                                                .processed_in
+                                                .saturating_add((made + fuel_need) as u64);
+                                            ctx.world.global_conservation.processed_out = ctx
+                                                .world
+                                                .global_conservation
+                                                .processed_out
+                                                .saturating_add(made as u64);
+                                            produced = made;
+                                        }
+                                    } else {
+                                        stall_msg = Some("missing fuel (coal/timber)".to_string());
+                                    }
+                                } else if raw_clay == 0 {
+                                    stall_msg = Some("missing clay".to_string());
+                                } else {
+                                    custom_log = Some(format!("t{tick}: holding 12 clay reserve"));
+                                }
                             }
                         }
                         WorkplaceKind::Apothecary => {
@@ -1033,6 +1118,64 @@ impl SimModule for WorkplacesV2Module {
                         }
                     }
                 }
+            }
+
+            // Claimed Wilderness Seam Extraction (every 12 ticks)
+            for seam in &mut ctx.world.worldmap.seams {
+                let (Some(aid), Some(orig_rid)) = (seam.claimed_by_actor, seam.claimed_region)
+                else {
+                    continue;
+                };
+                if seam.richness_total == 0 {
+                    continue;
+                }
+                let target_rid = if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&orig_rid)
+                    .copied()
+                    .flatten()
+                    == Some(aid)
+                {
+                    orig_rid
+                } else if let Some(cap) = ctx.world.graph.actor_capital_region(aid) {
+                    seam.claimed_region = Some(cap);
+                    cap
+                } else if let Some(first_owned) = ctx.world.graph.actor_regions(aid).into_iter().next() {
+                    seam.claimed_region = Some(first_owned);
+                    first_owned
+                } else {
+                    continue;
+                };
+                let comm = match seam.kind {
+                    DEPOSIT_IRON_ORE => Some(CommodityKind::IronOre),
+                    DEPOSIT_COPPER_ORE => Some(CommodityKind::CopperOre),
+                    DEPOSIT_COAL_SEAM => Some(CommodityKind::Coal),
+                    DEPOSIT_CRUDE_OIL_SEEP => Some(CommodityKind::CrudeOil),
+                    DEPOSIT_ANCIENT_SALVAGE => Some(CommodityKind::SalvageAlloy),
+                    DEPOSIT_LIMESTONE => Some(CommodityKind::Stone),
+                    DEPOSIT_CLAY => Some(CommodityKind::Clay),
+                    DEPOSIT_BRINE_SALT => Some(CommodityKind::Salt),
+                    DEPOSIT_SILICA_SAND => Some(CommodityKind::Stone),
+                    _ => None,
+                };
+                let Some(comm) = comm else {
+                    continue;
+                };
+                let amt = 4u32.min(seam.richness_total);
+                if amt == 0 {
+                    continue;
+                }
+                seam.richness_total -= amt;
+                let inv = ctx.world.region_inventories.entry(target_rid).or_default();
+                inv.add(comm, amt);
+                inv.extracted_total = inv.extracted_total.saturating_add(amt as u64);
+                ctx.world.global_conservation.extracted = ctx
+                    .world
+                    .global_conservation
+                    .extracted
+                    .saturating_add(amt as u64);
             }
 
             // Subsistence & Winter Heating Sinks (every 12 ticks)

@@ -257,6 +257,12 @@ pub struct ResourceSeam {
     pub tiles: u16,
     pub richness_total: u32,
     pub nearest_region: Option<RegionId>,
+    #[serde(default)]
+    pub claimed_by_actor: Option<ActorId>,
+    #[serde(default)]
+    pub claimed_region: Option<RegionId>,
+    #[serde(default)]
+    pub deep_prospects: u8,
 }
 
 impl ResourceSeam {
@@ -790,6 +796,11 @@ impl ContiguousWorldMap {
         for sm in &self.seams {
             h = mix_u64(h, sm.id as u64);
             h = mix_u64(h, ((sm.kind as u64) << 32) | (sm.richness_total as u64));
+            h = mix_u64(
+                h,
+                sm.claimed_by_actor.map(|a| a.0).unwrap_or(0)
+                    ^ ((sm.deep_prospects as u64) << 48),
+            );
         }
         h = mix_u64(h, self.herds.len() as u64);
         for hd in &self.herds {

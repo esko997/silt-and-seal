@@ -375,11 +375,17 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
 }
 
 fn refresh_bop_fx_rates(world: &mut WorldState) {
+    let tick = world.tick;
     let actor_ids: Vec<ActorId> = world.graph.actors.keys().copied().collect();
     for aid in actor_ids {
         let net_bal = actor_net_trade_balance(world, aid);
         let curr = ensure_currency(world, aid);
-        curr.fx_vs_salvage = compute_bop_fx(curr, net_bal);
+        let base_fx = compute_bop_fx(curr, net_bal);
+        curr.fx_vs_salvage = if curr.credit_frozen_until > tick {
+            round2((base_fx * 0.60).clamp(0.15, 2.50))
+        } else {
+            base_fx
+        };
     }
 
     let fx_snapshot: BTreeMap<ActorId, f64> = world
@@ -476,6 +482,16 @@ impl TradeV2Module {
             };
             if seller != buyer && !world.actor_knows_actor(seller, buyer) {
                 continue;
+            }
+            if seller != buyer {
+                let buyer_treasury = world
+                    .currencies
+                    .get(&buyer)
+                    .map(|c| c.treasury_coin)
+                    .unwrap_or(0.0);
+                if buyer_treasury < 25.0 {
+                    continue;
+                }
             }
 
             let mode = best_supply_mode(world, orig);
@@ -703,30 +719,38 @@ impl TradeV2Module {
                     0.0
                 };
                 let tariff = round2(gross * tariff_rate);
-                let net_seller = round2((gross - tariff).max(0.0));
 
                 if cv.seller_actor_id != cv.buyer_actor_id {
-                    // Debit buyer treasury and credit destination customs tariff receiver
+                    // Strict monetary conservation: never pay the seller or customs more coin
+                    // than the buyer actually has in treasury.
+                    let buyer_avail = ensure_currency(world, cv.buyer_actor_id)
+                        .treasury_coin
+                        .max(0.0);
+                    let actual_paid = round2(gross.min(buyer_avail));
+                    let actual_tariff = round2(tariff.min(actual_paid));
+                    let actual_seller = round2((actual_paid - actual_tariff).max(0.0));
                     {
                         let buyer_curr = ensure_currency(world, cv.buyer_actor_id);
                         buyer_curr.treasury_coin =
-                            round2((buyer_curr.treasury_coin - gross).max(0.0));
+                            round2((buyer_curr.treasury_coin - actual_paid).max(0.0));
                     }
-                    if tariff > 0.0 {
+                    if actual_tariff > 0.0 {
                         let customs_owner = world
                             .seized_customs
                             .get(&cv.dest_region_id)
                             .copied()
                             .unwrap_or(cv.buyer_actor_id);
                         let c_curr = ensure_currency(world, customs_owner);
-                        c_curr.treasury_coin = round2(c_curr.treasury_coin + tariff);
+                        c_curr.treasury_coin = round2(c_curr.treasury_coin + actual_tariff);
                     }
-                    {
+                    if actual_seller > 0.0 {
                         let seller_curr = ensure_currency(world, cv.seller_actor_id);
-                        seller_curr.treasury_coin = round2(seller_curr.treasury_coin + net_seller);
+                        seller_curr.treasury_coin =
+                            round2(seller_curr.treasury_coin + actual_seller);
                     }
 
-                    // Settle through bilateral ClearingHouseRecord
+                    // Settle through bilateral ClearingHouseRecord (record full gross so unpaid
+                    // trade arrears visibly depress debtor FX).
                     let (actor_a, actor_b, pair_key) =
                         canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
                     let fx_a = world
@@ -773,7 +797,7 @@ impl TradeV2Module {
                     rec.net_balance_a = round2(rec.gross_a_to_b - rec.gross_b_to_a);
                     rec.fx_a_per_b = fx_a_per_b;
                     rec.total_shipments = rec.total_shipments.saturating_add(1);
-                    rec.total_tariffs = round2(rec.total_tariffs + tariff);
+                    rec.total_tariffs = round2(rec.total_tariffs + actual_tariff);
                     rec.last_settlement_tick = tick;
                 }
                 continue;
@@ -1019,8 +1043,8 @@ impl SimModule for TradeV2Module {
             refresh_commodity_markets(ctx.world);
         }
 
-        // 2. Balance-of-Payments FX refresh (every 24 ticks)
-        if tick > 0 && tick % 24 == 0 {
+        // 2. Balance-of-Payments FX refresh (tick 1 seed + every 24 ticks)
+        if tick == 1 || (tick > 0 && tick % 24 == 0) {
             refresh_bop_fx_rates(ctx.world);
         }
 
@@ -1331,24 +1355,59 @@ impl SimModule for TradeV2Module {
             }
 
             "ship_good" => {
-                let Some(from) = order.params.get("from").and_then(|v| v.as_entity()) else {
-                    return Some(OrderOutcome::Rejected {
-                        reason: "ship_good requires 'from' region".into(),
-                    });
-                };
                 let Some(to) = order.params.get("to").and_then(|v| v.as_entity()) else {
                     return Some(OrderOutcome::Rejected {
                         reason: "ship_good requires 'to' region".into(),
                     });
+                };
+                if !ctx.world.graph.regions.contains_key(&to) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "ship_good references an unknown region".into(),
+                    });
+                }
+                let Some(c_str) = order.params.get("commodity").and_then(|v| v.as_str()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "ship_good requires 'commodity'".into(),
+                    });
+                };
+                let Some(c) = CommodityKind::parse(c_str) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown commodity '{c_str}'"),
+                    });
+                };
+                let from = if let Some(explicit_from) =
+                    order.params.get("from").and_then(|v| v.as_entity())
+                {
+                    explicit_from
+                } else {
+                    let owned = ctx.world.graph.actor_regions(order.actor_id);
+                    let best_owned = owned
+                        .iter()
+                        .copied()
+                        .filter(|&rid| rid != to)
+                        .max_by_key(|&rid| {
+                            let stock = ctx
+                                .world
+                                .region_inventories
+                                .get(&rid)
+                                .map(|inv| inv.get(c))
+                                .unwrap_or(0);
+                            (stock, std::cmp::Reverse(rid))
+                        })
+                        .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id));
+                    let Some(picked) = best_owned else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: "ship_good requires a controlled 'from' region".into(),
+                        });
+                    };
+                    picked
                 };
                 if from == to {
                     return Some(OrderOutcome::Rejected {
                         reason: "ship_good 'from' and 'to' regions must differ".into(),
                     });
                 }
-                if !ctx.world.graph.regions.contains_key(&from)
-                    || !ctx.world.graph.regions.contains_key(&to)
-                {
+                if !ctx.world.graph.regions.contains_key(&from) {
                     return Some(OrderOutcome::Rejected {
                         reason: "ship_good references an unknown region".into(),
                     });
@@ -1371,16 +1430,6 @@ impl SimModule for TradeV2Module {
                         reason: "cannot ship goods to an unexplored region before scouting".into(),
                     });
                 }
-                let Some(c_str) = order.params.get("commodity").and_then(|v| v.as_str()) else {
-                    return Some(OrderOutcome::Rejected {
-                        reason: "ship_good requires 'commodity'".into(),
-                    });
-                };
-                let Some(c) = CommodityKind::parse(c_str) else {
-                    return Some(OrderOutcome::Rejected {
-                        reason: format!("unknown commodity '{c_str}'"),
-                    });
-                };
                 let raw_qty = order
                     .params
                     .get("qty")

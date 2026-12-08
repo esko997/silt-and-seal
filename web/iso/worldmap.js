@@ -2945,6 +2945,9 @@ export class ContiguousWorldViewport {
     // 8) Settlement Banners (crisp heraldry plates)
     this._drawSettlementBanners(ctx, now, tier);
 
+    // 8b) Floating Hover Card for Mineral Seams (owner, richness/DEPLETED, deep-shaft depth)
+    this._drawHoveredSeamTooltip(ctx);
+
     // 9) Fly-To Golden Target Reticle
     if (this._reticle) {
       this._drawReticle(ctx, now);
@@ -4728,28 +4731,67 @@ export class ContiguousWorldViewport {
     }
   }
 
+  _resolveSeamOwnerName(sm) {
+    if (!sm || sm.claimed_by_actor == null) return null;
+    if (sm.claimed_by_name) return String(sm.claimed_by_name);
+    const actors = this.worldState?.actors;
+    if (Array.isArray(actors)) {
+      const a = actors.find((x) => x && Number(x.id) === Number(sm.claimed_by_actor));
+      if (a?.name) return String(a.name);
+    }
+    return `Realm e${sm.claimed_by_actor}`;
+  }
+
   _drawSeamsLayer(ctx, now, tier) {
     const seams = this.overview?.seams;
     if (!Array.isArray(seams) || !seams.length) return;
 
     const geoMode = this.overlay === "geology";
-    if (!geoMode && tier === 1 && seams.length > 48) return; // keep Tier 1 calm unless geology toggled
+    const onlyClaimedTier1 = !geoMode && tier === 1 && seams.length > 48; // keep Tier 1 calm unless geology toggled, but always show claimed seams
 
     const pulse = 0.65 + 0.35 * Math.sin(now * 0.0055);
     const z = this.cam.zoom;
 
     for (const sm of seams) {
       if (sm == null || sm.x == null || sm.y == null) continue;
+      const isClaimed = sm.claimed_by_actor != null;
+      const isHovered = this.hoverHit?.kind === "seam" && (
+        sm.id != null
+          ? this.hoverHit.seam?.id === sm.id
+          : (this.hoverHit.seam?.x === sm.x && this.hoverHit.seam?.y === sm.y)
+      );
+      const isSelected = this.selectedFeature?.kind === "seam" && (
+        sm.id != null && this.selectedFeature.id != null
+          ? this.selectedFeature.id === sm.id
+          : (Math.round(this.selectedFeature.x) === Math.round(sm.x) && Math.round(this.selectedFeature.y) === Math.round(sm.y))
+      );
+
+      if (onlyClaimedTier1 && !isClaimed && !isHovered && !isSelected) continue;
+
       const depKey = this._decodeDeposit(sm.kind_name || sm.kind);
       const meta = DEPOSIT_META[depKey] || DEPOSIT_META.iron;
       const s = this.worldToScreen(sm.x, sm.y, this._sampleElevation(sm.x, sm.y));
       if (s.x < -60 || s.y < -40 || s.x > this.viewW + 60 || s.y > this.viewH + 40) continue;
 
-      const rad = geoMode ? (5.5 + pulse * 2.2) : (3.4 + pulse * 0.8);
+      const rawRich = sm.richness_total ?? sm.richness;
+      const richness = rawRich != null && Number.isFinite(Number(rawRich))
+        ? Math.max(0, Math.round(Number(rawRich)))
+        : null;
+      const isDepleted = richness !== null && richness <= 0;
+      const deepProspects = Math.max(0, Math.round(Number(sm.deep_prospects ?? 0) || 0));
+      const ownerName = isClaimed ? this._resolveSeamOwnerName(sm) : null;
+      const heraldry = isClaimed
+        ? getFactionHeraldry(sm.claimed_by_actor, null, ownerName)
+        : null;
+      const ownerColor = isClaimed
+        ? (this.getActorColor(sm.claimed_by_actor) || heraldry.primary)
+        : null;
+
+      const rad = geoMode ? (5.5 + pulse * 2.2) : (isClaimed ? 4.2 + pulse * 0.8 : 3.4 + pulse * 0.8);
 
       // Pulsing outer halo in geology mode
       if (geoMode) {
-        ctx.strokeStyle = meta.glow;
+        ctx.strokeStyle = isDepleted ? "#8b8378" : meta.glow;
         ctx.globalAlpha = 0.35 + pulse * 0.35;
         ctx.lineWidth = 1.6;
         ctx.beginPath();
@@ -4758,7 +4800,31 @@ export class ContiguousWorldViewport {
         ctx.globalAlpha = 1;
       }
 
-      // Faceted diamond mineral gem
+      // Faction-colored isometric ownership ring around claimed wilderness seams
+      if (isClaimed && ownerColor) {
+        const ringRx = rad + 5.2 + (isHovered || isSelected ? 1.8 : 0);
+        const ringRy = ringRx * 0.56;
+        ctx.strokeStyle = "rgba(12, 10, 8, 0.92)";
+        ctx.lineWidth = 3.2;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 1.0, ringRx, ringRy, 0, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.strokeStyle = ownerColor;
+        ctx.lineWidth = isHovered || isSelected ? 2.1 : 1.7;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 1.0, ringRx, ringRy, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      } else if (isHovered || isSelected) {
+        const ringRx = rad + 5.0;
+        ctx.strokeStyle = "#ffe078";
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.ellipse(s.x, s.y + 1.0, ringRx, ringRx * 0.56, 0, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Faceted diamond mineral gem (muted slate if depleted)
       ctx.fillStyle = "#100d0a";
       ctx.beginPath();
       ctx.moveTo(s.x, s.y - rad - 1.5);
@@ -4768,7 +4834,7 @@ export class ContiguousWorldViewport {
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = meta.color;
+      ctx.fillStyle = isDepleted ? "#5e5750" : meta.color;
       ctx.beginPath();
       ctx.moveTo(s.x, s.y - rad);
       ctx.lineTo(s.x + rad, s.y);
@@ -4777,22 +4843,112 @@ export class ContiguousWorldViewport {
       ctx.closePath();
       ctx.fill();
 
-      ctx.fillStyle = meta.glow;
-      ctx.fillRect(s.x - 1.2, s.y - rad * 0.45, 2.4, 2.4);
+      if (isDepleted) {
+        ctx.strokeStyle = "#26201c";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(s.x - rad * 0.48, s.y - rad * 0.48);
+        ctx.lineTo(s.x + rad * 0.48, s.y + rad * 0.48);
+        ctx.stroke();
+      } else {
+        ctx.fillStyle = meta.glow;
+        ctx.fillRect(s.x - 1.2, s.y - rad * 0.45, 2.4, 2.4);
+      }
+
+      // Deep-shaft prospect depth pips (up to 3 tiny crisp amber/cyan chevrons under the diamond)
+      if (deepProspects > 0) {
+        const pips = Math.min(3, deepProspects);
+        const pipGap = 3.6;
+        const startX = s.x - ((pips - 1) * pipGap) * 0.5;
+        const pipY = s.y + rad + 3.0;
+        for (let i = 0; i < pips; i++) {
+          const px = startX + i * pipGap;
+          ctx.fillStyle = "#100d0a";
+          ctx.fillRect(px - 1.6, pipY - 1.6, 3.2, 3.2);
+          ctx.fillStyle = "#78f0e4";
+          ctx.fillRect(px - 1.0, pipY - 1.0, 2.0, 2.0);
+        }
+      }
+
+      // Tiny SC2K outpost pennant planted right above claimed seams
+      if (isClaimed && ownerColor) {
+        const pSc = tier === 1 ? 0.86 : clamp(z * 0.78, 0.86, 1.45);
+        const poleX = s.x + rad * 0.35;
+        const poleBotY = s.y - rad * 0.55;
+        const poleTopY = poleBotY - 11.5 * pSc;
+        const wave = Math.sin(now * 0.0075 + Number(sm.id ?? sm.x)) * 1.05 * pSc;
+
+        // Pole dark contrast outline + brass/ivory mast
+        ctx.strokeStyle = "#100d0a";
+        ctx.lineWidth = Math.max(2.2, 2.4 * pSc);
+        ctx.beginPath();
+        ctx.moveTo(poleX, poleBotY + 0.5);
+        ctx.lineTo(poleX, poleTopY - 0.5);
+        ctx.stroke();
+
+        ctx.strokeStyle = "#f4e6c4";
+        ctx.lineWidth = Math.max(1.0, 1.15 * pSc);
+        ctx.beginPath();
+        ctx.moveTo(poleX, poleBotY);
+        ctx.lineTo(poleX, poleTopY);
+        ctx.stroke();
+
+        // Fluttering outpost pennant (dark border + faction fill + bright top accent)
+        ctx.fillStyle = "#100d0a";
+        ctx.beginPath();
+        ctx.moveTo(poleX, poleTopY - 0.6);
+        ctx.lineTo(poleX + 9.4 * pSc, poleTopY + 1.5 * pSc + wave);
+        ctx.lineTo(poleX + 6.8 * pSc, poleTopY + 3.0 * pSc + wave * 0.7);
+        ctx.lineTo(poleX + 9.2 * pSc, poleTopY + 4.5 * pSc + wave);
+        ctx.lineTo(poleX, poleTopY + 5.0 * pSc);
+        ctx.closePath();
+        ctx.fill();
+
+        ctx.fillStyle = ownerColor;
+        ctx.beginPath();
+        ctx.moveTo(poleX + 0.6, poleTopY + 0.2);
+        ctx.lineTo(poleX + 8.3 * pSc, poleTopY + 1.6 * pSc + wave);
+        ctx.lineTo(poleX + 6.0 * pSc, poleTopY + 3.0 * pSc + wave * 0.7);
+        ctx.lineTo(poleX + 8.1 * pSc, poleTopY + 4.2 * pSc + wave);
+        ctx.lineTo(poleX + 0.6, poleTopY + 4.3 * pSc);
+        ctx.closePath();
+        ctx.fill();
+
+        if (heraldry?.secondary) {
+          ctx.strokeStyle = heraldry.secondary;
+          ctx.lineWidth = Math.max(0.8, 0.85 * pSc);
+          ctx.beginPath();
+          ctx.moveTo(poleX + 0.8, poleTopY + 0.9 * pSc);
+          ctx.lineTo(poleX + 6.6 * pSc, poleTopY + 1.8 * pSc + wave * 0.8);
+          ctx.stroke();
+        }
+
+        // Tiny bright mast finial
+        ctx.fillStyle = "#ffe694";
+        ctx.fillRect(poleX - 0.9, poleTopY - 1.3, 1.8, 1.8);
+      }
 
       if (geoMode && (z >= 0.25 || seams.length <= 24)) {
-        const lbl = `${sm.name || meta.name}`;
+        const suffix = `${isDepleted ? " [DEPLETED]" : ""}${deepProspects > 0 ? ` +${deepProspects}` : ""}`;
+        const lbl = `${sm.name || meta.name}${suffix}`;
         ctx.font = '700 9.5px "JetBrains Mono", ui-monospace, monospace';
         const tw = ctx.measureText(lbl).width;
-        ctx.fillStyle = "rgba(14, 11, 9, 0.86)";
-        ctx.fillRect(s.x - tw * 0.5 - 4, s.y + rad + 3, tw + 8, 13);
-        ctx.strokeStyle = meta.color;
-        ctx.lineWidth = 0.9;
-        ctx.strokeRect(s.x - tw * 0.5 - 4, s.y + rad + 3, tw + 8, 13);
-        ctx.fillStyle = meta.glow;
+        const dotPad = isClaimed ? 8 : 0;
+        const boxW = tw + 8 + dotPad;
+        const boxY = s.y + rad + (deepProspects > 0 ? 7 : 3);
+        ctx.fillStyle = "rgba(14, 11, 9, 0.88)";
+        ctx.fillRect(s.x - boxW * 0.5, boxY, boxW, 13);
+        ctx.strokeStyle = isClaimed && ownerColor ? ownerColor : (isDepleted ? "#7d6860" : meta.color);
+        ctx.lineWidth = 0.95;
+        ctx.strokeRect(s.x - boxW * 0.5, boxY, boxW, 13);
+        if (isClaimed && ownerColor) {
+          ctx.fillStyle = ownerColor;
+          ctx.fillRect(s.x - boxW * 0.5 + 3, boxY + 4, 5, 5);
+        }
+        ctx.fillStyle = isDepleted ? "#c7a39b" : meta.glow;
         ctx.textAlign = "center";
         ctx.textBaseline = "middle";
-        ctx.fillText(lbl, s.x, s.y + rad + 9.5);
+        ctx.fillText(lbl, s.x + dotPad * 0.5, boxY + 6.5);
       }
 
       this._hitSeams.push({
@@ -4802,9 +4958,153 @@ export class ContiguousWorldViewport {
         meta,
         sx: s.x,
         sy: s.y,
-        r: Math.max(11, rad + 5),
+        r: Math.max(12, rad + 6),
+        claimedByActor: sm.claimed_by_actor ?? null,
+        claimedByName: ownerName,
+        claimedRegion: sm.claimed_region ?? null,
+        deepProspects,
+        isDepleted,
       });
     }
+  }
+
+  _drawHoveredSeamTooltip(ctx) {
+    const hit = this.hoverHit;
+    if (!hit || hit.kind !== "seam" || !hit.seam) return;
+    const sm = hit.seam;
+    const depKey = hit.depKey || this._decodeDeposit(sm.kind_name || sm.kind);
+    const meta = hit.meta || DEPOSIT_META[depKey] || DEPOSIT_META.iron;
+    const s = this.worldToScreen(sm.x, sm.y, this._sampleElevation(sm.x, sm.y));
+
+    const isClaimed = sm.claimed_by_actor != null;
+    const ownerName = this._resolveSeamOwnerName(sm);
+    const ownerColor = isClaimed ? this.getActorColor(sm.claimed_by_actor) : "#9f9482";
+    const rawRich = sm.richness_total ?? sm.richness;
+    const richness = rawRich != null && Number.isFinite(Number(rawRich))
+      ? Math.max(0, Math.round(Number(rawRich)))
+      : 0;
+    const isDepleted = richness <= 0;
+    const deepProspects = Math.max(0, Math.round(Number(sm.deep_prospects ?? 0) || 0));
+
+    const title = String(sm.name || meta.name);
+    const kindTag = String(sm.kind_name || meta.name).toUpperCase();
+    const ownerText = isClaimed ? `Claimed by ${ownerName}` : "Unclaimed wilderness";
+    const richText = `Richness ${fmtCompact(richness)}${sm.tiles != null ? ` · ${sm.tiles}t` : ""}`;
+    const locBits = [];
+    if (sm.claimed_region != null) {
+      locBits.push(`Outpost → e${sm.claimed_region}`);
+    } else if (sm.nearest_region_name) {
+      locBits.push(`Near ${sm.nearest_region_name}`);
+    }
+    locBits.push(`(${Math.round(sm.x)}, ${Math.round(sm.y)})`);
+    const locText = locBits.join(" · ");
+
+    ctx.save();
+    ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
+    const titleW = ctx.measureText(title).width;
+    ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+    const kindW = ctx.measureText(kindTag).width + 8;
+    const depBadgeW = isDepleted ? ctx.measureText("DEPLETED").width + 10 : 0;
+    const depthBadgeW = deepProspects > 0 ? ctx.measureText(`Depth +${deepProspects}`).width + 10 : 0;
+
+    ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+    const ownerW = ctx.measureText(ownerText).width;
+    const richW = ctx.measureText(richText).width;
+    const locW = ctx.measureText(locText).width;
+
+    const row1W = 14 + titleW + 6 + kindW + (depBadgeW ? 5 + depBadgeW : 0) + (depthBadgeW ? 5 + depthBadgeW : 0);
+    const row2W = 11 + ownerW + 10 + richW;
+    const boxW = Math.ceil(Math.max(row1W, row2W, locW) + 18);
+    const boxH = 54;
+
+    const bx = Math.round(clamp(s.x + 14, 8, this.viewW - boxW - 8));
+    const by = Math.round(clamp(s.y - boxH - 12, 8, this.viewH - boxH - 8));
+
+    // Card plate
+    ctx.fillStyle = "rgba(14, 12, 9, 0.95)";
+    ctx.fillRect(bx, by, boxW, boxH);
+    ctx.strokeStyle = isClaimed ? ownerColor : (isDepleted ? "#c95a50" : meta.color);
+    ctx.lineWidth = 1.25;
+    ctx.strokeRect(bx, by, boxW, boxH);
+
+    // Left heraldry / mineral accent stripe
+    ctx.fillStyle = isClaimed ? ownerColor : meta.color;
+    ctx.fillRect(bx + 1, by + 1, 3, boxH - 2);
+
+    // Row 1: diamond swatch, title, kind tag, optional DEPLETED and Depth +N badges
+    const r1Y = by + 13;
+    let cx = bx + 11;
+    ctx.fillStyle = isDepleted ? "#6e655c" : meta.color;
+    ctx.beginPath();
+    ctx.moveTo(cx, r1Y - 4);
+    ctx.lineTo(cx + 4, r1Y);
+    ctx.lineTo(cx, r1Y + 4);
+    ctx.lineTo(cx - 4, r1Y);
+    ctx.closePath();
+    ctx.fill();
+    cx += 8;
+
+    ctx.font = '700 10.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = "#f7ecd4";
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillText(title, cx, r1Y);
+    cx += titleW + 6;
+
+    // Kind pill
+    ctx.fillStyle = "rgba(44, 36, 26, 0.92)";
+    ctx.fillRect(cx, r1Y - 6.5, kindW, 13);
+    ctx.font = '700 8.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = meta.glow;
+    ctx.fillText(kindTag, cx + 4, r1Y + 0.3);
+    cx += kindW + 5;
+
+    if (isDepleted) {
+      ctx.fillStyle = "rgba(128, 30, 26, 0.92)";
+      ctx.fillRect(cx, r1Y - 6.5, depBadgeW, 13);
+      ctx.strokeStyle = "#ff6b60";
+      ctx.lineWidth = 0.85;
+      ctx.strokeRect(cx, r1Y - 6.5, depBadgeW, 13);
+      ctx.fillStyle = "#ffd6d2";
+      ctx.fillText("DEPLETED", cx + 5, r1Y + 0.3);
+      cx += depBadgeW + 5;
+    }
+
+    if (deepProspects > 0) {
+      const dLbl = `Depth +${deepProspects}`;
+      ctx.fillStyle = "rgba(18, 56, 58, 0.94)";
+      ctx.fillRect(cx, r1Y - 6.5, depthBadgeW, 13);
+      ctx.strokeStyle = "#5ee6d8";
+      ctx.lineWidth = 0.85;
+      ctx.strokeRect(cx, r1Y - 6.5, depthBadgeW, 13);
+      ctx.fillStyle = "#b8fff8";
+      ctx.fillText(dLbl, cx + 5, r1Y + 0.3);
+    }
+
+    // Row 2: Ownership status + remaining richness
+    const r2Y = by + 30;
+    let r2x = bx + 11;
+    ctx.fillStyle = ownerColor;
+    ctx.beginPath();
+    ctx.arc(r2x + 2, r2Y, 3, 0, Math.PI * 2);
+    ctx.fill();
+    r2x += 9;
+
+    ctx.font = '600 9.5px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = isClaimed ? "#f2e7cf" : "#a89d8a";
+    ctx.fillText(ownerText, r2x, r2Y);
+    r2x += ownerW + 10;
+
+    ctx.fillStyle = isDepleted ? "#ff8c82" : "#e8c474";
+    ctx.fillText(richText, r2x, r2Y);
+
+    // Row 3: Location & linked region
+    const r3Y = by + 44;
+    ctx.font = '500 9px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = "#9d927f";
+    ctx.fillText(locText, bx + 11, r3Y);
+
+    ctx.restore();
   }
 
   _drawHerdsLayer(ctx, now, tier) {
@@ -5663,17 +5963,36 @@ export class ContiguousWorldViewport {
     }
 
     if (hit.kind === "seam" && hit.seam) {
+      const sm = hit.seam;
+      const ownerName = this._resolveSeamOwnerName(sm);
+      const rawRich = sm.richness_total ?? sm.richness;
+      const richness = rawRich != null && Number.isFinite(Number(rawRich))
+        ? Math.max(0, Math.round(Number(rawRich)))
+        : 0;
+      const deepProspects = Math.max(0, Math.round(Number(sm.deep_prospects ?? 0) || 0));
+      const subParts = [
+        sm.kind_name || hit.meta.name,
+        ownerName ? `Claimed by ${ownerName}` : "Unclaimed wilderness",
+      ];
+      if (richness <= 0) subParts.push("DEPLETED");
+      if (deepProspects > 0) subParts.push(`Depth +${deepProspects}`);
       this.selectedFeature = {
         kind: "seam",
-        title: hit.seam.name || hit.meta.name,
-        subtitle: hit.seam.kind_name || hit.meta.name,
-        color: hit.meta.color,
-        x: hit.seam.x,
-        y: hit.seam.y,
-        tiles: hit.seam.tiles,
-        richness: hit.seam.richness_total,
-        nearestRegion: hit.seam.nearest_region,
-        nearestRegionName: hit.seam.nearest_region_name,
+        id: sm.id ?? null,
+        title: sm.name || hit.meta.name,
+        subtitle: subParts.join(" · "),
+        color: sm.claimed_by_actor != null ? this.getActorColor(sm.claimed_by_actor) : hit.meta.color,
+        x: sm.x,
+        y: sm.y,
+        tiles: sm.tiles,
+        richness: sm.richness_total,
+        nearestRegion: sm.nearest_region,
+        nearestRegionName: sm.nearest_region_name,
+        claimedByActor: sm.claimed_by_actor ?? null,
+        claimedByName: ownerName,
+        claimedRegion: sm.claimed_region ?? null,
+        deepProspects,
+        depleted: richness <= 0,
       };
       this.onSelectFeature(this.selectedFeature);
       return;

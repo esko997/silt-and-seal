@@ -854,6 +854,7 @@ impl SimModule for EconomyV1 {
         }
 
         // B. Sovereign Currencies & Debt Service
+        let closed_economy_v2 = !ctx.world.region_inventories.is_empty();
         for &aid in &active_actors {
             let tax_inc = actor_tax_income.get(&aid).copied().unwrap_or(0.0);
             let cap_salvage = ctx
@@ -872,16 +873,27 @@ impl SimModule for EconomyV1 {
 
             let curr = ensure_currency(ctx.world, aid);
             curr.treasury_coin = (curr.treasury_coin + tax_inc).min(50_000.0);
-            let target_reserves = (cap_salvage * 1.8).clamp(30.0, 500.0);
-            curr.salvage_reserves =
-                (curr.salvage_reserves * 0.96 + target_reserves * 0.04).clamp(15.0, 600.0);
-            let computed_fx = compute_fx(curr);
-            if curr.credit_frozen_until > ctx.tick {
-                // Keep FX depressed while sovereign credit remains frozen after a default
-                curr.fx_vs_salvage =
-                    (curr.fx_vs_salvage * 0.92 + (computed_fx * 0.60) * 0.08).clamp(0.15, 2.0);
+            if closed_economy_v2 {
+                // v2.3 closed economy: preserve physical metal-backed reserves and let
+                // trade_v2::refresh_bop_fx_rates own fx_vs_salvage without v1 snap-back.
+                curr.salvage_reserves = curr.salvage_reserves.clamp(15.0, 5000.0);
+                if curr.credit_frozen_until > ctx.tick {
+                    let computed_fx = compute_fx(curr);
+                    curr.fx_vs_salvage = (curr.fx_vs_salvage * 0.92 + (computed_fx * 0.60) * 0.08)
+                        .clamp(0.15, 2.50);
+                }
             } else {
-                curr.fx_vs_salvage = computed_fx;
+                let target_reserves = (cap_salvage * 1.8).clamp(30.0, 500.0);
+                curr.salvage_reserves =
+                    (curr.salvage_reserves * 0.96 + target_reserves * 0.04).clamp(15.0, 600.0);
+                let computed_fx = compute_fx(curr);
+                if curr.credit_frozen_until > ctx.tick {
+                    // Keep FX depressed while sovereign credit remains frozen after a default
+                    curr.fx_vs_salvage =
+                        (curr.fx_vs_salvage * 0.92 + (computed_fx * 0.60) * 0.08).clamp(0.15, 2.0);
+                } else {
+                    curr.fx_vs_salvage = computed_fx;
+                }
             }
             curr.inflation_rate = avg_inf;
         }

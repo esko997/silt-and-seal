@@ -80,6 +80,14 @@ impl SimModule for WorldmapV2Module {
                     verb: "build_corridor".into(),
                     summary: "Blaze a 4-connected road and river-bridge corridor to a known region (from, to)".into(),
                 },
+                OrderVerbSpec {
+                    verb: "prospect".into(),
+                    summary: "Sink a deep-prospecting shaft on a nearby seam to unlock deeper strata (region?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "claim_seam".into(),
+                    summary: "Establish an extraction outpost on a discovered wilderness resource seam (seam_id)".into(),
+                },
             ],
             policy_predicates: vec![],
             policy_actions: vec![],
@@ -1119,6 +1127,364 @@ impl SimModule for WorldmapV2Module {
                     ChronicleTier::Notable,
                 );
 
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "prospect" => {
+                if !ctx.world.worldmap.is_initialized() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "worldmap is not initialized".into(),
+                    });
+                }
+                let rid = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .filter(|r| ctx.world.graph.regions.contains_key(r))
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next());
+                let Some(rid) = rid else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "prospect requires a controlled 'region'".into(),
+                    });
+                };
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("actor does not control region {rid} for prospect"),
+                    });
+                }
+                let Some((ax, ay)) = ctx
+                    .world
+                    .worldmap
+                    .settlement_anchor(rid)
+                    .map(|a| (a.x, a.y))
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("missing settlement anchor for {rid}"),
+                    });
+                };
+
+                let seam_idx = ctx
+                    .world
+                    .worldmap
+                    .seams
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| {
+                        let dx = s.x as i32 - ax as i32;
+                        let dy = s.y as i32 - ay as i32;
+                        dx * dx + dy * dy <= 44 * 44 && s.deep_prospects < 3
+                    })
+                    .min_by_key(|(_, s)| (s.richness_total, s.deep_prospects, s.id))
+                    .map(|(idx, _)| idx);
+
+                let Some(seam_idx) = seam_idx else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "no prospectable seam within 44 tiles (max 3 deep shafts per seam)"
+                            .into(),
+                    });
+                };
+
+                let (avail_tools, avail_timber) = ctx
+                    .world
+                    .region_inventories
+                    .get(&rid)
+                    .map(|inv| (inv.get(CommodityKind::Tools), inv.get(CommodityKind::Timber)))
+                    .unwrap_or((0, 0));
+                if avail_tools < 1 || avail_timber < 2 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "prospect requires at least 1 Tools and 2 Timber in {rid} (have {avail_tools} Tools, {avail_timber} Timber)"
+                        ),
+                    });
+                }
+                if let Some(curr) = ctx.world.currencies.get(&order.actor_id) {
+                    if curr.treasury_coin < 40.0 {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "prospect requires 40.0 treasury coin (have {:.2})",
+                                curr.treasury_coin
+                            ),
+                        });
+                    }
+                }
+
+                let (tools_used, timber_used) = {
+                    let inv = ctx.world.region_inventories.entry(rid).or_default();
+                    let t = inv.take_up_to(CommodityKind::Tools, 2);
+                    let w = inv.take_up_to(CommodityKind::Timber, 4);
+                    let total = (t + w) as u64;
+                    inv.consumed_total = inv.consumed_total.saturating_add(total);
+                    ctx.world.global_conservation.sunk_consumed = ctx
+                        .world
+                        .global_conservation
+                        .sunk_consumed
+                        .saturating_add(total);
+                    (t, w)
+                };
+                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                    curr.treasury_coin =
+                        ((curr.treasury_coin - 40.0).max(0.0) * 100.0).round() / 100.0;
+                }
+
+                let (seam_id, seam_name, seam_kind, depth, added, new_richness) = {
+                    let seam = &mut ctx.world.worldmap.seams[seam_idx];
+                    seam.deep_prospects = seam.deep_prospects.saturating_add(1);
+                    let added: u32 = match seam.deep_prospects {
+                        1 => 1800,
+                        2 => 1200,
+                        _ => 800,
+                    };
+                    seam.richness_total = seam.richness_total.saturating_add(added);
+                    (
+                        seam.id,
+                        seam.name.clone(),
+                        seam.kind_name(),
+                        seam.deep_prospects,
+                        added,
+                        seam.richness_total,
+                    )
+                };
+
+                let summary = format!(
+                    "Deep-prospected {seam_name} ({seam_kind}) shaft #{depth}/3 near {rid}: +{added} richness (total {new_richness})"
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "deep_strata_found",
+                        "seam_id": seam_id,
+                        "seam_name": seam_name,
+                        "seam_kind": seam_kind,
+                        "added_richness": added,
+                        "richness_total": new_richness,
+                        "depth": depth,
+                        "tools_used": tools_used,
+                        "timber_used": timber_used,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "claim_seam" => {
+                if !ctx.world.worldmap.is_initialized() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "worldmap is not initialized".into(),
+                    });
+                }
+                let seam_id_raw = order
+                    .params
+                    .get("seam_id")
+                    .or_else(|| order.params.get("seam"))
+                    .and_then(|v| v.as_i64())
+                    .or_else(|| {
+                        order
+                            .params
+                            .get("seam_id")
+                            .or_else(|| order.params.get("seam"))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.trim().trim_start_matches('#').parse::<i64>().ok())
+                    });
+                let Some(seam_id_i64) = seam_id_raw.filter(|&id| id > 0) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "claim_seam requires a positive integer 'seam_id'".into(),
+                    });
+                };
+                let seam_id = seam_id_i64 as u32;
+
+                let Some(seam_idx) = ctx.world.worldmap.seams.iter().position(|s| s.id == seam_id)
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown resource seam #{seam_id}"),
+                    });
+                };
+
+                let (sx, sy, s_kind, s_richness, s_claimed_by, s_nearest, s_name) = {
+                    let sm = &ctx.world.worldmap.seams[seam_idx];
+                    (
+                        sm.x,
+                        sm.y,
+                        sm.kind,
+                        sm.richness_total,
+                        sm.claimed_by_actor,
+                        sm.nearest_region,
+                        sm.name.clone(),
+                    )
+                };
+                if s_richness == 0 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("resource seam #{seam_id} ({s_name}) is depleted"),
+                    });
+                }
+                if s_claimed_by == Some(order.actor_id) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "resource seam #{seam_id} ({s_name}) is already claimed by actor"
+                        ),
+                    });
+                }
+
+                let owned_regions = ctx.world.graph.actor_regions(order.actor_id);
+                if owned_regions.is_empty() {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor controls no regions to receive seam output".into(),
+                    });
+                }
+                let mut nearest_rid = owned_regions[0];
+                let mut nearest_d2 = i32::MAX;
+                for &rid in &owned_regions {
+                    if let Some(anc) = ctx.world.worldmap.settlement_anchor(rid) {
+                        let dx = anc.x as i32 - sx as i32;
+                        let dy = anc.y as i32 - sy as i32;
+                        let d2 = dx * dx + dy * dy;
+                        if d2 < nearest_d2 || (d2 == nearest_d2 && rid < nearest_rid) {
+                            nearest_d2 = d2;
+                            nearest_rid = rid;
+                        }
+                    }
+                }
+
+                let has_levy_within = |radius: f32| -> bool {
+                    let r2 = radius * radius;
+                    ctx.world.levies.iter().any(|lv| {
+                        lv.actor_id == order.actor_id
+                            && lv.status != LevyStatus::Demobilized
+                            && !lv.member_person_ids.is_empty()
+                            && {
+                                let dx = lv.x - sx as f32;
+                                let dy = lv.y - sy as f32;
+                                dx * dx + dy * dy <= r2
+                            }
+                    })
+                };
+
+                if let Some(rival) = s_claimed_by {
+                    if rival != order.actor_id && !has_levy_within(10.0) {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "seam #{seam_id} ({s_name}) is claimed by rival {rival} — march a CitizenLevy within 10 tiles to seize it"
+                            ),
+                        });
+                    }
+                }
+
+                let scout_reached = ctx.world.scout_parties.iter().any(|sp| {
+                    if sp.actor_id != order.actor_id {
+                        return false;
+                    }
+                    let dx = sp.x - sx as f32;
+                    let dy = sp.y - sy as f32;
+                    let near_now = dx * dx + dy * dy <= 32.0 * 32.0;
+                    let discovered_before = sp.discoveries.iter().any(|d| d.contains(&s_name));
+                    near_now || discovered_before
+                });
+                let knows_nearest = s_nearest
+                    .map(|nr| ctx.world.actor_knows_region(order.actor_id, nr))
+                    .unwrap_or(false);
+                let reachable =
+                    nearest_d2 <= 64 * 64 || has_levy_within(32.0) || scout_reached || knows_nearest;
+                if !reachable {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "seam #{seam_id} ({s_name}) is undiscovered/out of reach — send a '! scout' or levy near ({sx},{sy}) first"
+                        ),
+                    });
+                }
+
+                if let Some(curr) = ctx.world.currencies.get(&order.actor_id) {
+                    if curr.treasury_coin < 30.0 {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "claim_seam requires 30.0 treasury coin (have {:.2})",
+                                curr.treasury_coin
+                            ),
+                        });
+                    }
+                }
+
+                let (use_timber, use_tools) = {
+                    let inv = ctx.world.region_inventories.get(&nearest_rid);
+                    let t = inv.map(|i| i.get(CommodityKind::Timber)).unwrap_or(0);
+                    let tl = inv.map(|i| i.get(CommodityKind::Tools)).unwrap_or(0);
+                    if t >= 4 {
+                        (4u32, 0u32)
+                    } else if tl >= 2 {
+                        (0u32, 2u32)
+                    } else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "claim_seam requires 4 Timber or 2 Tools in nearest region {nearest_rid}"
+                            ),
+                        });
+                    }
+                };
+
+                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                    curr.treasury_coin =
+                        ((curr.treasury_coin - 30.0).max(0.0) * 100.0).round() / 100.0;
+                }
+                {
+                    let inv = ctx.world.region_inventories.entry(nearest_rid).or_default();
+                    let taken = if use_timber > 0 {
+                        inv.take_up_to(CommodityKind::Timber, use_timber)
+                    } else {
+                        inv.take_up_to(CommodityKind::Tools, use_tools)
+                    };
+                    inv.consumed_total = inv.consumed_total.saturating_add(taken as u64);
+                    ctx.world.global_conservation.sunk_consumed = ctx
+                        .world
+                        .global_conservation
+                        .sunk_consumed
+                        .saturating_add(taken as u64);
+                }
+
+                ctx.world.worldmap.seams[seam_idx].claimed_by_actor = Some(order.actor_id);
+                ctx.world.worldmap.seams[seam_idx].claimed_region = Some(nearest_rid);
+                let outpost_struct = if s_kind == DEPOSIT_CRUDE_OIL_SEEP {
+                    STRUCT_OIL_DERRICK
+                } else {
+                    STRUCT_MINE_SHAFT
+                };
+                ctx.world.worldmap.set_structure(sx, sy, outpost_struct);
+                ctx.world.worldmap.set_owner_actor(sx, sy, order.actor_id.0 as u16);
+                ctx.world
+                    .worldmap
+                    .set_controller_region(sx, sy, nearest_rid.0 as u16);
+
+                let seam_kind_name = deposit_name(s_kind);
+                let summary = format!(
+                    "Claimed wilderness seam #{seam_id} {s_name} ({seam_kind_name}) at ({sx},{sy}) supplying {nearest_rid}"
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    nearest_rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "seam_claimed",
+                        "seam_id": seam_id,
+                        "seam_name": s_name,
+                        "seam_kind": seam_kind_name,
+                        "x": sx,
+                        "y": sy,
+                        "region_id": nearest_rid,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
                 Some(OrderOutcome::Accepted { note: summary })
             }
             _ => None,

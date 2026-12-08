@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -369,16 +370,23 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.token,
                 [
                     "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @goods[own]{region,commodity,stock,spot,trend}; @clearing{pair,net_a,fx_ab,shipments}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}",
+                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @goods[own]{region,commodity,stock,spot,trend}; @convoy[own]{id,commodity,qty,from,to,mode}; @clearing{pair,net_a,fx_ab,shipments}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}",
                 ],
             )
             if len(brief_x) > 5200:
                 brief_x = brief_x[:5200] + "\n...[snapshot truncated for brevity]..."
+            v23_hint = (
+                "V2.3 HINTS: `! prospect(eN)` deepens depleted/low local seams (Tools+Timber+40 coin); "
+                "`! claim_seam(seam_id)` claims scouted unclaimed central wilderness seams for ore extraction; "
+                "`! mint_coin(region, metal, amt)` mints coin when treasury is low and physical metal is stocked; "
+                "`! future(buy|sell, region, commodity, qty, 36)` hedges/trades seasonal price spreads.\n"
+            )
             boot_brief = (
                 f"WAKE TRIGGER:\n{wake_note}\n\n"
                 f"=== silt status ===\n{status_out}\n\n"
                 f"=== silt x v2 snapshot ===\n{brief_x}\n\n"
-                f"=== silt archive list ===\n{archive_out}\n"
+                f"=== silt archive list ===\n{archive_out}\n\n"
+                f"{v23_hint}"
             )
         else:
             _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
@@ -393,14 +401,14 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
     steward_hint = (
-        "\nSTEWARD V2 ORDERS (Exploration, Closed Physical Economy, Living Earth, Guilds, Physical Tech & Levies):\n"
-        "Inspect `@bio[own]`, `@work[own]`, `@goods[own]`, `@clearing`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam{id,name,kind,x,y,richness}` for geology and `@futures{id,region,commodity,side,qty,strike,maturity,pnl}` for open forwards). "
-        "Wilderness exploration & corridors: your realm starts isolated with `@r[!own]` empty — send scouts with `! scout(eN, center)` / `! scout(eN, se)` / `! scout(eN, x, y)` to find mineral seams and make First Contact, then blaze real roads/bridges with `! build_corridor(e_own, e_discovered)`. "
-        "Closed economy, minting, trade & futures (v2.2 — zero thin-air goods; boilers/engines burn coal/refined_fuel and `! prototype` consumes real warehouse stock): "
-        "`! mint_coin(eN, salvage_alloy|copper_wire|copper_ore|iron_ingot, qty)` (mint physically metal-backed coin & lift FX), "
-        "`! ship_good(from_eN, to_eM, commodity, qty)` (dispatch commodity convoy along corridors), "
+        "\nSTEWARD V2.3 ORDERS (Exploration, Closed Physical Economy, Living Earth, Guilds, Physical Tech & Levies):\n"
+        "Inspect `@bio[own]`, `@work[own]`, `@goods[own]`, `@convoy[own]`, `@clearing`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam{id,name,kind,x,y,richness}` for geology and `@futures{id,region,commodity,side,qty,strike,maturity,pnl}` for open forwards). "
+        "Wilderness exploration, seams & corridors: your realm starts isolated with `@r[!own]` empty — send scouts with `! scout(eN, center)` / `! scout(eN, se)` / `! scout(eN, x, y)` to find mineral seams and make First Contact, `! claim_seam(seam_id)` on scouted unclaimed central seams to extract ore, `! prospect(eN)` to deepen depleted/low local seams, and `! build_corridor(e_own, e_discovered)` to blaze roads/bridges. "
+        "Closed economy, minting, trade & futures (zero thin-air goods; boilers/engines burn coal/refined_fuel and `! prototype` consumes real warehouse stock): "
+        "`! mint_coin(region, salvage_alloy|copper_wire|copper_ore|iron_ingot, amt)` (mint metal-backed coin when treasury is low & lift FX), "
+        "`! ship_good(from_eN, to_eM, commodity, qty)` or shorthand `! ship_good(to_eM, commodity, qty)` (dispatch commodity convoy along corridors), "
         "`! tariff_good(commodity, rate)`, `! embargo(eActor, commodity|all)`, `! export_floor(eN, commodity, min_stock)`, "
-        "and `! future(buy|sell, eN, commodity, qty, maturity_ticks)` (hedge seasonal fuel/grain or speculate on shortages). "
+        "and `! future(buy|sell, region, commodity, qty, 36)` (hedge/trade seasonal price spreads). "
         "Grounded orders: `! plant_reeds(eN)`, `! healers(eN)`, `! quarantine(eN)`, `! festival(eN)`, "
         "`@r[id=eN] ! repair(2)` (on `sym:sluice_groan`), `! settle(eN)` (100 coin frontier charter), "
         "`! found_guild(code, Name, eN, wit|dexterity|strength|attunement|presence)` (mint a custom skill guild), "
@@ -650,7 +658,11 @@ def _run_codex_wakeup_turn(
         "- Keep each wake-up turn focused (1 to 4 `silt` commands total), log a candid `silt thought \"...\"`, update your Royal Agenda (`ag:`), and reply with a concise 1-sentence summary of what you enacted.\n"
     )
 
-    def invoke_codex(resume_id: str | None) -> tuple[int, str, str]:
+    thought_cmd_re = re.compile(
+        r"(?:^|[\s;&|'\"(])(?:\S*/)?silt(?:\s+(?:--\S+(?:=\S+|\s+\S+)?))*\s+thought\b"
+    )
+
+    def invoke_codex(resume_id: str | None) -> tuple[int, str, str, str, bool]:
         if resume_id:
             cmd = [
                 args.codex_bin,
@@ -668,7 +680,7 @@ def _run_codex_wakeup_turn(
             ]
             prompt = (
                 "NEW SILT & SEAL WAKE-UP TURN (you are continuing your reign as this sovereign; "
-                "run `silt x` / `silt` commands only, then summarize in 1 sentence):\n\n"
+                "run `silt x` / `silt` commands only, log a brief `silt thought`, then summarize in 1 sentence):\n\n"
                 + boot_brief
             )
         else:
@@ -709,6 +721,7 @@ def _run_codex_wakeup_turn(
 
         found_thread = resume_id or ""
         last_msg = ""
+        logged_thought = False
         step_num = 0
         deadline = time.monotonic() + float(getattr(args, "codex_timeout", 240))
 
@@ -736,6 +749,8 @@ def _run_codex_wakeup_turn(
                         metrics["cli_calls"] += 1
                         post_activity(args.server, args.token, "tool", cmd_str[:110], step_num, args.max_steps, args.model)
                     else:
+                        if item.get("exit_code") in (0, None) and thought_cmd_re.search(cmd_str):
+                            logged_thought = True
                         agg = str(item.get("aggregated_output") or "")
                         metrics["valid_actions"] += _count_valid_actions_in_silt_x(agg)
                         preview = agg.replace("\n", " | ")[:160]
@@ -753,18 +768,39 @@ def _run_codex_wakeup_turn(
 
         stderr_txt = proc.stderr.read().strip()
         rc = proc.wait(timeout=30)
-        return rc, found_thread, last_msg or stderr_txt[:240]
+        return rc, found_thread, last_msg or stderr_txt[:240], last_msg, logged_thought
 
     try:
-        rc, tid, summary = invoke_codex(existing_thread or None)
+        rc, tid, summary, agent_msg, logged_thought = invoke_codex(existing_thread or None)
         if rc != 0 and existing_thread:
             print(f"[codex] resume {existing_thread} failed (rc={rc}: {summary[:120]}); starting fresh thread...")
-            rc, tid, summary = invoke_codex(None)
+            rc, tid, summary, agent_msg, logged_thought = invoke_codex(None)
         if tid:
             thread_file.write_text(tid + "\n", encoding="utf-8")
         if rc != 0:
             post_activity(args.server, args.token, "error", f"codex rc={rc}: {summary[:80]}", None, None, args.model, error_count=1)
             raise RuntimeError(f"codex exec exited rc={rc}: {summary[:200]}")
+        if not logged_thought:
+            fallback_thought = " ".join(agent_msg.split()).lstrip("-•* ").strip()
+            if fallback_thought:
+                try:
+                    subprocess.run(
+                        [
+                            args.silt_bin,
+                            "--server",
+                            args.server,
+                            "--token",
+                            args.token,
+                            "thought",
+                            fallback_thought[:420],
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        env=env,
+                    )
+                except Exception:
+                    pass
         print(f"[codex done] thread={tid or '?'} actions={metrics['valid_actions']} summary={summary[:180]}")
         metrics["finished"] = True
     finally:

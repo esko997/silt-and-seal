@@ -5904,6 +5904,9 @@ pub async fn get_worldmap_overview(
         .iter()
         .map(|seam| {
             let nearest_region_name = seam.nearest_region.map(|rid| resolve_region_name(w, rid));
+            let claimed_by_name = seam
+                .claimed_by_actor
+                .and_then(|aid| w.graph.actors.get(&aid).map(|a| a.name.clone()));
             serde_json::json!({
                 "id": seam.id,
                 "name": seam.name,
@@ -5915,6 +5918,10 @@ pub async fn get_worldmap_overview(
                 "richness_total": seam.richness_total,
                 "nearest_region": seam.nearest_region,
                 "nearest_region_name": nearest_region_name,
+                "claimed_by_actor": seam.claimed_by_actor.map(|a| a.0),
+                "claimed_by_name": claimed_by_name,
+                "claimed_region": seam.claimed_region.map(|r| r.0),
+                "deep_prospects": seam.deep_prospects,
             })
         })
         .collect();

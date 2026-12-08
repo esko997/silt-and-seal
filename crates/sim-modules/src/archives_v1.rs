@@ -56,12 +56,87 @@ impl SimModule for ArchivesV1 {
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
         match order.verb.as_str() {
             "archive_write" => {
-                let Some(site_id) = order.params.get("site").and_then(|v| v.as_entity()) else {
-                    return Some(OrderOutcome::Rejected { reason: "missing archive site id".into() });
+                let controls_archive = |a: &Archive, g: &EntityGraph, actor: ActorId| -> bool {
+                    g.site_controller.get(&a.site_id).copied().flatten() == Some(actor)
+                        || g.region_controller.get(&a.region_id).copied().flatten() == Some(actor)
                 };
-                if ctx.world.graph.site_controller.get(&site_id).copied().flatten() != Some(order.actor_id) {
-                    return Some(OrderOutcome::Rejected { reason: "actor does not control archive site".into() });
-                }
+
+                let target_archive_id: ArchiveId =
+                    if let Some(id) = order.params.get("site").and_then(|v| v.as_entity()) {
+                        if ctx.world.graph.site_controller.get(&id).copied().flatten()
+                            == Some(order.actor_id)
+                        {
+                            let Some(aid) = ctx
+                                .world
+                                .graph
+                                .archives
+                                .values()
+                                .find(|a| a.site_id == id)
+                                .map(|a| a.id)
+                            else {
+                                return Some(OrderOutcome::Rejected {
+                                    reason: "site has no archive".into(),
+                                });
+                            };
+                            aid
+                        } else if let Some(arc) = ctx.world.graph.archives.get(&id) {
+                            if controls_archive(arc, &ctx.world.graph, order.actor_id) {
+                                arc.id
+                            } else {
+                                return Some(OrderOutcome::Rejected {
+                                    reason: "actor does not control archive site".into(),
+                                });
+                            }
+                        } else if ctx.world.graph.region_controller.get(&id).copied().flatten()
+                            == Some(order.actor_id)
+                        {
+                            let Some(aid) = ctx
+                                .world
+                                .graph
+                                .archives
+                                .values()
+                                .find(|a| a.region_id == id)
+                                .map(|a| a.id)
+                            else {
+                                return Some(OrderOutcome::Rejected {
+                                    reason: "region has no archive".into(),
+                                });
+                            };
+                            aid
+                        } else {
+                            return Some(OrderOutcome::Rejected {
+                                reason: "actor does not control archive site".into(),
+                            });
+                        }
+                    } else {
+                        let cap_rid = ctx.world.graph.actor_capital_region(order.actor_id);
+                        let cap_arc = cap_rid.and_then(|cr| {
+                            ctx.world
+                                .graph
+                                .archives
+                                .values()
+                                .find(|a| {
+                                    a.region_id == cr
+                                        && controls_archive(a, &ctx.world.graph, order.actor_id)
+                                })
+                                .map(|a| a.id)
+                        });
+                        let any_arc = cap_arc.or_else(|| {
+                            ctx.world
+                                .graph
+                                .archives
+                                .values()
+                                .find(|a| controls_archive(a, &ctx.world.graph, order.actor_id))
+                                .map(|a| a.id)
+                        });
+                        let Some(aid) = any_arc else {
+                            return Some(OrderOutcome::Rejected {
+                                reason: "actor controls no archive site".into(),
+                            });
+                        };
+                        aid
+                    };
+
                 let entry_id = order
                     .params
                     .get("entry_id")
@@ -91,13 +166,14 @@ impl SimModule for ArchivesV1 {
                     .map(|s| s.split(',').take(4).map(|x| x.trim().to_string()).collect())
                     .unwrap_or_default();
 
-                let Some(arc) = ctx.world.graph.archives.values_mut().find(|a| a.site_id == site_id) else {
+                let Some(arc) = ctx.world.graph.archives.get_mut(&target_archive_id) else {
                     return Some(OrderOutcome::Rejected { reason: "site has no archive".into() });
                 };
                 if !arc.entries.contains_key(&entry_id) && arc.entries.len() >= arc.capacity_slots as usize {
                     return Some(OrderOutcome::Rejected { reason: "archive capacity full".into() });
                 }
                 let aid = arc.id;
+                let site_id = arc.site_id;
                 arc.entries.insert(
                     entry_id.clone(),
                     ArchiveEntry {
