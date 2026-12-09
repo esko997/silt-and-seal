@@ -3964,6 +3964,165 @@ fn collect_cart_regions(w: &sim_core::WorldState) -> Vec<RegionId> {
     regions.into_iter().collect()
 }
 
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn region_is_abandoned(w: &sim_core::WorldState, rid: RegionId) -> bool {
+    w.worldmap
+        .settlement_anchor(rid)
+        .map(|anc| w.worldmap.get_structure(anc.x, anc.y) == STRUCT_RUIN_SITE)
+        .unwrap_or(false)
+}
+
+fn compute_power_grid_metrics(g: &PowerGridState) -> (u32, f64, bool) {
+    let net_watts = g.generated_watts.saturating_sub(g.line_loss_watts);
+    let brownout = g.consumed_watts > net_watts || (g.generated_watts > 0 && net_watts < 260);
+    let power_ratio = if g.consumed_watts > 0 {
+        round2((net_watts as f64 / g.consumed_watts as f64).clamp(0.0, 1.0))
+    } else {
+        1.0
+    };
+    (net_watts, power_ratio, brownout)
+}
+
+fn build_active_sieges_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    let default_x = w.worldmap.width / 2;
+    let default_y = w.worldmap.height / 2;
+    w.active_sieges
+        .iter()
+        .map(|s| {
+            let (x, y) = w
+                .worldmap
+                .settlement_anchor(s.region_id)
+                .map(|a| (a.x, a.y))
+                .unwrap_or((default_x, default_y));
+            let defender_name = s.defender_actor_id.map(|aid| resolve_actor_name(w, aid));
+            serde_json::json!({
+                "region_id": s.region_id,
+                "region_name": resolve_region_name(w, s.region_id),
+                "levy_id": s.levy_id,
+                "attacker_actor_id": s.attacker_actor_id,
+                "attacker_name": resolve_actor_name(w, s.attacker_actor_id),
+                "defender_actor_id": s.defender_actor_id,
+                "defender_name": defender_name,
+                "ticks": s.ticks,
+                "required_ticks": s.required_ticks,
+                "x": x,
+                "y": y,
+            })
+        })
+        .collect()
+}
+
+fn build_water_grievances_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    let default_x = w.worldmap.width / 2;
+    let default_y = w.worldmap.height / 2;
+    let mut out = Vec::new();
+    for (&down_rid, down_rm) in &w.region_river_metrics {
+        if down_rm.effluent < 0.30 && down_rm.water_flow >= 0.72 {
+            continue;
+        }
+        let Some(down_actor) = w.graph.region_controller.get(&down_rid).copied().flatten() else {
+            continue;
+        };
+        let (x, y) = w
+            .worldmap
+            .settlement_anchor(down_rid)
+            .map(|a| (a.x, a.y))
+            .unwrap_or((default_x, default_y));
+        for (&up_rid, up_rm) in &w.region_river_metrics {
+            if up_rid == down_rid
+                || up_rm.river_id != down_rm.river_id
+                || up_rm.river_pos_pct >= down_rm.river_pos_pct
+            {
+                continue;
+            }
+            let Some(up_actor) = w.graph.region_controller.get(&up_rid).copied().flatten() else {
+                continue;
+            };
+            if up_actor == down_actor {
+                continue;
+            }
+            out.push(serde_json::json!({
+                "river_id": down_rm.river_id,
+                "upstream_region_id": up_rid,
+                "upstream_region_name": resolve_region_name(w, up_rid),
+                "upstream_actor_id": up_actor,
+                "upstream_actor_name": resolve_actor_name(w, up_actor),
+                "downstream_region_id": down_rid,
+                "downstream_region_name": resolve_region_name(w, down_rid),
+                "downstream_actor_id": down_actor,
+                "downstream_actor_name": resolve_actor_name(w, down_actor),
+                "effluent": round2(down_rm.effluent),
+                "water_flow": round2(down_rm.water_flow),
+                "x": x,
+                "y": y,
+            }));
+        }
+    }
+    out
+}
+
+fn compute_total_world_coin_json(w: &sim_core::WorldState) -> serde_json::Value {
+    let treasuries: f64 = w.currencies.values().map(|c| c.treasury_coin).sum();
+    let citizen_savings: f64 = w
+        .people
+        .iter()
+        .filter(|p| p.alive)
+        .map(|p| p.coin_savings)
+        .sum();
+    let futures_escrow = w.futures_escrow_coin;
+    let total = treasuries + citizen_savings + futures_escrow;
+    serde_json::json!({
+        "treasuries": round2(treasuries),
+        "citizen_savings": round2(citizen_savings),
+        "futures_escrow": round2(futures_escrow),
+        "total": round2(total),
+    })
+}
+
+fn workplace_stall_reason(w: &sim_core::WorldState, wp: &Workplace) -> Option<String> {
+    if wp.striking_until_tick > w.tick {
+        return Some("on_strike".into());
+    }
+    if let Some(reason) = w.region_inventories.get(&wp.region_id).and_then(|inv| {
+        let prefix = format!("{}: ", wp.name);
+        inv.stalled_workplaces
+            .iter()
+            .find_map(|s| s.strip_prefix(&prefix).map(|r| r.to_string()))
+    }) {
+        return Some(reason);
+    }
+    if wp.worker_ids.is_empty() {
+        return Some("no_workers".into());
+    }
+    if let Some(last) = wp.recent_log.last() {
+        let lower = last.to_ascii_lowercase();
+        if lower.contains("stalled")
+            || lower.contains("strike")
+            || lower.contains("missing")
+            || lower.contains("starved")
+        {
+            let detail = last
+                .split_once(": ")
+                .map(|(_, rhs)| rhs)
+                .unwrap_or(last.as_str());
+            return Some(detail.to_string());
+        }
+    }
+    None
+}
+
+fn skill_origin_label(origin: &SkillOrigin) -> String {
+    match origin {
+        SkillOrigin::BaseCraft => "base_craft".to_string(),
+        SkillOrigin::MaterialProcess { material } => format!("material_process:{material}"),
+        SkillOrigin::TechBlueprint { blueprint_id } => format!("tech_blueprint:{blueprint_id}"),
+        SkillOrigin::GuildDoctrine { code, .. } => format!("guild_doctrine:{code}"),
+    }
+}
+
 /// Tech blueprints, regional power grids, and base material physics (`GET /v1/spectator/tech`).
 pub async fn get_tech_overview(
     State(state): State<AppState>,
@@ -3991,6 +4150,7 @@ pub async fn get_tech_overview(
                 .map(|s| (s.x, s.y))
                 .unwrap_or((default_x, default_y));
             let couplers: Vec<String> = bp.couplers.iter().map(|c| c.label()).collect();
+            let known_by_actors: Vec<u64> = bp.known_by_actors.iter().map(|a| a.0).collect();
             serde_json::json!({
                 "id": bp.id,
                 "code": bp.code,
@@ -4014,6 +4174,7 @@ pub async fn get_tech_overview(
                 "rolling_factor_x10": bp.rolling_factor_x10,
                 "adopted_workplaces": bp.adopted_workplaces,
                 "codex_archive_id": bp.codex_archive_id,
+                "known_by_actors": known_by_actors,
             })
         })
         .collect();
@@ -4027,6 +4188,12 @@ pub async fn get_tech_overview(
                 .settlement_anchor(g.region_id)
                 .map(|s| (s.x, s.y))
                 .unwrap_or((default_x, default_y));
+            let (net_watts, power_ratio, brownout) = compute_power_grid_metrics(g);
+            let stalled_workplaces: Vec<String> = w
+                .region_inventories
+                .get(&g.region_id)
+                .map(|inv| inv.stalled_workplaces.clone())
+                .unwrap_or_default();
             serde_json::json!({
                 "region_id": g.region_id,
                 "region_name": resolve_region_name(w, g.region_id),
@@ -4037,9 +4204,60 @@ pub async fn get_tech_overview(
                 "generated_watts": g.generated_watts,
                 "consumed_watts": g.consumed_watts,
                 "line_loss_watts": g.line_loss_watts,
+                "net_watts": net_watts,
+                "power_ratio": power_ratio,
+                "brownout": brownout,
                 "powered_workplaces": g.powered_workplaces,
+                "stalled_workplaces": stalled_workplaces,
                 "pole_count": g.pole_tiles.len(),
                 "links": g.links,
+            })
+        })
+        .collect();
+
+    let mut skill_live_stats: std::collections::HashMap<u32, (u32, u8)> =
+        std::collections::HashMap::new();
+    for p in w.people.iter().filter(|p| p.alive) {
+        for &(sid, lvl) in &p.skills {
+            if lvl > 0 {
+                let entry = skill_live_stats.entry(sid).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(1);
+                if lvl > entry.1 {
+                    entry.1 = lvl;
+                }
+            }
+        }
+    }
+    let mut ranked_skills: Vec<(&SkillDef, u32, u8)> = w
+        .skill_registry
+        .skills
+        .iter()
+        .map(|s| {
+            let (live_count, max_level) = skill_live_stats.get(&s.id).copied().unwrap_or((0, 0));
+            let practitioners = if live_count > 0 {
+                live_count
+            } else {
+                s.practitioners
+            };
+            (s, practitioners, max_level)
+        })
+        .collect();
+    ranked_skills.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.id.cmp(&b.0.id))
+    });
+    let skills_summary: Vec<serde_json::Value> = ranked_skills
+        .into_iter()
+        .take(32)
+        .map(|(s, practitioners, max_level)| {
+            serde_json::json!({
+                "id": s.id,
+                "code": s.code,
+                "name": s.name,
+                "origin": skill_origin_label(&s.origin),
+                "practitioners": practitioners,
+                "max_level": max_level,
             })
         })
         .collect();
@@ -4067,6 +4285,7 @@ pub async fn get_tech_overview(
         "tick": w.tick,
         "blueprints": blueprints,
         "power_grids": power_grids,
+        "skills_summary": skills_summary,
         "materials": materials,
     })))
 }
@@ -4221,12 +4440,17 @@ pub async fn get_conflict_overview(
         })
         .collect();
 
+    let active_sieges = build_active_sieges_json(w);
+    let water_grievances = build_water_grievances_json(w);
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "ideologies": ideologies,
         "levies": levies,
         "supply_trains": supply_trains,
         "skirmishes": skirmishes,
+        "active_sieges": active_sieges,
+        "water_grievances": water_grievances,
     })))
 }
 
@@ -4302,6 +4526,10 @@ pub async fn get_economy_overview(
                 "consumed_total": inv.map(|i| i.consumed_total).unwrap_or(0),
                 "imported_total": inv.map(|i| i.imported_total).unwrap_or(0),
                 "exported_total": inv.map(|i| i.exported_total).unwrap_or(0),
+                "stalled_workplaces": inv.map(|i| i.stalled_workplaces.clone()).unwrap_or_default(),
+                "tools_count": inv.map(|i| i.get(CommodityKind::Tools)).unwrap_or(0),
+                "bread_count": inv.map(|i| i.get(CommodityKind::Bread)).unwrap_or(0),
+                "grain_count": inv.map(|i| i.get(CommodityKind::Grain)).unwrap_or(0),
                 "quotes": quotes,
             })
         })
@@ -4498,10 +4726,64 @@ pub async fn get_economy_overview(
         .reserve_currency_actor
         .map(|aid| resolve_actor_name(w, aid));
 
+    let total_world_coin = compute_total_world_coin_json(w);
+
+    let workplaces_summary: Vec<serde_json::Value> = w
+        .workplaces
+        .iter()
+        .map(|wp| {
+            serde_json::json!({
+                "id": wp.id,
+                "region_id": wp.region_id,
+                "region_name": resolve_region_name(w, wp.region_id),
+                "owner_actor_id": wp.owner_actor,
+                "kind": wp.kind,
+                "name": wp.name,
+                "workers": wp.worker_ids.len(),
+                "max_workers": wp.max_workers,
+                "wage_offer": wp.wage_offer,
+                "output_per_shift": wp.output_per_shift,
+                "total_produced": wp.total_produced,
+                "active_tech_name": wp.active_tech_name,
+                "striking": wp.striking_until_tick > w.tick,
+                "stall_reason": workplace_stall_reason(w, wp),
+            })
+        })
+        .collect();
+
+    let seams_summary: Vec<serde_json::Value> = w
+        .worldmap
+        .seams
+        .iter()
+        .map(|seam| {
+            let claimed_actor_name = seam
+                .claimed_by_actor
+                .map(|aid| resolve_actor_name(w, aid));
+            serde_json::json!({
+                "id": seam.id,
+                "name": seam.name,
+                "kind": seam.kind,
+                "kind_label": seam.kind_name(),
+                "x": seam.x,
+                "y": seam.y,
+                "richness_total": seam.richness_total,
+                "deep_prospects": seam.deep_prospects,
+                "claimed_by_actor": seam.claimed_by_actor,
+                "claimed_actor_name": claimed_actor_name,
+                "claimed_region": seam.claimed_region,
+                "is_secondary": seam.name.starts_with("Deep "),
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "conservation": conservation,
+        "futures_escrow_coin": round2(w.futures_escrow_coin),
+        "total_world_coin": total_world_coin,
         "warehouses": warehouses,
+        "workplaces_summary": workplaces_summary,
+        "seams_summary": seams_summary,
         "clearing_houses": clearing_houses,
         "convoys": convoys,
         "futures": futures,
@@ -4540,6 +4822,7 @@ pub async fn get_world_snapshot(
         population: usize,
         sick_count: usize,
         mood_sum: i64,
+        hunger_sum: u64,
         healers: usize,
         builders: usize,
         active_strain_ids: std::collections::BTreeSet<u16>,
@@ -4550,6 +4833,7 @@ pub async fn get_world_snapshot(
         let agg = living_by_region.entry(p.region_id).or_default();
         agg.population += 1;
         agg.mood_sum += p.mood as i64;
+        agg.hunger_sum += p.hunger as u64;
         if p.infection_stage != InfectionStage::Healthy {
             agg.sick_count += 1;
             if p.infection_strain > 0 {
@@ -4856,33 +5140,95 @@ pub async fn get_world_snapshot(
                 None => serde_json::Value::Null,
             };
 
-            let living_summary = match living_by_region.get(&r.id) {
-                Some(agg) => {
-                    let avg_mood = if agg.population > 0 {
-                        ((agg.mood_sum as f64 / agg.population as f64) * 10.0).round() / 10.0
-                    } else {
-                        0.0
-                    };
-                    let active_strain_ids: Vec<u16> =
-                        agg.active_strain_ids.iter().copied().collect();
-                    serde_json::json!({
-                        "population": agg.population,
-                        "sick_count": agg.sick_count,
-                        "avg_mood": avg_mood,
-                        "healers": agg.healers,
-                        "builders": agg.builders,
-                        "active_strain_ids": active_strain_ids,
-                    })
+            let (alive_people, avg_mood, avg_hunger, living_summary) =
+                match living_by_region.get(&r.id) {
+                    Some(agg) => {
+                        let avg_mood = if agg.population > 0 {
+                            ((agg.mood_sum as f64 / agg.population as f64) * 10.0).round() / 10.0
+                        } else {
+                            0.0
+                        };
+                        let avg_hunger = if agg.population > 0 {
+                            ((agg.hunger_sum as f64 / agg.population as f64) * 10.0).round() / 10.0
+                        } else {
+                            0.0
+                        };
+                        let active_strain_ids: Vec<u16> =
+                            agg.active_strain_ids.iter().copied().collect();
+                        (
+                            agg.population,
+                            avg_mood,
+                            avg_hunger,
+                            serde_json::json!({
+                                "population": agg.population,
+                                "sick_count": agg.sick_count,
+                                "avg_mood": avg_mood,
+                                "healers": agg.healers,
+                                "builders": agg.builders,
+                                "active_strain_ids": active_strain_ids,
+                            }),
+                        )
+                    }
+                    None => (
+                        0,
+                        0.0,
+                        0.0,
+                        serde_json::json!({
+                            "population": 0,
+                            "sick_count": 0,
+                            "avg_mood": 0.0,
+                            "healers": 0,
+                            "builders": 0,
+                            "active_strain_ids": [],
+                        }),
+                    ),
+                };
+
+            let abandoned = region_is_abandoned(w, r.id);
+            let collapse_ticks: u32 = w
+                .settlement_collapse_ticks
+                .get(&r.id)
+                .copied()
+                .unwrap_or(0);
+            let stalled_count: usize = w
+                .region_inventories
+                .get(&r.id)
+                .map(|inv| inv.stalled_workplaces.len())
+                .unwrap_or(0);
+            let tenure = w
+                .region_tenure
+                .get(&r.id)
+                .copied()
+                .unwrap_or_default()
+                .code()
+                .to_string();
+            let river_metrics = w.region_river_metrics.get(&r.id);
+            let river_flow = river_metrics.map(|rm| round2(rm.water_flow));
+            let river_effluent = river_metrics.map(|rm| round2(rm.effluent));
+            let (bio_crops, bio_reeds, bio_pathogens) = match w.biospheres.get(&r.id) {
+                Some(grid) => {
+                    let mut crops = 0usize;
+                    let mut reeds = 0usize;
+                    let mut pathogens = 0usize;
+                    for cell in &grid.cells {
+                        match cell.organism {
+                            OrganismKind::GrainCrop => crops += 1,
+                            OrganismKind::SaltReed => reeds += 1,
+                            _ => {}
+                        }
+                        if cell.pathogen_load > 0 {
+                            pathogens += 1;
+                        }
+                    }
+                    (crops, reeds, pathogens)
                 }
-                None => serde_json::json!({
-                    "population": 0,
-                    "sick_count": 0,
-                    "avg_mood": 0.0,
-                    "healers": 0,
-                    "builders": 0,
-                    "active_strain_ids": [],
-                }),
+                None => (0, 0, 0),
             };
+            let bio_summary = serde_json::json!({
+                "crops": bio_crops,
+                "reeds": bio_reeds,
+                "pathogens": bio_pathogens,
+            });
 
             serde_json::json!({
                 "id": r.id,
@@ -4914,6 +5260,16 @@ pub async fn get_world_snapshot(
                 "market": market_json,
                 "district": district_json,
                 "living_summary": living_summary,
+                "abandoned": abandoned,
+                "collapse_ticks": collapse_ticks,
+                "alive_people": alive_people,
+                "avg_mood": avg_mood,
+                "avg_hunger": avg_hunger,
+                "stalled_count": stalled_count,
+                "tenure": tenure,
+                "river_flow": river_flow,
+                "river_effluent": river_effluent,
+                "bio_summary": bio_summary,
             })
         })
         .collect();
@@ -5139,6 +5495,30 @@ pub async fn get_world_snapshot(
                 })
                 .unwrap_or_default();
 
+            let recent_order_outcomes: &[sim_core::OrderOutcomeRecord] = w
+                .ledgers
+                .get(&a.id)
+                .map(|l| l.recent_order_outcomes.as_slice())
+                .unwrap_or(&[]);
+            let season_idx = w.tick / 30;
+            let decrees_used: u32 = if is_historical {
+                0
+            } else {
+                rt.wake_trackers
+                    .get(&a.id)
+                    .map(|t| {
+                        if t.last_season_index == season_idx {
+                            t.decrees_used_season
+                        } else {
+                            0
+                        }
+                    })
+                    .unwrap_or(0)
+            };
+            let decrees_cap: u32 = rt.decree_limit_for_actor(a.id);
+            let policy_count = policies.len();
+            let fsm_count = fsms.len();
+
             serde_json::json!({
                 "id": a.id,
                 "name": a.name,
@@ -5148,8 +5528,13 @@ pub async fn get_world_snapshot(
                 "region_count": owned_regions.len(),
                 "doctrine_tags": a.doctrine_tags,
                 "policies": policies,
+                "policy_count": policy_count,
                 "fsms": fsms,
+                "fsm_count": fsm_count,
                 "bureaucratic_capacity": w.bureaucratic_capacity(a.id),
+                "decrees_used": decrees_used,
+                "decrees_cap": decrees_cap,
+                "recent_order_outcomes": recent_order_outcomes,
                 "activity": activity_json,
                 "currency": actor_currency,
             })
@@ -5481,6 +5866,150 @@ pub async fn get_world_snapshot(
     let (crises, situation_digest) =
         compute_crises_and_digest(w, &rt.engine.bus.history, &activity_alerts);
 
+    let total_world_coin = compute_total_world_coin_json(w);
+
+    let total_alive_people: usize = living_by_region.values().map(|a| a.population).sum();
+    let total_mood_sum: i64 = living_by_region.values().map(|a| a.mood_sum).sum();
+    let total_hunger_sum: u64 = living_by_region.values().map(|a| a.hunger_sum).sum();
+    let world_avg_mood = if total_alive_people > 0 {
+        ((total_mood_sum as f64 / total_alive_people as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let world_avg_hunger = if total_alive_people > 0 {
+        ((total_hunger_sum as f64 / total_alive_people as f64) * 10.0).round() / 10.0
+    } else {
+        0.0
+    };
+    let reg_count = w.graph.regions.len().max(1) as f64;
+    let live_avg_food_days = round2(
+        w.graph
+            .regions
+            .keys()
+            .map(|&rid| {
+                w.truth
+                    .get_measured(rid, "reported_food_days")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            })
+            .sum::<f64>()
+            / reg_count,
+    );
+    let live_avg_unrest = round2(
+        w.graph
+            .regions
+            .keys()
+            .map(|&rid| {
+                w.truth
+                    .get_measured(rid, "unrest")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            })
+            .sum::<f64>()
+            / reg_count,
+    );
+    let live_avg_salinity = round2(
+        w.graph
+            .regions
+            .keys()
+            .map(|&rid| {
+                w.truth
+                    .get_hidden(rid, "eco.salinity")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0)
+            })
+            .sum::<f64>()
+            / reg_count,
+    );
+    let total_stalled_workplaces: usize = w
+        .region_inventories
+        .values()
+        .map(|inv| inv.stalled_workplaces.len())
+        .sum();
+    let active_levies_count: usize = w.levies.iter().filter(|l| levy_is_active(l)).count();
+
+    let max_hist_len = if is_historical {
+        0
+    } else {
+        rt.region_history
+            .values()
+            .map(|h| h.food_days.len())
+            .max()
+            .unwrap_or(0)
+    };
+    let mut hist_ticks: Vec<u64> = Vec::with_capacity(max_hist_len.max(1));
+    let mut hist_food_days: Vec<f64> = Vec::with_capacity(max_hist_len.max(1));
+    let mut hist_unrest: Vec<f64> = Vec::with_capacity(max_hist_len.max(1));
+    let mut hist_salinity: Vec<f64> = Vec::with_capacity(max_hist_len.max(1));
+    let mut hist_points: Vec<serde_json::Value> = Vec::with_capacity(max_hist_len.max(1));
+    if max_hist_len > 0 {
+        for i in 0..max_hist_len {
+            let mut f_sum = 0.0_f64;
+            let mut u_sum = 0.0_f64;
+            let mut s_sum = 0.0_f64;
+            let mut n = 0usize;
+            for h in rt.region_history.values() {
+                let len = h.food_days.len();
+                if i + len >= max_hist_len {
+                    let idx = i + len - max_hist_len;
+                    f_sum += h.food_days.get(idx).copied().unwrap_or(0.0);
+                    u_sum += h.unrest.get(idx).copied().unwrap_or(0.0);
+                    s_sum += h.salinity.get(idx).copied().unwrap_or(0.0);
+                    n += 1;
+                }
+            }
+            let denom = n.max(1) as f64;
+            let sample_tick = w.tick.saturating_sub((max_hist_len - 1 - i) as u64);
+            let fd = round2(f_sum / denom);
+            let un = round2(u_sum / denom);
+            let sa = round2(s_sum / denom);
+            hist_ticks.push(sample_tick);
+            hist_food_days.push(fd);
+            hist_unrest.push(un);
+            hist_salinity.push(sa);
+            hist_points.push(serde_json::json!({
+                "tick": sample_tick,
+                "avg_food_days": fd,
+                "avg_unrest": un,
+                "avg_salinity": sa,
+            }));
+        }
+    } else {
+        hist_ticks.push(w.tick);
+        hist_food_days.push(live_avg_food_days);
+        hist_unrest.push(live_avg_unrest);
+        hist_salinity.push(live_avg_salinity);
+        hist_points.push(serde_json::json!({
+            "tick": w.tick,
+            "avg_food_days": live_avg_food_days,
+            "avg_unrest": live_avg_unrest,
+            "avg_salinity": live_avg_salinity,
+        }));
+    }
+    let metrics_history = serde_json::json!({
+        "ticks": hist_ticks,
+        "avg_food_days": hist_food_days,
+        "avg_unrest": hist_unrest,
+        "avg_salinity": hist_salinity,
+        "points": hist_points,
+        "live": {
+            "tick": w.tick,
+            "alive_people": total_alive_people,
+            "avg_mood": world_avg_mood,
+            "avg_hunger": world_avg_hunger,
+            "avg_food_days": live_avg_food_days,
+            "avg_unrest": live_avg_unrest,
+            "avg_salinity": live_avg_salinity,
+            "active_sieges": w.active_sieges.len(),
+            "active_levies": active_levies_count,
+            "active_convoys": w.trade_convoys.len(),
+            "stalled_workplaces": total_stalled_workplaces,
+            "tech_blueprints": w.tech_blueprints.len(),
+            "power_grids": w.power_grids.len(),
+            "total_world_coin": total_world_coin.get("total").and_then(|v| v.as_f64()).unwrap_or(0.0),
+        },
+    });
+
     Ok(Json(serde_json::json!({
         "access_mode": mode.as_str(),
         "world_id": w.world_id,
@@ -5495,6 +6024,8 @@ pub async fn get_world_snapshot(
         "tick_ms": rt.tick_ms,
         "state_hash": state_hash,
         "physics": w.physics,
+        "total_world_coin": total_world_coin,
+        "metrics_history": metrics_history,
         "actors": actors,
         "activities": activities,
         "regions": regions,
@@ -6144,6 +6675,12 @@ pub async fn get_worldmap_overview(
         .map(|s| {
             let pop_total = pop_by_region.get(&s.region_id).copied().unwrap_or(0);
             let controller_name = s.controller_actor.map(|aid| resolve_actor_name(w, aid));
+            let abandoned = w.worldmap.get_structure(s.x, s.y) == STRUCT_RUIN_SITE;
+            let collapse_ticks = w
+                .settlement_collapse_ticks
+                .get(&s.region_id)
+                .copied()
+                .unwrap_or(0);
             serde_json::json!({
                 "region_id": s.region_id,
                 "name": s.name,
@@ -6155,6 +6692,8 @@ pub async fn get_worldmap_overview(
                 "controller_actor": s.controller_actor,
                 "controller_name": controller_name,
                 "pop_total": pop_total,
+                "abandoned": abandoned,
+                "collapse_ticks": collapse_ticks,
             })
         })
         .collect();
@@ -6475,6 +7014,91 @@ pub async fn get_worldmap_overview(
         })
         .collect();
 
+    let default_x = w.worldmap.width / 2;
+    let default_y = w.worldmap.height / 2;
+    let active_sieges = build_active_sieges_json(w);
+    let power_grid_status: Vec<serde_json::Value> = w
+        .power_grids
+        .values()
+        .map(|g| {
+            let (net_watts, power_ratio, brownout) = compute_power_grid_metrics(g);
+            let (x, y) = w
+                .worldmap
+                .settlement_anchor(g.region_id)
+                .map(|a| (a.x, a.y))
+                .unwrap_or((default_x, default_y));
+            serde_json::json!({
+                "region_id": g.region_id,
+                "region_name": resolve_region_name(w, g.region_id),
+                "conductor": g.conductor_mat.label(),
+                "generated_watts": g.generated_watts,
+                "line_loss_watts": g.line_loss_watts,
+                "consumed_watts": g.consumed_watts,
+                "net_watts": net_watts,
+                "power_ratio": power_ratio,
+                "brownout": brownout,
+                "x": x,
+                "y": y,
+            })
+        })
+        .collect();
+    let water_grievances = build_water_grievances_json(w);
+    let couriers: Vec<serde_json::Value> = w
+        .graph
+        .couriers
+        .values()
+        .filter(|c| c.active && !c.is_bureaucratic)
+        .filter_map(|c| {
+            let EntityLocation::OnRoute {
+                route_id,
+                from,
+                to,
+                progress,
+                total,
+            } = c.location
+            else {
+                return None;
+            };
+            let sender_actor_id = c.payload.true_sender;
+            let recipient_actor_id = c.payload.intended_recipient;
+            let (from_x, from_y) = w
+                .worldmap
+                .settlement_anchor(from)
+                .or_else(|| {
+                    w.graph
+                        .actor_capital_region(sender_actor_id)
+                        .and_then(|rid| w.worldmap.settlement_anchor(rid))
+                })
+                .map(|a| (a.x, a.y))
+                .unwrap_or((default_x, default_y));
+            let (to_x, to_y) = w
+                .worldmap
+                .settlement_anchor(to)
+                .or_else(|| {
+                    w.graph
+                        .actor_capital_region(recipient_actor_id)
+                        .and_then(|rid| w.worldmap.settlement_anchor(rid))
+                })
+                .map(|a| (a.x, a.y))
+                .unwrap_or((default_x, default_y));
+            let progress_ratio = round2((progress as f64 / total.max(1) as f64).clamp(0.0, 1.0));
+            Some(serde_json::json!({
+                "id": c.id,
+                "sender_actor_id": sender_actor_id,
+                "sender_name": resolve_actor_name(w, sender_actor_id),
+                "recipient_actor_id": recipient_actor_id,
+                "recipient_name": resolve_actor_name(w, recipient_actor_id),
+                "from_x": from_x,
+                "from_y": from_y,
+                "to_x": to_x,
+                "to_y": to_y,
+                "progress": progress_ratio,
+                "overland": route_id.0 == 0,
+                "subject": c.payload.subject,
+            }))
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "season": w.season(),
@@ -6498,18 +7122,22 @@ pub async fn get_worldmap_overview(
         "corridors": corridors,
         "tech_count": w.tech_blueprints.len(),
         "power_links": power_links,
+        "power_grid_status": power_grid_status,
         "cart_regions": cart_regions,
         "levies": levies,
+        "active_sieges": active_sieges,
         "supply_trains": supply_trains,
         "skirmishes": skirmishes,
         "scouts": scouts,
         "first_contacts": first_contacts,
         "trade_convoys": trade_convoys,
+        "couriers": couriers,
         "land_claims": land_claims,
         "border_disputes": border_disputes,
         "pioneer_convoys": pioneer_convoys,
         "river_hydrology": river_hydrology,
         "region_river_metrics": region_river_metrics,
+        "water_grievances": water_grievances,
         "region_tenure": region_tenure,
         "stats": {
             "total_tiles": total_tiles,

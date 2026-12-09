@@ -121,6 +121,16 @@ pub struct MercenaryContract {
     pub target_region: Option<RegionId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveSiegeInfo {
+    pub region_id: RegionId,
+    pub levy_id: u32,
+    pub attacker_actor_id: ActorId,
+    pub defender_actor_id: Option<ActorId>,
+    pub ticks: u16,
+    pub required_ticks: u16,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldState {
     pub world_id: String,
@@ -324,6 +334,12 @@ pub struct WorldState {
     /// Consecutive ticks a non-capital settlement has been in demographic collapse.
     #[serde(default)]
     pub settlement_collapse_ticks: BTreeMap<RegionId, u32>,
+    /// Active settlement sieges in progress (populated each tick by ConflictV2).
+    #[serde(default)]
+    pub active_sieges: Vec<ActiveSiegeInfo>,
+    /// Conserved coin currently locked in commodity futures margin escrow.
+    #[serde(default)]
+    pub futures_escrow_coin: f64,
 }
 
 impl WorldState {
@@ -407,6 +423,8 @@ impl WorldState {
             brain_drain_total: 0,
             known_seams_by_actor: BTreeMap::new(),
             settlement_collapse_ticks: BTreeMap::new(),
+            active_sieges: Vec::new(),
+            futures_escrow_coin: 0.0,
         }
     }
 
@@ -722,6 +740,16 @@ impl WorldState {
             hasher.update(rid.0.to_le_bytes());
             hasher.update(ticks.to_le_bytes());
         }
+        hasher.update((self.active_sieges.len() as u64).to_le_bytes());
+        for sg in &self.active_sieges {
+            hasher.update(sg.region_id.0.to_le_bytes());
+            hasher.update((sg.levy_id as u64).to_le_bytes());
+            hasher.update(sg.attacker_actor_id.0.to_le_bytes());
+            hasher.update(sg.defender_actor_id.map(|a| a.0).unwrap_or(0).to_le_bytes());
+            hasher.update(sg.ticks.to_le_bytes());
+            hasher.update(sg.required_ticks.to_le_bytes());
+        }
+        hasher.update(((self.futures_escrow_coin * 1000.0).round() as i64).to_le_bytes());
         hex::encode(hasher.finalize())
     }
 }

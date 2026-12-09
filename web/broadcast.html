@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>SILT &amp; SEAL — Live 3D Broadcast</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230b0f14'/%3E%3Cpath d='M16 4l10 12-10 12L6 16z' fill='%23f59e0b'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="./broadcast.css" />
+</head>
+<body>
+  <!-- Full-Bleed Three.js HD-2D Tilt-Shift Stage -->
+  <div id="stage-wrap">
+    <canvas id="stage-canvas"></canvas>
+    <div class="tilt-blur-top" aria-hidden="true"></div>
+    <div class="tilt-blur-bottom" aria-hidden="true"></div>
+    <div class="tilt-shift-frame" aria-hidden="true"></div>
+    <!-- Projected 3D -> 2D City Labels & Speech Bubbles -->
+    <div id="map-overlay-layer" aria-live="polite"></div>
+  </div>
+
+  <!-- Top-Left Compact Sports-Desk Leaderboard & Live Siege Scorebug -->
+  <aside id="hud-top-left">
+    <section class="hud-panel" id="leaderboard-panel">
+      <div class="panel-header">
+        <span>◈ SOVEREIGN STANDINGS</span>
+        <span class="panel-header-sub" id="world-seed-tag">CONNECTING…</span>
+      </div>
+      <div id="leaderboard-list">
+        <div class="lb-sub" style="padding:8px 6px;">Awaiting live basin telemetry…</div>
+      </div>
+    </section>
+
+    <section class="hud-panel hidden" id="war-scorebug" title="Click to focus camera on active conflict">
+      <div class="war-head">
+        <span id="war-kind-label">⚔ ACTIVE SIEGE</span>
+        <span id="war-loc-label">—</span>
+      </div>
+      <div class="war-body">
+        <div class="war-matchup">
+          <div class="war-side left" id="war-attacker"></div>
+          <div class="war-vs">VS</div>
+          <div class="war-side right" id="war-defender"></div>
+        </div>
+        <div class="war-progress-track">
+          <div class="war-progress-fill" id="war-progress-fill" style="width: 35%"></div>
+        </div>
+        <div class="war-foot">
+          <span id="war-foot-left">—</span>
+          <span id="war-foot-right">—</span>
+        </div>
+      </div>
+    </section>
+  </aside>
+
+  <!-- Subtle Top-Center Director Status Pill -->
+  <div id="director-caption">
+    <span class="dir-mode-tag" id="dir-mode-tag">CRUISE</span>
+    <span id="dir-caption-text">Sweeping the Silt &amp; Seal basin…</span>
+  </div>
+
+  <!-- Top-Right Minimal Broadcast Pill -->
+  <header id="broadcast-pill">
+    <span class="live-badge" id="live-badge">
+      <span class="live-dot"></span>
+      <span id="live-status-text">LIVE · TICK 0 · DRY</span>
+    </span>
+    <span class="pill-sep obs-hide"></span>
+    <button class="b-btn active obs-hide" id="btn-director" title="Toggle AI Camera Director (D)">🎬 DIRECTOR: AUTO</button>
+    <button class="b-btn obs-hide" id="btn-mode" title="Cycle Broadcast Mode (M)">📐 MODE: AUTO</button>
+    <button class="b-btn obs-hide" id="btn-audio" title="Toggle Procedural DMCA-Safe Audio (A)">🔇 AUDIO</button>
+    <button class="b-btn obs-hide" id="btn-poll" title="Toggle Viewer Poll Bar (P)">🗳 POLL</button>
+    <a class="b-btn desk-link obs-hide" href="/index.html" title="Return to Telemetry Command Desk">📊 TELEMETRY DESK</a>
+    <div id="auth-inline" class="hidden obs-hide">
+      <input id="auth-token-input" type="password" placeholder="Spectator/GM token" autocomplete="off" />
+      <button class="b-btn active" id="btn-auth-submit">OK</button>
+    </div>
+  </header>
+
+  <!-- P0 BREAKING NEWS Stinger Banner -->
+  <div id="breaking-banner" role="alert" aria-live="assertive">
+    <div class="breaking-tag" id="breaking-tag">BREAKING</div>
+    <div class="breaking-content">
+      <div class="breaking-kicker" id="breaking-kicker">BASIN FLASH BULLETIN</div>
+      <div class="breaking-headline" id="breaking-headline">—</div>
+    </div>
+  </div>
+
+  <!-- P1 Over-the-Shoulder Sovereign POV Overlay -->
+  <section id="sovereign-pov" aria-label="Sovereign Mind POV">
+    <div class="pov-header">
+      <div class="pov-portrait-wrap">
+        <img class="pov-portrait" id="pov-portrait" alt="" />
+        <img class="pov-crest-badge" id="pov-crest" alt="" />
+      </div>
+      <div class="pov-identity">
+        <div class="pov-eyebrow">
+          <span class="status-dot" style="color:var(--cyan);"></span>
+          <span id="pov-eyebrow-text">SOVEREIGN POV · THINKING</span>
+        </div>
+        <div class="pov-name" id="pov-name">—</div>
+        <div class="pov-badges" id="pov-badges"></div>
+      </div>
+    </div>
+    <div class="pov-body">
+      <div class="pov-thought" id="pov-thought">Listening to the sovereign's private council…</div>
+      <div class="pov-order-pulse" id="pov-order-pulse">Active Policy: —</div>
+    </div>
+  </section>
+
+  <!-- P2 50/50 Dramatic Contrast Split-Screen Overlay -->
+  <section id="split-screen" aria-label="Broadcast Split-Screen Contrast">
+    <div class="split-topbar">
+      <span id="split-header-left">◈ BROADCAST CONTRAST</span>
+      <span id="split-header-right">SPLIT-SCREEN</span>
+    </div>
+    <div class="split-grid">
+      <div class="split-pane" id="split-pane-left"></div>
+      <div class="split-divider">
+        <span class="split-vs-badge" id="split-vs-label">VS</span>
+      </div>
+      <div class="split-pane" id="split-pane-right"></div>
+    </div>
+  </section>
+
+  <!-- P3 Human-Scale Citizen Spotlight Card -->
+  <section id="citizen-spotlight" aria-label="Citizen Spotlight">
+    <div class="cit-head">
+      <img class="cit-portrait" id="cit-portrait" alt="" />
+      <div style="min-width:0;flex:1;">
+        <div class="cit-eyebrow" id="cit-eyebrow">CITIZEN SPOTLIGHT</div>
+        <div class="cit-name" id="cit-name">—</div>
+        <div class="cit-role" id="cit-role">—</div>
+      </div>
+    </div>
+    <div class="cit-body">
+      <div class="cit-quote" id="cit-quote">—</div>
+      <div class="cit-stats" id="cit-stats"></div>
+    </div>
+  </section>
+
+  <!-- Interactive Viewer / Twitch Poll Bar -->
+  <section id="poll-bar" class="hidden" aria-label="Viewer Spotlight Poll">
+    <div class="poll-head">
+      <span>🗳 VIEWER DIRECTOR POLL — TYPE !vote 1-4 OR CLICK TO FOCUS</span>
+      <span id="poll-total-votes">0 VOTES</span>
+    </div>
+    <div class="poll-options" id="poll-options"></div>
+  </section>
+
+  <!-- Interactive Corner PiP Continent Minimap -->
+  <aside id="pip-minimap-wrap" title="Click or drag on continent minimap to jump camera">
+    <div class="pip-header">
+      <span>CONTINENT RADAR</span>
+      <span id="pip-coords">128, 128</span>
+    </div>
+    <canvas id="pip-canvas" width="212" height="212"></canvas>
+  </aside>
+
+  <!-- Bottom Two-Layer ESPN / CNN Broadcast Chyron -->
+  <footer id="chyron-wrap">
+    <div class="chyron-row market-row">
+      <div class="chyron-label market">BASIN MARKET</div>
+      <div class="marquee-viewport">
+        <div class="marquee-track" id="market-tape">
+          <span class="tape-item">Awaiting commodity warehouse quotes…</span>
+        </div>
+      </div>
+    </div>
+    <div class="chyron-row news-row">
+      <div class="chyron-label news">CHRONICLER</div>
+      <div class="marquee-viewport">
+        <div class="marquee-track news-track" id="news-tape">
+          <span class="news-item">Tuning into the Silt &amp; Seal Broadcast Desk…</span>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <script type="module" src="./broadcast.js"></script>
+</body>
+</html>

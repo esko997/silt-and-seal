@@ -1,0 +1,3643 @@
+// Silt & Seal — Path B: HD-2D Three.js 3D Tilt-Shift Twitch Broadcast View
+// Adaptive AI Camera Director + Procedural Pixel Diorama + DMCA-Safe Web Audio
+
+import * as THREE from "./vendor/three.module.min.js";
+import { getFactionHeraldry, registerWorldActors } from "./iso/heraldry.js";
+import { getPortraitDataUrl } from "./iso/portraits.js";
+import { BroadcastAudio } from "./broadcast_audio.js";
+
+// ---------------------------------------------------------------------------
+// URL Params & Query Flags (?obs=1, ?audio=1, ?twitch=1, ?token=...)
+// ---------------------------------------------------------------------------
+const URL_PARAMS = new URLSearchParams(window.location.search);
+const OBS_MODE = URL_PARAMS.get("obs") === "1" || URL_PARAMS.get("obs") === "true";
+const AUTO_AUDIO = URL_PARAMS.get("audio") === "1" || URL_PARAMS.get("audio") === "true";
+const AUTO_TWITCH_POLL = URL_PARAMS.get("twitch") === "1" || URL_PARAMS.get("poll") === "1";
+const URL_TOKEN = URL_PARAMS.get("token") || "";
+
+if (OBS_MODE) {
+  document.body.classList.add("obs-mode");
+}
+
+// ---------------------------------------------------------------------------
+// Constants & Biome / Season Palettes
+// ---------------------------------------------------------------------------
+const WORLD_SIZE = 128; // 3D world width/depth (centered at 0,0)
+const TERRAIN_SEG = 128;
+const ELEV_SCALE = 10.2;
+const WATER_LEVEL = 1.48;
+const SKIRT_BOTTOM = -6.2;
+
+const BIOME_COLORS = {
+  0: [0x26 / 255, 0x4c / 255, 0x5c / 255], // river_water riverbed
+  1: [0x4c / 255, 0x8b / 255, 0x52 / 255], // alluvial_plain (emerald valley)
+  2: [0x29 / 255, 0x59 / 255, 0x39 / 255], // hardwood_forest (deep pine)
+  3: [0x7e / 255, 0xa3 / 255, 0x54 / 255], // grassland_pasture (warm meadow)
+  4: [0x6e / 255, 0x76 / 255, 0x82 / 255], // highland_stone (Ironspine granite)
+  5: [0xc4 / 255, 0x94 / 255, 0x56 / 255], // arid_oil_basin (ochre/salt basin)
+  6: [0x3d / 255, 0x71 / 255, 0x67 / 255], // coastal_marsh
+  7: [0x7e / 255, 0x6b / 255, 0x58 / 255], // ancient_ruin_field
+};
+
+const BIOME_PIP_HEX = {
+  0: "#1f6f85",
+  1: "#4d8a52",
+  2: "#2a5a3a",
+  3: "#7c9e54",
+  4: "#7c8490",
+  5: "#c19254",
+  6: "#3f746a",
+  7: "#7a6856",
+};
+
+const SEASON_PRESETS = {
+  dry: {
+    label: "DRY",
+    sky: new THREE.Color("#131820"),
+    fog: new THREE.Color("#1f1b17"),
+    fogDensity: 0.0038,
+    sunColor: new THREE.Color("#ffdfab"),
+    sunIntensity: 2.05,
+    sunPos: new THREE.Vector3(58, 72, 46),
+    hemiSky: new THREE.Color("#ffe5be"),
+    hemiGround: new THREE.Color("#3a2b1d"),
+    hemiIntensity: 0.72,
+    rimColor: new THREE.Color("#f0a14a"),
+    rimIntensity: 0.55,
+    waterColor: new THREE.Color("#218096"),
+    particleColor: new THREE.Color("#f6cf8a"),
+    particleOpacity: 0.28,
+    particleDrift: [0.55, 0.06, 0.2],
+  },
+  spore_rains: {
+    label: "SPORE RAINS",
+    sky: new THREE.Color("#0e1919"),
+    fog: new THREE.Color("#152a27"),
+    fogDensity: 0.0056,
+    sunColor: new THREE.Color("#9ce5cc"),
+    sunIntensity: 1.48,
+    sunPos: new THREE.Vector3(44, 68, 52),
+    hemiSky: new THREE.Color("#7acbb5"),
+    hemiGround: new THREE.Color("#1c2e28"),
+    hemiIntensity: 0.85,
+    rimColor: new THREE.Color("#f5b84b"),
+    rimIntensity: 0.52,
+    waterColor: new THREE.Color("#1e767b"),
+    particleColor: new THREE.Color("#f7c954"), // glowing amber spore motes
+    particleOpacity: 0.72,
+    particleDrift: [0.35, -0.55, 0.45],
+  },
+  alkali_wind: {
+    label: "ALKALI WIND",
+    sky: new THREE.Color("#1c1712"),
+    fog: new THREE.Color("#332719"),
+    fogDensity: 0.0058,
+    sunColor: new THREE.Color("#f7bc6c"),
+    sunIntensity: 2.25,
+    sunPos: new THREE.Vector3(68, 56, 38),
+    hemiSky: new THREE.Color("#f0c688"),
+    hemiGround: new THREE.Color("#4a331d"),
+    hemiIntensity: 0.68,
+    rimColor: new THREE.Color("#ff9944"),
+    rimIntensity: 0.68,
+    waterColor: new THREE.Color("#297a82"),
+    particleColor: new THREE.Color("#e8b674"), // dusty ochre wind motes
+    particleOpacity: 0.64,
+    particleDrift: [3.2, -0.14, 1.3],
+  },
+  static_cold: {
+    label: "STATIC COLD",
+    sky: new THREE.Color("#0d1320"),
+    fog: new THREE.Color("#142033"),
+    fogDensity: 0.0046,
+    sunColor: new THREE.Color("#cde8ff"),
+    sunIntensity: 1.78,
+    sunPos: new THREE.Vector3(50, 62, 58),
+    hemiSky: new THREE.Color("#b8d9ff"),
+    hemiGround: new THREE.Color("#202a42"),
+    hemiIntensity: 0.78,
+    rimColor: new THREE.Color("#78c5ff"),
+    rimIntensity: 0.64,
+    waterColor: new THREE.Color("#1c638c"),
+    particleColor: new THREE.Color("#d8f1ff"), // snow / static motes
+    particleOpacity: 0.75,
+    particleDrift: [0.45, -1.25, 0.3],
+  },
+};
+
+const COMMODITY_COLORS = {
+  grain: "#e5c158",
+  bread: "#f2c672",
+  timber: "#8c6239",
+  stone: "#9ca3af",
+  iron_ore: "#94a3b8",
+  iron: "#cbd5e1",
+  steel: "#e2e8f0",
+  copper_ore: "#52b2a5",
+  copper: "#e08b56",
+  coal: "#475569",
+  crude_oil: "#334155",
+  fuel: "#f59e0b",
+  salt: "#f1f5f9",
+  tools: "#6cfaff",
+  cloth: "#d97892",
+  pottery: "#c97b53",
+  medicine: "#4dd49b",
+  glass: "#a5f3fc",
+  bullion: "#ffd84d",
+};
+
+const DIRECTOR_MODES = ["AUTO", "CRUISE", "SPLIT", "POV", "CITIZEN"];
+
+// ---------------------------------------------------------------------------
+// Utility Helpers
+// ---------------------------------------------------------------------------
+const $ = (id) => document.getElementById(id);
+
+function esc(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function normId(val) {
+  if (val == null) return null;
+  return String(val).replace(/^e/i, "");
+}
+
+function normalizeSeason(raw) {
+  const s = String(raw || "dry").toLowerCase().replace(/[\s_-]+/g, "");
+  if (s.includes("spore") || s.includes("rain")) return "spore_rains";
+  if (s.includes("alkali") || s.includes("wind")) return "alkali_wind";
+  if (s.includes("static") || s.includes("cold")) return "static_cold";
+  return "dry";
+}
+
+function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function hexToRgbArr(hex) {
+  const clean = String(hex || "#e09a3e").replace("#", "").trim();
+  if (clean.length !== 6) return [224, 154, 62];
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16),
+  ];
+}
+
+function fmtCompact(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return "0";
+  if (Math.abs(num) >= 10000) return `${(num / 1000).toFixed(1)}k`;
+  if (Math.abs(num) >= 1000) return `${(num / 1000).toFixed(2)}k`;
+  return Math.round(num).toString();
+}
+
+function shortText(s, max = 140) {
+  const t = String(s || "").replace(/\s+/g, " ").trim();
+  if (t.length <= max) return t;
+  return t.slice(0, max - 1) + "…";
+}
+
+// ---------------------------------------------------------------------------
+// Application State
+// ---------------------------------------------------------------------------
+const state = {
+  token: URL_TOKEN || localStorage.getItem("silt_gm_token") || "",
+  world: null,
+  overview: null,
+  economy: null,
+  tech: null,
+  conflict: null,
+  thoughts: [],
+  dispatches: [],
+  townCache: new Map(), // regionIdStr -> { fetchedAtMs, data }
+
+  actorMap: new Map(),      // idStr -> actor
+  settlementMap: new Map(), // regionIdStr -> settlement
+  regionMap: new Map(),     // regionIdStr -> region
+  capitalByActor: new Map(),// actorIdStr -> settlement
+
+  // Change detection for P0 breaking events & order arcs
+  initializedEvents: false,
+  prevControllers: new Map(),   // regionIdStr -> actorIdStr
+  prevAbandoned: new Set(),     // regionIdStr
+  seenBlueprintIds: new Set(),
+  seenSkirmishIds: new Set(),
+  seenFirstContactKeys: new Set(),
+  seenEventSeqs: new Set(),
+  seenCourierIds: new Set(),
+  seenConvoyIds: new Set(),
+  seenLevyIds: new Set(),
+  seenPioneerIds: new Set(),
+  lastThoughtKey: "",
+  lastMarketTapeSig: "",
+  lastNewsTapeSig: "",
+
+  // WebSocket & polling
+  ws: null,
+  wsConnected: false,
+  refreshInFlight: false,
+  lastFullFetchMs: 0,
+  lastTickFetched: -1,
+
+  // Active speech bubbles (max 4 visible)
+  bubbles: [], // { id, wx, wy, wz, speaker, text, kind, expiresAt }
+
+  // Event pings on PiP minimap
+  pings: [], // { tx, ty, color, startedAt, duration }
+
+  // Twitch / Viewer Poll state
+  pollOpen: AUTO_TWITCH_POLL,
+  pollVotes: [1, 1, 1, 1], // 0: Siege/War, 1: Trade/Tech, 2: Citizen, 3: Sovereign Minds
+  pollTotalRealVotes: 0,
+};
+
+const audio = new BroadcastAudio();
+
+// ---------------------------------------------------------------------------
+// 1. Procedural Crisp Pixel-Art Sprite Generator (THREE.CanvasTexture)
+// ---------------------------------------------------------------------------
+const spriteTexCache = new Map();
+
+function makePixelTexture(size, drawFn) {
+  const c = document.createElement("canvas");
+  c.width = size;
+  c.height = size;
+  const ctx = c.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+  drawFn(ctx, size);
+
+  const tex = new THREE.CanvasTexture(c);
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function getCachedSpriteTex(key, size, drawFn) {
+  let tex = spriteTexCache.get(key);
+  if (!tex) {
+    tex = makePixelTexture(size, drawFn);
+    spriteTexCache.set(key, tex);
+  }
+  return tex;
+}
+
+function drawOutline(ctx, size, ink = "#0c0a09") {
+  const img = ctx.getImageData(0, 0, size, size);
+  const d = img.data;
+  const pts = [];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      if (d[(y * size + x) * 4 + 3] > 20) continue;
+      const n =
+        (y > 0 && d[((y - 1) * size + x) * 4 + 3] > 180) ||
+        (y + 1 < size && d[((y + 1) * size + x) * 4 + 3] > 180) ||
+        (x > 0 && d[(y * size + (x - 1)) * 4 + 3] > 180) ||
+        (x + 1 < size && d[(y * size + (x + 1)) * 4 + 3] > 180);
+      if (n) pts.push([x, y]);
+    }
+  }
+  ctx.fillStyle = ink;
+  for (const [x, y] of pts) ctx.fillRect(x, y, 1, 1);
+}
+
+function getSettlementTexture(kind, primary, secondary, dark) {
+  const key = `set:${kind}:${primary}:${secondary}`;
+  return getCachedSpriteTex(key, 32, (ctx) => {
+    const r = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
+
+    if (kind === "ruin") {
+      // Crumbling dimmed [RUIN] stones
+      r(6, 20, 20, 9, "#4b525c");
+      r(8, 15, 5, 14, "#626a75");
+      r(9, 13, 3, 2, "#78818e");
+      r(19, 17, 6, 12, "#58606b");
+      r(13, 22, 6, 7, "#282c32"); // broken archway
+      r(14, 21, 4, 2, "#353a42");
+      r(11, 26, 2, 2, "#6c737d");
+      r(22, 25, 2, 3, "#3b414a");
+      drawOutline(ctx, 32, "#121417");
+      return;
+    }
+
+    if (kind === "capital") {
+      // Ground shadow base
+      r(4, 27, 24, 3, "rgba(0,0,0,0.4)");
+      // Outer citadel curtain walls
+      r(5, 18, 22, 10, "#948877");
+      r(5, 18, 22, 2, "#cfc2ad");
+      r(5, 22, 22, 6, "#756a5b");
+      // Battlements
+      for (let x = 5; x <= 25; x += 3) r(x, 16, 2, 2, "#cfc2ad");
+      // Flanking bastion towers
+      r(4, 12, 5, 16, "#857a6b");
+      r(4, 12, 2, 16, "#b5a894");
+      r(4, 10, 5, 2, primary);
+      r(23, 12, 5, 16, "#706557");
+      r(23, 10, 5, 2, primary);
+      // Central Citadel Spire
+      r(11, 8, 10, 20, "#a69985");
+      r(11, 8, 4, 20, "#cabda8");
+      r(12, 5, 8, 3, primary);
+      r(13, 3, 6, 2, secondary);
+      r(15, 1, 2, 2, "#ffffff");
+      // Faction Banner Flag fluttering from spire
+      r(17, 2, 6, 3, primary);
+      r(18, 3, 4, 1, secondary);
+      // Grand arched gate
+      r(14, 22, 4, 6, "#211a14");
+      r(15, 21, 2, 1, "#33281e");
+      // Warm glowing amber citadel windows!
+      r(13, 11, 2, 2, "#ffd966");
+      r(17, 11, 2, 2, "#ffbe3b");
+      r(15, 15, 2, 3, "#ffe894");
+      r(6, 15, 1, 2, "#ffd966");
+      r(25, 15, 1, 2, "#ffbe3b");
+      r(9, 21, 1, 2, "#ffd966");
+      r(22, 21, 1, 2, "#ffd966");
+      drawOutline(ctx, 32, "#120e0b");
+      return;
+    }
+
+    if (kind === "fob") {
+      // Fortified Timber & Iron FOB Watchtower
+      r(7, 26, 18, 3, "rgba(0,0,0,0.38)");
+      // Palisade wall
+      r(7, 19, 18, 8, "#7d5c3e");
+      for (let x = 7; x <= 23; x += 2) r(x, 18, 1, 9, "#9c7550");
+      // Watchtower
+      r(12, 10, 8, 17, "#6c645c");
+      r(12, 10, 3, 17, "#8f857b");
+      r(11, 8, 10, 2, primary);
+      r(15, 3, 1, 6, "#cbd5e1");
+      r(16, 3, 5, 3, primary);
+      r(17, 4, 3, 1, secondary);
+      // Torch/lantern window
+      r(15, 12, 2, 2, "#ffd452");
+      r(14, 22, 4, 5, "#231a12");
+      drawOutline(ctx, 32, "#120e0b");
+      return;
+    }
+
+    // Default: Frontier Town (clustered roofs + belltower + hearth glow)
+    r(5, 26, 22, 3, "rgba(0,0,0,0.36)");
+    // Left cottage
+    r(6, 19, 7, 8, "#a6957e");
+    r(5, 17, 9, 2, primary);
+    r(7, 15, 5, 2, secondary);
+    r(8, 22, 2, 2, "#ffd966");
+    // Right cottage
+    r(19, 20, 7, 7, "#91816c");
+    r(18, 18, 9, 2, primary);
+    r(20, 16, 5, 2, dark);
+    r(22, 22, 2, 2, "#ffbe3b");
+    // Center Town Hall
+    r(12, 13, 8, 14, "#baa98f");
+    r(12, 13, 3, 14, "#d4c3aa");
+    r(11, 11, 10, 2, primary);
+    r(13, 9, 6, 2, secondary);
+    // Pennant pole
+    r(15, 5, 1, 5, "#e2e8f0");
+    r(16, 5, 4, 2, primary);
+    r(16, 6, 3, 1, secondary);
+    // Glowing hearth door & windows
+    r(14, 16, 2, 2, "#ffe680");
+    r(17, 16, 1, 2, "#ffd24d");
+    r(15, 22, 2, 5, "#2b2016");
+    drawOutline(ctx, 32, "#120e0b");
+  });
+}
+
+function getSeamTexture(kindName, isDeep) {
+  const key = `seam:${kindName}:${isDeep ? 1 : 0}`;
+  return getCachedSpriteTex(key, 24, (ctx) => {
+    const r = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
+    const k = String(kindName || "").toLowerCase();
+
+    let cMain = "#94a3b8";
+    let cHi = "#e2e8f0";
+    let cLo = "#475569";
+
+    if (k.includes("copper")) { cMain = "#3db8a4"; cHi = "#a7fff0"; cLo = "#1f6157"; }
+    else if (k.includes("iron")) { cMain = "#9ab0c4"; cHi = "#e8f4ff"; cLo = "#475969"; }
+    else if (k.includes("coal")) { cMain = "#3b424d"; cHi = "#f59e0b"; cLo = "#181c22"; }
+    else if (k.includes("oil")) { cMain = "#262d38"; cHi = "#6cfaff"; cLo = "#0e1218"; }
+    else if (k.includes("salt") || k.includes("brine")) { cMain = "#dbe8f0"; cHi = "#ffffff"; cLo = "#8aa5b8"; }
+    else if (k.includes("salvage")) { cMain = "#d99b38"; cHi = "#fff2a6"; cLo = "#6e4711"; }
+    else if (k.includes("clay") || k.includes("lime")) { cMain = "#c79a6b"; cHi = "#f0d4b2"; cLo = "#735332"; }
+
+    // Rock mound base
+    r(5, 16, 14, 5, "#4c4640");
+    r(7, 14, 10, 6, "#665e55");
+
+    if (k.includes("oil")) {
+      // Dark glistening derrick & pool
+      r(6, 17, 12, 4, "#151a22");
+      r(8, 18, 6, 1, cHi);
+      r(10, 6, 4, 12, "#596370");
+      r(11, 5, 2, 13, "#8b98a8");
+      r(9, 10, 6, 1, "#cbd5e1");
+    } else {
+      // Faceted crystalline / ore cluster
+      r(8, 10, 4, 8, cMain);
+      r(9, 8, 2, 4, cHi);
+      r(12, 7, 4, 11, cMain);
+      r(13, 6, 2, 6, cHi);
+      r(15, 11, 3, 7, cLo);
+      r(7, 13, 2, 5, cLo);
+      r(13, 7, 1, 2, "#ffffff");
+    }
+
+    // Gleaming Deep-Shaft Badge for Deep Veins
+    if (isDeep) {
+      r(15, 2, 7, 7, "#1a1408");
+      r(16, 3, 5, 5, "#f5b82e");
+      r(17, 4, 3, 3, "#fff6b8");
+      r(18, 5, 1, 1, "#ffffff");
+    }
+
+    drawOutline(ctx, 24, "#0d0b0a");
+  });
+}
+
+function getEntityTexture(type, primary, secondary, extra = "") {
+  const key = `ent:${type}:${primary}:${secondary}:${extra}`;
+  return getCachedSpriteTex(key, 24, (ctx) => {
+    const r = (x, y, w, h, c) => { ctx.fillStyle = c; ctx.fillRect(x, y, w, h); };
+
+    if (type === "convoy") {
+      const cargoCol = COMMODITY_COLORS[extra] || secondary || "#ffd866";
+      // Shadow
+      r(5, 19, 14, 2, "rgba(0,0,0,0.4)");
+      // Wheels
+      r(6, 17, 3, 3, "#3b2c1e");
+      r(15, 17, 3, 3, "#3b2c1e");
+      r(7, 18, 1, 1, "#b89566");
+      r(16, 18, 1, 1, "#b89566");
+      // Cart bed
+      r(5, 14, 14, 4, "#8a623c");
+      r(5, 14, 14, 1, "#b88958");
+      // Cargo pack in commodity color
+      r(7, 9, 10, 5, cargoCol);
+      r(8, 10, 4, 2, "#ffffff");
+      // Faction pennant
+      r(17, 6, 1, 8, "#e2e8f0");
+      r(18, 6, 4, 3, primary);
+      if (extra === "bullion") {
+        r(10, 6, 4, 3, "#ffe45e");
+        r(11, 6, 2, 1, "#ffffff");
+      }
+      drawOutline(ctx, 24, "#100d0b");
+      return;
+    }
+
+    if (type === "levy") {
+      // Citizen Levy / Militia banner + iron pikes + shield wall
+      r(6, 19, 12, 2, "rgba(0,0,0,0.45)");
+      // Pikes / spears
+      r(7, 4, 1, 15, "#cbd5e1");
+      r(16, 5, 1, 14, "#cbd5e1");
+      r(7, 3, 1, 2, "#ffffff");
+      r(16, 4, 1, 2, "#ffffff");
+      // Central War Banner
+      r(11, 3, 1, 16, "#e5e7eb");
+      r(12, 3, 7, 5, primary);
+      r(13, 4, 5, 2, secondary);
+      // Armored shield wall soldiers
+      r(7, 12, 4, 7, primary);
+      r(8, 10, 2, 2, "#e2c4a0");
+      r(8, 9, 2, 1, extra === "steel" ? "#e2e8f0" : "#94a3b8");
+      r(13, 12, 4, 7, primary);
+      r(14, 10, 2, 2, "#e2c4a0");
+      r(14, 9, 2, 1, extra === "steel" ? "#e2e8f0" : "#94a3b8");
+      // Shield rims
+      r(7, 14, 4, 1, secondary);
+      r(13, 14, 4, 1, secondary);
+      drawOutline(ctx, 24, "#140909");
+      return;
+    }
+
+    if (type === "supply") {
+      // Military ration supply wagon
+      r(6, 17, 3, 3, "#332519");
+      r(15, 17, 3, 3, "#332519");
+      r(6, 12, 12, 6, "#697358");
+      r(7, 10, 10, 3, "#a8b392");
+      r(10, 13, 4, 3, primary);
+      drawOutline(ctx, 24, "#100d0b");
+      return;
+    }
+
+    if (type === "scout") {
+      // Wilderness Scout with glowing amber lantern
+      r(9, 13, 6, 7, primary);
+      r(10, 9, 4, 4, "#dcb892");
+      r(9, 7, 6, 2, "#594838"); // explorer hat/hood
+      r(10, 6, 4, 1, secondary);
+      // Glowing lantern held out!
+      r(16, 11, 3, 4, "#ffcf4a");
+      r(17, 12, 1, 2, "#ffffff");
+      r(15, 10, 4, 1, "#7c6548");
+      drawOutline(ctx, 24, "#100d0b");
+      return;
+    }
+
+    if (type === "pioneer") {
+      // Covered White-Hooded Pioneer Wagon
+      r(6, 17, 3, 3, "#473322");
+      r(15, 17, 3, 3, "#473322");
+      r(5, 14, 14, 4, "#8a623c");
+      // White canvas wagon hood
+      r(6, 8, 12, 6, "#ede6d6");
+      r(7, 7, 10, 2, "#ffffff");
+      r(6, 12, 12, 2, "#cfc4ae");
+      // Faction stripe across canvas
+      r(10, 8, 3, 6, primary);
+      drawOutline(ctx, 24, "#100d0b");
+      return;
+    }
+
+    if (type === "courier") {
+      // Golden Wax-Seal Diplomatic Runner
+      r(8, 11, 8, 6, "#f7e8c8");
+      r(8, 11, 8, 1, "#ffffff");
+      r(9, 12, 6, 4, "#e6d2a8");
+      // Diagonal envelope fold
+      r(9, 12, 1, 1, "#b89f72");
+      r(14, 12, 1, 1, "#b89f72");
+      r(10, 13, 4, 1, "#b89f72");
+      // Glowing crimson/gold wax seal
+      r(11, 13, 2, 2, "#e03e36");
+      r(11, 13, 1, 1, "#ffd866");
+      // Golden wings
+      r(5, 10, 3, 2, "#f5c542");
+      r(16, 10, 3, 2, "#f5c542");
+      drawOutline(ctx, 24, "#1a1208");
+      return;
+    }
+
+    // Livestock herd (subtle small dot sprite)
+    r(8, 14, 4, 3, "#c4b69d");
+    r(13, 15, 4, 3, "#b0a288");
+    r(9, 13, 2, 1, "#ffffff");
+    drawOutline(ctx, 24, "#171410");
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 2. Three.js 3D Tilt-Shift Diorama Engine
+// ---------------------------------------------------------------------------
+class BroadcastStage3D {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: "high-performance",
+      alpha: false,
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = 1.08;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = SEASON_PRESETS.dry.sky.clone();
+    this.scene.fog = new THREE.FogExp2(SEASON_PRESETS.dry.fog.getHex(), SEASON_PRESETS.dry.fogDensity);
+
+    // Tilt-Shift Isometric Perspective Camera (FOV 34°)
+    this.camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.5, 420);
+
+    // Camera spring-damped state
+    this.cam = {
+      target: new THREE.Vector3(0, 2.2, 0),
+      goalTarget: new THREE.Vector3(0, 2.2, 0),
+      distance: 62,
+      goalDistance: 62,
+      azimuth: Math.PI * 0.25, // classic 45° isometric angle
+      goalAzimuth: Math.PI * 0.25,
+      elevation: 0.66, // ~38° tilt-shift angle
+      goalElevation: 0.66,
+      breathPhase: 0,
+      userDragging: false,
+    };
+
+    // Overview grid metadata for bilinear height sampling
+    this.gridW = 64;
+    this.gridH = 64;
+    this.worldW = 256;
+    this.worldH = 256;
+    this.elevGrid = null;
+    this.biomeGrid = null;
+    this.waterGrid = null;
+    this.terrainBuiltSig = "";
+
+    // Scene groups
+    this.terrainGroup = new THREE.Group();
+    this.roadGroup = new THREE.Group();
+    this.borderGroup = new THREE.Group();
+    this.powerGroup = new THREE.Group();
+    this.staticSpriteGroup = new THREE.Group();
+    this.dynamicSpriteGroup = new THREE.Group();
+    this.fxGroup = new THREE.Group();
+
+    this.scene.add(
+      this.terrainGroup,
+      this.roadGroup,
+      this.borderGroup,
+      this.powerGroup,
+      this.staticSpriteGroup,
+      this.dynamicSpriteGroup,
+      this.fxGroup
+    );
+
+    // Dynamic tracked entity sprites for smooth 60fps lerping
+    this.movingSprites = new Map(); // entityKey -> { sprite, curPos, targetPos, trailLine, trailPts, kind, meta }
+    this.powerPulses = [];          // { mesh, p0, p1, midY, phase, speed, isBrownout }
+    this.orderArcs = [];            // { line, head, curve, age, duration }
+    this.siegeRings = [];           // { ring, x, z, progress }
+    this.clashSparks = [];          // { points, origin, age }
+
+    // Reusable lighting & atmosphere
+    this.currentSeasonKey = "dry";
+    this._setupLights();
+    this._setupWaterAndClouds();
+    this._setupWeatherParticles();
+    this._setupMicroNoiseTexture();
+    this._setupPointerControls();
+
+    // Raycaster for PiP frustum & click interactions
+    this.raycaster = new THREE.Raycaster();
+    this.groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), -WATER_LEVEL);
+
+    window.addEventListener("resize", () => this.onResize());
+  }
+
+  _setupLights() {
+    this.hemiLight = new THREE.HemisphereLight(0xffe5be, 0x3a2b1d, 0.72);
+    this.scene.add(this.hemiLight);
+
+    this.sunLight = new THREE.DirectionalLight(0xffdfab, 2.05);
+    this.sunLight.position.copy(SEASON_PRESETS.dry.sunPos);
+    this.sunLight.castShadow = true;
+    this.sunLight.shadow.mapSize.set(2048, 2048);
+    this.sunLight.shadow.camera.near = 10;
+    this.sunLight.shadow.camera.far = 220;
+    const d = 78;
+    this.sunLight.shadow.camera.left = -d;
+    this.sunLight.shadow.camera.right = d;
+    this.sunLight.shadow.camera.top = d;
+    this.sunLight.shadow.camera.bottom = -d;
+    this.sunLight.shadow.bias = -0.0005;
+    this.scene.add(this.sunLight);
+
+    this.rimLight = new THREE.DirectionalLight(0xf0a14a, 0.55);
+    this.rimLight.position.set(-60, 32, -52);
+    this.scene.add(this.rimLight);
+  }
+
+  _setupMicroNoiseTexture() {
+    // Painterly subtle tactile micro-grain texture for the 3D terrain mesh
+    const c = document.createElement("canvas");
+    c.width = 256;
+    c.height = 256;
+    const ctx = c.getContext("2d");
+    const img = ctx.createImageData(256, 256);
+    const d = img.data;
+    let seed = 133791;
+    const rnd = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 4294967296;
+    };
+    for (let i = 0; i < 256 * 256; i++) {
+      const n = 232 + Math.floor((rnd() - 0.5) * 32);
+      d[i * 4] = n;
+      d[i * 4 + 1] = n;
+      d[i * 4 + 2] = n;
+      d[i * 4 + 3] = 255;
+    }
+    ctx.putImageData(img, 0, 0);
+
+    this.terrainGrainTex = new THREE.CanvasTexture(c);
+    this.terrainGrainTex.wrapS = THREE.RepeatWrapping;
+    this.terrainGrainTex.wrapT = THREE.RepeatWrapping;
+    this.terrainGrainTex.repeat.set(14, 14);
+    this.terrainGrainTex.colorSpace = THREE.SRGBColorSpace;
+  }
+
+  _setupWaterAndClouds() {
+    // Shimmering water ripple canvas texture
+    const wc = document.createElement("canvas");
+    wc.width = 256;
+    wc.height = 256;
+    const wctx = wc.getContext("2d");
+    wctx.fillStyle = "#1c6f82";
+    wctx.fillRect(0, 0, 256, 256);
+    for (let y = 0; y < 256; y += 4) {
+      for (let x = 0; x < 256; x += 8) {
+        const wave = Math.sin(x * 0.14 + y * 0.08) * 0.5 + 0.5;
+        wctx.fillStyle = wave > 0.65 ? "rgba(180,248,255,0.22)" : "rgba(10,36,48,0.16)";
+        wctx.fillRect(x, y, 6, 2);
+      }
+    }
+    this.waterTex = new THREE.CanvasTexture(wc);
+    this.waterTex.wrapS = THREE.RepeatWrapping;
+    this.waterTex.wrapT = THREE.RepeatWrapping;
+    this.waterTex.repeat.set(16, 16);
+
+    const waterGeo = new THREE.PlaneGeometry(WORLD_SIZE - 0.2, WORLD_SIZE - 0.2, 1, 1);
+    waterGeo.rotateX(-Math.PI / 2);
+    this.waterMat = new THREE.MeshStandardMaterial({
+      color: 0x228299,
+      map: this.waterTex,
+      roughness: 0.2,
+      metalness: 0.28,
+      transparent: true,
+      opacity: 0.82,
+    });
+    this.waterMesh = new THREE.Mesh(waterGeo, this.waterMat);
+    this.waterMesh.position.y = WATER_LEVEL;
+    this.waterMesh.receiveShadow = true;
+    this.scene.add(this.waterMesh);
+
+    // Drifting translucent cloud shadows above the terrain
+    const cc = document.createElement("canvas");
+    cc.width = 512;
+    cc.height = 512;
+    const cctx = cc.getContext("2d");
+    cctx.clearRect(0, 0, 512, 512);
+    const blobs = [
+      [110, 120, 88], [160, 140, 72], [360, 95, 96], [405, 130, 68],
+      [220, 320, 110], [285, 345, 76], [90, 410, 82], [415, 390, 92],
+    ];
+    for (const [bx, by, br] of blobs) {
+      const grad = cctx.createRadialGradient(bx, by, br * 0.15, bx, by, br);
+      grad.addColorStop(0, "rgba(7, 11, 16, 0.34)");
+      grad.addColorStop(0.65, "rgba(7, 11, 16, 0.14)");
+      grad.addColorStop(1, "rgba(7, 11, 16, 0)");
+      cctx.fillStyle = grad;
+      cctx.beginPath();
+      cctx.arc(bx, by, br, 0, Math.PI * 2);
+      cctx.fill();
+    }
+    this.cloudTex = new THREE.CanvasTexture(cc);
+    this.cloudTex.wrapS = THREE.RepeatWrapping;
+    this.cloudTex.wrapT = THREE.RepeatWrapping;
+    this.cloudTex.repeat.set(2.2, 2.2);
+
+    const cloudGeo = new THREE.PlaneGeometry(WORLD_SIZE * 1.12, WORLD_SIZE * 1.12);
+    cloudGeo.rotateX(-Math.PI / 2);
+    const cloudMat = new THREE.MeshBasicMaterial({
+      map: this.cloudTex,
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    this.cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
+    this.cloudMesh.position.y = 14.5;
+    this.scene.add(this.cloudMesh);
+  }
+
+  _setupWeatherParticles() {
+    const count = 340;
+    const positions = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = (Math.random() - 0.5) * WORLD_SIZE * 1.15;
+      positions[i * 3 + 1] = 2 + Math.random() * 22;
+      positions[i * 3 + 2] = (Math.random() - 0.5) * WORLD_SIZE * 1.15;
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+
+    // Soft glowing circular mote sprite
+    const pc = document.createElement("canvas");
+    pc.width = 16;
+    pc.height = 16;
+    const pctx = pc.getContext("2d");
+    const grad = pctx.createRadialGradient(8, 8, 1, 8, 8, 8);
+    grad.addColorStop(0, "rgba(255,255,255,1)");
+    grad.addColorStop(0.45, "rgba(255,255,255,0.6)");
+    grad.addColorStop(1, "rgba(255,255,255,0)");
+    pctx.fillStyle = grad;
+    pctx.fillRect(0, 0, 16, 16);
+    const ptex = new THREE.CanvasTexture(pc);
+
+    this.weatherMat = new THREE.PointsMaterial({
+      color: SEASON_PRESETS.dry.particleColor,
+      map: ptex,
+      size: 0.85,
+      transparent: true,
+      opacity: SEASON_PRESETS.dry.particleOpacity,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.weatherPoints = new THREE.Points(geo, this.weatherMat);
+    this.scene.add(this.weatherPoints);
+  }
+
+  _setupPointerControls() {
+    let dragging = false;
+    let mode = "pan"; // "pan" | "orbit"
+    let lastX = 0;
+    let lastY = 0;
+
+    this.canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+    this.canvas.addEventListener("pointerdown", (e) => {
+      dragging = true;
+      this.cam.userDragging = true;
+      mode = (e.button === 2 || e.shiftKey) ? "orbit" : "pan";
+      lastX = e.clientX;
+      lastY = e.clientY;
+      this.canvas.setPointerCapture(e.pointerId);
+    });
+
+    this.canvas.addEventListener("pointermove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      if (Math.abs(dx) + Math.abs(dy) > 1 && director.auto) {
+        director.setAuto(false);
+      }
+
+      if (mode === "orbit") {
+        this.cam.goalAzimuth -= dx * 0.0065;
+        this.cam.goalElevation = clamp(this.cam.goalElevation + dy * 0.005, 0.34, 1.28);
+      } else {
+        const panScale = this.cam.goalDistance * 0.00145;
+        const cosA = Math.cos(this.cam.azimuth);
+        const sinA = Math.sin(this.cam.azimuth);
+        // Screen right vector in XZ plane: (cosA, -sinA), forward: (-sinA, -cosA)
+        this.cam.goalTarget.x -= (dx * cosA + dy * sinA) * panScale;
+        this.cam.goalTarget.z -= (-dx * sinA + dy * cosA) * panScale;
+        const lim = WORLD_SIZE * 0.5;
+        this.cam.goalTarget.x = clamp(this.cam.goalTarget.x, -lim, lim);
+        this.cam.goalTarget.z = clamp(this.cam.goalTarget.z, -lim, lim);
+      }
+    });
+
+    const endDrag = () => {
+      dragging = false;
+      this.cam.userDragging = false;
+    };
+    this.canvas.addEventListener("pointerup", endDrag);
+    this.canvas.addEventListener("pointercancel", endDrag);
+
+    this.canvas.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      if (director.auto) director.setAuto(false);
+      this.cam.goalDistance = clamp(this.cam.goalDistance * (1 + Math.sign(e.deltaY) * 0.09), 16, 138);
+    }, { passive: false });
+  }
+
+  onResize() {
+    this.camera.aspect = window.innerWidth / window.innerHeight;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setSize(window.innerWidth, window.innerHeight);
+  }
+
+  // Convert tile coordinates (0..256) to 3D world XZ
+  tileToWorld(tx, ty) {
+    const wx = ((Number(tx) || 0) / this.worldW - 0.5) * WORLD_SIZE;
+    const wz = ((Number(ty) || 0) / this.worldH - 0.5) * WORLD_SIZE;
+    return [wx, wz];
+  }
+
+  worldToTile(wx, wz) {
+    const tx = clamp((wx / WORLD_SIZE + 0.5) * this.worldW, 0, this.worldW);
+    const ty = clamp((wz / WORLD_SIZE + 0.5) * this.worldH, 0, this.worldH);
+    return [tx, ty];
+  }
+
+  // Smooth bilinear heightfield sampler directly from overview grid
+  sampleHeight(tx, ty) {
+    if (!this.elevGrid || !this.gridW || !this.gridH) return 2.2;
+    const gx = clamp((tx / this.worldW) * (this.gridW - 1), 0, this.gridW - 1);
+    const gy = clamp((ty / this.worldH) * (this.gridH - 1), 0, this.gridH - 1);
+    const x0 = Math.floor(gx);
+    const y0 = Math.floor(gy);
+    const x1 = Math.min(this.gridW - 1, x0 + 1);
+    const y1 = Math.min(this.gridH - 1, y0 + 1);
+    const fx = gx - x0;
+    const fy = gy - y0;
+
+    const hAt = (ix, iy) => {
+      const idx = iy * this.gridW + ix;
+      const e = (this.elevGrid[idx] ?? 96) / 255;
+      const b = this.biomeGrid ? this.biomeGrid[idx] : 1;
+      const w = this.waterGrid ? this.waterGrid[idx] : 0;
+      let h = e * ELEV_SCALE;
+      if (b === 0) {
+        // Carve gleaming river canyon below water level (only actual BIOME_RIVER_WATER, not soil moisture!)
+        h = Math.min(h, WATER_LEVEL - 0.65 - (w / 255) * 0.45);
+      } else if (b === 4) {
+        // Lift Ironspine highland stone into dramatic alpine ridges
+        h = h * 1.24 + Math.max(0, e - 0.55) * 5.2;
+      } else if (b === 5) {
+        // Slightly sunken alkali / ochre salt basin
+        h = Math.max(WATER_LEVEL + 0.28, h * 0.86);
+      } else {
+        h = Math.max(WATER_LEVEL + 0.22, h);
+      }
+      return h;
+    };
+
+    const h00 = hAt(x0, y0);
+    const h10 = hAt(x1, y0);
+    const h01 = hAt(x0, y1);
+    const h11 = hAt(x1, y1);
+    return lerp(lerp(h00, h10, fx), lerp(h01, h11, fx), fy);
+  }
+
+  sampleBiome(tx, ty) {
+    if (!this.biomeGrid) return 1;
+    const ix = clamp(Math.floor((tx / this.worldW) * this.gridW), 0, this.gridW - 1);
+    const iy = clamp(Math.floor((ty / this.worldH) * this.gridH), 0, this.gridH - 1);
+    return this.biomeGrid[iy * this.gridW + ix] ?? 1;
+  }
+
+  sampleWater(tx, ty) {
+    if (!this.waterGrid) return 0;
+    const ix = clamp(Math.floor((tx / this.worldW) * this.gridW), 0, this.gridW - 1);
+    const iy = clamp(Math.floor((ty / this.worldH) * this.gridH), 0, this.gridH - 1);
+    return this.waterGrid[iy * this.gridW + ix] ?? 0;
+  }
+
+  // Build / rebuild the sculpted 3D terrain mesh + dark basalt geological cutaway skirt
+  rebuildTerrain(ov) {
+    if (!ov || !Array.isArray(ov.elevation) || !ov.grid_w || !ov.grid_h) return;
+    this.gridW = ov.grid_w;
+    this.gridH = ov.grid_h;
+    this.worldW = ov.width || 256;
+    this.worldH = ov.height || 256;
+    this.elevGrid = ov.elevation;
+    this.biomeGrid = ov.biome || [];
+    this.waterGrid = ov.water || [];
+
+    // Rebuild full terrain geometry only when world dims/owner hash change meaningfully
+    const ownerSample = (ov.owner_actor || []).filter((_, i) => i % 17 === 0).join(",");
+    const sig = `${this.gridW}x${this.gridH}:${ov.elevation[0]}:${ov.elevation[ov.elevation.length - 1]}:${ownerSample}`;
+    if (sig === this.terrainBuiltSig) return;
+    this.terrainBuiltSig = sig;
+
+    this._clearGroup(this.terrainGroup);
+
+    const geo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, TERRAIN_SEG, TERRAIN_SEG);
+    geo.rotateX(-Math.PI / 2);
+
+    const pos = geo.attributes.position;
+    const vertCount = pos.count;
+    const colors = new Float32Array(vertCount * 3);
+    const ownerGrid = ov.owner_actor || [];
+
+    for (let i = 0; i < vertCount; i++) {
+      const wx = pos.getX(i);
+      const wz = pos.getZ(i);
+      const [tx, ty] = this.worldToTile(wx, wz);
+      const h = this.sampleHeight(tx, ty);
+      pos.setY(i, h);
+
+      // Compute smooth biome blend across 4 neighbor samples
+      const gx = clamp((tx / this.worldW) * (this.gridW - 1), 0, this.gridW - 1);
+      const gy = clamp((ty / this.worldH) * (this.gridH - 1), 0, this.gridH - 1);
+      const x0 = Math.floor(gx);
+      const y0 = Math.floor(gy);
+      const x1 = Math.min(this.gridW - 1, x0 + 1);
+      const y1 = Math.min(this.gridH - 1, y0 + 1);
+      const fx = gx - x0;
+      const fy = gy - y0;
+
+      const c00 = BIOME_COLORS[this.biomeGrid[y0 * this.gridW + x0]] || BIOME_COLORS[1];
+      const c10 = BIOME_COLORS[this.biomeGrid[y0 * this.gridW + x1]] || BIOME_COLORS[1];
+      const c01 = BIOME_COLORS[this.biomeGrid[y1 * this.gridW + x0]] || BIOME_COLORS[1];
+      const c11 = BIOME_COLORS[this.biomeGrid[y1 * this.gridW + x1]] || BIOME_COLORS[1];
+
+      let r = lerp(lerp(c00[0], c10[0], fx), lerp(c01[0], c11[0], fx), fy);
+      let g = lerp(lerp(c00[1], c10[1], fx), lerp(c01[1], c11[1], fx), fy);
+      let b = lerp(lerp(c00[2], c10[2], fx), lerp(c01[2], c11[2], fx), fy);
+
+      // Subtle elevation & snow-dusted alpine peaks!
+      if (h > 8.6) {
+        const snowT = clamp((h - 8.6) / 3.4, 0, 0.92);
+        r = lerp(r, 0.93, snowT);
+        g = lerp(g, 0.96, snowT);
+        b = lerp(b, 0.99, snowT);
+      } else if (h > 5.8) {
+        const rockT = clamp((h - 5.8) / 3.0, 0, 0.35);
+        r = lerp(r, 0.56, rockT);
+        g = lerp(g, 0.58, rockT);
+        b = lerp(b, 0.62, rockT);
+      } else if (h < WATER_LEVEL + 0.45 && h >= WATER_LEVEL - 0.1) {
+        // Warm sandy riverbanks
+        r = lerp(r, 0.68, 0.25);
+        g = lerp(g, 0.64, 0.22);
+        b = lerp(b, 0.48, 0.22);
+      }
+
+      // Very subtle territory wash so faction control reads naturally on the diorama
+      const ownerId = ownerGrid[y0 * this.gridW + x0];
+      if (ownerId && ownerId > 0) {
+        const actor = state.actorMap.get(normId(ownerId));
+        const her = getFactionHeraldry(actor || ownerId);
+        const [fr, fg, fb] = hexToRgbArr(her.primary);
+        r = lerp(r, fr / 255, 0.14);
+        g = lerp(g, fg / 255, 0.14);
+        b = lerp(b, fb / 255, 0.14);
+      }
+
+      // Deterministic painterly micro-variation
+      const vHash = Math.sin(wx * 0.47 + wz * 0.63) * 0.03;
+      colors[i * 3] = clamp(r + vHash, 0, 1);
+      colors[i * 3 + 1] = clamp(g + vHash, 0, 1);
+      colors[i * 3 + 2] = clamp(b + vHash * 0.7, 0, 1);
+    }
+
+    geo.setAttribute("color", new THREE.BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+
+    const terrainMat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      map: this.terrainGrainTex,
+      roughness: 0.87,
+      metalness: 0.04,
+    });
+    const terrainMesh = new THREE.Mesh(geo, terrainMat);
+    terrainMesh.receiveShadow = true;
+    terrainMesh.castShadow = true;
+    this.terrainGroup.add(terrainMesh);
+
+    // Dark Basalt Geological Cutaway Skirt Walls around all 4 edges!
+    const skirtMesh = this._buildGeologicalSkirt(pos, TERRAIN_SEG + 1);
+    this.terrainGroup.add(skirtMesh);
+
+    // Subtle dark obsidian diorama pedestal base below skirt
+    const baseGeo = new THREE.BoxGeometry(WORLD_SIZE + 0.4, 0.9, WORLD_SIZE + 0.4);
+    const baseMat = new THREE.MeshStandardMaterial({ color: 0x0b0d12, roughness: 0.9, metalness: 0.15 });
+    const baseMesh = new THREE.Mesh(baseGeo, baseMat);
+    baseMesh.position.y = SKIRT_BOTTOM - 0.45;
+    this.terrainGroup.add(baseMesh);
+  }
+
+  _buildGeologicalSkirt(terrainPos, stride) {
+    const positions = [];
+    const colors = [];
+
+    const addEdgeStrip = (indices) => {
+      for (let k = 0; k < indices.length - 1; k++) {
+        const i0 = indices[k];
+        const i1 = indices[k + 1];
+        const x0 = terrainPos.getX(i0);
+        const y0 = terrainPos.getY(i0);
+        const z0 = terrainPos.getZ(i0);
+        const x1 = terrainPos.getX(i1);
+        const y1 = terrainPos.getY(i1);
+        const z1 = terrainPos.getZ(i1);
+
+        // Upper topsoil lip -> lower dark basalt bedrock
+        const topCol = [0.22, 0.21, 0.20];
+        const botCol = [0.06, 0.07, 0.09];
+
+        // Two triangles forming quad
+        positions.push(
+          x0, y0, z0,
+          x1, y1, z1,
+          x0, SKIRT_BOTTOM, z0,
+          x1, y1, z1,
+          x1, SKIRT_BOTTOM, z1,
+          x0, SKIRT_BOTTOM, z0
+        );
+        colors.push(
+          ...topCol, ...topCol, ...botCol,
+          ...topCol, ...botCol, ...botCol
+        );
+      }
+    };
+
+    const topEdge = [];
+    const bottomEdge = [];
+    const leftEdge = [];
+    const rightEdge = [];
+    for (let i = 0; i < stride; i++) {
+      topEdge.push(i);
+      bottomEdge.push((stride - 1) * stride + (stride - 1 - i));
+      rightEdge.push(i * stride + (stride - 1));
+      leftEdge.push((stride - 1 - i) * stride);
+    }
+
+    addEdgeStrip(topEdge);
+    addEdgeStrip(rightEdge);
+    addEdgeStrip(bottomEdge);
+    addEdgeStrip(leftEdge);
+
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute("color", new THREE.Float32BufferAttribute(colors, 3));
+    geo.computeVertexNormals();
+    const mat = new THREE.MeshStandardMaterial({
+      vertexColors: true,
+      roughness: 0.94,
+      metalness: 0.06,
+      side: THREE.DoubleSide,
+    });
+    return new THREE.Mesh(geo, mat);
+  }
+
+  // Build 3D Draped Roads & Bridges from overview.corridors
+  rebuildRoadsAndBridges(ov) {
+    this._clearGroup(this.roadGroup);
+    if (!ov || !Array.isArray(ov.corridors)) return;
+
+    const roadMat = new THREE.LineBasicMaterial({
+      color: 0xd4b986,
+      transparent: true,
+      opacity: 0.78,
+    });
+    const bridgeMat = new THREE.MeshStandardMaterial({
+      color: 0x9c764c,
+      roughness: 0.85,
+    });
+    const bridgeGeo = new THREE.BoxGeometry(0.95, 0.24, 0.95);
+
+    for (const cor of ov.corridors) {
+      const pts = cor.points;
+      if (!Array.isArray(pts) || pts.length < 2) continue;
+      const linePts = [];
+      for (const [tx, ty] of pts) {
+        const [wx, wz] = this.tileToWorld(tx, ty);
+        const isRiver = this.sampleBiome(tx, ty) === 0;
+        const wy = isRiver ? WATER_LEVEL + 0.34 : this.sampleHeight(tx, ty) + 0.18;
+        linePts.push(new THREE.Vector3(wx, wy, wz));
+
+        if (isRiver) {
+          const b = new THREE.Mesh(bridgeGeo, bridgeMat);
+          b.position.set(wx, WATER_LEVEL + 0.22, wz);
+          b.castShadow = true;
+          this.roadGroup.add(b);
+        }
+      }
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
+      this.roadGroup.add(new THREE.Line(lineGeo, roadMat));
+    }
+  }
+
+  // Build crisp glowing Faction Territory Border Rings draped on the 3D terrain
+  rebuildTerritoryBorders(ov) {
+    this._clearGroup(this.borderGroup);
+    if (!ov) return;
+
+    const addDrapedRing = (tx, ty, radiusTiles, colorHex, opacity = 0.72, lift = 0.22) => {
+      const segs = 36;
+      const pts = [];
+      for (let i = 0; i <= segs; i++) {
+        const ang = (i / segs) * Math.PI * 2;
+        const rx = clamp(tx + Math.cos(ang) * radiusTiles, 0, this.worldW);
+        const ry = clamp(ty + Math.sin(ang) * radiusTiles, 0, this.worldH);
+        const [wx, wz] = this.tileToWorld(rx, ry);
+        const wy = Math.max(WATER_LEVEL + 0.14, this.sampleHeight(rx, ry) + lift);
+        pts.push(new THREE.Vector3(wx, wy, wz));
+      }
+      const geo = new THREE.BufferGeometry().setFromPoints(pts);
+      const mat = new THREE.LineBasicMaterial({
+        color: new THREE.Color(colorHex),
+        transparent: true,
+        opacity,
+      });
+      this.borderGroup.add(new THREE.Line(geo, mat));
+    };
+
+    for (const s of ov.settlements || []) {
+      if (s.abandoned) continue;
+      if (s.controller_actor == null) continue;
+      const actor = state.actorMap.get(normId(s.controller_actor));
+      const her = getFactionHeraldry(actor || s.controller_actor, null, s.controller_name);
+      const rTiles = Math.max(8, Number(s.radius) || 12);
+      addDrapedRing(s.x, s.y, rTiles, her.primary, 0.72, 0.24);
+    }
+
+    for (const lc of ov.land_claims || []) {
+      const actor = state.actorMap.get(normId(lc.actor_id));
+      const her = getFactionHeraldry(actor || lc.actor_id, null, lc.actor_name);
+      const col = lc.is_contested ? "#ef4444" : her.secondary;
+      addDrapedRing(lc.x, lc.y, Math.max(5, Number(lc.radius) || 8), col, lc.is_contested ? 0.92 : 0.48, 0.28);
+    }
+
+    for (const bd of ov.border_disputes || []) {
+      addDrapedRing(bd.x, bd.y, 7, "#ef4444", 0.9, 0.34);
+    }
+  }
+
+  // Build glowing 3D catenary Power Grid lines + animated energy pulse particles
+  rebuildPowerGrids(ov, tech) {
+    this._clearGroup(this.powerGroup);
+    this.powerPulses = [];
+
+    const gridEntries = [];
+    if (tech && Array.isArray(tech.power_grids) && tech.power_grids.length > 0) {
+      for (const g of tech.power_grids) {
+        const isBrownout = Boolean(
+          g.brownout === true || (g.generated_watts > 0 && g.consumed_watts > g.generated_watts)
+        );
+        for (const link of g.links || []) {
+          if (Array.isArray(link) && link.length >= 4) {
+            gridEntries.push({ link, isBrownout });
+          }
+        }
+      }
+    } else if (ov && Array.isArray(ov.power_links)) {
+      for (const link of ov.power_links) {
+        if (Array.isArray(link) && link.length >= 4) {
+          gridEntries.push({ link, isBrownout: false });
+        }
+      }
+    }
+
+    const pulseGeo = new THREE.SphereGeometry(0.24, 6, 6);
+
+    for (const { link, isBrownout } of gridEntries) {
+      const [x0, y0, x1, y1] = link;
+      const [wx0, wz0] = this.tileToWorld(x0, y0);
+      const [wx1, wz1] = this.tileToWorld(x1, y1);
+      const wy0 = this.sampleHeight(x0, y0) + 1.5;
+      const wy1 = this.sampleHeight(x1, y1) + 1.5;
+
+      // Catenary arc points
+      const pts = [];
+      const steps = 12;
+      for (let i = 0; i <= steps; i++) {
+        const t = i / steps;
+        const px = lerp(wx0, wx1, t);
+        const pz = lerp(wz0, wz1, t);
+        const sag = Math.sin(t * Math.PI) * 0.75;
+        const py = lerp(wy0, wy1, t) + sag;
+        pts.push(new THREE.Vector3(px, py, pz));
+      }
+
+      const colorHex = isBrownout ? 0xf59e0b : 0x6cfaff;
+      const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+      const lineMat = new THREE.LineBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: isBrownout ? 0.8 : 0.88,
+      });
+      const line = new THREE.Line(lineGeo, lineMat);
+      line.userData.isBrownout = isBrownout;
+      this.powerGroup.add(line);
+
+      // Animated traveling energy pulse orb along the power catenary
+      const pMat = new THREE.MeshBasicMaterial({ color: colorHex });
+      const pulse = new THREE.Mesh(pulseGeo, pMat);
+      this.powerGroup.add(pulse);
+      this.powerPulses.push({
+        mesh: pulse,
+        line,
+        p0: new THREE.Vector3(wx0, wy0, wz0),
+        p1: new THREE.Vector3(wx1, wy1, wz1),
+        phase: Math.random(),
+        speed: isBrownout ? 0.32 : 0.62,
+        isBrownout,
+      });
+    }
+  }
+
+  // Rebuild static HD-2D billboarded sprites: Settlements, Resource Seams, Active Siege Rings
+  rebuildStaticSprites(ov, conflict) {
+    this._clearGroup(this.staticSpriteGroup);
+    this.siegeRings = [];
+    if (!ov) return;
+
+    // 1. Settlements
+    for (const s of ov.settlements || []) {
+      const rid = normId(s.region_id);
+      const aid = normId(s.controller_actor);
+      const actor = aid ? state.actorMap.get(aid) : null;
+      const her = getFactionHeraldry(actor || s.controller_actor, null, s.controller_name);
+      const isAbandoned = Boolean(s.abandoned === true || (s.pop_total === 0 && !s.controller_actor));
+      const cap = aid ? state.capitalByActor.get(aid) : null;
+      const isCapital = !isAbandoned && Boolean(
+        s.is_capital || (cap && normId(cap.region_id) === rid)
+      );
+      const isFob = !isAbandoned && !isCapital && Boolean(
+        s.kind === "fob" || s.kind === "outpost" || /\b(fob|outpost|fort|watch)\b/i.test(s.name || "")
+      );
+
+      const kind = isAbandoned ? "ruin" : isCapital ? "capital" : isFob ? "fob" : "town";
+      const tex = getSettlementTexture(kind, her.primary, her.secondary, her.dark);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
+      const sp = new THREE.Sprite(mat);
+      const scale = kind === "capital" ? 5.6 : kind === "ruin" ? 3.8 : 4.4;
+      sp.scale.set(scale, scale, 1);
+
+      const [wx, wz] = this.tileToWorld(s.x, s.y);
+      const wy = Math.max(WATER_LEVEL + 0.25, this.sampleHeight(s.x, s.y));
+      sp.position.set(wx, wy + scale * 0.44, wz);
+      this.staticSpriteGroup.add(sp);
+
+      // Subtle glowing beacon pillar for Capitals
+      if (kind === "capital") {
+        const ringGeo = new THREE.RingGeometry(1.1, 1.55, 24);
+        ringGeo.rotateX(-Math.PI / 2);
+        const ringMat = new THREE.MeshBasicMaterial({
+          color: new THREE.Color(her.secondary),
+          transparent: true,
+          opacity: 0.65,
+          side: THREE.DoubleSide,
+        });
+        const ring = new THREE.Mesh(ringGeo, ringMat);
+        ring.position.set(wx, wy + 0.16, wz);
+        this.staticSpriteGroup.add(ring);
+      }
+    }
+
+    // 2. Resource Seams
+    for (const seam of ov.seams || []) {
+      const isDeep = Boolean((seam.deep_prospects || 0) > 0 || /^deep\b/i.test(seam.name || ""));
+      const tex = getSeamTexture(seam.kind_name || seam.name, isDeep);
+      const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
+      const sp = new THREE.Sprite(mat);
+      const scale = isDeep ? 3.0 : 2.35;
+      sp.scale.set(scale, scale, 1);
+      const [wx, wz] = this.tileToWorld(seam.x, seam.y);
+      const wy = Math.max(WATER_LEVEL + 0.2, this.sampleHeight(seam.x, seam.y));
+      sp.position.set(wx, wy + scale * 0.42, wz);
+      this.staticSpriteGroup.add(sp);
+    }
+
+    // 3. Pulsing 3D Siege Progress Rings around any besieged settlement
+    const sieges = collectActiveSieges(ov, conflict);
+    for (const sg of sieges) {
+      const [wx, wz] = this.tileToWorld(sg.x, sg.y);
+      const wy = Math.max(WATER_LEVEL + 0.3, this.sampleHeight(sg.x, sg.y)) + 0.35;
+      const ringGeo = new THREE.RingGeometry(2.6, 3.35, 32);
+      ringGeo.rotateX(-Math.PI / 2);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0xef4444,
+        transparent: true,
+        opacity: 0.85,
+        side: THREE.DoubleSide,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(wx, wy, wz);
+      this.staticSpriteGroup.add(ring);
+      this.siegeRings.push({ ring, wx, wy, wz, progress: sg.progressPct });
+    }
+  }
+
+  // Sync smooth 60fps interpolated moving entities (convoys, levies, scouts, pioneers, couriers, herds)
+  syncMovingEntities(ov, world) {
+    if (!ov) return;
+    const activeKeys = new Set();
+
+    const upsert = (key, tx, ty, type, actorId, scale, extra = "", trailColor = null, dashed = false) => {
+      activeKeys.add(key);
+      const [wx, wz] = this.tileToWorld(tx, ty);
+      const wy = Math.max(WATER_LEVEL + 0.25, this.sampleHeight(tx, ty)) + scale * 0.42;
+
+      let entry = this.movingSprites.get(key);
+      if (!entry) {
+        const actor = actorId != null ? state.actorMap.get(normId(actorId)) : null;
+        const her = getFactionHeraldry(actor || actorId);
+        const tex = getEntityTexture(type, her.primary, her.secondary, extra);
+        const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
+        const sprite = new THREE.Sprite(mat);
+        sprite.scale.set(scale, scale, 1);
+        sprite.position.set(wx, wy, wz);
+        this.dynamicSpriteGroup.add(sprite);
+
+        let trailLine = null;
+        const trailPts = [new THREE.Vector3(wx, wy - scale * 0.28, wz)];
+        if (trailColor) {
+          const tGeo = new THREE.BufferGeometry().setFromPoints(trailPts);
+          const tMat = dashed
+            ? new THREE.LineDashedMaterial({ color: trailColor, dashSize: 0.65, gapSize: 0.45, transparent: true, opacity: 0.82 })
+            : new THREE.LineBasicMaterial({ color: trailColor, transparent: true, opacity: 0.52 });
+          trailLine = new THREE.Line(tGeo, tMat);
+          this.dynamicSpriteGroup.add(trailLine);
+        }
+
+        entry = {
+          sprite,
+          curPos: new THREE.Vector3(wx, wy, wz),
+          targetPos: new THREE.Vector3(wx, wy, wz),
+          trailLine,
+          trailPts,
+          dashed,
+          type,
+          bobPhase: Math.random() * Math.PI * 2,
+        };
+        this.movingSprites.set(key, entry);
+      } else {
+        entry.targetPos.set(wx, wy, wz);
+      }
+    };
+
+    // Trade Convoys
+    for (const cv of ov.trade_convoys || []) {
+      const extra = cv.is_bullion_settlement ? "bullion" : (cv.commodity || "");
+      upsert(`convoy:${cv.id}`, cv.x, cv.y, "convoy", cv.seller_actor_id, 2.35, extra, 0xf2c649, false);
+    }
+
+    // Citizen Levies & Militias
+    for (const lv of ov.levies || []) {
+      upsert(`levy:${lv.id}`, lv.x, lv.y, "levy", lv.actor_id, 2.95, lv.gear_tier || "", 0xef4444, false);
+      if (lv.status === "engaging" || lv.status === "sieging" || lv.status === "clashing") {
+        const [wx, wz] = this.tileToWorld(lv.x, lv.y);
+        const wy = Math.max(WATER_LEVEL + 0.3, this.sampleHeight(lv.x, lv.y)) + 1.0;
+        this.spawnClashSpark(wx, wy, wz);
+      }
+    }
+
+    // Supply Trains
+    for (const st of ov.supply_trains || []) {
+      upsert(`supply:${st.id}`, st.x, st.y, "supply", st.actor_id, 2.0, "", null, false);
+    }
+
+    // Wilderness Scouts
+    for (const sp of ov.scouts || []) {
+      upsert(`scout:${sp.id}`, sp.x, sp.y, "scout", sp.actor_id, 2.25, "", 0xf5d07a, true);
+    }
+
+    // Pioneer Convoys
+    for (const pc of ov.pioneer_convoys || []) {
+      upsert(`pioneer:${pc.id}`, pc.x, pc.y, "pioneer", pc.actor_id, 2.65, "", 0xa7f3d0, true);
+    }
+
+    // Overland Diplomatic Couriers (prefer overview.couriers if present, fallback to world.couriers)
+    const couriers = collectOverlandCouriers(ov, world);
+    for (const cr of couriers) {
+      upsert(`courier:${cr.id}`, cr.x, cr.y, "courier", cr.senderActorId, 2.2, "", 0xffd56b, true);
+    }
+
+    // Peaceful Herds (capped at 18 so scene stays crisp & legible)
+    for (const h of (ov.herds || []).slice(0, 18)) {
+      upsert(`herd:${h.id}`, h.x, h.y, "herd", null, 1.55, "", null, false);
+    }
+
+    // Prune departed entities
+    for (const [key, entry] of this.movingSprites.entries()) {
+      if (!activeKeys.has(key)) {
+        this.dynamicSpriteGroup.remove(entry.sprite);
+        entry.sprite.material.dispose();
+        if (entry.trailLine) {
+          this.dynamicSpriteGroup.remove(entry.trailLine);
+          entry.trailLine.geometry.dispose();
+          entry.trailLine.material.dispose();
+        }
+        this.movingSprites.delete(key);
+      }
+    }
+  }
+
+  // Launch a brief luminous parabolic 3D Order Arc from a capital to a target tile
+  launchOrderArc(fromTx, fromTy, toTx, toTy, colorHex = "#6cfaff") {
+    const [x0, z0] = this.tileToWorld(fromTx, fromTy);
+    const [x1, z1] = this.tileToWorld(toTx, toTy);
+    const y0 = Math.max(WATER_LEVEL + 0.5, this.sampleHeight(fromTx, fromTy)) + 2.2;
+    const y1 = Math.max(WATER_LEVEL + 0.5, this.sampleHeight(toTx, toTy)) + 1.8;
+    const dist = Math.hypot(x1 - x0, z1 - z0);
+    if (dist < 1.5) return;
+
+    const mid = new THREE.Vector3((x0 + x1) * 0.5, Math.max(y0, y1) + Math.min(18, 4.5 + dist * 0.28), (z0 + z1) * 0.5);
+    const curve = new THREE.QuadraticBezierCurve3(
+      new THREE.Vector3(x0, y0, z0),
+      mid,
+      new THREE.Vector3(x1, y1, z1)
+    );
+
+    const pts = curve.getPoints(28);
+    const lineGeo = new THREE.BufferGeometry().setFromPoints(pts);
+    const lineMat = new THREE.LineBasicMaterial({
+      color: new THREE.Color(colorHex),
+      transparent: true,
+      opacity: 0.9,
+    });
+    const line = new THREE.Line(lineGeo, lineMat);
+
+    const headGeo = new THREE.SphereGeometry(0.42, 8, 8);
+    const headMat = new THREE.MeshBasicMaterial({ color: new THREE.Color(colorHex), transparent: true, opacity: 1 });
+    const head = new THREE.Mesh(headGeo, headMat);
+    head.position.set(x0, y0, z0);
+
+    this.fxGroup.add(line, head);
+    this.orderArcs.push({ line, head, curve, age: 0, duration: 2.9 });
+  }
+
+  spawnClashSpark(wx, wy, wz) {
+    if (this.clashSparks.length > 14) return;
+    const count = 12;
+    const positions = new Float32Array(count * 3);
+    const velocities = [];
+    for (let i = 0; i < count; i++) {
+      positions[i * 3] = wx;
+      positions[i * 3 + 1] = wy;
+      positions[i * 3 + 2] = wz;
+      const ang = Math.random() * Math.PI * 2;
+      const spd = 1.2 + Math.random() * 2.4;
+      velocities.push([Math.cos(ang) * spd, 1.5 + Math.random() * 2.5, Math.sin(ang) * spd]);
+    }
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+    const mat = new THREE.PointsMaterial({
+      color: 0xffa834,
+      size: 0.65,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
+    const points = new THREE.Points(geo, mat);
+    this.fxGroup.add(points);
+    this.clashSparks.push({ points, velocities, age: 0, duration: 0.95 });
+  }
+
+  setSeason(rawSeason) {
+    this.currentSeasonKey = normalizeSeason(rawSeason);
+  }
+
+  focusTile(tx, ty, distance = 36, elevation = 0.64, azimuthOffset = null) {
+    const [wx, wz] = this.tileToWorld(tx, ty);
+    const wy = Math.max(WATER_LEVEL + 0.5, this.sampleHeight(tx, ty));
+    this.cam.goalTarget.set(wx, wy, wz);
+    this.cam.goalDistance = clamp(distance, 18, 128);
+    this.cam.goalElevation = clamp(elevation, 0.42, 1.15);
+    if (azimuthOffset != null) {
+      this.cam.goalAzimuth = azimuthOffset;
+    }
+  }
+
+  projectToScreen(wx, wy, wz) {
+    const v = new THREE.Vector3(wx, wy, wz);
+    v.project(this.camera);
+    if (v.z > 1) return null;
+    const sx = (v.x * 0.5 + 0.5) * window.innerWidth;
+    const sy = (-v.y * 0.5 + 0.5) * window.innerHeight;
+    return { x: sx, y: sy, ndcZ: v.z };
+  }
+
+  // Compute the 4 corners of the current 3D viewport intersected with the ground plane (in tile coords)
+  getGroundFrustumCorners() {
+    const ndcCorners = [
+      new THREE.Vector2(-1, -1),
+      new THREE.Vector2(1, -1),
+      new THREE.Vector2(1, 1),
+      new THREE.Vector2(-1, 1),
+    ];
+    const out = [];
+    const hit = new THREE.Vector3();
+    for (const ndc of ndcCorners) {
+      this.raycaster.setFromCamera(ndc, this.camera);
+      if (this.raycaster.ray.intersectPlane(this.groundPlane, hit)) {
+        out.push(this.worldToTile(hit.x, hit.z));
+      }
+    }
+    return out;
+  }
+
+  _clearGroup(group) {
+    while (group.children.length > 0) {
+      const child = group.children[group.children.length - 1];
+      group.remove(child);
+      if (child.geometry) child.geometry.dispose();
+      if (child.material) {
+        if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
+        else child.material.dispose();
+      }
+    }
+  }
+
+  update(dt, elapsed) {
+    // 1. Smoothly lerp seasonal lighting & fog
+    const preset = SEASON_PRESETS[this.currentSeasonKey] || SEASON_PRESETS.dry;
+    const lightLerp = Math.min(1, dt * 1.4);
+    this.scene.background.lerp(preset.sky, lightLerp);
+    this.scene.fog.color.lerp(preset.fog, lightLerp);
+    this.scene.fog.density = lerp(this.scene.fog.density, preset.fogDensity, lightLerp);
+    this.sunLight.color.lerp(preset.sunColor, lightLerp);
+    this.sunLight.intensity = lerp(this.sunLight.intensity, preset.sunIntensity, lightLerp);
+    this.sunLight.position.lerp(preset.sunPos, lightLerp * 0.5);
+    this.hemiLight.color.lerp(preset.hemiSky, lightLerp);
+    this.hemiLight.groundColor.lerp(preset.hemiGround, lightLerp);
+    this.hemiLight.intensity = lerp(this.hemiLight.intensity, preset.hemiIntensity, lightLerp);
+    this.rimLight.color.lerp(preset.rimColor, lightLerp);
+    this.rimLight.intensity = lerp(this.rimLight.intensity, preset.rimIntensity, lightLerp);
+    this.waterMat.color.lerp(preset.waterColor, lightLerp);
+
+    // 2. Animate water shimmer & drifting cloud shadows
+    this.waterTex.offset.x = (elapsed * 0.018) % 1;
+    this.waterTex.offset.y = (elapsed * 0.011) % 1;
+    this.cloudTex.offset.x = (elapsed * 0.0085) % 1;
+    this.cloudTex.offset.y = (elapsed * 0.0052) % 1;
+
+    // 3. Animate seasonal weather particles
+    this.weatherMat.color.lerp(preset.particleColor, lightLerp);
+    this.weatherMat.opacity = lerp(this.weatherMat.opacity, preset.particleOpacity, lightLerp);
+    const wPos = this.weatherPoints.geometry.attributes.position;
+    const [dx, dy, dz] = preset.particleDrift;
+    const halfBound = WORLD_SIZE * 0.58;
+    for (let i = 0; i < wPos.count; i++) {
+      let px = wPos.getX(i) + dx * dt + Math.sin(elapsed * 0.7 + i) * 0.015;
+      let py = wPos.getY(i) + dy * dt;
+      let pz = wPos.getZ(i) + dz * dt;
+      if (px > halfBound) px = -halfBound;
+      if (px < -halfBound) px = halfBound;
+      if (pz > halfBound) pz = -halfBound;
+      if (pz < -halfBound) pz = halfBound;
+      if (py < 1.2) py = 22;
+      if (py > 24) py = 2.0;
+      wPos.setXYZ(i, px, py, pz);
+    }
+    wPos.needsUpdate = true;
+
+    // 4. Smooth 60fps interpolation of moving entities + trail update
+    const moveLerp = 1 - Math.exp(-dt * 4.5);
+    for (const entry of this.movingSprites.values()) {
+      entry.curPos.lerp(entry.targetPos, moveLerp);
+      const bob = Math.sin(elapsed * 4.2 + entry.bobPhase) * 0.08;
+      entry.sprite.position.set(entry.curPos.x, entry.curPos.y + bob, entry.curPos.z);
+
+      if (entry.trailLine) {
+        const last = entry.trailPts[entry.trailPts.length - 1];
+        if (!last || last.distanceToSquared(entry.curPos) > 0.35) {
+          entry.trailPts.push(new THREE.Vector3(entry.curPos.x, entry.curPos.y - 0.5, entry.curPos.z));
+          if (entry.trailPts.length > 14) entry.trailPts.shift();
+          entry.trailLine.geometry.dispose();
+          entry.trailLine.geometry = new THREE.BufferGeometry().setFromPoints(entry.trailPts);
+          if (entry.dashed) entry.trailLine.computeLineDistances();
+        }
+      }
+    }
+
+    // 5. Animate Power Grid pulses & brownout flicker
+    for (const pp of this.powerPulses) {
+      pp.phase = (pp.phase + dt * pp.speed) % 1;
+      const t = pp.phase;
+      const px = lerp(pp.p0.x, pp.p1.x, t);
+      const pz = lerp(pp.p0.z, pp.p1.z, t);
+      const py = lerp(pp.p0.y, pp.p1.y, t) + Math.sin(t * Math.PI) * 0.75;
+      pp.mesh.position.set(px, py, pz);
+
+      if (pp.isBrownout) {
+        const flick = Math.sin(elapsed * 26 + pp.phase * 10) > -0.25 ? 0.85 : 0.18;
+        pp.line.material.opacity = flick;
+        pp.mesh.visible = flick > 0.3;
+      }
+    }
+
+    // 6. Animate Siege Rings pulsing
+    for (const sr of this.siegeRings) {
+      const pulse = 1 + Math.sin(elapsed * 4.8) * 0.14;
+      sr.ring.scale.set(pulse, pulse, 1);
+      sr.ring.material.opacity = 0.55 + Math.sin(elapsed * 4.8) * 0.32;
+    }
+
+    // 7. Animate 3D Order Arcs
+    for (let i = this.orderArcs.length - 1; i >= 0; i--) {
+      const arc = this.orderArcs[i];
+      arc.age += dt;
+      const u = clamp(arc.age / arc.duration, 0, 1);
+      if (u >= 1) {
+        this.fxGroup.remove(arc.line, arc.head);
+        arc.line.geometry.dispose();
+        arc.line.material.dispose();
+        arc.head.geometry.dispose();
+        arc.head.material.dispose();
+        this.orderArcs.splice(i, 1);
+      } else {
+        const headT = Math.min(1, u * 1.45);
+        arc.head.position.copy(arc.curve.getPoint(headT));
+        const fade = u < 0.7 ? 1 : (1 - u) / 0.3;
+        arc.line.material.opacity = 0.85 * fade;
+        arc.head.material.opacity = fade;
+      }
+    }
+
+    // 8. Animate Clash Sparks
+    for (let i = this.clashSparks.length - 1; i >= 0; i--) {
+      const cs = this.clashSparks[i];
+      cs.age += dt;
+      const u = cs.age / cs.duration;
+      if (u >= 1) {
+        this.fxGroup.remove(cs.points);
+        cs.points.geometry.dispose();
+        cs.points.material.dispose();
+        this.clashSparks.splice(i, 1);
+      } else {
+        const arr = cs.points.geometry.attributes.position;
+        for (let k = 0; k < arr.count; k++) {
+          const v = cs.velocities[k];
+          arr.setXYZ(
+            k,
+            arr.getX(k) + v[0] * dt,
+            arr.getY(k) + (v[1] - 4.8 * cs.age) * dt,
+            arr.getZ(k) + v[2] * dt
+          );
+        }
+        arr.needsUpdate = true;
+        cs.points.material.opacity = 1 - u;
+      }
+    }
+
+    // 9. Spring-Damped 3D Camera + subtle orbital parallax breathing
+    const damp = 1 - Math.exp(-dt * 3.1);
+    this.cam.target.lerp(this.cam.goalTarget, damp);
+    this.cam.distance = lerp(this.cam.distance, this.cam.goalDistance, damp);
+    this.cam.azimuth = lerp(this.cam.azimuth, this.cam.goalAzimuth, damp * 0.85);
+    this.cam.elevation = lerp(this.cam.elevation, this.cam.goalElevation, damp);
+
+    this.cam.breathPhase += dt * 0.22;
+    const breathAz = this.cam.userDragging ? 0 : Math.sin(this.cam.breathPhase) * 0.065;
+    const az = this.cam.azimuth + breathAz;
+    const el = this.cam.elevation;
+    const dist = this.cam.distance;
+
+    const horiz = Math.cos(el) * dist;
+    const camX = this.cam.target.x + Math.sin(az) * horiz;
+    const camY = this.cam.target.y + Math.sin(el) * dist;
+    const camZ = this.cam.target.z + Math.cos(az) * horiz;
+
+    this.camera.position.set(camX, camY, camZ);
+    this.camera.lookAt(this.cam.target);
+
+    this.renderer.render(this.scene, this.camera);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Domain Data Collectors (Sieges, Couriers, Splits, Citizens)
+// ---------------------------------------------------------------------------
+function collectActiveSieges(ov, conflict) {
+  const out = [];
+  const rawSieges = (ov && Array.isArray(ov.active_sieges) ? ov.active_sieges : null)
+    || (conflict && Array.isArray(conflict.active_sieges) ? conflict.active_sieges : null)
+    || (state.world && Array.isArray(state.world.active_sieges) ? state.world.active_sieges : null)
+    || [];
+
+  for (const sg of rawSieges) {
+    const sett = sg.region_id != null ? state.settlementMap.get(normId(sg.region_id)) : null;
+    const x = sg.x ?? sett?.x ?? 128;
+    const y = sg.y ?? sett?.y ?? 128;
+    const pctFromTicks = (sg.ticks != null && sg.required_ticks)
+      ? Math.round((Number(sg.ticks) / Math.max(1, Number(sg.required_ticks))) * 100)
+      : null;
+    const levyMatch = (ov?.levies || []).find((l) => normId(l.id) === normId(sg.levy_id));
+    out.push({
+      regionId: normId(sg.region_id),
+      name: sg.region_name || sg.settlement_name || sett?.name || "Frontier Hold",
+      x,
+      y,
+      attackerActorId: normId(sg.attacker_actor_id ?? sg.attacker_id),
+      attackerName: sg.attacker_name || null,
+      defenderActorId: normId(sg.defender_actor_id ?? sg.defender_id ?? sett?.controller_actor),
+      defenderName: sg.defender_name || null,
+      progressPct: clamp(Number(pctFromTicks ?? sg.progress_pct ?? sg.progress ?? 42), 5, 100),
+      ticks: sg.ticks ?? null,
+      requiredTicks: sg.required_ticks ?? null,
+      troopsAttacker: sg.attacker_troops ?? levyMatch?.member_count ?? sg.troops ?? 0,
+      troopsDefender: sg.defender_troops ?? sett?.pop_total ?? 0,
+      gearTier: sg.gear_tier || levyMatch?.gear_tier || "iron",
+      levyName: levyMatch?.name || null,
+    });
+  }
+
+  // Also synthesize live siege rings when active levies are sieging/engaging near an enemy city
+  const levies = (conflict && conflict.levies) || (ov && ov.levies) || [];
+  for (const lv of levies) {
+    if (lv.status === "demobilized") continue;
+    const st = String(lv.status || "").toLowerCase();
+    const tgtSett = lv.target_region_id != null ? state.settlementMap.get(normId(lv.target_region_id)) : null;
+    const nearTarget = tgtSett && Math.hypot((lv.x || 0) - tgtSett.x, (lv.y || 0) - tgtSett.y) < 18;
+    if (st === "sieging" || st === "engaging" || nearTarget) {
+      const targetRid = normId(lv.target_region_id);
+      if (out.some((s) => s.regionId && s.regionId === targetRid)) continue;
+      out.push({
+        regionId: targetRid,
+        name: lv.target_region_name || tgtSett?.name || "Contested Front",
+        x: tgtSett ? tgtSett.x : lv.x,
+        y: tgtSett ? tgtSett.y : lv.y,
+        attackerActorId: normId(lv.actor_id),
+        defenderActorId: normId(tgtSett?.controller_actor),
+        progressPct: st === "sieging" ? 64 : 38,
+        troopsAttacker: lv.member_count || 0,
+        troopsDefender: tgtSett?.pop_total || 0,
+        gearTier: lv.gear_label || lv.gear_tier || "militia",
+        levyName: lv.name,
+      });
+    }
+  }
+  return out;
+}
+
+function collectOverlandCouriers(ov, world) {
+  const out = [];
+  if (ov && Array.isArray(ov.couriers) && ov.couriers.length > 0) {
+    for (const c of ov.couriers) {
+      const prog = clamp(Number(c.progress ?? 0.5), 0, 1);
+      const hasEndpoints = c.from_x != null && c.from_y != null && c.to_x != null && c.to_y != null;
+      const x = c.x ?? (hasEndpoints ? lerp(Number(c.from_x), Number(c.to_x), prog) : 128);
+      const y = c.y ?? (hasEndpoints ? lerp(Number(c.from_y), Number(c.to_y), prog) : 128);
+      out.push({
+        id: normId(c.id),
+        x,
+        y,
+        fromX: c.from_x ?? null,
+        fromY: c.from_y ?? null,
+        toX: c.to_x ?? null,
+        toY: c.to_y ?? null,
+        senderActorId: normId(c.sender_actor_id ?? c.true_sender),
+        receiverActorId: normId(c.recipient_actor_id ?? c.receiver_actor_id ?? c.intended_recipient),
+        senderName: c.sender_name || null,
+        receiverName: c.recipient_name || null,
+        subject: c.subject || "Sealed Dispatch",
+        body: c.body || "",
+      });
+    }
+    return out;
+  }
+
+  // Fallback: map world.couriers EntityLocation onto 256×256 settlement anchors
+  for (const c of (world && world.couriers) || []) {
+    if (c.active === false) continue;
+    const loc = c.location || {};
+    let x = 128;
+    let y = 128;
+    if (loc.kind === "on_route") {
+      const a = state.settlementMap.get(normId(loc.from));
+      const b = state.settlementMap.get(normId(loc.to));
+      const frac = clamp((loc.progress || 0) / Math.max(1, loc.total || 1), 0, 1);
+      if (a && b) {
+        x = lerp(a.x, b.x, frac);
+        y = lerp(a.y, b.y, frac);
+      } else if (a) {
+        x = a.x; y = a.y;
+      }
+    } else if (loc.region_id != null) {
+      const s = state.settlementMap.get(normId(loc.region_id));
+      if (s) { x = s.x; y = s.y; }
+    }
+    const payload = c.payload || {};
+    out.push({
+      id: normId(c.id),
+      x,
+      y,
+      senderActorId: normId(payload.true_sender ?? payload.claimed_sender),
+      receiverActorId: normId(payload.intended_recipient),
+      subject: payload.subject || "Diplomatic Dispatch",
+      body: payload.body || "",
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Adaptive AI Camera Director (Priority Queue + 5 Modes)
+// ---------------------------------------------------------------------------
+class CameraDirector {
+  constructor() {
+    this.auto = true;
+    this.forcedMode = "AUTO"; // AUTO | CRUISE | SPLIT | POV | CITIZEN
+    this.mode = "CRUISE";     // CRUISE | BREAKING | SOVEREIGN_POV | SPLIT_SCREEN | CITIZEN_SPOTLIGHT
+    this.modeUntilMs = 0;
+    this.cruiseCursor = 0;
+    this.lastSplitMs = 0;
+    this.lastCitizenMs = 0;
+    this.lastPovMs = 0;
+    this.p0Queue = []; // { priority, title, kicker, tone, tx, ty, sfx, bubble }
+    this.currentCaption = "Sweeping the Silt & Seal basin…";
+    this.activeActorId = null;
+    this.activeCitizenData = null;
+    this.activeSplitData = null;
+  }
+
+  setAuto(val) {
+    this.auto = Boolean(val);
+    const btn = $("btn-director");
+    if (btn) {
+      btn.textContent = this.auto ? "🎬 DIRECTOR: AUTO" : "🎬 DIRECTOR: MANUAL";
+      btn.classList.toggle("active", this.auto);
+    }
+  }
+
+  cycleForcedMode() {
+    const idx = (DIRECTOR_MODES.indexOf(this.forcedMode) + 1) % DIRECTOR_MODES.length;
+    this.forcedMode = DIRECTOR_MODES[idx];
+    const btn = $("btn-mode");
+    if (btn) {
+      btn.textContent = `📐 MODE: ${this.forcedMode}`;
+      btn.classList.toggle("active", this.forcedMode !== "AUTO");
+    }
+    this.modeUntilMs = 0;
+    this.tick(performance.now(), true);
+  }
+
+  enqueueBreaking(item) {
+    // Deduplicate identical headlines within queue
+    if (this.p0Queue.some((q) => q.title === item.title)) return;
+    this.p0Queue.push(item);
+    if (this.p0Queue.length > 6) this.p0Queue.shift();
+    if (item.tx != null && item.ty != null) {
+      pushMinimapPing(item.tx, item.ty, item.tone === "tech" ? "#6cfaff" : "#ef4444");
+    }
+    // Interrupt cruise immediately on breaking P0 event
+    if (this.auto && this.forcedMode === "AUTO" && this.mode === "CRUISE") {
+      this.modeUntilMs = 0;
+    }
+  }
+
+  triggerThinkingPov(actorId) {
+    if (!this.auto || (this.forcedMode !== "AUTO" && this.forcedMode !== "POV")) return;
+    const now = performance.now();
+    if (this.mode === "BREAKING") return;
+    if (now - this.lastPovMs < 18000 && this.mode !== "CRUISE") return;
+    this._enterSovereignPov(normId(actorId), now);
+  }
+
+  tick(nowMs, forceImmediate = false) {
+    if (!state.overview || !state.world) return;
+    if (!this.auto && !forceImmediate) return;
+    if (nowMs < this.modeUntilMs && !forceImmediate) return;
+
+    // Handle explicit forced modes first
+    if (this.forcedMode === "SPLIT") {
+      this._enterSplitScreen(nowMs);
+      return;
+    }
+    if (this.forcedMode === "POV") {
+      const pick = this._pickSovereignForPov();
+      if (pick) this._enterSovereignPov(pick, nowMs);
+      else this._enterCruise(nowMs);
+      return;
+    }
+    if (this.forcedMode === "CITIZEN") {
+      this._enterCitizenSpotlight(nowMs);
+      return;
+    }
+    if (this.forcedMode === "CRUISE") {
+      this._enterCruise(nowMs);
+      return;
+    }
+
+    // AUTO Mode Drama Priority Queue:
+    // P0: BREAKING events
+    if (this.p0Queue.length > 0) {
+      const ev = this.p0Queue.shift();
+      this._enterBreaking(ev, nowMs);
+      return;
+    }
+
+    // Poll bias: find winning Twitch Poll category if real votes exist
+    const pollWinner = getPollWinnerIndex();
+
+    // P1: SOVEREIGN_POV when an AI sovereign is actively thinking
+    const thinkingActor = this._findThinkingActor();
+    const povCooldown = pollWinner === 3 ? 18000 : 28000;
+    if (thinkingActor && nowMs - this.lastPovMs > povCooldown) {
+      this._enterSovereignPov(normId(thinkingActor.id), nowMs);
+      return;
+    }
+
+    // P2: SPLIT_SCREEN dramatic contrast every 42-55s
+    const splitInterval = pollWinner === 0 ? 28000 : 44000;
+    if (nowMs - this.lastSplitMs > splitInterval && this._canBuildSplit()) {
+      this._enterSplitScreen(nowMs);
+      return;
+    }
+
+    // P3: CITIZEN_SPOTLIGHT human-scale story every 38-52s
+    const citInterval = pollWinner === 2 ? 22000 : 40000;
+    if (nowMs - this.lastCitizenMs > citInterval && (state.overview.settlements || []).length > 0) {
+      this._enterCitizenSpotlight(nowMs);
+      return;
+    }
+
+    // Default: CRUISE scenic patrol
+    this._enterCruise(nowMs, pollWinner);
+  }
+
+  _hideAllModeCards() {
+    $("breaking-banner")?.classList.remove("visible");
+    $("sovereign-pov")?.classList.remove("visible");
+    $("split-screen")?.classList.remove("visible");
+    $("citizen-spotlight")?.classList.remove("visible");
+  }
+
+  _setCaption(modeTag, tagClass, text) {
+    const tagEl = $("dir-mode-tag");
+    const txtEl = $("dir-caption-text");
+    if (tagEl) {
+      tagEl.textContent = modeTag;
+      tagEl.className = `dir-mode-tag ${tagClass}`;
+    }
+    if (txtEl) txtEl.textContent = text;
+    this.currentCaption = text;
+  }
+
+  _enterBreaking(ev, nowMs) {
+    this._hideAllModeCards();
+    this.mode = "BREAKING";
+    this.modeUntilMs = nowMs + 10000;
+
+    const banner = $("breaking-banner");
+    if (banner) {
+      banner.className = `visible ${ev.tone ? `tone-${ev.tone}` : ""}`;
+      $("breaking-tag").textContent = ev.tag || "BREAKING";
+      $("breaking-kicker").textContent = ev.kicker || "BASIN FLASH BULLETIN";
+      $("breaking-headline").textContent = ev.title;
+    }
+    this._setCaption("BREAKING", "breaking", ev.title);
+
+    if (ev.tx != null && ev.ty != null) {
+      stage.focusTile(ev.tx, ev.ty, 27, 0.58);
+      if (ev.bubble) {
+        addSpeechBubble(ev.tx, ev.ty, ev.bubble.speaker, ev.bubble.text, ev.bubble.kind || "siege", 9500);
+      }
+    }
+
+    if (ev.sfx === "war") audio.playWarHorn();
+    else if (ev.sfx === "tech") audio.playTechGong();
+    else audio.playBreakingStinger();
+  }
+
+  _findThinkingActor() {
+    const actors = (state.world && state.world.actors) || [];
+    return actors.find((a) => {
+      const st = String(a.activity?.state || "").toLowerCase();
+      return a.active && (st === "thinking" || st === "tool");
+    });
+  }
+
+  _pickSovereignForPov() {
+    const thinking = this._findThinkingActor();
+    if (thinking) return normId(thinking.id);
+    if (state.thoughts.length > 0) return normId(state.thoughts[0].actor_id);
+    const active = ((state.world && state.world.actors) || []).find((a) => a.active);
+    return active ? normId(active.id) : null;
+  }
+
+  _enterSovereignPov(actorIdStr, nowMs) {
+    const actor = state.actorMap.get(actorIdStr);
+    if (!actor) {
+      this._enterCruise(nowMs);
+      return;
+    }
+    this._hideAllModeCards();
+    this.mode = "SOVEREIGN_POV";
+    this.lastPovMs = nowMs;
+    this.modeUntilMs = nowMs + 12500;
+    this.activeActorId = actorIdStr;
+
+    const cap = state.capitalByActor.get(actorIdStr);
+    if (cap) {
+      stage.focusTile(cap.x, cap.y, 33, 0.62);
+    }
+
+    renderSovereignPovCard(actor);
+    $("sovereign-pov")?.classList.add("visible");
+    this._setCaption("SOVEREIGN POV", "pov", `Inside the council of ${actor.name}`);
+    audio.playFocusWhoosh();
+
+    const latestThought = state.thoughts.find((t) => normId(t.actor_id) === actorIdStr);
+    if (cap && latestThought) {
+      addSpeechBubble(cap.x, cap.y, actor.name, shortText(latestThought.body, 88), "thought", 9000);
+    }
+  }
+
+  _canBuildSplit() {
+    return Boolean(buildSplitScreenScenario());
+  }
+
+  _enterSplitScreen(nowMs) {
+    const scenario = buildSplitScreenScenario();
+    if (!scenario) {
+      this._enterCruise(nowMs);
+      return;
+    }
+    this._hideAllModeCards();
+    this.mode = "SPLIT_SCREEN";
+    this.lastSplitMs = nowMs;
+    this.modeUntilMs = nowMs + 14000;
+    this.activeSplitData = scenario;
+
+    renderSplitScreenCard(scenario);
+    $("split-screen")?.classList.add("visible");
+    this._setCaption("SPLIT-SCREEN", "split", scenario.caption);
+
+    if (scenario.tx != null && scenario.ty != null) {
+      stage.focusTile(scenario.tx, scenario.ty, 44, 0.66);
+    }
+    if (scenario.sfx === "war") audio.playWarHorn();
+    else audio.playFocusWhoosh();
+  }
+
+  async _enterCitizenSpotlight(nowMs) {
+    this._hideAllModeCards();
+    this.mode = "CITIZEN_SPOTLIGHT";
+    this.lastCitizenMs = nowMs;
+    this.modeUntilMs = nowMs + 13500;
+
+    // Pick a vibrant populated settlement
+    const populated = (state.overview?.settlements || [])
+      .filter((s) => !s.abandoned && (s.pop_total || 0) > 0)
+      .sort((a, b) => (b.pop_total || 0) - (a.pop_total || 0));
+
+    if (populated.length === 0) {
+      this._enterCruise(nowMs);
+      return;
+    }
+    const chosen = populated[Math.floor(Math.random() * Math.min(populated.length, 5))];
+    stage.focusTile(chosen.x, chosen.y, 26, 0.56);
+    this._setCaption("CITIZEN STORY", "citizen", `Human stories inside ${chosen.name}`);
+    audio.playFocusWhoosh();
+
+    const town = await fetchTownDetail(normId(chosen.region_id));
+    if (this.mode !== "CITIZEN_SPOTLIGHT") return;
+    if (!town || !Array.isArray(town.people) || town.people.length === 0) {
+      this._enterCruise(nowMs);
+      return;
+    }
+
+    // Select an interesting named citizen (prefer inventor, healer, high skill, or rich journal)
+    const ranked = town.people.slice().sort((a, b) => {
+      const score = (p) => {
+        let sc = (p.journal?.length || 0) * 8 + (p.skill || 0) * 1.5;
+        const t = `${p.emergent_title || ""} ${p.role || ""}`.toLowerCase();
+        if (t.includes("master") || t.includes("inventor") || t.includes("sage") || t.includes("smith")) sc += 30;
+        if (t.includes("healer") || t.includes("builder")) sc += 14;
+        return sc;
+      };
+      return score(b) - score(a);
+    });
+
+    const person = ranked[Math.floor(Math.random() * Math.min(4, ranked.length))];
+    renderCitizenSpotlightCard(person, chosen, town);
+    $("citizen-spotlight")?.classList.add("visible");
+
+    const quote = extractCitizenQuote(person);
+    addSpeechBubble(chosen.x, chosen.y, `${person.name} (${chosen.name})`, shortText(quote, 88), "citizen", 11000);
+  }
+
+  _enterCruise(nowMs, pollWinner = -1) {
+    this._hideAllModeCards();
+    this.mode = "CRUISE";
+    this.modeUntilMs = nowMs + 11500;
+
+    const pois = [];
+    const ov = state.overview || {};
+
+    // Active sieges & levies (boosted if pollWinner === 0)
+    const sieges = collectActiveSieges(ov, state.conflict);
+    for (const sg of sieges) {
+      pois.push({
+        tx: sg.x, ty: sg.y, dist: 32, elev: 0.6,
+        caption: `Frontline watch: Siege at ${sg.name}`,
+        weight: pollWinner === 0 ? 5 : 2,
+        sfx: "war",
+      });
+    }
+    for (const lv of (ov.levies || []).slice(0, 3)) {
+      pois.push({
+        tx: lv.x, ty: lv.y, dist: 36, elev: 0.64,
+        caption: `Tracking ${lv.name} (${lv.member_count} militia · ${lv.status})`,
+        weight: pollWinner === 0 ? 4 : 1,
+      });
+    }
+
+    // Trade convoys & power grids (boosted if pollWinner === 1)
+    for (const cv of (ov.trade_convoys || []).slice(0, 3)) {
+      pois.push({
+        tx: cv.x, ty: cv.y, dist: 34, elev: 0.62,
+        caption: `Trade corridor: ${cv.qty} ${cv.commodity_label || cv.commodity} convoy`,
+        weight: pollWinner === 1 ? 4 : 1,
+        sfx: "trade",
+      });
+    }
+    for (const pg of (state.tech?.power_grids || []).slice(0, 2)) {
+      const brown = Boolean(pg.brownout || (pg.generated_watts > 0 && pg.consumed_watts > pg.generated_watts));
+      pois.push({
+        tx: pg.x, ty: pg.y, dist: 32, elev: 0.62,
+        caption: brown ? `⚠ Power brownout in ${pg.region_name}!` : `⚡ Electric grid humming across ${pg.region_name} (${pg.generated_watts}W)`,
+        weight: pollWinner === 1 ? 4 : 1,
+        sfx: brown ? "brownout" : "dynamo",
+        bubble: brown ? { speaker: "GRID ALERT", text: `Brownout! ${pg.consumed_watts}W load vs ${pg.generated_watts}W gen`, kind: "brownout" } : null,
+      });
+    }
+
+    // Active settlements / capitals
+    for (const s of (ov.settlements || []).filter((x) => !x.abandoned).slice(0, 6)) {
+      pois.push({
+        tx: s.x, ty: s.y, dist: 38, elev: 0.66,
+        caption: `${s.name} · ${s.controller_name || "Independent"} (${s.pop_total || 0} pop)`,
+        weight: 1,
+      });
+    }
+
+    // Pioneer frontiers & deep seams
+    for (const pc of (ov.pioneer_convoys || []).slice(0, 2)) {
+      pois.push({
+        tx: pc.x, ty: pc.y, dist: 34, elev: 0.62,
+        caption: `Pioneer wagon bound for ${pc.target_name || "the frontier"} (${pc.settlers} settlers)`,
+        weight: 2,
+      });
+    }
+
+    // Scenic wide continental overview beat
+    pois.push({
+      tx: 128, ty: 128, dist: 76, elev: 0.72,
+      caption: `Wide continental sweep · Season: ${SEASON_PRESETS[stage.currentSeasonKey]?.label || "DRY"}`,
+      weight: 1,
+    });
+
+    // Weighted round-robin selection
+    const weighted = [];
+    for (const p of pois) {
+      for (let k = 0; k < (p.weight || 1); k++) weighted.push(p);
+    }
+    const pick = weighted[this.cruiseCursor % weighted.length];
+    this.cruiseCursor++;
+
+    if (pick) {
+      const nextAz = Math.PI * 0.25 + ((this.cruiseCursor % 4) - 1.5) * 0.16;
+      stage.focusTile(pick.tx, pick.ty, pick.dist, pick.elev, nextAz);
+      this._setCaption("CRUISE", "", pick.caption);
+      if (pick.bubble) {
+        addSpeechBubble(pick.tx, pick.ty, pick.bubble.speaker, pick.bubble.text, pick.bubble.kind, 8000);
+      }
+      if (pick.sfx === "dynamo") audio.playDynamoHum(false);
+      else if (pick.sfx === "brownout") audio.playDynamoHum(true);
+      else if (pick.sfx === "trade") audio.playTradeBell();
+    }
+  }
+}
+
+const stage = new BroadcastStage3D($("stage-canvas"));
+const director = new CameraDirector();
+
+// ---------------------------------------------------------------------------
+// 5. Split-Screen, POV, Citizen, Leaderboard & Chyron UI Renderers
+// ---------------------------------------------------------------------------
+function renderSovereignPovCard(actor) {
+  const aid = normId(actor.id);
+  const her = getFactionHeraldry(actor);
+  const portraitUrl = getPortraitDataUrl({
+    id: actor.id,
+    name: actor.name,
+    role: "sovereign",
+    actorId: actor.id,
+    actorKind: actor.actor_kind,
+    factionColor: her.primary,
+    factionSecondary: her.secondary,
+    fallen: !actor.active,
+  });
+
+  $("pov-portrait").src = portraitUrl;
+  $("pov-crest").src = her.crestDataUrl;
+  $("pov-name").textContent = actor.name;
+
+  const act = actor.activity || {};
+  const st = String(act.state || "watching").toUpperCase();
+  const stepStr = act.step != null && act.max_steps != null ? ` · STEP ${act.step}/${act.max_steps}` : "";
+  $("pov-eyebrow-text").textContent = `SOVEREIGN POV · ${st}${stepStr}`;
+
+  const cur = actor.currency || {};
+  const modelName = act.model || "autonomous";
+  const badges = [
+    `<span class="pov-chip model">⚡ ${esc(modelName)}</span>`,
+    `<span class="pov-chip coin">🪙 ${fmtCompact(cur.treasury_coin ?? 0)} ${esc(cur.code || "COIN")}</span>`,
+    `<span class="pov-chip">FX ${(cur.fx_vs_salvage ?? 1).toFixed(2)}</span>`,
+    `<span class="pov-chip">🏛 ${actor.region_count ?? 0} cities</span>`,
+  ];
+  $("pov-badges").innerHTML = badges.join("");
+
+  const latestThought = state.thoughts.find((t) => normId(t.actor_id) === aid);
+  $("pov-thought").textContent = latestThought
+    ? `“${shortText(latestThought.body, 280)}”`
+    : act.detail
+      ? `Current focus: ${act.detail}`
+      : "Weighing frontier dispatches, reserves, and treaties in private council…";
+
+  const latestPolicy = (actor.policies || [])[0];
+  const latestTrace = (state.world?.policy_traces || []).find((tr) => normId(tr.actor_id) === aid);
+  const pulseText = latestTrace
+    ? `Active Order: ${latestTrace.rule_name} → ${latestTrace.entity_name} (${latestTrace.outcome})`
+    : latestPolicy
+      ? `Standing Policy: ${latestPolicy.name} (priority ${latestPolicy.priority})`
+      : `Realm Status: ${String(actor.realm_status || "stable").toUpperCase()}`;
+  $("pov-order-pulse").textContent = pulseText;
+}
+
+function buildSplitScreenScenario() {
+  const ov = state.overview || {};
+  const world = state.world || {};
+
+  // 1. Conflict Split: Active Siege or Border Dispute
+  const sieges = collectActiveSieges(ov, state.conflict);
+  if (sieges.length > 0) {
+    const sg = sieges[0];
+    const att = state.actorMap.get(sg.attackerActorId);
+    const def = state.actorMap.get(sg.defenderActorId);
+    const attHer = getFactionHeraldry(att || sg.attackerActorId);
+    const defHer = getFactionHeraldry(def || sg.defenderActorId);
+    const defReg = state.regionMap.get(sg.regionId);
+    const defIdeo = (state.conflict?.ideologies || []).find((i) => normId(i.region_id) === sg.regionId);
+
+    return {
+      headerLeft: "⚔ CONFLICT SPLIT · ACTIVE SIEGE",
+      headerRight: sg.name.toUpperCase(),
+      vsLabel: "VS",
+      caption: `Split-Screen Siege: ${att?.name || "Attacker"} vs ${def?.name || "Defenders"} at ${sg.name}`,
+      tx: sg.x,
+      ty: sg.y,
+      sfx: "war",
+      left: {
+        img: attHer.crestDataUrl,
+        tag: "ATTACKER",
+        tagClass: "attack",
+        title: att?.name || "Besieging Force",
+        body: sg.levyName
+          ? `${sg.levyName} is pressing the assault on ${sg.name} with ${sg.gearTier} arms.`
+          : `Assaulting ${sg.name} (${sg.progressPct}% siege progress).`,
+        stats: [
+          `⚔ ${sg.troopsAttacker || "?"} Troops`,
+          `🛡 Gear: ${sg.gearTier}`,
+          `🪙 ${fmtCompact(att?.currency?.treasury_coin ?? 0)}`,
+        ],
+      },
+      right: {
+        img: defHer.crestDataUrl,
+        tag: "DEFENDER",
+        tagClass: "defend",
+        title: def?.name || sg.name,
+        body: `Holding ${sg.name} behind elevated walls against the encirclement.`,
+        stats: [
+          `👥 ${sg.troopsDefender} Garrison/Pop`,
+          `⛰ Elev Bonus: +${Math.round(stage.sampleHeight(sg.x, sg.y) * 4)}%`,
+          `🔥 Tension: ${defIdeo ? Math.round(defIdeo.tension_score * 100) : Math.round((defReg?.pop_militancy || 0.2) * 100)}%`,
+        ],
+      },
+    };
+  }
+
+  // 2. Border Dispute Conflict Split
+  if ((ov.border_disputes || []).length > 0) {
+    const bd = ov.border_disputes[0];
+    const a = state.actorMap.get(normId(bd.actor_a));
+    const b = state.actorMap.get(normId(bd.actor_b));
+    const herA = getFactionHeraldry(a || bd.actor_a, null, bd.actor_a_name);
+    const herB = getFactionHeraldry(b || bd.actor_b, null, bd.actor_b_name);
+    return {
+      headerLeft: "⚔ FRONTIER SPLIT · BORDER DISPUTE",
+      headerRight: `${bd.overlap_tiles} OVERLAPPING TILES`,
+      vsLabel: "CLASH",
+      caption: `Border Dispute: ${bd.actor_a_name} vs ${bd.actor_b_name}`,
+      tx: bd.x,
+      ty: bd.y,
+      sfx: "war",
+      left: {
+        img: herA.crestDataUrl,
+        tag: "CLAIMANT A",
+        tagClass: "attack",
+        title: bd.actor_a_name,
+        body: `Pressing sovereign land claim over contested frontier tiles since tick ${bd.opened_tick}.`,
+        stats: [`🏛 ${a?.region_count ?? 1} Cities`, `🪙 ${fmtCompact(a?.currency?.treasury_coin ?? 0)}`],
+      },
+      right: {
+        img: herB.crestDataUrl,
+        tag: "CLAIMANT B",
+        tagClass: "defend",
+        title: bd.actor_b_name,
+        body: `Refusing to yield overlapping border marches (+${Math.round((bd.tension_bonus || 0) * 100)}% tension).`,
+        stats: [`🏛 ${b?.region_count ?? 1} Cities`, `🪙 ${fmtCompact(b?.currency?.treasury_coin ?? 0)}`],
+      },
+    };
+  }
+
+  // 3. Intrigue Split: Secret Sovereign Thought (PRIVATE) vs Public Courier / Policy (PUBLIC)
+  if (state.thoughts.length > 0) {
+    const th = state.thoughts[0];
+    const aid = normId(th.actor_id);
+    const actor = state.actorMap.get(aid);
+    if (actor) {
+      const her = getFactionHeraldry(actor);
+      const portrait = getPortraitDataUrl({
+        id: actor.id, name: actor.name, role: "sovereign",
+        actorId: actor.id, factionColor: her.primary, factionSecondary: her.secondary,
+      });
+      const couriers = collectOverlandCouriers(ov, world);
+      const relCourier = couriers.find((c) => c.senderActorId === aid) || couriers[0];
+      const cap = state.capitalByActor.get(aid);
+
+      const publicTitle = relCourier
+        ? `Courier: ${relCourier.subject}`
+        : (actor.policies?.[0]?.name ? `Public Decree: ${actor.policies[0].name}` : "Public State Posture");
+      const publicBody = relCourier
+        ? shortText(relCourier.body || `Sealed overland dispatch riding across the basin.`, 165)
+        : `Maintaining ${actor.region_count} regions under ${String(actor.realm_status || "stable").toUpperCase()} governance.`;
+
+      return {
+        headerLeft: "🎭 INTRIGUE SPLIT · PRIVATE MIND vs PUBLIC DECREE",
+        headerRight: actor.name.toUpperCase(),
+        vsLabel: "MASK",
+        caption: `Intrigue Split: ${actor.name}'s secret thought vs public diplomacy`,
+        tx: cap?.x ?? 128,
+        ty: cap?.y ?? 128,
+        left: {
+          img: portrait,
+          tag: "PRIVATE THOUGHT",
+          tagClass: "private",
+          title: `${actor.name} (Inner Council)`,
+          body: `“${shortText(th.body, 175)}”`,
+          stats: [`Tick ${th.tick}`, `⚡ ${actor.activity?.model || "AI"}`],
+        },
+        right: {
+          img: her.crestDataUrl,
+          tag: "PUBLIC ACTION",
+          tagClass: "public",
+          title: publicTitle,
+          body: publicBody,
+          stats: [
+            `🪙 ${fmtCompact(actor.currency?.treasury_coin ?? 0)}`,
+            `FX ${(actor.currency?.fx_vs_salvage ?? 1).toFixed(2)}`,
+          ],
+        },
+      };
+    }
+  }
+
+  // 4. River / Trade Split: Upstream vs Downstream OR Clearing House Creditor vs Debtor
+  const rMetrics = (ov.region_river_metrics || []).slice().sort((a, b) => a.river_pos_pct - b.river_pos_pct);
+  if (rMetrics.length >= 2) {
+    const up = rMetrics[0];
+    const down = rMetrics[rMetrics.length - 1];
+    const sDown = state.settlementMap.get(normId(down.region_id));
+    return {
+      headerLeft: "🌊 WATERSHED SPLIT · UPSTREAM vs DOWNSTREAM",
+      headerRight: (up.river_name || "BASIN RIVER").toUpperCase(),
+      vsLabel: "FLOW",
+      caption: `Watershed Contrast: ${up.region_name} upstream vs ${down.region_name} downstream`,
+      tx: sDown?.x ?? 128,
+      ty: sDown?.y ?? 128,
+      left: {
+        img: getFactionHeraldry(sDown?.controller_actor).crestDataUrl,
+        tag: "UPSTREAM",
+        tagClass: "river",
+        title: up.region_name,
+        body: `Sitting at ${Math.round(up.river_pos_pct)}% downriver, drawing ${Math.round(up.upstream_draw || 0)} flow units.`,
+        stats: [`💧 Flow ${Math.round(up.water_flow)}`, `🏭 Effluent ${(up.effluent || 0).toFixed(1)}`],
+      },
+      right: {
+        img: getFactionHeraldry(up.region_id).crestDataUrl,
+        tag: "DOWNSTREAM",
+        tagClass: "public",
+        title: down.region_name,
+        body: `Downstream basin at ${Math.round(down.river_pos_pct)}% receiving accumulated silt and industrial runoff.`,
+        stats: [`💧 Flow ${Math.round(down.water_flow)}`, `☣ Pathogens ${(down.pathogen_inflow || 0).toFixed(2)}`],
+      },
+    };
+  }
+
+  const chs = state.economy?.clearing_houses || [];
+  if (chs.length > 0) {
+    const ch = chs[0];
+    const herA = getFactionHeraldry(ch.actor_a, null, ch.actor_a_name);
+    const herB = getFactionHeraldry(ch.actor_b, null, ch.actor_b_name);
+    return {
+      headerLeft: "⚖ CLEARING HOUSE SPLIT · TRADE IMBALANCE",
+      headerRight: `FX ${Number(ch.fx_a_per_b || 1).toFixed(2)}`,
+      vsLabel: "FX",
+      caption: `Trade Clearing: ${ch.actor_a_name} vs ${ch.actor_b_name}`,
+      tx: 128,
+      ty: 128,
+      left: {
+        img: herA.crestDataUrl,
+        tag: ch.net_balance_a >= 0 ? "CREDITOR" : "DEBTOR",
+        tagClass: ch.net_balance_a >= 0 ? "defend" : "attack",
+        title: ch.actor_a_name,
+        body: `Exported ${fmtCompact(ch.gross_a_to_b)} coin-value across ${ch.total_shipments} convoys.`,
+        stats: [`Net ${ch.net_balance_a >= 0 ? "+" : ""}${fmtCompact(ch.net_balance_a)}`, `Tariffs ${fmtCompact(ch.total_tariffs)}`],
+      },
+      right: {
+        img: herB.crestDataUrl,
+        tag: ch.net_balance_a < 0 ? "CREDITOR" : "DEBTOR",
+        tagClass: ch.net_balance_a < 0 ? "defend" : "attack",
+        title: ch.actor_b_name,
+        body: `Counter-shipments totaled ${fmtCompact(ch.gross_b_to_a)} through ${ch.region_b_name}.`,
+        stats: [`Net ${ch.net_balance_a < 0 ? "+" : "-"}${fmtCompact(Math.abs(ch.net_balance_a))}`],
+      },
+    };
+  }
+
+  return null;
+}
+
+function renderSplitScreenCard(sc) {
+  $("split-header-left").textContent = sc.headerLeft;
+  $("split-header-right").textContent = sc.headerRight;
+  $("split-vs-label").textContent = sc.vsLabel || "VS";
+
+  const renderPane = (p) => `
+    <div class="split-pane-head">
+      <img src="${esc(p.img)}" alt="" />
+      <div>
+        <span class="split-tag ${esc(p.tagClass)}">${esc(p.tag)}</span>
+        <div class="split-title">${esc(p.title)}</div>
+      </div>
+    </div>
+    <div class="split-body">${esc(p.body)}</div>
+    <div class="split-metrics">
+      ${(p.stats || []).map((st) => `<span class="split-stat">${esc(st)}</span>`).join("")}
+    </div>
+  `;
+
+  $("split-pane-left").innerHTML = renderPane(sc.left);
+  $("split-pane-right").innerHTML = renderPane(sc.right);
+}
+
+function extractCitizenQuote(person) {
+  if (Array.isArray(person.journal) && person.journal.length > 0) {
+    const last = person.journal[person.journal.length - 1];
+    if (typeof last === "string") return last;
+    if (last && typeof last === "object") {
+      return last.text || last.entry || last.summary || JSON.stringify(last);
+    }
+  }
+  if (person.activity_label) {
+    return `Currently ${person.activity_label}${person.workplace_name ? ` at ${person.workplace_name}` : ""}.`;
+  }
+  return `Tending daily duties in the settlement with mood ${person.mood ?? 0}.`;
+}
+
+function renderCitizenSpotlightCard(person, settlement, town) {
+  const actor = settlement.controller_actor != null ? state.actorMap.get(normId(settlement.controller_actor)) : null;
+  const her = getFactionHeraldry(actor || settlement.controller_actor, null, settlement.controller_name);
+  const portraitUrl = getPortraitDataUrl({
+    id: person.id,
+    name: person.name,
+    role: String(person.role || "").toLowerCase().includes("guard") ? "general" : "governor",
+    actorId: settlement.controller_actor,
+    factionColor: her.primary,
+    factionSecondary: her.secondary,
+  });
+
+  $("cit-portrait").src = portraitUrl;
+  $("cit-eyebrow").textContent = `CITIZEN SPOTLIGHT · ${(town.region_name || settlement.name).toUpperCase()}`;
+  $("cit-name").textContent = person.name;
+  const titleParts = [person.emergent_title || person.role, person.workplace_name].filter(Boolean);
+  $("cit-role").textContent = titleParts.join(" · ") || "Townsfolk";
+  $("cit-quote").textContent = `“${shortText(extractCitizenQuote(person), 185)}”`;
+
+  const topSkill = (person.skills || [])[0];
+  const stats = [
+    topSkill ? `★ ${topSkill.name} Lv.${topSkill.level}` : `★ Skill ${person.skill ?? 1}`,
+    `🪙 ${Math.round(person.coin ?? 0)} coin`,
+    `♥ Health ${Math.round(person.health ?? 100)}`,
+    `☺ Mood ${person.mood >= 0 ? "+" : ""}${Math.round(person.mood ?? 0)}`,
+  ];
+  $("cit-stats").innerHTML = stats.map((s) => `<span class="split-stat">${esc(s)}</span>`).join("");
+}
+
+function renderLeaderboard() {
+  const el = $("leaderboard-list");
+  if (!el || !state.world) return;
+
+  const actors = (state.world.actors || []).slice();
+  const popByActor = new Map();
+  for (const s of state.overview?.settlements || []) {
+    if (s.controller_actor != null && !s.abandoned) {
+      const k = normId(s.controller_actor);
+      popByActor.set(k, (popByActor.get(k) || 0) + (s.pop_total || 0));
+    }
+  }
+
+  actors.sort((a, b) => {
+    if (a.active !== b.active) return a.active ? -1 : 1;
+    const popA = popByActor.get(normId(a.id)) || 0;
+    const popB = popByActor.get(normId(b.id)) || 0;
+    const scoreA = (a.region_count || 0) * 1000 + popA * 10 + (a.currency?.treasury_coin || 0) * 0.05;
+    const scoreB = (b.region_count || 0) * 1000 + popB * 10 + (b.currency?.treasury_coin || 0) * 0.05;
+    return scoreB - scoreA;
+  });
+
+  $("world-seed-tag").textContent = `SEED ${state.world.seed ?? "?"}`;
+
+  el.innerHTML = actors.slice(0, 8).map((a, idx) => {
+    const aid = normId(a.id);
+    const her = getFactionHeraldry(a);
+    const pop = popByActor.get(aid) || 0;
+    const cur = a.currency || {};
+    const rawState = String(a.activity?.state || "idle").toLowerCase();
+
+    let statusCls = "watching";
+    let statusLbl = "WATCHING";
+    if (!a.active || a.realm_status === "fallen") {
+      statusCls = "fallen"; statusLbl = "FALLEN";
+    } else if (a.realm_status === "exiled" || rawState === "exiled") {
+      statusCls = "exiled"; statusLbl = "EXILED";
+    } else if (rawState === "thinking" || rawState === "tool") {
+      statusCls = "thinking"; statusLbl = "THINKING";
+    }
+
+    return `
+      <div class="lb-row ${statusCls === "thinking" ? "thinking" : ""} ${statusCls === "fallen" ? "fallen" : ""}"
+           style="border-left-color:${esc(her.primary)}"
+           data-actor-id="${esc(aid)}">
+        <div class="lb-rank">${idx + 1}</div>
+        <img class="lb-crest" src="${esc(her.crestDataUrl)}" alt="" />
+        <div class="lb-main">
+          <div class="lb-name-row">
+            <span class="lb-name">${esc(a.name)}</span>
+          </div>
+          <div class="lb-sub">
+            <span>🏛 ${a.region_count ?? 0}</span>
+            <span>👥 ${pop}</span>
+            <span>🪙 ${fmtCompact(cur.treasury_coin ?? 0)}</span>
+          </div>
+        </div>
+        <div class="lb-status-col">
+          <span class="lb-fx">${esc(cur.code || "FX")} ${(cur.fx_vs_salvage ?? 1).toFixed(2)}</span>
+          <span class="status-pill ${statusCls}">
+            <span class="status-dot"></span>${statusLbl}
+          </span>
+        </div>
+      </div>
+    `;
+  }).join("");
+
+  // Click any faction row to glide camera to its capital
+  el.querySelectorAll(".lb-row").forEach((row) => {
+    row.addEventListener("click", () => {
+      const aid = row.dataset.actorId;
+      const cap = state.capitalByActor.get(aid);
+      if (cap) {
+        director.setAuto(false);
+        stage.focusTile(cap.x, cap.y, 32, 0.6);
+        const actor = state.actorMap.get(aid);
+        if (actor) {
+          renderSovereignPovCard(actor);
+          $("sovereign-pov")?.classList.add("visible");
+          $("citizen-spotlight")?.classList.remove("visible");
+          $("split-screen")?.classList.remove("visible");
+        }
+      }
+    });
+  });
+}
+
+function renderWarScorebug() {
+  const bug = $("war-scorebug");
+  if (!bug) return;
+  const sieges = collectActiveSieges(state.overview, state.conflict);
+  const disputes = state.overview?.border_disputes || [];
+
+  let focus = null;
+  if (sieges.length > 0) {
+    const sg = sieges[0];
+    const att = state.actorMap.get(sg.attackerActorId);
+    const def = state.actorMap.get(sg.defenderActorId);
+    focus = {
+      kindLabel: "⚔ ACTIVE SIEGE",
+      locLabel: sg.name,
+      attName: att?.name || "Assailant",
+      attCrest: getFactionHeraldry(att || sg.attackerActorId).crestDataUrl,
+      attMeta: `${sg.troopsAttacker || "?"} ${sg.gearTier}`,
+      defName: def?.name || sg.name,
+      defCrest: getFactionHeraldry(def || sg.defenderActorId).crestDataUrl,
+      defMeta: `${sg.troopsDefender} garrison`,
+      pct: sg.progressPct,
+      footL: `Progress ${Math.round(sg.progressPct)}%`,
+      footR: "CLICK TO FOCUS",
+      x: sg.x,
+      y: sg.y,
+    };
+  } else if (disputes.length > 0) {
+    const bd = disputes[0];
+    focus = {
+      kindLabel: "⚠ BORDER CLASH",
+      locLabel: `${bd.overlap_tiles} tiles`,
+      attName: bd.actor_a_name,
+      attCrest: getFactionHeraldry(bd.actor_a, null, bd.actor_a_name).crestDataUrl,
+      attMeta: "Claimant",
+      defName: bd.actor_b_name,
+      defCrest: getFactionHeraldry(bd.actor_b, null, bd.actor_b_name).crestDataUrl,
+      defMeta: "Contested",
+      pct: clamp(Math.round((bd.tension_bonus || 0.35) * 100), 15, 100),
+      footL: `Tension +${Math.round((bd.tension_bonus || 0) * 100)}%`,
+      footR: `Opened T${bd.opened_tick}`,
+      x: bd.x,
+      y: bd.y,
+    };
+  }
+
+  if (!focus) {
+    bug.classList.add("hidden");
+    return;
+  }
+
+  bug.classList.remove("hidden");
+  $("war-kind-label").textContent = focus.kindLabel;
+  $("war-loc-label").textContent = focus.locLabel;
+  $("war-attacker").innerHTML = `
+    <img src="${esc(focus.attCrest)}" alt="" />
+    <div style="min-width:0">
+      <div class="war-side-name">${esc(focus.attName)}</div>
+      <div class="war-side-meta">${esc(focus.attMeta)}</div>
+    </div>
+  `;
+  $("war-defender").innerHTML = `
+    <img src="${esc(focus.defCrest)}" alt="" />
+    <div style="min-width:0">
+      <div class="war-side-name">${esc(focus.defName)}</div>
+      <div class="war-side-meta">${esc(focus.defMeta)}</div>
+    </div>
+  `;
+  $("war-progress-fill").style.width = `${clamp(focus.pct, 4, 100)}%`;
+  $("war-foot-left").textContent = focus.footL;
+  $("war-foot-right").textContent = focus.footR;
+  bug.onclick = () => {
+    director.setAuto(false);
+    stage.focusTile(focus.x, focus.y, 26, 0.56);
+    audio.playWarHorn();
+  };
+}
+
+function renderChyron() {
+  // 1. Top Market Tape: Aggregate commodity spot prices & currency FX
+  const agg = new Map(); // code -> { label, sumPrice, sumTrend, count }
+  for (const wh of state.economy?.warehouses || []) {
+    for (const q of wh.quotes || []) {
+      const prev = agg.get(q.code) || { label: q.label || q.code, sumPrice: 0, sumTrend: 0, count: 0 };
+      prev.sumPrice += Number(q.spot_price || 0);
+      prev.sumTrend += Number(q.trend_pct || 0);
+      prev.count += 1;
+      agg.set(q.code, prev);
+    }
+  }
+
+  const tapeItems = [];
+  for (const [code, info] of agg.entries()) {
+    const avgP = info.sumPrice / Math.max(1, info.count);
+    const avgT = info.sumTrend / Math.max(1, info.count);
+    const arrow = avgT > 0.5 ? "▲" : avgT < -0.5 ? "▼" : "—";
+    const cls = avgT > 0.5 ? "up" : avgT < -0.5 ? "down" : "flat";
+    tapeItems.push(`<span class="tape-item">${esc(code.toUpperCase())} ${avgP.toFixed(1)} <span class="${cls}">${arrow}</span></span>`);
+  }
+
+  for (const cur of state.world?.currencies || []) {
+    tapeItems.push(`<span class="tape-item"><span class="fx">${esc(cur.code || "FX")}</span> ${Number(cur.fx_vs_salvage ?? 1).toFixed(2)}</span>`);
+  }
+
+  if (tapeItems.length > 0) {
+    const single = tapeItems.join(`<span class="tape-sep">│</span>`);
+    if (single !== state.lastMarketTapeSig) {
+      state.lastMarketTapeSig = single;
+      // Duplicate content so CSS -50% loop is 100% seamless
+      $("market-tape").innerHTML = `${single}<span class="tape-sep">│</span>${single}`;
+    }
+  }
+
+  // 2. Bottom Chronicler Dispatches & Historic Milestones Tape
+  const newsItems = [];
+  for (const d of (state.dispatches || []).slice(0, 6)) {
+    const headline = d.headline || d.body || "";
+    if (!headline) continue;
+    newsItems.push(`<span class="news-item"><span class="news-tick">T${d.to_tick ?? d.from_tick ?? ""}</span> ${esc(shortText(headline, 120))}</span>`);
+  }
+  for (const ms of (state.world?.timeline_milestones || []).slice(-6).reverse()) {
+    newsItems.push(`<span class="news-item"><span class="news-tick">${esc(ms.icon || "✦")} T${ms.tick}</span> ${esc(shortText(ms.label, 110))}</span>`);
+  }
+  for (const ev of (state.world?.recent_events || []).slice(0, 8)) {
+    if (ev.narration) {
+      newsItems.push(`<span class="news-item"><span class="news-tick">T${ev.tick ?? ""}</span> ${esc(shortText(ev.narration, 110))}</span>`);
+    }
+  }
+
+  if (newsItems.length > 0) {
+    const single = newsItems.join(`<span class="tape-sep">◆</span>`);
+    if (single !== state.lastNewsTapeSig) {
+      state.lastNewsTapeSig = single;
+      $("news-tape").innerHTML = `${single}<span class="tape-sep">◆</span>${single}`;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 6. On-Map Projected Labels & Speech Bubbles (3D -> 2D)
+// ---------------------------------------------------------------------------
+function addSpeechBubble(tx, ty, speaker, text, kind = "citizen", durationMs = 8500) {
+  const [wx, wz] = stage.tileToWorld(tx, ty);
+  const wy = Math.max(WATER_LEVEL + 0.5, stage.sampleHeight(tx, ty)) + 4.4;
+  const now = performance.now();
+  // Deduplicate similar speaker
+  state.bubbles = state.bubbles.filter((b) => b.speaker !== speaker && b.expiresAt > now);
+  state.bubbles.push({
+    id: `${now}-${Math.random()}`,
+    wx, wy, wz,
+    speaker,
+    text,
+    kind,
+    expiresAt: now + durationMs,
+  });
+  // Keep max 4 visible speech bubbles to guarantee zero clutter
+  while (state.bubbles.length > 4) state.bubbles.shift();
+}
+
+let lastOverlayFrameMs = 0;
+function updateProjectedOverlays(nowMs) {
+  // Update at ~30fps for crisp zero-jank DOM projection
+  if (nowMs - lastOverlayFrameMs < 32) return;
+  lastOverlayFrameMs = nowMs;
+
+  const layer = $("map-overlay-layer");
+  if (!layer || !state.overview) return;
+
+  const sieges = collectActiveSieges(state.overview, state.conflict);
+  const siegeRegions = new Set(sieges.map((s) => s.regionId));
+  const brownoutRegions = new Set(
+    ((state.overview?.power_grid_status && state.overview.power_grid_status.length > 0)
+      ? state.overview.power_grid_status
+      : (state.tech?.power_grids || []))
+      .filter((g) => g.brownout === true || (g.generated_watts > 0 && g.consumed_watts > g.generated_watts))
+      .map((g) => normId(g.region_id))
+  );
+
+  const html = [];
+  const W = window.innerWidth;
+  const H = window.innerHeight;
+
+  // Project Settlement Labels (cull off-screen & prioritize capitals/sieges)
+  const settlements = state.overview.settlements || [];
+  for (const s of settlements) {
+    const rid = normId(s.region_id);
+    const aid = normId(s.controller_actor);
+    const isAbandoned = Boolean(s.abandoned === true || (s.pop_total === 0 && !s.controller_actor));
+    const cap = aid ? state.capitalByActor.get(aid) : null;
+    const isCap = !isAbandoned && Boolean(s.is_capital || (cap && normId(cap.region_id) === rid));
+    const isSiege = siegeRegions.has(rid);
+    const isBrown = brownoutRegions.has(rid);
+
+    const [wx, wz] = stage.tileToWorld(s.x, s.y);
+    const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(s.x, s.y)) + (isCap ? 5.1 : 3.9);
+    const scr = stage.projectToScreen(wx, wy, wz);
+    if (!scr || scr.x < 40 || scr.x > W - 40 || scr.y < 52 || scr.y > H - 72) continue;
+
+    const actor = aid ? state.actorMap.get(aid) : null;
+    const her = getFactionHeraldry(actor || s.controller_actor, null, s.controller_name);
+
+    const cls = [
+      "map-city-tag",
+      isCap ? "capital" : "",
+      isAbandoned ? "ruin" : "",
+      isSiege ? "siege" : "",
+    ].filter(Boolean).join(" ");
+
+    const badge = isSiege
+      ? `<span class="map-city-badge siege">SIEGE</span>`
+      : isAbandoned
+        ? `<span class="map-city-badge ruin">RUIN</span>`
+        : isBrown
+          ? `<span class="map-city-badge brownout">⚡LOW</span>`
+          : `<span class="map-city-pop">${s.pop_total || 0}</span>`;
+
+    html.push(`
+      <div class="${cls}" style="left:${scr.x.toFixed(1)}px;top:${scr.y.toFixed(1)}px;">
+        ${!isAbandoned ? `<img class="map-city-crest" src="${esc(her.crestDataUrl)}" alt="" />` : ""}
+        <span>${esc(s.name)}</span>
+        ${badge}
+      </div>
+    `);
+  }
+
+  // Project Active Speech & Thought Bubbles (max 4)
+  state.bubbles = state.bubbles.filter((b) => b.expiresAt > nowMs);
+  for (const b of state.bubbles) {
+    const scr = stage.projectToScreen(b.wx, b.wy, b.wz);
+    if (!scr || scr.x < 80 || scr.x > W - 80 || scr.y < 76 || scr.y > H - 90) continue;
+    html.push(`
+      <div class="speech-bubble kind-${esc(b.kind)}" style="left:${scr.x.toFixed(1)}px;top:${(scr.y - 26).toFixed(1)}px;">
+        <div class="speech-speaker">${esc(b.speaker)}</div>
+        <div class="speech-text">${esc(b.text)}</div>
+      </div>
+    `);
+  }
+
+  layer.innerHTML = html.join("");
+}
+
+// ---------------------------------------------------------------------------
+// 7. Interactive Corner PiP Continent Minimap
+// ---------------------------------------------------------------------------
+const pipCanvas = $("pip-canvas");
+const pipCtx = pipCanvas.getContext("2d");
+const pipBaseCanvas = document.createElement("canvas");
+pipBaseCanvas.width = 64;
+pipBaseCanvas.height = 64;
+const pipBaseCtx = pipBaseCanvas.getContext("2d");
+let pipTerrainSig = "";
+
+function pushMinimapPing(tx, ty, color = "#ef4444") {
+  state.pings.push({ tx, ty, color, startedAt: performance.now(), duration: 4200 });
+  if (state.pings.length > 12) state.pings.shift();
+}
+
+function updatePipTerrainCache(ov) {
+  if (!ov || !ov.grid_w || !ov.grid_h || !ov.biome) return;
+  const sig = `${ov.grid_w}x${ov.grid_h}:${(ov.owner_actor || []).length}`;
+  if (sig === pipTerrainSig) return;
+  pipTerrainSig = sig;
+
+  pipBaseCanvas.width = ov.grid_w;
+  pipBaseCanvas.height = ov.grid_h;
+  for (let gy = 0; gy < ov.grid_h; gy++) {
+    for (let gx = 0; gx < ov.grid_w; gx++) {
+      const idx = gy * ov.grid_w + gx;
+      const b = ov.biome[idx] ?? 1;
+      const w = ov.water ? ov.water[idx] : 0;
+      pipBaseCtx.fillStyle = (b === 0 || w > 120) ? "#1b6b80" : (BIOME_PIP_HEX[b] || "#4d8a52");
+      pipBaseCtx.fillRect(gx, gy, 1, 1);
+
+      const oa = ov.owner_actor ? ov.owner_actor[idx] : 0;
+      if (oa > 0) {
+        const actor = state.actorMap.get(normId(oa));
+        const her = getFactionHeraldry(actor || oa);
+        pipBaseCtx.fillStyle = her.primary + "55";
+        pipBaseCtx.fillRect(gx, gy, 1, 1);
+      }
+    }
+  }
+}
+
+function renderPipMinimap(nowMs) {
+  const W = pipCanvas.width;
+  const H = pipCanvas.height;
+  pipCtx.imageSmoothingEnabled = false;
+  pipCtx.clearRect(0, 0, W, H);
+  pipCtx.fillStyle = "#0a0e14";
+  pipCtx.fillRect(0, 0, W, H);
+
+  const ov = state.overview;
+  if (!ov) return;
+
+  pipCtx.drawImage(pipBaseCanvas, 0, 0, W, H);
+
+  const sx = W / (ov.width || 256);
+  const sy = H / (ov.height || 256);
+
+  // Settlements
+  for (const s of ov.settlements || []) {
+    const aid = normId(s.controller_actor);
+    const actor = aid ? state.actorMap.get(aid) : null;
+    const her = getFactionHeraldry(actor || s.controller_actor, null, s.controller_name);
+    const px = s.x * sx;
+    const py = s.y * sy;
+    pipCtx.fillStyle = s.abandoned ? "#9ca3af" : her.primary;
+    pipCtx.fillRect(px - 2.5, py - 2.5, 5, 5);
+    pipCtx.strokeStyle = "#0b0d11";
+    pipCtx.lineWidth = 1;
+    pipCtx.strokeRect(px - 2.5, py - 2.5, 5, 5);
+  }
+
+  // Live moving dots (convoys gold, levies crimson, scouts/couriers cyan)
+  for (const cv of ov.trade_convoys || []) {
+    pipCtx.fillStyle = "#facc15";
+    pipCtx.fillRect(cv.x * sx - 1.5, cv.y * sy - 1.5, 3, 3);
+  }
+  for (const lv of ov.levies || []) {
+    pipCtx.fillStyle = "#ef4444";
+    pipCtx.fillRect(lv.x * sx - 2, lv.y * sy - 2, 4, 4);
+  }
+  for (const cr of collectOverlandCouriers(ov, state.world)) {
+    pipCtx.fillStyle = "#6cfaff";
+    pipCtx.fillRect(cr.x * sx - 1.5, cr.y * sy - 1.5, 3, 3);
+  }
+
+  // Pulsing Event Pings
+  state.pings = state.pings.filter((p) => nowMs - p.startedAt < p.duration);
+  for (const p of state.pings) {
+    const u = (nowMs - p.startedAt) / p.duration;
+    const rad = 3 + ((u * 3) % 1) * 16;
+    pipCtx.strokeStyle = p.color;
+    pipCtx.globalAlpha = 1 - u;
+    pipCtx.lineWidth = 1.8;
+    pipCtx.beginPath();
+    pipCtx.arc(p.tx * sx, p.ty * sy, rad, 0, Math.PI * 2);
+    pipCtx.stroke();
+    pipCtx.globalAlpha = 1;
+  }
+
+  // Glowing white 3D camera viewport footprint
+  const corners = stage.getGroundFrustumCorners();
+  if (corners.length === 4) {
+    pipCtx.strokeStyle = "#ffffff";
+    pipCtx.lineWidth = 1.5;
+    pipCtx.beginPath();
+    pipCtx.moveTo(corners[0][0] * sx, corners[0][1] * sy);
+    for (let i = 1; i < 4; i++) {
+      pipCtx.lineTo(corners[i][0] * sx, corners[i][1] * sy);
+    }
+    pipCtx.closePath();
+    pipCtx.stroke();
+  }
+
+  // Center crosshair readout
+  const [ctX, ctY] = stage.worldToTile(stage.cam.target.x, stage.cam.target.z);
+  const coordEl = $("pip-coords");
+  if (coordEl) coordEl.textContent = `${Math.round(ctX)}, ${Math.round(ctY)}`;
+}
+
+// Click or drag on PiP minimap to jump 3D camera directly!
+let pipDragging = false;
+function jumpFromPipEvent(e) {
+  const rect = pipCanvas.getBoundingClientRect();
+  const nx = clamp((e.clientX - rect.left) / rect.width, 0, 1);
+  const ny = clamp((e.clientY - rect.top) / rect.height, 0, 1);
+  const tx = nx * (state.overview?.width || 256);
+  const ty = ny * (state.overview?.height || 256);
+  director.setAuto(false);
+  stage.focusTile(tx, ty, Math.min(stage.cam.goalDistance, 44), stage.cam.goalElevation);
+}
+
+pipCanvas.addEventListener("pointerdown", (e) => {
+  pipDragging = true;
+  pipCanvas.setPointerCapture(e.pointerId);
+  jumpFromPipEvent(e);
+});
+pipCanvas.addEventListener("pointermove", (e) => {
+  if (pipDragging) jumpFromPipEvent(e);
+});
+pipCanvas.addEventListener("pointerup", () => { pipDragging = false; });
+
+// ---------------------------------------------------------------------------
+// 8. Interactive Viewer / Twitch Poll Bar
+// ---------------------------------------------------------------------------
+const POLL_META = [
+  { cmd: "!vote 1", label: "⚔ Siege & War" },
+  { cmd: "!vote 2", label: "⚙ Trade & Tech" },
+  { cmd: "!vote 3", label: "👤 Citizen Story" },
+  { cmd: "!vote 4", label: "🧠 Sovereign Minds" },
+];
+
+function getPollWinnerIndex() {
+  if (state.pollTotalRealVotes <= 0) return -1;
+  let bestIdx = 0;
+  for (let i = 1; i < state.pollVotes.length; i++) {
+    if (state.pollVotes[i] > state.pollVotes[bestIdx]) bestIdx = i;
+  }
+  return bestIdx;
+}
+
+function renderPollBar() {
+  const bar = $("poll-bar");
+  const optsEl = $("poll-options");
+  if (!bar || !optsEl) return;
+  bar.classList.toggle("hidden", !state.pollOpen);
+  const btn = $("btn-poll");
+  if (btn) btn.classList.toggle("active", state.pollOpen);
+
+  const total = state.pollVotes.reduce((a, b) => a + b, 0) || 1;
+  const maxVal = Math.max(...state.pollVotes);
+  $("poll-total-votes").textContent = `${state.pollTotalRealVotes} VOTES`;
+
+  optsEl.innerHTML = POLL_META.map((opt, idx) => {
+    const pct = Math.round((state.pollVotes[idx] / total) * 100);
+    const leading = state.pollTotalRealVotes > 0 && state.pollVotes[idx] === maxVal;
+    return `
+      <button class="poll-opt ${leading ? "leading" : ""}" data-poll-idx="${idx}">
+        <div class="poll-opt-fill" style="width:${pct}%"></div>
+        <div class="poll-opt-inner">
+          <div class="poll-cmd">${opt.cmd}</div>
+          <div class="poll-label">${opt.label}</div>
+          <div class="poll-pct">${pct}%</div>
+        </div>
+      </button>
+    `;
+  }).join("");
+
+  optsEl.querySelectorAll(".poll-opt").forEach((el) => {
+    el.addEventListener("click", () => {
+      castPollVote(Number(el.dataset.pollIdx));
+    });
+  });
+}
+
+function castPollVote(optionOrCmd) {
+  let idx = -1;
+  if (typeof optionOrCmd === "number") {
+    idx = optionOrCmd;
+  } else {
+    const m = String(optionOrCmd || "").match(/([1-4])/);
+    if (m) idx = Number(m[1]) - 1;
+  }
+  if (idx < 0 || idx >= POLL_META.length) return false;
+  state.pollVotes[idx] += 1;
+  state.pollTotalRealVotes += 1;
+  renderPollBar();
+
+  // Gently nudge Director toward voted spotlight if AUTO is active
+  if (director.auto && director.mode === "CRUISE") {
+    if (idx === 2) director.lastCitizenMs = 0;
+    if (idx === 3) director.lastPovMs = 0;
+    if (idx === 0) director.lastSplitMs = 0;
+    director.modeUntilMs = Math.min(director.modeUntilMs, performance.now() + 1800);
+  }
+  return true;
+}
+
+// Public bridge hook for Twitch chat bot / OBS browser scripts
+window.SiltBroadcastPoll = {
+  castVote: castPollVote,
+  reset() {
+    state.pollVotes = [1, 1, 1, 1];
+    state.pollTotalRealVotes = 0;
+    renderPollBar();
+  },
+  getState() {
+    return { votes: [...state.pollVotes], total: state.pollTotalRealVotes, winner: getPollWinnerIndex() };
+  },
+};
+
+window.addEventListener("silt-twitch-vote", (e) => {
+  const detail = e.detail;
+  if (detail != null) {
+    castPollVote(typeof detail === "object" ? (detail.option ?? detail.command ?? detail.text) : detail);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 9. Data Fetching, WebSocket Stream & Dramatic Event Detection
+// ---------------------------------------------------------------------------
+function apiHeaders() {
+  const h = {};
+  if (state.token) h.Authorization = `Bearer ${state.token}`;
+  return h;
+}
+
+async function apiGet(path) {
+  const sep = path.includes("?") ? "&" : "?";
+  const url = state.token ? `${path}${sep}token=${encodeURIComponent(state.token)}` : path;
+  const res = await fetch(url, { headers: apiHeaders() });
+  if (res.status === 401 || res.status === 403) {
+    $("auth-inline")?.classList.remove("hidden");
+    throw new Error("auth_required");
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  $("auth-inline")?.classList.add("hidden");
+  return res.json();
+}
+
+async function fetchTownDetail(regionIdStr) {
+  const cached = state.townCache.get(regionIdStr);
+  const now = performance.now();
+  if (cached && now - cached.fetchedAtMs < 15000) return cached.data;
+  try {
+    const data = await apiGet(`/v1/spectator/town?region=e${encodeURIComponent(regionIdStr)}`);
+    state.townCache.set(regionIdStr, { fetchedAtMs: now, data });
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function indexWorldAndOverview() {
+  state.actorMap.clear();
+  state.regionMap.clear();
+  state.settlementMap.clear();
+  state.capitalByActor.clear();
+
+  if (state.world) {
+    registerWorldActors(state.world.actors || []);
+    for (const a of state.world.actors || []) {
+      state.actorMap.set(normId(a.id), a);
+    }
+    for (const r of state.world.regions || []) {
+      state.regionMap.set(normId(r.id), r);
+    }
+  }
+
+  if (state.overview) {
+    for (const s of state.overview.settlements || []) {
+      const rid = normId(s.region_id);
+      state.settlementMap.set(rid, s);
+      if (s.controller_actor != null && !s.abandoned) {
+        const aid = normId(s.controller_actor);
+        const cur = state.capitalByActor.get(aid);
+        if (!cur || s.is_capital || (!cur.is_capital && (s.pop_total || 0) > (cur.pop_total || 0))) {
+          state.capitalByActor.set(aid, s);
+        }
+      }
+    }
+  }
+}
+
+function detectDramaticChanges() {
+  const ov = state.overview;
+  const world = state.world;
+  if (!ov || !world) return;
+
+  const isFirst = !state.initializedEvents;
+
+  // 1. Settlement Controller Flips (City Captures) & Newly Abandoned Ruins
+  for (const s of ov.settlements || []) {
+    const rid = normId(s.region_id);
+    const aid = normId(s.controller_actor);
+    const prevAid = state.prevControllers.get(rid);
+    if (!isFirst && prevAid !== undefined && aid && prevAid !== aid) {
+      const newOwner = state.actorMap.get(aid)?.name || s.controller_name || "A Sovereign";
+      director.enqueueBreaking({
+        tag: "CAPTURE",
+        kicker: "TERRITORIAL SHIFT",
+        title: `${newOwner} SEIZES ${s.name.toUpperCase()}!`,
+        tone: "crimson",
+        tx: s.x,
+        ty: s.y,
+        sfx: "war",
+        bubble: { speaker: s.name, text: `Banners raised for ${newOwner}!`, kind: "siege" },
+      });
+    }
+    state.prevControllers.set(rid, aid);
+
+    const isAband = Boolean(s.abandoned === true);
+    if (!isFirst && isAband && !state.prevAbandoned.has(rid)) {
+      director.enqueueBreaking({
+        tag: "RUIN",
+        kicker: "SETTLEMENT ABANDONED",
+        title: `${s.name.toUpperCase()} FALLS INTO RUIN`,
+        tone: "amber",
+        tx: s.x,
+        ty: s.y,
+        sfx: "breaking",
+      });
+    }
+    if (isAband) state.prevAbandoned.add(rid);
+  }
+
+  // 2. Newly Discovered Tech Blueprints
+  for (const bp of state.tech?.blueprints || []) {
+    const id = normId(bp.id);
+    if (!isFirst && !state.seenBlueprintIds.has(id)) {
+      director.enqueueBreaking({
+        tag: "TECH",
+        kicker: `${bp.domain_label || "INVENTION"} BREAKTHROUGH`,
+        title: `${bp.inventor_name || "An Artisan"} INVENTS ${bp.name.toUpperCase()} IN ${bp.origin_region_name}!`,
+        tone: "tech",
+        tx: bp.origin_x,
+        ty: bp.origin_y,
+        sfx: "tech",
+        bubble: { speaker: bp.inventor_name || "INVENTOR", text: `Breakthrough! Blueprint forged: ${bp.name}`, kind: "tech" },
+      });
+    }
+    state.seenBlueprintIds.add(id);
+  }
+
+  // 3. New Skirmishes / Militia Clashes
+  for (const sk of ov.skirmishes || []) {
+    const id = normId(sk.id);
+    if (!isFirst && !state.seenSkirmishIds.has(id)) {
+      director.enqueueBreaking({
+        tag: "CLASH",
+        kicker: "FRONTIER SKIRMISH",
+        title: shortText(sk.summary || `Militia clash erupts (${sk.terrain_note || "chokepoint"})!`, 92),
+        tone: "crimson",
+        tx: sk.x,
+        ty: sk.y,
+        sfx: "war",
+        bubble: { speaker: "SKIRMISH", text: shortText(sk.summary || "Steel clashes on the pass!", 80), kind: "siege" },
+      });
+      const [wx, wz] = stage.tileToWorld(sk.x, sk.y);
+      stage.spawnClashSpark(wx, stage.sampleHeight(sk.x, sk.y) + 1.2, wz);
+    }
+    state.seenSkirmishIds.add(id);
+  }
+
+  // 4. First Contacts
+  for (const fc of ov.first_contacts || []) {
+    const key = `${fc.actor_a}-${fc.actor_b}-${fc.tick}`;
+    if (!isFirst && !state.seenFirstContactKeys.has(key)) {
+      director.enqueueBreaking({
+        tag: "CONTACT",
+        kicker: "FIRST CONTACT",
+        title: `${fc.actor_a_name} & ${fc.actor_b_name} MAKE FIRST CONTACT!`,
+        tone: "amber",
+        tx: fc.x,
+        ty: fc.y,
+        sfx: "breaking",
+      });
+    }
+    state.seenFirstContactKeys.add(key);
+  }
+
+  // 5. Launch 3D Luminous Order Arcs on newly dispatched Couriers, Convoys, Levies, Pioneers!
+  for (const cr of collectOverlandCouriers(ov, world)) {
+    if (!isFirst && !state.seenCourierIds.has(cr.id)) {
+      const cap = state.capitalByActor.get(cr.senderActorId);
+      const tgt = state.capitalByActor.get(cr.receiverActorId);
+      const fx = cr.fromX ?? cap?.x;
+      const fy = cr.fromY ?? cap?.y;
+      const tx = cr.toX ?? tgt?.x;
+      const ty = cr.toY ?? tgt?.y;
+      if (fx != null && fy != null && tx != null && ty != null) {
+        stage.launchOrderArc(fx, fy, tx, ty, "#ffd866");
+        audio.playQuillScratch();
+      }
+    }
+    state.seenCourierIds.add(cr.id);
+  }
+
+  for (const lv of ov.levies || []) {
+    const lid = normId(lv.id);
+    if (!isFirst && !state.seenLevyIds.has(lid)) {
+      const cap = state.capitalByActor.get(normId(lv.actor_id));
+      const her = getFactionHeraldry(state.actorMap.get(normId(lv.actor_id)) || lv.actor_id);
+      if (cap) stage.launchOrderArc(cap.x, cap.y, lv.x, lv.y, her.primary);
+    }
+    state.seenLevyIds.add(lid);
+  }
+
+  for (const pc of ov.pioneer_convoys || []) {
+    const pid = normId(pc.id);
+    if (!isFirst && !state.seenPioneerIds.has(pid)) {
+      const cap = state.capitalByActor.get(normId(pc.actor_id));
+      if (cap && pc.target_x != null) {
+        stage.launchOrderArc(cap.x, cap.y, pc.target_x, pc.target_y, "#4dd49b");
+      }
+    }
+    state.seenPioneerIds.add(pid);
+  }
+
+  // 6. Notable World Events (Coups, Scars, Outbreaks)
+  for (const ev of world.recent_events || []) {
+    const seq = ev.seq ?? `${ev.tick}:${ev.kind}:${ev.narration}`;
+    if (!isFirst && !state.seenEventSeqs.has(seq)) {
+      const k = String(ev.kind || "").toLowerCase();
+      if (k.includes("coup") || k.includes("scar") || k.includes("exile") || k.includes("mutin")) {
+        const s = state.settlementMap.get(normId(ev.primary_entity));
+        director.enqueueBreaking({
+          tag: "CRISIS",
+          kicker: String(ev.kind || "EVENT").replace(/_/g, " ").toUpperCase(),
+          title: shortText(ev.narration || "Crisis strikes the basin!", 96),
+          tone: "crimson",
+          tx: s?.x ?? 128,
+          ty: s?.y ?? 128,
+          sfx: "war",
+        });
+      }
+    }
+    state.seenEventSeqs.add(seq);
+  }
+
+  state.initializedEvents = true;
+}
+
+function updateLiveHeader() {
+  if (!state.world) return;
+  const tick = state.world.tick ?? state.overview?.tick ?? 0;
+  const seasonKey = normalizeSeason(state.world.season ?? state.overview?.season);
+  const seasonLabel = SEASON_PRESETS[seasonKey]?.label || "DRY";
+  const paused = Boolean(state.world.paused);
+
+  const badge = $("live-badge");
+  if (badge) badge.classList.toggle("paused", paused);
+  $("live-status-text").textContent = `${paused ? "PAUSED" : "LIVE"} · TICK ${tick} · ${seasonLabel}`;
+
+  stage.setSeason(seasonKey);
+  audio.setSeason(seasonKey);
+}
+
+async function refreshAll(force = false) {
+  const now = performance.now();
+  if (state.refreshInFlight) return;
+  if (!force && now - state.lastFullFetchMs < 900) return;
+
+  state.refreshInFlight = true;
+  try {
+    const [world, overview, economy, tech, conflict, thoughts, chronicles] = await Promise.all([
+      apiGet("/v1/spectator/world"),
+      apiGet("/v1/spectator/worldmap/overview"),
+      apiGet("/v1/spectator/economy").catch(() => null),
+      apiGet("/v1/spectator/tech").catch(() => null),
+      apiGet("/v1/spectator/conflict").catch(() => null),
+      apiGet("/v1/spectator/thoughts?limit=40").catch(() => []),
+      apiGet("/v1/spectator/chronicles?limit=16").catch(() => ({ dispatches: [] })),
+    ]);
+
+    state.world = world;
+    state.overview = overview;
+    if (economy) state.economy = economy;
+    if (tech) state.tech = tech;
+    if (conflict) state.conflict = conflict;
+    if (Array.isArray(thoughts)) state.thoughts = thoughts;
+    if (chronicles && Array.isArray(chronicles.dispatches)) state.dispatches = chronicles.dispatches;
+
+    state.lastFullFetchMs = performance.now();
+    state.lastTickFetched = world.tick ?? -1;
+
+    indexWorldAndOverview();
+    updateLiveHeader();
+
+    // Update 3D diorama
+    stage.rebuildTerrain(overview);
+    stage.rebuildRoadsAndBridges(overview);
+    stage.rebuildTerritoryBorders(overview);
+    stage.rebuildPowerGrids(overview, state.tech);
+    stage.rebuildStaticSprites(overview, state.conflict);
+    stage.syncMovingEntities(overview, world);
+
+    // Update 2D PiP & HUD
+    updatePipTerrainCache(overview);
+    detectDramaticChanges();
+    renderLeaderboard();
+    renderWarScorebug();
+    renderChyron();
+
+    if (director.mode === "SOVEREIGN_POV" && director.activeActorId) {
+      const activeActor = state.actorMap.get(director.activeActorId);
+      if (activeActor) renderSovereignPovCard(activeActor);
+    }
+  } catch (err) {
+    if (err.message !== "auth_required") {
+      console.warn("[broadcast] refresh error:", err);
+    }
+  } finally {
+    state.refreshInFlight = false;
+  }
+}
+
+let wsBackoffMs = 1000;
+function connectWebSocket() {
+  if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
+    return;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const qs = state.token ? `?token=${encodeURIComponent(state.token)}` : "";
+  const ws = new WebSocket(`${proto}://${location.host}/v1/spectator/stream${qs}`);
+  state.ws = ws;
+
+  ws.onopen = () => {
+    state.wsConnected = true;
+    wsBackoffMs = 1000;
+  };
+
+  ws.onmessage = (ev) => {
+    try {
+      const msg = JSON.parse(ev.data);
+      if (msg.type === "tick") {
+        refreshAll(false);
+      } else if (msg.type === "activity" && msg.activity) {
+        const aid = normId(msg.activity.actor_id);
+        const actor = state.actorMap.get(aid);
+        if (actor) {
+          actor.activity = msg.activity;
+          renderLeaderboard();
+          const st = String(msg.activity.state || "").toLowerCase();
+          if (st === "thinking" || st === "tool") {
+            director.triggerThinkingPov(aid);
+          }
+          if (director.mode === "SOVEREIGN_POV" && director.activeActorId === aid) {
+            renderSovereignPovCard(actor);
+          }
+        }
+      } else if (msg.type === "thought" && msg.thought) {
+        state.thoughts.unshift(msg.thought);
+        if (state.thoughts.length > 50) state.thoughts.pop();
+        const aid = normId(msg.thought.actor_id);
+        const actor = state.actorMap.get(aid);
+        if (actor && director.mode === "SOVEREIGN_POV" && director.activeActorId === aid) {
+          renderSovereignPovCard(actor);
+        }
+        const cap = state.capitalByActor.get(aid);
+        if (cap && actor) {
+          addSpeechBubble(cap.x, cap.y, actor.name, shortText(msg.thought.body, 86), "thought", 9000);
+        }
+      } else if (msg.type === "chronicle_dispatch" && msg.dispatch) {
+        state.dispatches.unshift(msg.dispatch);
+        renderChyron();
+      } else if (msg.type === "auto_paused" || msg.type === "auto_resumed") {
+        refreshAll(true);
+      }
+    } catch {
+      // Ignore malformed WS message
+    }
+  };
+
+  ws.onclose = () => {
+    state.wsConnected = false;
+    setTimeout(connectWebSocket, wsBackoffMs);
+    wsBackoffMs = Math.min(10000, wsBackoffMs * 1.6);
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 10. UI Button Wiring, Hotkeys & Main 60fps Loop
+// ---------------------------------------------------------------------------
+function updateAudioButton() {
+  const btn = $("btn-audio");
+  if (!btn) return;
+  const on = audio.isEnabled();
+  btn.textContent = on ? "🔊 AUDIO" : "🔇 AUDIO";
+  btn.classList.toggle("audio-on", on);
+}
+
+$("btn-director")?.addEventListener("click", () => {
+  director.setAuto(!director.auto);
+  if (director.auto) {
+    director.modeUntilMs = 0;
+    director.tick(performance.now(), true);
+  }
+});
+
+$("btn-mode")?.addEventListener("click", () => {
+  director.setAuto(true);
+  director.cycleForcedMode();
+});
+
+$("btn-audio")?.addEventListener("click", async () => {
+  await audio.toggle();
+  updateAudioButton();
+});
+
+$("btn-poll")?.addEventListener("click", () => {
+  state.pollOpen = !state.pollOpen;
+  renderPollBar();
+});
+
+$("btn-auth-submit")?.addEventListener("click", () => {
+  const tok = ($("auth-token-input")?.value || "").trim();
+  if (!tok) return;
+  state.token = tok;
+  localStorage.setItem("silt_gm_token", tok);
+  refreshAll(true);
+  connectWebSocket();
+});
+
+$("auth-token-input")?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") $("btn-auth-submit")?.click();
+});
+
+window.addEventListener("keydown", async (e) => {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  const k = e.key.toLowerCase();
+  if (k === "d") {
+    $("btn-director")?.click();
+  } else if (k === "m") {
+    $("btn-mode")?.click();
+  } else if (k === "a") {
+    await audio.toggle();
+    updateAudioButton();
+  } else if (k === "p") {
+    state.pollOpen = !state.pollOpen;
+    renderPollBar();
+  } else if (k === " ") {
+    e.preventDefault();
+    director.setAuto(true);
+    director.modeUntilMs = 0;
+    director.tick(performance.now(), true);
+  } else if (k >= "1" && k <= "4" && state.pollOpen) {
+    castPollVote(Number(k) - 1);
+  }
+});
+
+// Boot sequence
+renderPollBar();
+if (AUTO_AUDIO) {
+  audio.armAutoEnableOnGesture();
+  setTimeout(updateAudioButton, 300);
+}
+
+refreshAll(true).then(() => {
+  director.tick(performance.now(), true);
+});
+connectWebSocket();
+
+// Fallback periodic sync if WebSocket is idle or disconnected
+setInterval(() => {
+  refreshAll(false);
+}, 5000);
+
+// 60fps Main Animation & Director Loop
+let lastFrameMs = performance.now();
+const startMs = lastFrameMs;
+
+function animate(nowMs) {
+  requestAnimationFrame(animate);
+  const dt = Math.min(0.05, Math.max(0.001, (nowMs - lastFrameMs) / 1000));
+  lastFrameMs = nowMs;
+  const elapsed = (nowMs - startMs) / 1000;
+
+  director.tick(nowMs, false);
+  stage.update(dt, elapsed);
+  updateProjectedOverlays(nowMs);
+  renderPipMinimap(nowMs);
+}
+
+requestAnimationFrame(animate);

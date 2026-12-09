@@ -824,6 +824,7 @@ impl SimModule for EconomyV1 {
                     .map(|inv| {
                         inv.get(CommodityKind::Bread)
                             .saturating_add(inv.get(CommodityKind::Grain))
+                            .saturating_add(inv.get(CommodityKind::Livestock))
                     })
                     .unwrap_or(0);
                 let v2_food_cap = if v2_food_units > 0 {
@@ -944,9 +945,45 @@ impl SimModule for EconomyV1 {
                 } else {
                     1.0
                 };
+                // Project SiteMarket food price from combined physical food stock
+                // (Bread + Grain + Livestock) vs regional food need so healthy towns with
+                // e.g. 19 Bread & 0 Grain never trigger false PriceSpike cascades.
+                let (bread_stk, grain_stk, livestock_stk) = ctx
+                    .world
+                    .region_inventories
+                    .get(&rid)
+                    .map(|inv| {
+                        (
+                            inv.get(CommodityKind::Bread),
+                            inv.get(CommodityKind::Grain),
+                            inv.get(CommodityKind::Livestock),
+                        )
+                    })
+                    .unwrap_or((0, 0, 0));
+                let combined_food = bread_stk
+                    .saturating_add(grain_stk)
+                    .saturating_add(livestock_stk);
+                let alive_pop = ctx
+                    .world
+                    .people
+                    .iter()
+                    .filter(|p| p.alive && p.region_id == rid)
+                    .count() as u32;
+                let food_need = (alive_pop / 18).clamp(2, 32);
+                let target_food_buf = ((food_need as f64) * 5.0).max(20.0);
+                let combined_food_rel = (target_food_buf / (combined_food.max(1) as f64))
+                    .powf(0.55)
+                    .clamp(0.45, 6.50);
+                let weighted_present_rel = if combined_food > 0 {
+                    let w_sum = (bread_stk as f64) * spot_rel(CommodityKind::Bread)
+                        + (grain_stk as f64) * spot_rel(CommodityKind::Grain)
+                        + (livestock_stk as f64) * spot_rel(CommodityKind::Livestock);
+                    (w_sum / (combined_food as f64)).clamp(0.45, 6.50)
+                } else {
+                    combined_food_rel
+                };
                 let food_target = base_resource_price(ResourceKind::Food)
-                    * (spot_rel(CommodityKind::Bread) * 0.65
-                        + spot_rel(CommodityKind::Grain) * 0.35)
+                    * (combined_food_rel * 0.60 + weighted_present_rel * 0.40)
                     * (1.0 - sub_discount.get(&ResourceKind::Food).copied().unwrap_or(0.0));
                 let water_target = base_resource_price(ResourceKind::Water)
                     * (spot_rel(CommodityKind::Timber) * 0.55
@@ -971,6 +1008,10 @@ impl SimModule for EconomyV1 {
                             .unwrap_or(0.0)
                             + v2_quotes
                                 .get(&CommodityKind::Grain)
+                                .map(|q| q.supply_per_cycle as f64)
+                                .unwrap_or(0.0)
+                            + v2_quotes
+                                .get(&CommodityKind::Livestock)
                                 .map(|q| q.supply_per_cycle as f64)
                                 .unwrap_or(0.0),
                         v2_quotes

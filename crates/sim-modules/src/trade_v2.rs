@@ -53,10 +53,24 @@ fn dynamic_target_buffer(
     demand_per_cycle: u32,
 ) -> f64 {
     let base_buf = target_buffer_for(c);
-    let pop_mult = (0.85 + (pop_count as f64) / 40.0).clamp(0.85, 2.50);
+    let pop_mult = (0.85 + (pop_count as f64) / 140.0).clamp(0.85, 2.00);
     let net_flow_dem = (demand_per_cycle as f64) * 2.8 - (supply_per_cycle as f64) * 0.45;
     let flow_buf = (base_buf * pop_mult).max(base_buf * 0.75 + net_flow_dem.max(0.0));
     flow_buf.clamp(base_buf * 0.75, base_buf * 4.0)
+}
+
+fn actor_has_bullion_metal(world: &WorldState, aid: ActorId) -> bool {
+    world.graph.actor_regions(aid).into_iter().any(|brid| {
+        world
+            .region_inventories
+            .get(&brid)
+            .map(|inv| {
+                inv.get(CommodityKind::SalvageAlloy) >= 6
+                    || inv.get(CommodityKind::CopperWire) >= 6
+                    || inv.get(CommodityKind::IronIngot) >= 6
+            })
+            .unwrap_or(false)
+    })
 }
 
 fn convoy_qty_bounds_for_mode(mode: SupplyMode) -> (u32, u32) {
@@ -448,38 +462,87 @@ fn compute_monetary_inflation(curr: &CurrencyState) -> f64 {
     round2(((liquidity_ratio - 0.50).max(0.0) * 0.35).clamp(0.0, 1.20))
 }
 
-/// Real CPI basket inflation (Bread 35%, Timber 20%, Coal 25%, Tools 20% vs base prices)
-/// blended with dynamic circulating coin overhang.
+/// Real CPI basket inflation across staple/present commodities (`stock > 0 || supply_per_cycle > 0`,
+/// using the cheapest available food staple across Bread/Grain/Livestock) blended with dynamic
+/// circulating coin overhang normalized for normal household working capital, so isolated corners
+/// with abundant Grain or 1 unit of Tools never report fake +114% hyperinflation.
 fn compute_actor_inflation(world: &WorldState, aid: ActorId) -> f64 {
     let Some(curr) = world.currencies.get(&aid) else {
         return 0.0;
     };
-    let circulating = actor_circulating_coin(world, aid);
-    let liquidity_ratio = circulating / curr.money_supply.max(600.0);
-    let monetary_inf = ((liquidity_ratio - 0.50).max(0.0) * 0.35).clamp(0.0, 1.20);
-
     let owned = world.graph.actor_regions(aid);
+    let owned_set: BTreeSet<RegionId> = owned.iter().copied().collect();
+    let owned_pop = world
+        .people
+        .iter()
+        .filter(|p| p.alive && owned_set.contains(&p.region_id))
+        .count();
+    let circulating = actor_circulating_coin(world, aid);
+    let expected_money = curr.money_supply.max(600.0) + (owned_pop as f64) * 18.0;
+    let liquidity_ratio = circulating / expected_money.max(600.0);
+    let monetary_inf = ((liquidity_ratio - 0.85).max(0.0) * 0.40).clamp(0.0, 1.00);
+
+    const NON_FOOD_CPI: [(CommodityKind, f64); 3] = [
+        (CommodityKind::Timber, 0.20),
+        (CommodityKind::Coal, 0.25),
+        (CommodityKind::Tools, 0.20),
+    ];
+    const FOOD_STAPLES: [CommodityKind; 3] = [
+        CommodityKind::Bread,
+        CommodityKind::Grain,
+        CommodityKind::Livestock,
+    ];
+
     let mut cpi_sum = 0.0;
     let mut cpi_regions = 0u32;
     for rid in owned {
         if let Some(mkt) = world.commodity_markets.get(&rid) {
-            let rel = |c: CommodityKind| -> f64 {
-                mkt.get(&c)
-                    .map(|q| q.spot_price / c.base_price())
-                    .unwrap_or(1.0)
-            };
-            let basket = 0.35 * rel(CommodityKind::Bread)
-                + 0.20 * rel(CommodityKind::Timber)
-                + 0.25 * rel(CommodityKind::Coal)
-                + 0.20 * rel(CommodityKind::Tools);
-            cpi_sum += basket - 1.0;
-            cpi_regions += 1;
+            let has_imports = world
+                .region_inventories
+                .get(&rid)
+                .map(|inv| inv.imported_total > 0)
+                .unwrap_or(false);
+            let mut weighted_rel = 0.0;
+            let mut weight_sum = 0.0;
+
+            // Food component (0.35 weight): households substitute to the cheapest available staple
+            let mut best_food_rel: Option<f64> = None;
+            for c in FOOD_STAPLES {
+                if let Some(q) = mkt.get(&c) {
+                    let present = q.stock > 0
+                        || q.supply_per_cycle > 0
+                        || (c == CommodityKind::Bread && has_imports);
+                    if present {
+                        let rel = (q.spot_price / c.base_price()).clamp(0.40, 3.50);
+                        best_food_rel = Some(best_food_rel.map_or(rel, |cur| cur.min(rel)));
+                    }
+                }
+            }
+            if let Some(food_rel) = best_food_rel {
+                weighted_rel += 0.35 * food_rel;
+                weight_sum += 0.35;
+            }
+
+            for (c, w) in NON_FOOD_CPI {
+                if let Some(q) = mkt.get(&c) {
+                    if q.stock > 0 || q.supply_per_cycle > 0 {
+                        let rel = (q.spot_price / c.base_price()).clamp(0.40, 3.50);
+                        weighted_rel += w * rel;
+                        weight_sum += w;
+                    }
+                }
+            }
+            if weight_sum > 0.0 {
+                let basket = weighted_rel / weight_sum;
+                cpi_sum += basket - 1.0;
+                cpi_regions += 1;
+            }
         }
     }
 
     if cpi_regions > 0 {
-        let cpi_inf = (cpi_sum / (cpi_regions as f64)).clamp(-0.35, 1.80);
-        round2((cpi_inf * 0.55 + monetary_inf * 0.45).clamp(-0.35, 2.00))
+        let cpi_inf = (cpi_sum / (cpi_regions as f64)).clamp(-0.35, 1.50);
+        round2((cpi_inf * 0.55 + monetary_inf * 0.45).clamp(-0.35, 1.80))
     } else {
         round2(monetary_inf)
     }
@@ -756,7 +819,8 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
                 local_savings += p.coin_savings.max(0.0);
             }
         }
-        let baseline_food_dem = (pop_count / 6).max(2);
+        let baseline_food_dem = (pop_count / 18).clamp(2, 32);
+        let bread_stock = inv.get(CommodityKind::Bread);
 
         // Hume Price-Specie-Flow: domestic monetary price level rises smoothly with owner's
         // liquid treasury + local household savings so cash-rich nations become expensive
@@ -781,8 +845,13 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
             let stock = inv.get(c);
             let supply_per_cycle = supply_map.get(&(rid, c)).copied().unwrap_or(0);
             let mut demand_per_cycle = demand_map.get(&(rid, c)).copied().unwrap_or(0);
-            if matches!(c, CommodityKind::Grain | CommodityKind::Bread) {
+            if c == CommodityKind::Bread {
                 demand_per_cycle = demand_per_cycle.saturating_add(baseline_food_dem);
+            } else if c == CommodityKind::Grain {
+                if bread_stock < 15 {
+                    let fallback = ((baseline_food_dem as f64) * 0.35).round().max(1.0) as u32;
+                    demand_per_cycle = demand_per_cycle.saturating_add(fallback);
+                }
             } else if c.is_fuel() && season == Season::StaticCold {
                 demand_per_cycle = demand_per_cycle.saturating_add(4);
             }
@@ -850,6 +919,9 @@ pub struct TradeV2Module {
     /// Conserved merchant/clearing escrow pool backing sovereign commodity futures settlement.
     #[serde(default = "default_futures_escrow")]
     pub futures_escrow_coin: f64,
+    /// Upfront 25% collateral margin held inside `futures_escrow_coin` per open sovereign futures contract ID.
+    #[serde(default)]
+    pub futures_margins: BTreeMap<u32, f64>,
     /// Persisted decaying FX confidence shock from reserve currency crashes (decays 20% per 24t).
     #[serde(default)]
     pub reserve_shock_fx: BTreeMap<ActorId, f64>,
@@ -868,6 +940,7 @@ impl TradeV2Module {
             next_future_id: 1,
             next_credit_id: 1,
             futures_escrow_coin: default_futures_escrow(),
+            futures_margins: BTreeMap::new(),
             reserve_shock_fx: BTreeMap::new(),
         }
     }
@@ -1106,50 +1179,63 @@ impl TradeV2Module {
                 } else {
                     1.0
                 };
-            let (buyer_treasury, credit_room, clearing_offset_room) = if seller != buyer {
-                let (treas, reserves) = world
-                    .currencies
-                    .get(&buyer)
-                    .map(|c| (c.treasury_coin, c.salvage_reserves))
-                    .unwrap_or((0.0, 0.0));
-                let raw_room = world
-                    .bilateral_credits
-                    .iter()
-                    .filter(|cl| {
-                        cl.creditor_actor_id == seller
-                            && cl.debtor_actor_id == buyer
-                            && !cl.frozen
-                            && !cl.defaulted
-                    })
-                    .map(|cl| (cl.credit_limit - cl.principal).max(0.0))
-                    .fold(0.0_f64, f64::max);
-                let room = round2(raw_room * reserve_bonus);
-                let (_, _, pair_key) = canonical_pair_key(seller, buyer);
-                let net_bal_vs_seller = world
-                    .clearing_houses
-                    .get(&pair_key)
-                    .map(|rec| {
-                        if rec.actor_a == buyer {
-                            rec.net_balance_a
-                        } else if rec.actor_b == buyer {
-                            -rec.net_balance_a
+            let (buyer_treasury, credit_room, clearing_offset_room, bullion_overdraft_room) =
+                if seller != buyer {
+                    let (treas, reserves) = world
+                        .currencies
+                        .get(&buyer)
+                        .map(|c| (c.treasury_coin, c.salvage_reserves))
+                        .unwrap_or((0.0, 0.0));
+                    let raw_room = world
+                        .bilateral_credits
+                        .iter()
+                        .filter(|cl| {
+                            cl.creditor_actor_id == seller
+                                && cl.debtor_actor_id == buyer
+                                && !cl.frozen
+                                && !cl.defaulted
+                        })
+                        .map(|cl| (cl.credit_limit - cl.principal).max(0.0))
+                        .fold(0.0_f64, f64::max);
+                    let room = round2(raw_room * reserve_bonus);
+                    let (_, _, pair_key) = canonical_pair_key(seller, buyer);
+                    let net_bal_vs_seller = world
+                        .clearing_houses
+                        .get(&pair_key)
+                        .map(|rec| {
+                            if rec.actor_a == buyer {
+                                rec.net_balance_a
+                            } else if rec.actor_b == buyer {
+                                -rec.net_balance_a
+                            } else {
+                                0.0
+                            }
+                        })
+                        .unwrap_or(0.0);
+                    let clearing_room = if reserves >= 200.0 && net_bal_vs_seller > 0.0 {
+                        round2(net_bal_vs_seller * reserve_bonus)
+                    } else {
+                        0.0
+                    };
+                    // Short-term clearing overdraft (up to 300.0 coin) when a solvent buyer's
+                    // treasury dips below 120.0 (while still >= 25.0) AND they hold physical
+                    // bullion metal in warehouse, enabling lively 60-tick bullion settlements
+                    // without bypassing the insolvent-buyer (< 25 coin) gate.
+                    let overdraft_room =
+                        if treas >= 25.0 && treas < 120.0 && actor_has_bullion_metal(world, buyer) {
+                            let existing_arrear = (-net_bal_vs_seller).max(0.0);
+                            round2((300.0 - existing_arrear).max(0.0))
                         } else {
                             0.0
-                        }
-                    })
-                    .unwrap_or(0.0);
-                let clearing_room = if reserves >= 200.0 && net_bal_vs_seller > 0.0 {
-                    round2(net_bal_vs_seller * reserve_bonus)
+                        };
+                    if treas < 25.0 && room <= 0.0 && clearing_room <= 0.0 && overdraft_room <= 0.0
+                    {
+                        continue;
+                    }
+                    (treas, room, clearing_room, overdraft_room)
                 } else {
-                    0.0
+                    (f64::INFINITY, 0.0, 0.0, 0.0)
                 };
-                if treas < 12.0 && room <= 0.0 && clearing_room <= 0.0 {
-                    continue;
-                }
-                (treas, room, clearing_room)
-            } else {
-                (f64::INFINITY, 0.0, 0.0)
-            };
 
             let mode = best_supply_mode(world, orig);
             let (min_qty, max_qty) = convoy_qty_bounds_for_mode(mode);
@@ -1244,7 +1330,8 @@ impl TradeV2Module {
                     let exportable = orig_stock.saturating_sub(floor);
                     let mut qty = (exportable / 3).clamp(min_qty, max_qty).min(exportable);
                     if seller != buyer && buyer_treasury < 12.0 {
-                        let avail_credit = credit_room + clearing_offset_room;
+                        let avail_credit =
+                            credit_room + clearing_offset_room + bullion_overdraft_room;
                         let est_gross = round2(dest_bid * (qty as f64));
                         if est_gross > avail_credit {
                             let max_affordable = (avail_credit / dest_bid.max(0.25)).floor() as u32;
@@ -1523,10 +1610,12 @@ impl TradeV2Module {
                     let (_actor_a, _actor_b, pair_key) =
                         canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
                     if let Some(rec) = world.clearing_houses.get_mut(&pair_key) {
-                        if rec.net_balance_a > 0.0 {
+                        // Match reduce_clearing_arrear direction: cv.seller_actor_id is the debtor
+                        // shipping bullion to cv.buyer_actor_id (the creditor).
+                        if rec.actor_a == cv.buyer_actor_id && rec.net_balance_a > 0.0 {
                             rec.net_balance_a =
                                 round2((rec.net_balance_a - effective_clear).max(0.0));
-                        } else if rec.net_balance_a < 0.0 {
+                        } else if rec.actor_b == cv.buyer_actor_id && rec.net_balance_a < 0.0 {
                             rec.net_balance_a =
                                 round2((rec.net_balance_a + effective_clear).min(0.0));
                         }
@@ -1598,11 +1687,42 @@ impl TradeV2Module {
 
                 if cv.seller_actor_id != cv.buyer_actor_id {
                     // Strict monetary conservation: never pay the seller or customs more coin
-                    // than the buyer actually has in treasury.
+                    // than the buyer actually has in treasury. When a cash-lean buyer (< 120.0 coin)
+                    // holds physical bullion metal in warehouse, preserve a 40.0 operating cash
+                    // floor and book up to 300.0 coin onto short-term clearing overdraft (`unpaid`),
+                    // letting 60-tick bullion convoys settle organically without double-charging cash trades.
                     let buyer_avail = ensure_currency(world, cv.buyer_actor_id)
                         .treasury_coin
                         .max(0.0);
-                    let actual_paid = round2(gross.min(buyer_avail));
+                    let actual_paid = if buyer_avail < 120.0
+                        && actor_has_bullion_metal(world, cv.buyer_actor_id)
+                    {
+                        let (_, _, od_pair_key) =
+                            canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
+                        let existing_arrear = world
+                            .clearing_houses
+                            .get(&od_pair_key)
+                            .map(|rec| {
+                                if rec.actor_a == cv.seller_actor_id {
+                                    rec.net_balance_a.max(0.0)
+                                } else if rec.actor_b == cv.seller_actor_id {
+                                    (-rec.net_balance_a).max(0.0)
+                                } else {
+                                    0.0
+                                }
+                            })
+                            .unwrap_or(0.0);
+                        let overdraft_room = round2((300.0 - existing_arrear).max(0.0));
+                        if overdraft_room > 0.0 {
+                            let cash_cap = (buyer_avail - 40.0).max(0.0);
+                            let min_cash_required = (gross - overdraft_room).max(0.0);
+                            round2(gross.min(cash_cap).max(min_cash_required).min(buyer_avail))
+                        } else {
+                            round2(gross.min(buyer_avail))
+                        }
+                    } else {
+                        round2(gross.min(buyer_avail))
+                    };
                     let actual_tariff = round2(tariff.min(actual_paid));
                     let actual_seller = round2((actual_paid - actual_tariff).max(0.0));
                     {
@@ -1875,37 +1995,60 @@ impl TradeV2Module {
             let dir = if fc.is_long { 1.0 } else { -1.0 };
             let raw_pnl = (spot - fc.strike_price) * (fc.qty as f64) * dir;
             let requested_pnl = round2(raw_pnl.clamp(-400.0, 400.0));
+            let fc_id = fc.id;
             let is_npc = fc.is_speculative_npc;
             let actor_id = fc.actor_id;
 
-            // Conserved escrow settlement for sovereign contracts: profits draw from
-            // `futures_escrow_coin` and losses replenish `futures_escrow_coin` instead of
-            // minting or burning thin-air coin.
+            // Conserved escrow + collateral margin settlement for sovereign contracts:
+            // refund upfront margin + profit from `futures_escrow_coin`, or deduct losses
+            // from held margin first (returning leftover margin, or collecting excess loss
+            // from treasury into `futures_escrow_coin`) so total coin is strictly conserved.
             let settled_pnl = if !is_npc {
-                if requested_pnl > 0.0 {
-                    let payout = round2(requested_pnl.min(self.futures_escrow_coin.max(0.0)));
-                    if payout > 0.0 {
+                let margin = self.futures_margins.remove(&fc_id).unwrap_or(0.0).max(0.0);
+                if requested_pnl >= 0.0 {
+                    let refund_margin = round2(margin.min(self.futures_escrow_coin.max(0.0)));
+                    let profit_pool = round2((self.futures_escrow_coin - refund_margin).max(0.0));
+                    let profit_payout = round2(requested_pnl.min(profit_pool));
+                    let total_transfer = round2(refund_margin + profit_payout);
+                    if total_transfer > 0.0 {
                         self.futures_escrow_coin =
-                            round2((self.futures_escrow_coin - payout).max(0.0));
+                            round2((self.futures_escrow_coin - total_transfer).max(0.0));
                         let curr = ensure_currency(world, actor_id);
-                        curr.treasury_coin = round2(curr.treasury_coin + payout);
+                        curr.treasury_coin = round2(curr.treasury_coin + total_transfer);
                     }
-                    payout
-                } else if requested_pnl < 0.0 {
-                    let avail = ensure_currency(world, actor_id).treasury_coin.max(0.0);
-                    let loss = round2((-requested_pnl).min(avail));
-                    if loss > 0.0 {
-                        let curr = ensure_currency(world, actor_id);
-                        curr.treasury_coin = round2((curr.treasury_coin - loss).max(0.0));
-                        self.futures_escrow_coin = round2(self.futures_escrow_coin + loss);
-                    }
-                    -loss
+                    profit_payout
                 } else {
-                    0.0
+                    let loss_wanted = round2(-requested_pnl);
+                    let loss_from_margin = round2(loss_wanted.min(margin));
+                    let margin_refund = round2((margin - loss_from_margin).max(0.0));
+                    let extra_loss_needed = round2((loss_wanted - loss_from_margin).max(0.0));
+                    if margin_refund > 0.0 {
+                        let actual_refund =
+                            round2(margin_refund.min(self.futures_escrow_coin.max(0.0)));
+                        if actual_refund > 0.0 {
+                            self.futures_escrow_coin =
+                                round2((self.futures_escrow_coin - actual_refund).max(0.0));
+                            let curr = ensure_currency(world, actor_id);
+                            curr.treasury_coin = round2(curr.treasury_coin + actual_refund);
+                        }
+                        -loss_from_margin
+                    } else if extra_loss_needed > 0.0 {
+                        let avail = ensure_currency(world, actor_id).treasury_coin.max(0.0);
+                        let extra_loss = round2(extra_loss_needed.min(avail));
+                        if extra_loss > 0.0 {
+                            let curr = ensure_currency(world, actor_id);
+                            curr.treasury_coin = round2((curr.treasury_coin - extra_loss).max(0.0));
+                            self.futures_escrow_coin = round2(self.futures_escrow_coin + extra_loss);
+                        }
+                        -round2(loss_from_margin + extra_loss)
+                    } else {
+                        -loss_from_margin
+                    }
                 }
             } else {
                 requested_pnl
             };
+            world.futures_escrow_coin = self.futures_escrow_coin;
 
             let fc_mut = &mut world.futures_contracts[i];
             fc_mut.settled = true;
@@ -2125,7 +2268,7 @@ impl TradeV2Module {
         let candidates: Vec<(ActorId, ActorId, f64)> = world
             .clearing_houses
             .values()
-            .filter(|rec| rec.net_balance_a.abs() >= 250.0)
+            .filter(|rec| rec.net_balance_a.abs() >= 150.0)
             .map(|rec| {
                 if rec.net_balance_a > 0.0 {
                     (rec.actor_b, rec.actor_a, rec.net_balance_a)
@@ -2317,6 +2460,7 @@ impl SimModule for TradeV2Module {
 
     fn init_legends(&mut self, ctx: &mut LegendsCtx) {
         refresh_commodity_markets(ctx.world);
+        ctx.world.futures_escrow_coin = self.futures_escrow_coin;
     }
 
     fn tick(&mut self, ctx: &mut TickCtx) {
@@ -2356,6 +2500,9 @@ impl SimModule for TradeV2Module {
         if !ctx.world.region_inventories.is_empty() {
             refresh_monetary_inflation(ctx.world);
         }
+
+        // 7. Mirror conserved futures escrow pool onto WorldState for spectator APIs
+        ctx.world.futures_escrow_coin = self.futures_escrow_coin;
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
@@ -2441,7 +2588,9 @@ impl SimModule for TradeV2Module {
                     curr.money_supply = round2(curr.money_supply + coins);
                     curr.salvage_reserves =
                         round2((curr.salvage_reserves + coins * reserve_ratio).clamp(5.0, 25_000.0));
-                    curr.purity = (curr.purity + (amount as f64 * 0.004)).clamp(0.25, 1.0);
+                    if matches!(metal, CommodityKind::SalvageAlloy | CommodityKind::CopperWire) {
+                        curr.purity = (curr.purity + (amount as f64 * 0.004)).clamp(0.25, 1.0);
+                    }
                     let mut fx =
                         compute_bop_fx_with_supply(curr, Some(circulating_after), net_bal);
                     if shock < 0.0 {
@@ -2909,22 +3058,31 @@ impl SimModule for TradeV2Module {
                 }
                 let spot = spot_price_for(ctx.world, rid, c);
                 let strike_price = round2(spot * if is_long { 1.02 } else { 0.98 });
-                // Conserved 2% clearing fee (capped at 10 coin) feeds the merchant futures escrow pool
-                let clearing_fee = {
-                    let avail = ensure_currency(ctx.world, order.actor_id)
-                        .treasury_coin
-                        .max(0.0);
-                    let target_fee = round2((spot * (qty as f64) * 0.02).min(10.0));
-                    let paid_fee = round2(target_fee.min(avail));
-                    if paid_fee > 0.0 {
-                        let curr = ensure_currency(ctx.world, order.actor_id);
-                        curr.treasury_coin = round2((curr.treasury_coin - paid_fee).max(0.0));
-                        self.futures_escrow_coin = round2(self.futures_escrow_coin + paid_fee);
-                    }
-                    paid_fee
-                };
-                let _ = clearing_fee;
+                // Require upfront 25% collateral margin + conserved 2% clearing fee (capped at 10 coin)
+                // from sovereign treasury_coin so 0-coin actors cannot open free-option escrow exploits.
+                let notional = round2(spot * (qty as f64));
+                let margin_req = round2(notional * 0.25);
+                let clearing_fee = round2((notional * 0.02).min(10.0));
+                let required_upfront = round2(margin_req + clearing_fee);
+                let avail = ensure_currency(ctx.world, order.actor_id)
+                    .treasury_coin
+                    .max(0.0);
+                if avail + 1e-6 < required_upfront {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "insufficient treasury coin for 25% futures collateral margin + fee ({avail:.2} < {required_upfront:.2})"
+                        ),
+                    });
+                }
+                {
+                    let curr = ensure_currency(ctx.world, order.actor_id);
+                    curr.treasury_coin = round2((curr.treasury_coin - required_upfront).max(0.0));
+                }
+                self.futures_escrow_coin = round2(self.futures_escrow_coin + required_upfront);
+                ctx.world.futures_escrow_coin = self.futures_escrow_coin;
+
                 let id = self.alloc_future_id(ctx.world);
+                self.futures_margins.insert(id, margin_req);
                 let maturity_tick = ctx.tick.saturating_add(maturity_len);
 
                 ctx.world.futures_contracts.push(FuturesContract {
@@ -4092,6 +4250,126 @@ mod v26_money_tests {
             "expected decaying reserve confidence shock to persist at tick 48 ({:.2} < {:.2})",
             world.currencies[&buyer].fx_vs_salvage,
             fx_baseline_no_shock
+        );
+    }
+
+    #[test]
+    fn zero_coin_actor_cannot_exploit_futures_escrow_without_margin() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v271_futures_margin", 92705, &cfg);
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TradeV2Module::new())]);
+        engine.step_n(1);
+
+        let actor_a = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_a = engine.world.graph.actor_capital_region(actor_a).unwrap();
+
+        engine
+            .world
+            .region_inventories
+            .entry(cap_a)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Coal, 40);
+        refresh_commodity_markets(&mut engine.world);
+
+        // 1. 0-coin actor MUST be rejected when trying to open a sovereign futures contract
+        ensure_currency(&mut engine.world, actor_a).treasury_coin = 0.0;
+        let escrow_before = engine.world.futures_escrow_coin;
+        assert!(
+            escrow_before >= 499.99,
+            "expected TradeV2Module to mirror futures_escrow_coin onto WorldState (got {escrow_before:.2})"
+        );
+
+        let mut fut_p = BTreeMap::new();
+        fut_p.insert("side".into(), FieldValue::Text("long".into()));
+        fut_p.insert("region".into(), FieldValue::Entity(cap_a));
+        fut_p.insert("commodity".into(), FieldValue::Text("coal".into()));
+        fut_p.insert("qty".into(), FieldValue::Int(40));
+        fut_p.insert("maturity".into(), FieldValue::Int(24));
+        engine.submit_order(actor_a, "future", fut_p.clone());
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "future"
+                    && e.primary_entity == actor_a
+                    && e.payload["reason"]
+                        .as_str()
+                        .map(|r| r.contains("margin"))
+                        .unwrap_or(false)
+            }),
+            "expected 0-coin actor future order rejected for missing collateral margin"
+        );
+        assert!(
+            !engine
+                .world
+                .futures_contracts
+                .iter()
+                .any(|f| f.actor_id == actor_a && !f.is_speculative_npc),
+            "0-coin actor must not hold an open sovereign futures contract"
+        );
+        assert!(
+            (engine.world.futures_escrow_coin - escrow_before).abs() < 0.01,
+            "rejected future must not mutate futures_escrow_coin"
+        );
+
+        // 2. Funded actor posts 25% collateral margin + fee and conserves world coin through settlement
+        ensure_currency(&mut engine.world, actor_a).treasury_coin = 500.0;
+        let total_world_coin = |w: &WorldState| -> f64 {
+            let treas: f64 = w.currencies.values().map(|c| c.treasury_coin).sum();
+            let sav: f64 = w
+                .people
+                .iter()
+                .filter(|p| p.alive)
+                .map(|p| p.coin_savings)
+                .sum();
+            round2(treas + sav + w.futures_escrow_coin)
+        };
+        let world_coin_before = total_world_coin(&engine.world);
+        let pool_before = round2(500.0 + engine.world.futures_escrow_coin);
+        engine.submit_order(actor_a, "future", fut_p);
+        engine.step_n(1);
+
+        let treas_after_open = engine.world.currencies[&actor_a].treasury_coin;
+        assert!(
+            treas_after_open < 500.0,
+            "expected upfront 25% margin + clearing fee deducted from treasury on open"
+        );
+        let pool_after_open = round2(treas_after_open + engine.world.futures_escrow_coin);
+        assert!(
+            (pool_after_open - pool_before).abs() < 0.02,
+            "expected strict conservation of treasury + escrow on open (before={pool_before:.2}, after={pool_after_open:.2})"
+        );
+        let open_fc_id = engine
+            .world
+            .futures_contracts
+            .iter()
+            .find(|f| f.actor_id == actor_a && !f.is_speculative_npc && !f.settled)
+            .map(|f| f.id)
+            .expect("expected funded actor future contract opened");
+
+        // Advance past maturity and confirm settlement & global coin conservation
+        engine.step_n(24);
+        assert!(
+            engine
+                .world
+                .futures_contracts
+                .iter()
+                .any(|f| f.id == open_fc_id && f.settled),
+            "expected sovereign futures contract #{open_fc_id} to settle at maturity"
+        );
+        let world_coin_after_settle = total_world_coin(&engine.world);
+        assert!(
+            (world_coin_after_settle - world_coin_before).abs() < 0.05,
+            "expected strict global coin conservation (treasuries + savings + escrow) at futures settlement (before={world_coin_before:.2}, after={world_coin_after_settle:.2})"
         );
     }
 }

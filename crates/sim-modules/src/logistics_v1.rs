@@ -376,18 +376,36 @@ impl SimModule for LogisticsV1 {
             }
         }
 
-        // 2. Daily consumption per region
+        // 2. Daily consumption per region (scaled gently by actual living population so newly
+        //    founded 6-settler FOBs don't burn 240-pop rations)
+        let has_people = !ctx.world.people.is_empty();
+        let mut alive_pop_by_region: BTreeMap<RegionId, i64> = BTreeMap::new();
+        if has_people {
+            for p in &ctx.world.people {
+                if p.alive {
+                    *alive_pop_by_region.entry(p.region_id).or_insert(0) += 1;
+                }
+            }
+        }
         for &rid in &all_rids {
             let ration = ctx.world.region_rations.get(&rid).copied().unwrap_or(1.0);
             if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
-                let food_use = (6.0 * ration).round() as i64;
-                let water_use = 5i64;
+                let (food_use, water_use) = if has_people {
+                    let alive_pop = alive_pop_by_region.get(&rid).copied().unwrap_or(0);
+                    let pop_scale = (alive_pop / 40).clamp(1, 6);
+                    (
+                        ((pop_scale as f64) * ration).round().max(1.0) as i64,
+                        pop_scale.min(5),
+                    )
+                } else {
+                    ((6.0 * ration).round() as i64, 5i64)
+                };
                 self.add_stock(sid, ResourceKind::Food, -food_use);
                 self.add_stock(sid, ResourceKind::Water, -water_use);
             }
         }
 
-        // 2b. Closed-loop v2 sync: floor v1 granary Food at real v2 warehouse Bread + Grain
+        // 2b. Closed-loop v2 sync: floor v1 granary Food at real v2 warehouse Bread + Grain + Livestock
         // so cities with healthy v2 food stock never trigger fake v1 starvation (skipping sites
         // that just suffered a direct negative stock delta like governor skim or famine drain).
         if !ctx.world.region_inventories.is_empty() {
@@ -398,7 +416,8 @@ impl SimModule for LogisticsV1 {
                     }
                     if let Some(inv) = ctx.world.region_inventories.get(&rid) {
                         let v2_food = (inv.get(CommodityKind::Bread) as i64)
-                            + (inv.get(CommodityKind::Grain) as i64);
+                            + (inv.get(CommodityKind::Grain) as i64)
+                            + (inv.get(CommodityKind::Livestock) as i64);
                         if v2_food > 0 {
                             let entry = self
                                 .site_stocks
@@ -707,6 +726,15 @@ impl SimModule for LogisticsV1 {
     }
 
     fn publish_truth(&self, world: &mut WorldState) {
+        let has_people = !world.people.is_empty();
+        let mut alive_pop_by_region: BTreeMap<RegionId, i64> = BTreeMap::new();
+        if has_people {
+            for p in &world.people {
+                if p.alive {
+                    *alive_pop_by_region.entry(p.region_id).or_insert(0) += 1;
+                }
+            }
+        }
         let rids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
         for rid in rids {
             let gar = self.region_garrisons.get(&rid).copied().unwrap_or(50);
@@ -718,7 +746,13 @@ impl SimModule for LogisticsV1 {
                     let salvage = stocks.get(&ResourceKind::Salvage).copied().unwrap_or(0);
                     let spores = stocks.get(&ResourceKind::Spores).copied().unwrap_or(0);
                     let ration = world.region_rations.get(&rid).copied().unwrap_or(1.0);
-                    let daily = (6.0 * ration).max(1.0);
+                    let base_daily = if has_people {
+                        let alive_pop = alive_pop_by_region.get(&rid).copied().unwrap_or(0);
+                        (alive_pop / 40).clamp(1, 6) as f64
+                    } else {
+                        6.0
+                    };
+                    let daily = (base_daily * ration).max(1.0);
                     let food_days = (food as f64 / daily).floor() as i64;
 
                     world.truth.set_measured(rid, "stocks.food", FieldValue::Int(food));

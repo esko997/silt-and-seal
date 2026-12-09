@@ -375,7 +375,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 args.silt_bin,
                 args.server,
                 args.token,
-                ["x", "@r[!own]{id,name,ctrl}; @k[unread]{id,from,seal,subj}"],
+                ["x", "@r[!own]{id,name,ctrl,unr}; @k[unread]{id,from,seal,subj}"],
             )
             boot_brief = (
                 f"WAKE TRIGGER:\n{wake_note}\n\n"
@@ -682,18 +682,44 @@ def _run_codex_wakeup_turn(
     workdir.mkdir(parents=True, exist_ok=True)
     thread_file = workdir / "thread_id"
     turns_file = workdir / "thread_turns"
+    thoughts_file = workdir / "recent_thoughts.json"
     existing_thread = thread_file.read_text(encoding="utf-8").strip() if thread_file.exists() else ""
     try:
         thread_turns = int(turns_file.read_text(encoding="utf-8").strip()) if turns_file.exists() else 0
     except ValueError:
         thread_turns = 0
 
+    def _load_recent_thoughts() -> list[str]:
+        if not thoughts_file.exists():
+            return []
+        try:
+            data = json.loads(thoughts_file.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [str(x).strip() for x in data if str(x).strip()]
+        except Exception:
+            pass
+        return []
+
+    def _save_recent_thought(text: str) -> None:
+        cleaned = " ".join(text.split()).strip()[:280]
+        if not cleaned:
+            return
+        hist = _load_recent_thoughts()
+        if not hist or hist[-1] != cleaned:
+            hist.append(cleaned)
+        try:
+            thoughts_file.write_text(json.dumps(hist[-6:], ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
     CODEX_THREAD_MAX_TURNS = 12
+    rotated_thread = False
     if existing_thread and thread_turns >= CODEX_THREAD_MAX_TURNS:
         print(
             f"[codex] rotating thread {existing_thread} after {thread_turns} turns "
             "to seed fresh strategic context"
         )
+        rotated_thread = True
         existing_thread = ""
         thread_turns = 0
         try:
@@ -723,7 +749,7 @@ def _run_codex_wakeup_turn(
         r"(?:^|[\s;&|'\"(])(?:\S*/)?silt(?:\s+(?:--\S+(?:=\S+|\s+\S+)?))*\s+thought\b"
     )
 
-    def invoke_codex(resume_id: str | None) -> tuple[int, str, str, str, bool]:
+    def invoke_codex(resume_id: str | None) -> tuple[int, str, str, str, bool, str]:
         if resume_id:
             cmd = [
                 args.codex_bin,
@@ -739,11 +765,17 @@ def _run_codex_wakeup_turn(
                 "--json",
                 "-",
             ]
-            prompt = (
-                "NEW SILT & SEAL WAKE-UP TURN (you are continuing your reign as this sovereign; "
-                "run `silt x` / `silt` commands only, log a brief `silt thought`, then summarize in 1 sentence):\n\n"
-                + boot_brief
-            )
+            if is_exile:
+                resume_hdr = (
+                    "NEW SILT & SEAL WAKE-UP TURN (you are operating from EXILE with 0 regions; "
+                    "plan your comeback via `silt x` / `silt` commands only, log a brief `silt thought`, then summarize in 1 sentence):\n\n"
+                )
+            else:
+                resume_hdr = (
+                    "NEW SILT & SEAL WAKE-UP TURN (you are continuing your reign as this sovereign; "
+                    "run `silt x` / `silt` commands only, log a brief `silt thought`, then summarize in 1 sentence):\n\n"
+                )
+            prompt = resume_hdr + boot_brief
         else:
             cmd = [
                 args.codex_bin,
@@ -759,7 +791,18 @@ def _run_codex_wakeup_turn(
                 str(workdir),
                 "-",
             ]
-            prompt = f"{system_prompt}\n{codex_rules}\n\n{boot_brief}"
+            rotation_prefix = ""
+            if rotated_thread:
+                recent_th = _load_recent_thoughts()[-3:]
+                th_block = ""
+                if recent_th:
+                    th_lines = "\n".join(f"- {t}" for t in recent_th)
+                    th_block = f"\nRecent ruler thoughts (last {len(recent_th)}):\n{th_lines}\n"
+                rotation_prefix = (
+                    "CONTINUING REIGN (fresh context window — review your Royal Agenda & brief)"
+                    f"{th_block}\n"
+                )
+            prompt = f"{rotation_prefix}{system_prompt}\n{codex_rules}\n\n{boot_brief}"
 
         think_state = "exiled" if is_exile else "thinking"
         post_activity(args.server, args.token, think_state, f"codex ({args.model}) deliberating", 1, args.max_steps, args.model)
@@ -783,6 +826,7 @@ def _run_codex_wakeup_turn(
         found_thread = resume_id or ""
         last_msg = ""
         logged_thought = False
+        captured_thought = ""
         step_num = 0
         deadline = time.monotonic() + float(getattr(args, "codex_timeout", 240))
 
@@ -812,6 +856,9 @@ def _run_codex_wakeup_turn(
                     else:
                         if item.get("exit_code") in (0, None) and thought_cmd_re.search(cmd_str):
                             logged_thought = True
+                            m_th = re.search(r"\bthought\s+([\"'])(.+?)\1", cmd_str, flags=re.DOTALL)
+                            if m_th:
+                                captured_thought = m_th.group(2).strip()
                         agg = str(item.get("aggregated_output") or "")
                         metrics["valid_actions"] += _count_valid_actions_in_silt_x(agg)
                         preview = agg.replace("\n", " | ")[:160]
@@ -829,15 +876,16 @@ def _run_codex_wakeup_turn(
 
         stderr_txt = proc.stderr.read().strip()
         rc = proc.wait(timeout=30)
-        return rc, found_thread, last_msg or stderr_txt[:240], last_msg, logged_thought
+        return rc, found_thread, last_msg or stderr_txt[:240], last_msg, logged_thought, captured_thought
 
     try:
         started_fresh = not bool(existing_thread)
-        rc, tid, summary, agent_msg, logged_thought = invoke_codex(existing_thread or None)
+        rc, tid, summary, agent_msg, logged_thought, captured_thought = invoke_codex(existing_thread or None)
         if rc != 0 and existing_thread:
             print(f"[codex] resume {existing_thread} failed (rc={rc}: {summary[:120]}); starting fresh thread...")
             started_fresh = True
-            rc, tid, summary, agent_msg, logged_thought = invoke_codex(None)
+            rotated_thread = True
+            rc, tid, summary, agent_msg, logged_thought, captured_thought = invoke_codex(None)
         if tid:
             thread_file.write_text(tid + "\n", encoding="utf-8")
         if rc != 0:
@@ -845,6 +893,10 @@ def _run_codex_wakeup_turn(
             raise RuntimeError(f"codex exec exited rc={rc}: {summary[:200]}")
         new_turns = 1 if started_fresh else (thread_turns + 1)
         turns_file.write_text(f"{new_turns}\n", encoding="utf-8")
+        if captured_thought:
+            _save_recent_thought(captured_thought)
+        elif agent_msg:
+            _save_recent_thought(" ".join(agent_msg.split()).lstrip("-•* ").strip())
         if not logged_thought:
             fallback_thought = " ".join(agent_msg.split()).lstrip("-•* ").strip()
             if fallback_thought:

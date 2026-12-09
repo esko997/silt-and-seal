@@ -733,7 +733,7 @@ fn conductor_from_couplers(couplers: &[Coupler]) -> MaterialKind {
     MaterialKind::Copper
 }
 
-fn recompute_grid_losses(grid: &mut PowerGridState) {
+pub(crate) fn recompute_grid_losses(grid: &mut PowerGridState) {
     let cond = grid.conductor_mat.props().conductivity as u64;
     let avg_dist: u64 = if grid.links.is_empty() {
         6
@@ -770,14 +770,15 @@ fn build_or_update_power_grid(
     added_watts: u32,
     dynamo_pos: (u16, u16),
 ) {
-    // Dynamically wire local workplaces up to (net_watts / 240).clamp(4, 16)
+    // Dynamically wire local workplaces up to (est_net / 260).clamp(1, 16)
+    // so small early dynamos never over-subscribe 4 buildings into instant brownout.
     let existing_gen = world
         .power_grids
         .get(&rid)
         .map(|g| g.generated_watts)
         .unwrap_or(0);
     let est_net = (existing_gen.saturating_add(added_watts) * 85) / 100;
-    let max_linked = ((est_net / 240).clamp(4, 16)) as usize;
+    let max_linked = ((est_net / 260).clamp(1, 16)) as usize;
 
     let mut local_wps: Vec<(u32, u32, u16, u16)> = world
         .workplaces
@@ -863,7 +864,11 @@ fn build_or_update_power_grid(
         }
     }
     for l in new_links {
-        if !grid.links.contains(&l) {
+        if grid.links.len() >= max_linked {
+            break;
+        }
+        let (_, _, tx, ty) = l;
+        if !grid.links.iter().any(|&(_, _, ex, ey)| ex == tx && ey == ty) {
             grid.links.push(l);
         }
     }
@@ -982,7 +987,15 @@ fn inscribe_blueprint_codex(
             && !arc.entries.contains_key(&entry_id)
             && arc.entries.len() >= arc.capacity_slots as usize
         {
-            arc.capacity_slots = arc.capacity_slots.saturating_add(2);
+            if arc.capacity_slots < 32 {
+                arc.capacity_slots = arc.capacity_slots.saturating_add(2).min(32);
+            } else {
+                return None;
+            }
+        }
+        if !arc.entries.contains_key(&entry_id) && arc.entries.len() >= arc.capacity_slots as usize
+        {
+            return None;
         }
         let mut entry = ArchiveEntry {
             entry_id: entry_id.clone(),
@@ -1104,7 +1117,15 @@ fn inscribe_licensed_blueprint_codex(
             && !arc.entries.contains_key(&entry_id)
             && arc.entries.len() >= arc.capacity_slots as usize
         {
-            arc.capacity_slots = arc.capacity_slots.saturating_add(2);
+            if arc.capacity_slots < 32 {
+                arc.capacity_slots = arc.capacity_slots.saturating_add(2).min(32);
+            } else {
+                return None;
+            }
+        }
+        if !arc.entries.contains_key(&entry_id) && arc.entries.len() >= arc.capacity_slots as usize
+        {
+            return None;
         }
         let mut entry = ArchiveEntry {
             entry_id: entry_id.clone(),
@@ -2483,11 +2504,11 @@ fn propose_local_candidate_graphs(
 
 fn organic_invention_cooldown_ticks(total_blueprints: usize) -> u64 {
     if total_blueprints < 15 {
-        150
+        240
     } else if total_blueprints < 30 {
-        210
+        360
     } else {
-        300
+        480
     }
 }
 
@@ -2605,75 +2626,177 @@ impl SimModule for TechV2Module {
             return;
         }
 
-        // 1. Every 12 ticks: refresh power grids (and apply legacy workplace tech bonuses only if
-        //    closed-loop region_inventories are absent; otherwise workplaces_v2 handles conserved bonuses).
+        // 1. Every 12 ticks: apply legacy workplace tech bonuses only if closed-loop
+        //    region_inventories are absent; otherwise workplaces_v2 handles conserved bonuses
+        //    and 36-tick copper upkeep as the single source of truth.
         if tick > 0 && tick % 12 == 0 {
-            if !ctx.world.tech_blueprints.is_empty() || !ctx.world.power_grids.is_empty() {
-                if ctx.world.region_inventories.is_empty() {
-                    let bp_by_name: BTreeMap<String, (TechDomain, u32, u16)> = ctx
-                        .world
-                        .tech_blueprints
-                        .iter()
-                        .map(|b| (b.name.clone(), (b.domain, b.power_watts, b.rolling_factor_x10)))
-                        .collect();
+            if (!ctx.world.tech_blueprints.is_empty() || !ctx.world.power_grids.is_empty())
+                && ctx.world.region_inventories.is_empty()
+            {
+                let bp_by_name: BTreeMap<String, (TechDomain, u32, u16)> = ctx
+                    .world
+                    .tech_blueprints
+                    .iter()
+                    .map(|b| (b.name.clone(), (b.domain, b.power_watts, b.rolling_factor_x10)))
+                    .collect();
 
-                    let powered_regions: BTreeSet<RegionId> = ctx
-                        .world
-                        .power_grids
-                        .iter()
-                        .filter(|(_, g)| g.generated_watts > g.line_loss_watts)
-                        .map(|(&rid, _)| rid)
-                        .collect();
+                let powered_regions: BTreeSet<RegionId> = ctx
+                    .world
+                    .power_grids
+                    .iter()
+                    .filter(|(_, g)| g.generated_watts > g.line_loss_watts)
+                    .map(|(&rid, _)| rid)
+                    .collect();
 
-                    for wp in &mut ctx.world.workplaces {
-                        if wp.worker_ids.is_empty() {
-                            continue;
+                for wp in &mut ctx.world.workplaces {
+                    if wp.worker_ids.is_empty() {
+                        continue;
+                    }
+                    let mut bonus: u32 = 0;
+                    if let Some(tech_name) = &wp.active_tech_name {
+                        if let Some(&(domain, power_watts, rolling_x10)) =
+                            bp_by_name.get(tech_name)
+                        {
+                            bonus += match domain {
+                                TechDomain::Hauling => (rolling_x10 as u32 / 15).clamp(1, 3),
+                                TechDomain::SteamPower | TechDomain::InternalCombustion => {
+                                    (power_watts / 1800).clamp(1, 4)
+                                }
+                                TechDomain::ElectricalGrid => 2,
+                                _ => 1,
+                            };
                         }
-                        let mut bonus: u32 = 0;
-                        if let Some(tech_name) = &wp.active_tech_name {
-                            if let Some(&(domain, power_watts, rolling_x10)) =
-                                bp_by_name.get(tech_name)
-                            {
-                                bonus += match domain {
-                                    TechDomain::Hauling => (rolling_x10 as u32 / 15).clamp(1, 3),
-                                    TechDomain::SteamPower | TechDomain::InternalCombustion => {
-                                        (power_watts / 1800).clamp(1, 4)
-                                    }
-                                    TechDomain::ElectricalGrid => 2,
-                                    _ => 1,
-                                };
+                    }
+                    if powered_regions.contains(&wp.region_id) {
+                        bonus = bonus.saturating_add(1);
+                    }
+                    if bonus > 0 {
+                        wp.output_stock = wp.output_stock.saturating_add(bonus).min(200);
+                        wp.total_produced = wp.total_produced.saturating_add(bonus as u64);
+                    }
+                }
+            }
+        }
+
+        // 1b. Every 24 ticks: auto-link newly spawned unlinked workplaces into active PowerGridStates
+        //     whenever the regional grid has >= 260W of spare net capacity.
+        if tick > 0 && tick % 24 == 0 && !ctx.world.power_grids.is_empty() {
+            let grid_rids: Vec<RegionId> = ctx.world.power_grids.keys().copied().collect();
+            for rid in grid_rids {
+                let (spare_slots, origin_pos, existing_targets, actor_id) = {
+                    let Some(g) = ctx.world.power_grids.get(&rid) else {
+                        continue;
+                    };
+                    let net_watts = g.generated_watts.saturating_sub(g.line_loss_watts);
+                    let current_demand = (g.links.len() as u32).saturating_mul(260);
+                    let spare_watts = net_watts.saturating_sub(current_demand);
+                    if spare_watts < 260 || g.links.len() >= 16 {
+                        continue;
+                    }
+                    let slots =
+                        ((spare_watts / 260) as usize).min(16usize.saturating_sub(g.links.len()));
+                    let orig = g
+                        .links
+                        .first()
+                        .map(|&(ox, oy, _, _)| (ox, oy))
+                        .or_else(|| ctx.world.worldmap.settlement_anchor(rid).map(|a| (a.x, a.y)))
+                        .unwrap_or((128, 128));
+                    let targets: BTreeSet<(u16, u16)> =
+                        g.links.iter().map(|&(_, _, tx, ty)| (tx, ty)).collect();
+                    let owner = ctx
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&rid)
+                        .copied()
+                        .flatten();
+                    (slots, orig, targets, owner)
+                };
+
+                let mut unlinked: Vec<(u32, u32, u16, u16)> = ctx
+                    .world
+                    .workplaces
+                    .iter()
+                    .filter(|wp| wp.region_id == rid && !existing_targets.contains(&(wp.x, wp.y)))
+                    .map(|wp| {
+                        let dist = ((wp.x as i32 - origin_pos.0 as i32).abs()
+                            + (wp.y as i32 - origin_pos.1 as i32).abs())
+                            as u32;
+                        let prio: u32 = match wp.kind {
+                            WorkplaceKind::Workshop
+                            | WorkplaceKind::Foundry
+                            | WorkplaceKind::Sawmill
+                            | WorkplaceKind::WellPump => 0,
+                            WorkplaceKind::MineShaft
+                            | WorkplaceKind::Bakery
+                            | WorkplaceKind::Kiln => 1,
+                            _ => 2,
+                        };
+                        (prio, dist, wp.x, wp.y)
+                    })
+                    .collect();
+                if unlinked.is_empty() {
+                    continue;
+                }
+                unlinked.sort();
+                unlinked.truncate(spare_slots);
+
+                let mut new_poles: Vec<(u16, u16)> = Vec::new();
+                let mut added_links: Vec<(u16, u16, u16, u16)> = Vec::new();
+                let mut seen_targets = existing_targets;
+                for (_, _, wx, wy) in unlinked {
+                    if !seen_targets.insert((wx, wy)) {
+                        continue;
+                    }
+                    added_links.push((origin_pos.0, origin_pos.1, wx, wy));
+                    let dx = wx as i32 - origin_pos.0 as i32;
+                    let dy = wy as i32 - origin_pos.1 as i32;
+                    let steps = dx.abs().max(dy.abs()).max(1);
+                    let stride = if steps >= 6 { 3 } else { 2 };
+                    let mut s = 1;
+                    while s < steps {
+                        if s % stride == 0 || steps <= 3 {
+                            let px = (origin_pos.0 as i32 + (dx * s) / steps) as u16;
+                            let py = (origin_pos.1 as i32 + (dy * s) / steps) as u16;
+                            if is_stampable_tile(&ctx.world.worldmap, px, py) {
+                                ctx.world.worldmap.set_structure(px, py, STRUCT_POWER_POLE);
+                                ctx.world.worldmap.set_controller_region(px, py, rid.0 as u16);
+                                if let Some(aid) = actor_id {
+                                    ctx.world.worldmap.set_owner_actor(px, py, aid.0 as u16);
+                                }
+                                new_poles.push((px, py));
                             }
                         }
-                        if powered_regions.contains(&wp.region_id) {
-                            bonus = bonus.saturating_add(1);
-                        }
-                        if bonus > 0 {
-                            wp.output_stock = wp.output_stock.saturating_add(bonus).min(200);
-                            wp.total_produced = wp.total_produced.saturating_add(bonus as u64);
-                        }
+                        s += 1;
                     }
                 }
 
-                let has_closed_loop = !ctx.world.region_inventories.is_empty();
-                let grid_rids: Vec<RegionId> = ctx.world.power_grids.keys().copied().collect();
-                for rid in grid_rids {
-                    let copper_starved = has_closed_loop
-                        && ctx
-                            .world
-                            .region_inventories
-                            .get(&rid)
-                            .map(|inv| {
-                                inv.get(CommodityKind::CopperWire) == 0
-                                    && inv.get(CommodityKind::CopperOre) < 2
-                            })
-                            .unwrap_or(true);
+                if !added_links.is_empty() {
                     if let Some(grid) = ctx.world.power_grids.get_mut(&rid) {
+                        let prev_loss = grid.line_loss_watts;
                         recompute_grid_losses(grid);
-                        if copper_starved && grid.generated_watts > 0 {
-                            let penalty = (grid.generated_watts / 4).max(50);
+                        let extra_penalty = prev_loss.saturating_sub(grid.line_loss_watts);
+                        for p in new_poles {
+                            if !grid.pole_tiles.contains(&p) {
+                                grid.pole_tiles.push(p);
+                            }
+                        }
+                        for l in added_links {
+                            if !grid
+                                .links
+                                .iter()
+                                .any(|&(_, _, ex, ey)| ex == l.2 && ey == l.3)
+                            {
+                                grid.links.push(l);
+                            }
+                        }
+                        recompute_grid_losses(grid);
+                        if extra_penalty > 0 && grid.generated_watts > 0 {
                             let max_loss = (grid.generated_watts * 90) / 100;
-                            grid.line_loss_watts =
-                                grid.line_loss_watts.saturating_add(penalty).min(max_loss);
+                            grid.line_loss_watts = grid
+                                .line_loss_watts
+                                .saturating_add(extra_penalty)
+                                .min(max_loss);
                             let net = grid.generated_watts.saturating_sub(grid.line_loss_watts);
                             grid.consumed_watts = grid.consumed_watts.min(net);
                         }
@@ -2683,8 +2806,8 @@ impl SimModule for TechV2Module {
         }
 
         // 2. Every 30 ticks (starting at tick 90): era-paced bottom-up evolutionary tinkering
-        //    Per-region cooldown scales smoothly by global blueprint count (<15 -> 150t, <30 -> 210t, >=30 -> 300t)
-        //    so multiple cities can diverge technologically without starving each other.
+        //    Per-region cooldown scales smoothly by global blueprint count (<15 -> 240t, <30 -> 360t, >=30 -> 480t)
+        //    with at most 1 organic invention per tick globally so tech evolves cleanly over multi-hour runs.
         if tick >= 90 && tick % 30 == 0 {
             let cooldown_ticks = organic_invention_cooldown_ticks(ctx.world.tech_blueprints.len());
 
@@ -2777,7 +2900,7 @@ impl SimModule for TechV2Module {
                     self.last_organic_by_region.insert(rid, tick);
                     self.last_organic_invention_tick = tick;
                     invented_this_tick += 1;
-                    if invented_this_tick >= 2 {
+                    if invented_this_tick >= 1 {
                         break;
                     }
                 }
@@ -2794,14 +2917,30 @@ impl SimModule for TechV2Module {
                     .and_then(|v| v.as_entity())
                     .filter(|rid| ctx.world.graph.regions.contains_key(rid))
                     .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
-                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next())
-                    .or_else(|| ctx.world.graph.regions.keys().next().copied());
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next());
 
                 let Some(rid) = target_region else {
                     return Some(OrderOutcome::Rejected {
                         reason: "prototype requires a valid target region".into(),
                     });
                 };
+
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "actor {} does not control target region {rid} for prototype",
+                            order.actor_id
+                        ),
+                    });
+                }
 
                 let couplers: Vec<Coupler> = if let Some(val) = order.params.get("couplers") {
                     let raw_specs: Vec<String> = match val {
@@ -3084,7 +3223,7 @@ impl SimModule for TechV2Module {
                     .get("price")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(150.0);
-                let price = (raw_price.clamp(0.0, 5000.0) * 100.0).round() / 100.0;
+                let requested_price = (raw_price.clamp(0.0, 250.0) * 100.0).round() / 100.0;
 
                 let Some(bp_idx) = ctx.world.tech_blueprints.iter().position(|b| b.id == bp_id)
                 else {
@@ -3099,21 +3238,31 @@ impl SimModule for TechV2Module {
                     .actor_regions(order.actor_id)
                     .into_iter()
                     .collect();
-                let licensor_holds = {
+                let (licensor_holds, licensee_already_knows) = {
                     let bp = &ctx.world.tech_blueprints[bp_idx];
-                    own_regions.contains(&bp.origin_region_id)
+                    let holds = own_regions.contains(&bp.origin_region_id)
                         || bp.origin_actor_id == Some(order.actor_id)
                         || bp.known_by_actors.contains(&order.actor_id)
                         || ctx.world.workplaces.iter().any(|wp| {
                             own_regions.contains(&wp.region_id)
                                 && wp.active_tech_name.as_deref() == Some(bp.name.as_str())
-                        })
+                        });
+                    let already = bp.origin_actor_id == Some(to_actor)
+                        || bp.known_by_actors.contains(&to_actor);
+                    (holds, already)
                 };
                 if !licensor_holds {
                     return Some(OrderOutcome::Rejected {
                         reason: format!(
                             "actor {} does not control or hold blueprint #{bp_id}",
                             order.actor_id
+                        ),
+                    });
+                }
+                if licensee_already_knows {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "licensee {to_actor} already knows blueprint #{bp_id}"
                         ),
                     });
                 }
@@ -3131,20 +3280,22 @@ impl SimModule for TechV2Module {
                     });
                 };
 
-                // Strict coin conservation: verify licensee treasury covers full license price
+                // Strict coin conservation & royalty cap (<= 250.0 and <= 36% of licensee treasury)
                 let buyer_coin = ctx
                     .world
                     .currencies
                     .get(&to_actor)
                     .map(|c| c.treasury_coin)
                     .unwrap_or(0.0);
-                if buyer_coin + 1e-6 < price {
+                if buyer_coin + 1e-6 < requested_price {
                     return Some(OrderOutcome::Rejected {
                         reason: format!(
-                            "licensee {to_actor} has insufficient treasury coin ({buyer_coin:.2} < {price:.2})"
+                            "licensee {to_actor} has insufficient treasury coin ({buyer_coin:.2} < {requested_price:.2})"
                         ),
                     });
                 }
+                let max_royalty = (((buyer_coin * 0.36).min(250.0)) * 100.0).round() / 100.0;
+                let price = requested_price.min(max_royalty);
 
                 if price > 0.0 {
                     {
@@ -3377,12 +3528,12 @@ mod tests {
 
     #[test]
     fn era_scaled_organic_cooldown_paces_without_freezing() {
-        assert_eq!(organic_invention_cooldown_ticks(0), 150);
-        assert_eq!(organic_invention_cooldown_ticks(14), 150);
-        assert_eq!(organic_invention_cooldown_ticks(15), 210);
-        assert_eq!(organic_invention_cooldown_ticks(29), 210);
-        assert_eq!(organic_invention_cooldown_ticks(30), 300);
-        assert_eq!(organic_invention_cooldown_ticks(100), 300);
+        assert_eq!(organic_invention_cooldown_ticks(0), 240);
+        assert_eq!(organic_invention_cooldown_ticks(14), 240);
+        assert_eq!(organic_invention_cooldown_ticks(15), 360);
+        assert_eq!(organic_invention_cooldown_ticks(29), 360);
+        assert_eq!(organic_invention_cooldown_ticks(30), 480);
+        assert_eq!(organic_invention_cooldown_ticks(100), 480);
     }
 
     #[test]
@@ -3452,7 +3603,7 @@ mod tests {
         }
 
         let mut engine = SimEngine::new(w, b, vec![Box::new(TechV2Module::new())]);
-        engine.step_n(900);
+        engine.step_n(1100);
 
         let city_bps: Vec<&TechBlueprint> = engine
             .world
@@ -3738,6 +3889,177 @@ mod tests {
                 .map(|b| b.known_by_actors.contains(&rival_b))
                 .unwrap_or(false),
             "expected rival with readable stolen CodexChip + materials + mastery to adopt blueprint"
+        );
+    }
+
+    #[test]
+    fn prototype_rejects_unowned_region_and_license_rejects_duplicate_licensing() {
+        let cfg = LegendsConfig::default();
+        let (mut w, b) = LegendsGenerator::generate("v271_tech_exploits", 94302, &cfg);
+
+        let sovereigns: Vec<ActorId> = w
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 3, "expected at least 3 sovereigns");
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let actor_c = sovereigns[2];
+        let cap_a = w.graph.actor_capital_region(actor_a).unwrap();
+        let cap_b = w.graph.actor_capital_region(actor_b).unwrap();
+        let unowned_rid = w
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|rid| w.graph.region_controller.get(rid).copied().flatten().is_none())
+            .unwrap_or_else(|| {
+                let r = *w.graph.regions.keys().last().unwrap();
+                w.graph.region_controller.insert(r, None);
+                r
+            });
+
+        // Grant materials & mastery in cap_a, cap_b, and unowned_rid so ONLY ownership gates prototype
+        let smelt_id = w.skill_registry.register_or_get(
+            "metal_smelting",
+            "Metal Smelting",
+            "Smelter",
+            APT_STRENGTH,
+            SkillOrigin::BaseCraft,
+            0,
+        );
+        let kiln_id = w.skill_registry.register_or_get(
+            "kiln_firing",
+            "Kiln Firing",
+            "Potter",
+            APT_DEXTERITY,
+            SkillOrigin::BaseCraft,
+            0,
+        );
+        for &rid in &[cap_a, cap_b, unowned_rid] {
+            let inv = w.region_inventories.entry(rid).or_default();
+            inv.add(CommodityKind::IronIngot, 24);
+            inv.add(CommodityKind::Coal, 24);
+            if let Some(p) = w.people.iter_mut().find(|p| p.alive && p.region_id == rid) {
+                p.set_skill_level(smelt_id, 62);
+                p.set_skill_level(kiln_id, 55);
+            }
+        }
+
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TechV2Module::new())]);
+
+        // 1. Prototype targeting rival-owned region AND unowned region must both be rejected
+        for &bad_rid in &[cap_b, unowned_rid] {
+            let mut p = BTreeMap::new();
+            p.insert("region".into(), FieldValue::Entity(bad_rid));
+            p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+            engine.submit_order(actor_a, "prototype", p);
+        }
+        engine.step_n(1);
+        assert!(
+            engine.world.tech_blueprints.is_empty(),
+            "prototype on rival or unowned region must not register a blueprint"
+        );
+        let proto_rejs = engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "prototype"
+                    && e.primary_entity == actor_a
+            })
+            .count();
+        assert_eq!(proto_rejs, 2, "expected both unauthorized prototype orders rejected");
+
+        // 2. Prototype in own region cap_a succeeds
+        let mut ok_p = BTreeMap::new();
+        ok_p.insert("region".into(), FieldValue::Entity(cap_a));
+        ok_p.insert("preset".into(), FieldValue::Text("steam_piston".into()));
+        engine.submit_order(actor_a, "prototype", ok_p);
+        engine.step_n(1);
+        assert_eq!(engine.world.tech_blueprints.len(), 1);
+        let bp_id = engine.world.tech_blueprints[0].id;
+
+        // 3. First license to actor_b succeeds; duplicate license to actor_b MUST be rejected
+        engine.world.record_first_contact(
+            actor_a,
+            actor_b,
+            engine.world.tick,
+            100,
+            100,
+            cap_b,
+            "Contact B".into(),
+        );
+        engine.world.record_first_contact(
+            actor_a,
+            actor_c,
+            engine.world.tick,
+            100,
+            100,
+            cap_a,
+            "Contact C".into(),
+        );
+        engine
+            .world
+            .currencies
+            .entry(actor_b)
+            .or_insert_with(|| CurrencyState::new(actor_b, "CB"))
+            .treasury_coin = 600.0;
+        engine
+            .world
+            .currencies
+            .entry(actor_c)
+            .or_insert_with(|| CurrencyState::new(actor_c, "CC"))
+            .treasury_coin = 1000.0;
+
+        let mut lic_b = BTreeMap::new();
+        lic_b.insert("blueprint_id".into(), FieldValue::Int(bp_id as i64));
+        lic_b.insert("to_actor".into(), FieldValue::Entity(actor_b));
+        lic_b.insert("price".into(), FieldValue::Float(150.0));
+        engine.submit_order(actor_a, "license_blueprint", lic_b.clone());
+        engine.step_n(1);
+        let b_after_first = engine.world.currencies[&actor_b].treasury_coin;
+        assert!(
+            (b_after_first - 450.0).abs() < 1e-3,
+            "expected first license to deduct 150.0 (got {b_after_first:.2})"
+        );
+
+        // Duplicate license of same blueprint to actor_b must be rejected without draining coin
+        engine.submit_order(actor_a, "license_blueprint", lic_b);
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "license_blueprint"
+                    && e.primary_entity == actor_a
+                    && e.payload["reason"]
+                        .as_str()
+                        .map(|r| r.contains("already knows"))
+                        .unwrap_or(false)
+            }),
+            "expected duplicate license_blueprint rejected"
+        );
+        assert!(
+            (engine.world.currencies[&actor_b].treasury_coin - b_after_first).abs() < 1e-3,
+            "expected duplicate license rejection not to drain licensee treasury"
+        );
+
+        // 4. Excessive royalty price (5000.0) to actor_c is capped at <= 250.0
+        let mut lic_c = BTreeMap::new();
+        lic_c.insert("blueprint_id".into(), FieldValue::Int(bp_id as i64));
+        lic_c.insert("to_actor".into(), FieldValue::Entity(actor_c));
+        lic_c.insert("price".into(), FieldValue::Float(5000.0));
+        engine.submit_order(actor_a, "license_blueprint", lic_c);
+        engine.step_n(1);
+        let c_after = engine.world.currencies[&actor_c].treasury_coin;
+        assert!(
+            (1000.0 - c_after) <= 250.01 && (1000.0 - c_after) >= 249.99,
+            "expected excessive royalty capped at 250.0 (deducted {:.2})",
+            1000.0 - c_after
         );
     }
 }

@@ -329,6 +329,134 @@ fn pick_pioneer_settlers(
     Ok(chosen)
 }
 
+/// Strictly conserved transfer of `amount_coin` from `actor_id`'s sovereign treasury into
+/// living citizens' `coin_savings` (capped at 500.0 per citizen). Prefers `preferred_ids`
+/// (e.g. pioneer settlers), spilling to other living citizens in `region_id` (then owned
+/// regions) if needed. Only actually absorbed cents are deducted from the treasury.
+fn recycle_treasury_coin_to_citizens(
+    world: &mut WorldState,
+    actor_id: ActorId,
+    region_id: RegionId,
+    preferred_ids: Option<&[u32]>,
+    amount_coin: f64,
+) -> f64 {
+    if amount_coin <= 0.0 {
+        return 0.0;
+    }
+    let avail = world
+        .currencies
+        .get(&actor_id)
+        .map(|c| c.treasury_coin.max(0.0))
+        .unwrap_or(0.0);
+    let mut rem_cents = ((amount_coin.min(avail)).max(0.0) * 100.0).round() as i64;
+    if rem_cents <= 0 {
+        return 0.0;
+    }
+
+    const CAP_CENTS: i64 = 50_000; // 500.00 coin cap per citizen
+    let mut paid_cents: i64 = 0;
+
+    let distribute = |world: &mut WorldState,
+                      indices: &[usize],
+                      rem: &mut i64,
+                      paid: &mut i64| {
+        for _ in 0..3 {
+            if *rem <= 0 {
+                break;
+            }
+            let eligible: Vec<usize> = indices
+                .iter()
+                .copied()
+                .filter(|&idx| {
+                    let cur = (world.people[idx].coin_savings.max(0.0) * 100.0).round() as i64;
+                    cur < CAP_CENTS
+                })
+                .collect();
+            if eligible.is_empty() {
+                break;
+            }
+            let n = eligible.len() as i64;
+            let base = *rem / n;
+            let extra = *rem % n;
+            let mut pass_paid = 0i64;
+            for (k, idx) in eligible.into_iter().enumerate() {
+                let share = base + if (k as i64) < extra { 1 } else { 0 };
+                if share <= 0 {
+                    continue;
+                }
+                let p = &mut world.people[idx];
+                let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                let headroom = (CAP_CENTS - cur_cents).max(0);
+                let add = share.min(headroom);
+                if add > 0 {
+                    p.coin_savings = ((cur_cents + add) as f64) / 100.0;
+                    *paid += add;
+                    pass_paid += add;
+                }
+            }
+            *rem = (*rem - pass_paid).max(0);
+            if pass_paid == 0 {
+                break;
+            }
+        }
+    };
+
+    if let Some(pref) = preferred_ids {
+        let pref_set: BTreeSet<u32> = pref.iter().copied().collect();
+        let mut pref_list: Vec<(u32, usize)> = world
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && pref_set.contains(&p.id))
+            .map(|(idx, p)| (p.id, idx))
+            .collect();
+        pref_list.sort_by_key(|&(pid, _)| pid);
+        let pref_idx: Vec<usize> = pref_list.into_iter().map(|(_, i)| i).collect();
+        if !pref_idx.is_empty() {
+            distribute(world, &pref_idx, &mut rem_cents, &mut paid_cents);
+        }
+    }
+
+    if rem_cents > 0 {
+        let mut local_list: Vec<(u32, usize)> = world
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && p.region_id == region_id)
+            .map(|(idx, p)| (p.id, idx))
+            .collect();
+        local_list.sort_by_key(|&(pid, _)| pid);
+        let local_idx: Vec<usize> = local_list.into_iter().map(|(_, i)| i).collect();
+        if !local_idx.is_empty() {
+            distribute(world, &local_idx, &mut rem_cents, &mut paid_cents);
+        }
+    }
+
+    if rem_cents > 0 {
+        let own_regs: BTreeSet<RegionId> = world.graph.actor_regions(actor_id).into_iter().collect();
+        let mut realm_list: Vec<(u32, usize)> = world
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && own_regs.contains(&p.region_id))
+            .map(|(idx, p)| (p.id, idx))
+            .collect();
+        realm_list.sort_by_key(|&(pid, _)| pid);
+        let realm_idx: Vec<usize> = realm_list.into_iter().map(|(_, i)| i).collect();
+        if !realm_idx.is_empty() {
+            distribute(world, &realm_idx, &mut rem_cents, &mut paid_cents);
+        }
+    }
+
+    if paid_cents > 0 {
+        if let Some(curr) = world.currencies.get_mut(&actor_id) {
+            let cur_cents = (curr.treasury_coin.max(0.0) * 100.0).round() as i64;
+            curr.treasury_coin = ((cur_cents - paid_cents).max(0) as f64) / 100.0;
+        }
+    }
+    (paid_cents as f64) / 100.0
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dispatch_pioneer_convoy(
     world: &mut WorldState,
@@ -380,9 +508,13 @@ fn dispatch_pioneer_convoy(
         .saturating_add(total_cargo);
 
     if coin_cost > 0.0 {
-        if let Some(curr) = world.currencies.get_mut(&actor_id) {
-            curr.treasury_coin = round2((curr.treasury_coin - coin_cost).max(0.0));
-        }
+        let _ = recycle_treasury_coin_to_citizens(
+            world,
+            actor_id,
+            from_rid,
+            Some(&settler_ids),
+            coin_cost,
+        );
     }
 
     let (ox, oy) = world
@@ -1797,6 +1929,14 @@ impl SimModule for WorldmapV2Module {
                         cv.tools,
                         cv.food,
                     );
+                    let new_cap_site = ctx.world.graph.region_primary_site(new_rid);
+                    if let Some(act) = ctx.world.graph.actors.get_mut(&actor_id) {
+                        if act.actor_kind == ActorKind::Exile || act.capital_site_id.is_none() {
+                            act.actor_kind = ActorKind::Sovereign;
+                            act.active = true;
+                            act.capital_site_id = new_cap_site;
+                        }
+                    }
                     refresh_border_disputes(ctx.world, ctx.bus, tick);
 
                     let event_kind_tag = match kind {
@@ -2163,6 +2303,7 @@ impl SimModule for WorldmapV2Module {
                         .saturating_add(60);
                     ctx.world.settlement_collapse_ticks.insert(rid, next_collapse);
                     if next_collapse >= 120 {
+                        abandoned_any = true;
                         ctx.world.settlement_collapse_ticks.remove(&rid);
                         ctx.world.worldmap.set_structure(sx, sy, STRUCT_RUIN_SITE);
                         ctx.world.worldmap.set_owner_actor(sx, sy, 0);
@@ -2176,8 +2317,32 @@ impl SimModule for WorldmapV2Module {
                             anc.controller_actor = None;
                         }
                         ctx.world.graph.region_controller.insert(rid, None);
-                        if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
-                            ctx.world.graph.site_controller.insert(sid, None);
+                        if let Some(reg) = ctx.world.graph.regions.get(&rid) {
+                            let site_ids = reg.site_ids.clone();
+                            for sid in site_ids {
+                                ctx.world.graph.site_controller.insert(sid, None);
+                            }
+                        }
+                        ctx.world
+                            .graph
+                            .office_assignment
+                            .remove(&(rid, OfficeKind::Governor));
+                        ctx.world.power_grids.remove(&rid);
+                        for wp in &mut ctx.world.workplaces {
+                            if wp.region_id == rid {
+                                wp.owner_actor = None;
+                            }
+                        }
+                        let mut cleared_seam_tiles: Vec<(u16, u16)> = Vec::new();
+                        for seam in &mut ctx.world.worldmap.seams {
+                            if seam.claimed_region == Some(rid) {
+                                seam.claimed_by_actor = None;
+                                seam.claimed_region = None;
+                                cleared_seam_tiles.push((seam.x, seam.y));
+                            }
+                        }
+                        for (smx, smy) in cleared_seam_tiles {
+                            ctx.world.worldmap.set_owner_actor(smx, smy, 0);
                         }
 
                         // Remove LandClaims anchored at this abandoned settlement and clear their tiles
@@ -2241,7 +2406,6 @@ impl SimModule for WorldmapV2Module {
                                     }
                                 }
                             }
-                            abandoned_any = true;
                         }
 
                         let summary = format!(
@@ -2627,6 +2791,11 @@ impl SimModule for WorldmapV2Module {
                     .iter()
                     .enumerate()
                     .filter(|(_, s)| {
+                        let rival_claimed = s.claimed_by_actor.is_some()
+                            && s.claimed_by_actor != Some(order.actor_id);
+                        if rival_claimed {
+                            return false;
+                        }
                         let dx = s.x as i32 - ax as i32;
                         let dy = s.y as i32 - ay as i32;
                         dx * dx + dy * dy <= 44 * 44 && s.deep_prospects < 3
@@ -2640,6 +2809,11 @@ impl SimModule for WorldmapV2Module {
                     .seams
                     .iter()
                     .filter(|s| {
+                        let rival_claimed = s.claimed_by_actor.is_some()
+                            && s.claimed_by_actor != Some(order.actor_id);
+                        if rival_claimed {
+                            return false;
+                        }
                         let dx = s.x as i32 - ax as i32;
                         let dy = s.y as i32 - ay as i32;
                         dx * dx + dy * dy <= 44 * 44
@@ -2709,6 +2883,10 @@ impl SimModule for WorldmapV2Module {
                                     }
                                     let ux = tx as u16;
                                     let uy = ty as u16;
+                                    let tile_owner = ctx.world.worldmap.get_owner_actor(ux, uy);
+                                    if tile_owner != 0 && tile_owner != order.actor_id.0 as u16 {
+                                        continue;
+                                    }
                                     let b = ctx.world.worldmap.get_biome(ux, uy);
                                     if b == BIOME_RIVER_WATER
                                         || ctx.world.worldmap.get_deposit_kind(ux, uy)
@@ -2785,8 +2963,8 @@ impl SimModule for WorldmapV2Module {
 
                     let (tools_used, timber_used) = {
                         let inv = ctx.world.region_inventories.entry(rid).or_default();
-                        let t = inv.take_up_to(CommodityKind::Tools, 2);
-                        let w = inv.take_up_to(CommodityKind::Timber, 4);
+                        let t = inv.take_up_to(CommodityKind::Tools, 1);
+                        let w = inv.take_up_to(CommodityKind::Timber, 2);
                         let total = (t + w) as u64;
                         inv.consumed_total = inv.consumed_total.saturating_add(total);
                         ctx.world.global_conservation.sunk_consumed = ctx
@@ -2796,12 +2974,15 @@ impl SimModule for WorldmapV2Module {
                             .saturating_add(total);
                         (t, w)
                     };
-                    if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
-                        curr.treasury_coin =
-                            ((curr.treasury_coin - 40.0).max(0.0) * 100.0).round() / 100.0;
-                    }
+                    let _ = recycle_treasury_coin_to_citizens(
+                        ctx.world,
+                        order.actor_id,
+                        rid,
+                        None,
+                        40.0,
+                    );
 
-                    // Stamp a 6-tile secondary seam cluster onto the worldmap
+                    // Stamp a 6-tile secondary seam cluster onto the worldmap (never overwriting rival-owned tiles)
                     let mut stamped_tiles = 0u16;
                     for &(dx, dy) in &[
                         (0i32, 0i32),
@@ -2813,7 +2994,9 @@ impl SimModule for WorldmapV2Module {
                     ] {
                         let ux = (nx as i32 + dx).clamp(1, map_w - 2) as u16;
                         let uy = (ny as i32 + dy).clamp(1, map_h - 2) as u16;
-                        if ctx.world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER
+                        let tile_owner = ctx.world.worldmap.get_owner_actor(ux, uy);
+                        if (tile_owner == 0 || tile_owner == order.actor_id.0 as u16)
+                            && ctx.world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER
                             && ctx.world.worldmap.get_deposit_kind(ux, uy) == DEPOSIT_NONE
                         {
                             ctx.world.worldmap.set_deposit_kind(ux, uy, dep_kind);
@@ -2880,8 +3063,8 @@ impl SimModule for WorldmapV2Module {
 
                 let (tools_used, timber_used) = {
                     let inv = ctx.world.region_inventories.entry(rid).or_default();
-                    let t = inv.take_up_to(CommodityKind::Tools, 2);
-                    let w = inv.take_up_to(CommodityKind::Timber, 4);
+                    let t = inv.take_up_to(CommodityKind::Tools, 1);
+                    let w = inv.take_up_to(CommodityKind::Timber, 2);
                     let total = (t + w) as u64;
                     inv.consumed_total = inv.consumed_total.saturating_add(total);
                     ctx.world.global_conservation.sunk_consumed = ctx
@@ -2891,10 +3074,13 @@ impl SimModule for WorldmapV2Module {
                         .saturating_add(total);
                     (t, w)
                 };
-                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
-                    curr.treasury_coin =
-                        ((curr.treasury_coin - 40.0).max(0.0) * 100.0).round() / 100.0;
-                }
+                let _ = recycle_treasury_coin_to_citizens(
+                    ctx.world,
+                    order.actor_id,
+                    rid,
+                    None,
+                    40.0,
+                );
 
                 let (seam_id, seam_name, seam_kind, depth, added, new_richness, seam_snap) = {
                     let seam = &mut ctx.world.worldmap.seams[seam_idx];

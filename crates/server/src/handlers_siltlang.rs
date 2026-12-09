@@ -572,6 +572,7 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                         format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
                     })?;
                     let oid = rt.engine.submit_order(aid, verb.clone(), params);
+                    rt.register_decree_order(aid, oid);
                     let next_tick = rt.engine.world.tick + 1;
                     notes.push(format!(
                         "order#{oid} {verb}@{eid} queued(t{next_tick}, decrees {used}/{limit})"
@@ -581,6 +582,28 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             Ok(notes.join("; "))
         }
     }
+}
+
+fn extract_blueprint_id_from_codex(
+    w: &WorldState,
+    entry_id: &str,
+    body_trimmed: &str,
+) -> Option<u32> {
+    if let Some(pos) = body_trimmed.find("BLUEPRINT #") {
+        let rest = &body_trimmed[pos + "BLUEPRINT #".len()..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(id) = digits.parse::<u32>() {
+            return Some(id);
+        }
+    }
+    for prefix in ["stolen_codex_tech_", "licensed_codex_tech_", "codex_tech_"] {
+        if let Some(code) = entry_id.strip_prefix(prefix) {
+            if let Some(bp) = w.tech_blueprints.iter().find(|b| b.code == code) {
+                return Some(bp.id);
+            }
+        }
+    }
+    None
 }
 
 fn exec_adopt_codex(
@@ -618,6 +641,7 @@ fn exec_adopt_codex(
 
     let body_trimmed = body.trim();
     let looks_executable = kind == EntryKind::CodexChip
+        || body_trimmed.contains("BLUEPRINT #")
         || body_trimmed.contains("fsm:")
         || body_trimmed.contains("FSM:")
         || body_trimmed.contains("p:")
@@ -635,9 +659,58 @@ fn exec_adopt_codex(
         );
     }
 
-    let installed_desc = if body_trimmed.len() >= 7
-        && body_trimmed[..7].eq_ignore_ascii_case("policy ")
+    let installed_desc = if let Some(bp_id) =
+        extract_blueprint_id_from_codex(&rt.engine.world, &entry_id, body_trimmed)
     {
+        if !rt
+            .engine
+            .world
+            .tech_blueprints
+            .iter()
+            .any(|b| b.id == bp_id)
+        {
+            return Err(format!(
+                "codex blueprint #{bp_id} not found in world blueprints"
+            ));
+        }
+        let target_rid = arg_str(&act.args, 1, &["region", "target"])
+            .and_then(parse_entity_str)
+            .filter(|rid| {
+                rt.engine
+                    .world
+                    .graph
+                    .region_controller
+                    .get(rid)
+                    .copied()
+                    .flatten()
+                    == Some(aid)
+            })
+            .or_else(|| rt.engine.world.graph.actor_capital_region(aid))
+            .or_else(|| rt.engine.world.graph.actor_regions(aid).into_iter().next())
+            .ok_or_else(|| {
+                "adopt_codex blueprint requires a controlled target region".to_string()
+            })?;
+        rt.consume_decree_budget(aid).map_err(|(u, l)| {
+            format!("decree_budget_exceeded: decree bandwidth exhausted this season ({u}/{l})")
+        })?;
+        if let Some(bp) = rt
+            .engine
+            .world
+            .tech_blueprints
+            .iter_mut()
+            .find(|b| b.id == bp_id)
+        {
+            if !bp.known_by_actors.contains(&aid) {
+                bp.known_by_actors.push(aid);
+            }
+        }
+        let mut params = BTreeMap::new();
+        params.insert("blueprint_id".into(), FieldValue::Int(bp_id as i64));
+        params.insert("region".into(), FieldValue::Entity(target_rid));
+        let oid = rt.engine.submit_order(aid, "adopt_blueprint", params);
+        rt.register_decree_order(aid, oid);
+        format!("blueprint:#{bp_id}@{target_rid} (order#{oid})")
+    } else if body_trimmed.len() >= 7 && body_trimmed[..7].eq_ignore_ascii_case("policy ") {
         let (rep, _) = rt
             .engine
             .validate_policy(aid, body_trimmed)
@@ -656,6 +729,13 @@ fn exec_adopt_codex(
     } else {
         match parse_siltlang_stmt(body_trimmed) {
             Ok(SiltStmt::FsmSet(fsm)) => {
+                let rep = rt.engine.schema_registry.validate_fsm(&fsm);
+                if !rep.valid {
+                    return Err(format!(
+                        "codex fsm validation error: {}",
+                        rep.errors.join("; ")
+                    ));
+                }
                 let fname = fsm.name.clone();
                 rt.consume_decree_budget(aid).map_err(|(u, l)| {
                     format!(
@@ -1270,7 +1350,7 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .iter()
             .enumerate()
             .filter(|(_, s)| {
-                if w.known_regions_by_actor.is_empty() {
+                if w.known_regions_by_actor.is_empty() || w.actor_knows_seam(aid, s.id) {
                     return true;
                 }
                 if s.claimed_by_actor == Some(aid)
@@ -9799,7 +9879,10 @@ mod tests {
         assert_eq!(used_before, 1);
 
         // Submit an unknown verb order that will be rejected by kernel on the next tick
-        rt.engine.submit_order(aid, "nonexistent_test_verb", BTreeMap::new());
+        let oid = rt
+            .engine
+            .submit_order(aid, "nonexistent_test_verb", BTreeMap::new());
+        rt.register_decree_order(aid, oid);
         rt.step_one_tick_locked();
 
         let ledger = rt.engine.world.ledgers.get(&aid).expect("actor ledger");
@@ -9823,6 +9906,60 @@ mod tests {
         assert_eq!(
             used_after, 0,
             "rejected order should refund seasonal decree budget"
+        );
+    }
+
+    #[test]
+    fn decree_refund_skips_free_policy_and_archive_rejections() {
+        let (state, bundle) =
+            AppState::bootstrap("decree_refund_guard", 43, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+
+        // Actor legitimately spends 2 seasonal decrees
+        let (used1, _) = rt.consume_decree_budget(aid).expect("consume decree 1");
+        let (used2, _) = rt.consume_decree_budget(aid).expect("consume decree 2");
+        assert_eq!((used1, used2), (1, 2));
+
+        // Free orders (policy_v1-queued, archive_write, send_courier) are NOT registered in decree_order_ids
+        let _free_policy_oid = rt
+            .engine
+            .submit_order(aid, "prospect", BTreeMap::new()); // unregistered -> free policy order
+        let _free_archive_oid = rt
+            .engine
+            .submit_order(aid, "archive_write", BTreeMap::new()); // missing site -> rejected
+        let _free_courier_oid = rt
+            .engine
+            .submit_order(aid, "send_courier", BTreeMap::new()); // missing recipient -> rejected
+        rt.step_one_tick_locked();
+
+        let used_after_free = rt
+            .wake_trackers
+            .get(&aid)
+            .map(|t| t.decrees_used_season)
+            .unwrap_or(99);
+        assert_eq!(
+            used_after_free, 2,
+            "rejecting free policy/archive/courier orders must NOT refund decrees_used_season"
+        );
+
+        // Now submit a registered decree-consuming order that gets rejected -> refunds exactly 1
+        let (used3, _) = rt.consume_decree_budget(aid).expect("consume decree 3");
+        assert_eq!(used3, 3);
+        let bad_decree_oid = rt
+            .engine
+            .submit_order(aid, "nonexistent_decree_verb", BTreeMap::new());
+        rt.register_decree_order(aid, bad_decree_oid);
+        rt.step_one_tick_locked();
+
+        let used_after_decree_reject = rt
+            .wake_trackers
+            .get(&aid)
+            .map(|t| t.decrees_used_season)
+            .unwrap_or(99);
+        assert_eq!(
+            used_after_decree_reject, 2,
+            "rejecting a decree-consuming order must refund exactly that 1 decree"
         );
     }
 }

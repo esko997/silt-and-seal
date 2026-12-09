@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sim_core::*;
 use sim_modules::default_v1_modules;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -53,6 +53,7 @@ pub struct ActorWakeTracker {
     pub pending_ticket: Option<WakeTicket>,
     pub decrees_used_season: u32,
     pub last_season_index: u64,
+    pub decree_order_ids: BTreeSet<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -374,19 +375,25 @@ impl ServerRuntime {
             self.wake_channels.insert(aid, tx);
         }
 
-        // Refund seasonal decree budget for any rejected orders emitted on this tick
-        // so failed experiments/prototypes never burn scarce seasonal decrees.
-        let rejected_actors: Vec<ActorId> = self
+        // Refund seasonal decree budget ONLY for decree-consuming orders rejected on this tick
+        // (never refunding free policy_v1 orders, archive_write, or send_courier).
+        let resolved_orders: Vec<(ActorId, Option<u64>, bool)> = self
             .engine
             .bus
             .current_tick_events
             .iter()
-            .filter(|e| e.kind == EventKind::OrderRejected)
-            .map(|e| e.primary_entity)
+            .filter(|e| matches!(e.kind, EventKind::OrderRejected | EventKind::OrderExecuted))
+            .map(|e| {
+                let oid = e.payload.get("order_id").and_then(|v| v.as_u64());
+                (e.primary_entity, oid, e.kind == EventKind::OrderRejected)
+            })
             .collect();
-        for aid in rejected_actors {
-            if let Some(tracker) = self.wake_trackers.get_mut(&aid) {
-                tracker.decrees_used_season = tracker.decrees_used_season.saturating_sub(1);
+        for (aid, oid_opt, is_rejected) in resolved_orders {
+            if let (Some(oid), Some(tracker)) = (oid_opt, self.wake_trackers.get_mut(&aid)) {
+                let was_decree = tracker.decree_order_ids.remove(&oid);
+                if is_rejected && was_decree {
+                    tracker.decrees_used_season = tracker.decrees_used_season.saturating_sub(1);
+                }
             }
         }
 
@@ -570,6 +577,14 @@ impl ServerRuntime {
         }
         tracker.decrees_used_season += 1;
         Ok((tracker.decrees_used_season, limit))
+    }
+
+    pub fn register_decree_order(&mut self, actor_id: ActorId, order_id: u64) {
+        self.wake_trackers
+            .entry(actor_id)
+            .or_default()
+            .decree_order_ids
+            .insert(order_id);
     }
 }
 

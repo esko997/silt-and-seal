@@ -315,15 +315,25 @@ def _human_vocation(role: Any) -> str:
     return mapping.get(r, r.replace("_", " ").title() or "Citizen")
 
 
+def _is_abandoned_region(r: dict[str, Any]) -> bool:
+    if bool(r.get("abandoned")):
+        return True
+    ls = r.get("living_summary") or {}
+    pop = int(ls.get("population") or 0)
+    return pop == 0
+
+
 def _select_spotlight_regions(
     regions: list[dict[str, Any]],
     window_events: list[dict[str, Any]],
     to_tick: int,
     max_count: int = 2,
 ) -> list[dict[str, Any]]:
-    """Pick the 2 most interesting regions weighted by Historic/Notable milestones + contrasting town."""
+    """Pick the 2 most interesting non-abandoned regions weighted by Historic/Notable milestones."""
     if not regions:
         return []
+    live_regions = [r for r in regions if not _is_abandoned_region(r)]
+    pool = live_regions if live_regions else regions
 
     milestone_kinds = {
         "first_contact",
@@ -343,6 +353,11 @@ def _select_spotlight_regions(
         "pioneer_intercepted",
         "blueprint_licensed",
         "master_brain_drain",
+        "settlement_abandoned",
+        "water_rights_grievance",
+        "deep_seam_discovered",
+        "sovereign_exiled",
+        "archive_captured",
     }
     milestone_event_kinds = {
         "region_captured",
@@ -352,6 +367,8 @@ def _select_spotlight_regions(
         "world_scar_formed",
         "debt_defaulted",
         "army_mutinied",
+        "sovereign_exiled",
+        "archive_captured",
     }
 
     event_score: dict[int, int] = {}
@@ -394,15 +411,15 @@ def _select_spotlight_regions(
         mood = float(ls.get("avg_mood") or 0.0)
         return (score, sick, abs(mood), -rid)
 
-    by_primary = sorted(regions, key=primary_key, reverse=True)
+    by_primary = sorted(pool, key=primary_key, reverse=True)
     if by_primary:
         chosen.append(by_primary[0])
         chosen_ids.add(int(by_primary[0]["id"]))
 
-    if len(chosen) >= max_count or len(regions) <= 1:
+    if len(chosen) >= max_count or len(pool) <= 1:
         return chosen
 
-    remaining = [r for r in regions if int(r["id"]) not in chosen_ids]
+    remaining = [r for r in pool if int(r["id"]) not in chosen_ids]
     if not remaining:
         return chosen
 
@@ -424,7 +441,7 @@ def _select_spotlight_regions(
                 key=lambda r: (float((r.get("living_summary") or {}).get("avg_mood") or 0.0), int(r["id"])),
             )
     else:
-        ordered = sorted(regions, key=lambda r: int(r["id"]))
+        ordered = sorted(pool, key=lambda r: int(r["id"]))
         start_idx = (to_tick // 15) % len(ordered)
         second = remaining[0]
         for offset in range(len(ordered)):
@@ -544,7 +561,10 @@ def fetch_window_dossier(
         "",
         "VALID REGIONS (use exact eN ID for spotlight_region):",
     ]
-    reg_pairs = [f"e{r['id']}={r.get('name', '?')}" for r in regions]
+    reg_pairs = [
+        f"e{r['id']}={r.get('name', '?')}{'[RUIN]' if _is_abandoned_region(r) else ''}"
+        for r in regions
+    ]
     lines.append(", ".join(reg_pairs) if reg_pairs else "(none)")
 
     # Previous 6 dispatch headlines so the Chronicler avoids repetition loops
@@ -736,10 +756,14 @@ def fetch_window_dossier(
                     f"(adopted in {bp.get('adopted_workplaces', 0)} workplaces)"
                 )
             for g in grids[:6]:
+                gen_w = int(g.get("generated_watts") or 0)
+                use_w = int(g.get("consumed_watts") or 0)
+                loss_w = int(g.get("line_loss_watts") or 0)
+                brownout_tag = " [BROWNOUT]" if (gen_w - loss_w) < use_w else ""
                 lines.append(
                     f"- [grid] {g.get('region_name', '?')}: {g.get('conductor', '?')} wire, "
-                    f"gen {g.get('generated_watts', 0)}W / use {g.get('consumed_watts', 0)}W / "
-                    f"I^2R loss {g.get('line_loss_watts', 0)}W ({g.get('powered_workplaces', 0)} workplaces powered)"
+                    f"gen {gen_w}W / use {use_w}W / "
+                    f"I^2R loss {loss_w}W ({g.get('powered_workplaces', 0)} workplaces powered){brownout_tag}"
                 )
 
     # v2 Downstream Ideologies, Citizen Levies, Supply Convoys & Chokepoint Skirmishes
@@ -1032,11 +1056,32 @@ def fetch_window_dossier(
     if not digest and not crises:
         lines.append("- Basins calm; no active crises.")
 
+    # Deduplicate same-tick RegionCaptured + city_captured milestones for the same region
+    city_captured_keys: set[tuple[Any, Any]] = set()
+    for ev in window_events:
+        p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        if str(p.get("kind") or "").lower() == "city_captured":
+            city_captured_keys.add((ev.get("tick"), ev.get("primary_entity")))
+    deduped_events: list[dict[str, Any]] = []
+    seen_cap_keys: set[tuple[Any, Any]] = set()
+    for ev in window_events:
+        ekind = str(ev.get("kind") or "").lower()
+        p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        pkind = str(p.get("kind") or "").lower()
+        key = (ev.get("tick"), ev.get("primary_entity"))
+        if ekind == "region_captured" and key in city_captured_keys:
+            continue
+        if pkind == "city_captured":
+            if key in seen_cap_keys:
+                continue
+            seen_cap_keys.add(key)
+        deduped_events.append(ev)
+
     lines.append("")
-    lines.append(f"NARRATED EVENTS IN TICKS {from_tick}..{to_tick} ({len(window_events)} total):")
+    lines.append(f"NARRATED EVENTS IN TICKS {from_tick}..{to_tick} ({len(deduped_events)} total):")
     tier_rank = {"historic": 3, "notable": 2, "minor": 1, "silent": 0}
     prioritized_events = sorted(
-        window_events,
+        deduped_events,
         key=lambda ev: (
             tier_rank.get(str(ev.get("chronicle_tier") or "minor").lower(), 1),
             int(ev.get("tick") or 0),
@@ -1050,7 +1095,7 @@ def fetch_window_dossier(
         tier = ev.get("chronicle_tier", "minor")
         narr = ev.get("narration") or f"{ev.get('kind', '?')} on e{ev.get('primary_entity', '?')}"
         lines.append(f"- [t{t} {tier}] {narr}")
-    if not window_events:
+    if not deduped_events:
         lines.append("- No notable or minor events recorded in this tick window.")
 
     window_thoughts = [

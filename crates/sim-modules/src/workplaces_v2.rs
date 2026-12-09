@@ -13,6 +13,34 @@ fn round2(v: f64) -> f64 {
     }
 }
 
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn repair_zero_aptitude_citizens(world: &mut WorldState) {
+    let seed = world.seed;
+    for p in &mut world.people {
+        if !p.alive {
+            continue;
+        }
+        if p.aptitudes.strength == 0 && p.aptitudes.dexterity == 0 && p.aptitudes.wit == 0 {
+            let h = splitmix64(
+                seed ^ (p.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA971_70DE,
+            );
+            p.aptitudes = Aptitudes {
+                strength: 30 + ((h & 0xFF) as u8 % 56),
+                dexterity: 30 + (((h >> 8) & 0xFF) as u8 % 56),
+                wit: 30 + (((h >> 16) & 0xFF) as u8 % 56),
+                attunement: 30 + (((h >> 24) & 0xFF) as u8 % 56),
+                presence: 30 + (((h >> 32) & 0xFF) as u8 % 56),
+            };
+        }
+    }
+}
+
 /// Strictly conserved coin distributor into alive citizens' `coin_savings` (capped at 500.0).
 /// Works in exact integer cents so zero coin is created or lost to rounding, and returns
 /// the exact amount of coin actually absorbed into citizen pockets (always `<= pool`).
@@ -166,34 +194,85 @@ fn avg_local_soil_env(map: &ContiguousWorldMap, ax: u16, ay: u16) -> (u32, u32, 
     }
     let max_x = map.width.saturating_sub(1) as i32;
     let max_y = map.height.saturating_sub(1) as i32;
-    let x0 = (ax as i32 - 8).clamp(0, max_x);
-    let x1 = (ax as i32 + 8).clamp(0, max_x);
-    let y0 = (ay as i32 - 8).clamp(0, max_y);
-    let y1 = (ay as i32 + 8).clamp(0, max_y);
-    let mut fert_sum = 0u32;
-    let mut sal_sum = 0u32;
-    let mut wat_sum = 0u32;
-    let mut cnt = 0u32;
-    let mut ty = y0;
-    while ty <= y1 {
-        let mut tx = x0;
-        while tx <= x1 {
+    let x0 = (ax as i32 - 10).clamp(0, max_x);
+    let x1 = (ax as i32 + 10).clamp(0, max_x);
+    let y0 = (ay as i32 - 10).clamp(0, max_y);
+    let y1 = (ay as i32 + 10).clamp(0, max_y);
+
+    let mut farm_tiles: Vec<(u32, u32, u32)> = Vec::new();
+    let mut land_tiles: Vec<(u32, u32, u32)> = Vec::new();
+    for ty in y0..=y1 {
+        let uy = ty as u16;
+        let on_stride_y = (ty - y0) % 2 == 0;
+        for tx in x0..=x1 {
             let ux = tx as u16;
-            let uy = ty as u16;
-            if map.get_biome(ux, uy) != BIOME_RIVER_WATER {
-                fert_sum += map.get_fertility(ux, uy) as u32;
-                sal_sum += map.get_salinity(ux, uy) as u32;
-                wat_sum += map.get_water(ux, uy) as u32;
-                cnt += 1;
+            if map.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                continue;
             }
-            tx += 2;
+            let is_farm = map.get_structure(ux, uy) == STRUCT_FARM_PLOT;
+            let on_stride = on_stride_y && (tx - x0) % 2 == 0;
+            if !is_farm && !on_stride {
+                continue;
+            }
+            let sample = (
+                map.get_fertility(ux, uy) as u32,
+                map.get_salinity(ux, uy) as u32,
+                map.get_water(ux, uy) as u32,
+            );
+            if is_farm {
+                farm_tiles.push(sample);
+            }
+            if on_stride {
+                land_tiles.push(sample);
+            }
         }
-        ty += 2;
     }
-    if cnt == 0 {
+
+    if land_tiles.is_empty() && farm_tiles.is_empty() {
+        return (0, 0, 0);
+    }
+
+    // Weight cultivated STRUCT_FARM_PLOT tiles (6x) and the highest-fertility local arable
+    // quartile (3x) above ambient surrounding tiles (1x) so arid/highland capitals farming
+    // river terraces or oasis pockets yield realistic crops instead of starving at 1/12t.
+    land_tiles.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let top_k = if land_tiles.is_empty() {
+        0
+    } else {
+        (land_tiles.len() / 4).clamp(1, 24)
+    };
+
+    let mut fert_sum = 0u64;
+    let mut sal_sum = 0u64;
+    let mut wat_sum = 0u64;
+    let mut weight_sum = 0u64;
+
+    for &(f, s, w) in &farm_tiles {
+        fert_sum += (f as u64) * 6;
+        sal_sum += (s as u64) * 6;
+        wat_sum += (w as u64) * 6;
+        weight_sum += 6;
+    }
+    for (idx, &(f, s, w)) in land_tiles.iter().enumerate() {
+        let wt: u64 = if idx < top_k { 4 } else { 1 };
+        fert_sum += (f as u64) * wt;
+        sal_sum += (s as u64) * wt;
+        wat_sum += (w as u64) * wt;
+        weight_sum += wt;
+    }
+
+    if weight_sum == 0 {
         (0, 0, 0)
     } else {
-        (fert_sum / cnt, sal_sum / cnt, wat_sum / cnt)
+        (
+            (fert_sum / weight_sum) as u32,
+            (sal_sum / weight_sum) as u32,
+            (wat_sum / weight_sum) as u32,
+        )
     }
 }
 
@@ -555,6 +634,14 @@ impl SimModule for WorkplacesV2Module {
         {
             seed_uninitialized_citizens(ctx.world);
         }
+        if ctx.world.people.iter().any(|p| {
+            p.alive
+                && p.aptitudes.strength == 0
+                && p.aptitudes.dexterity == 0
+                && p.aptitudes.wit == 0
+        }) {
+            repair_zero_aptitude_citizens(ctx.world);
+        }
     }
 
     fn tick(&mut self, ctx: &mut TickCtx) {
@@ -572,6 +659,14 @@ impl SimModule for WorkplacesV2Module {
             .any(|p| p.alive && p.home_wx == 0 && p.home_wy == 0)
         {
             seed_uninitialized_citizens(ctx.world);
+        }
+        if ctx.world.people.iter().any(|p| {
+            p.alive
+                && p.aptitudes.strength == 0
+                && p.aptitudes.dexterity == 0
+                && p.aptitudes.wit == 0
+        }) {
+            repair_zero_aptitude_citizens(ctx.world);
         }
 
         // Fast O(1) lookup of workplace slice index by workplace.id
@@ -911,7 +1006,16 @@ impl SimModule for WorkplacesV2Module {
                                         && inv.get(CommodityKind::Timber) == 0
                                 })
                                 .unwrap_or(false);
-                        let real_wage_eroded = (wp_wage as f64) < (bread_spot * 2.5);
+                        let regional_bread = ctx
+                            .world
+                            .region_inventories
+                            .get(&wp_region)
+                            .map(|inv| inv.get(CommodityKind::Bread))
+                            .unwrap_or(0);
+                        // Exempt Bakery from real_wage_eroded strikes when regional Bread < 20
+                        // to prevent Bakery self-sabotage starvation loops.
+                        let real_wage_eroded = (wp_wage as f64) < (bread_spot * 2.5)
+                            && !(wp_kind == WorkplaceKind::Bakery && regional_bread < 20);
                         let unpaid_distress = avg_worker_savings < 2.0
                             && ctx
                                 .world
@@ -1084,9 +1188,15 @@ impl SimModule for WorkplacesV2Module {
                                 if *grid_ratio >= 0.85 {
                                     let boost = ((*grid_ratio) * 3.0).round().clamp(1.0, 3.0) as u32;
                                     desired = desired.saturating_add(boost).min(48);
-                                } else if *grid_ratio < 0.50 || uses_motor {
-                                    let scale = 0.45 + 0.55 * (*grid_ratio);
-                                    desired = ((desired as f64) * scale).round().max(1.0) as u32;
+                                } else {
+                                    // During brownout (< 85% power), ONLY throttle electric-motor-driven
+                                    // workplaces below 1.0x baseline; non-electric MineShafts/Foundries
+                                    // simply lose their grid bonus down to 1.0x unpowered output so
+                                    // copper mines never enter a permanent brownout trap.
+                                    if uses_motor {
+                                        let scale = 0.45 + 0.55 * (*grid_ratio);
+                                        desired = ((desired as f64) * scale).round().max(1.0) as u32;
+                                    }
                                     if *grid_ratio < 0.65 {
                                         let inv = ctx
                                             .world
@@ -1101,9 +1211,6 @@ impl SimModule for WorkplacesV2Module {
                                             ),
                                         );
                                     }
-                                } else {
-                                    let scale = 0.75 + 0.25 * (*grid_ratio);
-                                    desired = ((desired as f64) * scale).round().max(1.0) as u32;
                                 }
                             }
                         }
@@ -1446,6 +1553,18 @@ impl SimModule for WorkplacesV2Module {
                                 + extra_storage.saturating_mul(20))
                             .max(80);
                             let tools_urgent = cur_tools < active_ind_cnt.saturating_mul(3);
+                            let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
+                                Some(CommodityKind::Coal)
+                            } else if avail_timber > 0 {
+                                Some(CommodityKind::Timber)
+                            } else {
+                                None
+                            };
+                            let salvage_reclaim_urgent = tools_urgent
+                                && avail_ingot == 0
+                                && avail_ore == 0
+                                && avail_salvage >= 2
+                                && fuel_comm.is_some();
 
                             if tools_urgent && avail_ingot > 0 && avail_timber > 0 {
                                 // Priority 1: forge Tools before CopperWire when regional tools run thin
@@ -1470,14 +1589,41 @@ impl SimModule for WorkplacesV2Module {
                                         .saturating_add(made as u64);
                                     produced = made;
                                 }
-                            } else if avail_cu >= 2 && cur_wire < wire_cap {
-                                let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
-                                    Some(CommodityKind::Coal)
-                                } else if inv.get(CommodityKind::Timber) > 0 {
-                                    Some(CommodityKind::Timber)
-                                } else {
-                                    None
-                                };
+                            } else if salvage_reclaim_urgent {
+                                // Priority 1b: when tools are urgently short and no iron exists,
+                                // reclaim SalvageAlloy -> IronIngot BEFORE drawing CopperWire.
+                                if let Some(fc) = fuel_comm {
+                                    let fuel_avail = inv.get(fc);
+                                    let max_by_salvage = (avail_salvage / 2).max(1);
+                                    let made = desired
+                                        .min(max_by_salvage)
+                                        .min(fuel_avail.saturating_mul(2))
+                                        .max(1)
+                                        .min(avail_salvage);
+                                    let fuel_need = made.div_ceil(2);
+                                    if made > 0 && fuel_avail >= fuel_need {
+                                        inv.take_up_to(CommodityKind::SalvageAlloy, made);
+                                        inv.take_up_to(fc, fuel_need);
+                                        inv.add(CommodityKind::IronIngot, made);
+                                        inv.processed_total =
+                                            inv.processed_total.saturating_add(made as u64);
+                                        ctx.world.global_conservation.processed_in = ctx
+                                            .world
+                                            .global_conservation
+                                            .processed_in
+                                            .saturating_add((made + fuel_need) as u64);
+                                        ctx.world.global_conservation.processed_out = ctx
+                                            .world
+                                            .global_conservation
+                                            .processed_out
+                                            .saturating_add(made as u64);
+                                        produced = made;
+                                        custom_log = Some(format!(
+                                            "t{tick}: {active_workers} workers reclaimed {made} iron_ingot from salvage_alloy (urgent tools)"
+                                        ));
+                                    }
+                                }
+                            } else if avail_cu >= 2 && cur_wire < wire_cap && fuel_comm.is_some() {
                                 if let Some(fc) = fuel_comm {
                                     let fuel_avail = inv.get(fc);
                                     let wire_room = wire_cap.saturating_sub(cur_wire).max(1);
@@ -1507,17 +1653,12 @@ impl SimModule for WorkplacesV2Module {
                                             "t{tick}: {active_workers} workers drew {made} copper_wire"
                                         ));
                                     }
-                                } else {
-                                    stall_msg = Some("missing fuel for copper_wire".to_string());
                                 }
-                            } else if avail_ingot == 0 && avail_ore == 0 && avail_salvage >= 2 {
-                                let fuel_comm = if inv.get(CommodityKind::Coal) > 0 {
-                                    Some(CommodityKind::Coal)
-                                } else if avail_timber > 0 {
-                                    Some(CommodityKind::Timber)
-                                } else {
-                                    None
-                                };
+                            } else if avail_ingot == 0
+                                && avail_ore == 0
+                                && avail_salvage >= 2
+                                && fuel_comm.is_some()
+                            {
                                 if let Some(fc) = fuel_comm {
                                     let fuel_avail = inv.get(fc);
                                     let max_by_salvage = (avail_salvage / 2).max(1);
@@ -1548,10 +1689,6 @@ impl SimModule for WorkplacesV2Module {
                                             "t{tick}: {active_workers} workers reclaimed {made} iron_ingot from salvage_alloy"
                                         ));
                                     }
-                                } else {
-                                    stall_msg = Some(
-                                        "missing fuel for salvage reclamation".to_string(),
-                                    );
                                 }
                             } else if tick >= 1200
                                 && avail_ore == 0
@@ -1586,8 +1723,12 @@ impl SimModule for WorkplacesV2Module {
                                     reclaimed_comm.code()
                                 ));
                             } else if cur_tools >= tools_cap {
-                                custom_log =
-                                    Some(format!("t{tick}: warehouse tools full ({tools_cap}+)"));
+                                if avail_cu >= 2 && cur_wire < wire_cap && fuel_comm.is_none() {
+                                    stall_msg = Some("missing fuel for copper_wire".to_string());
+                                } else {
+                                    custom_log =
+                                        Some(format!("t{tick}: warehouse tools full ({tools_cap}+)"));
+                                }
                             } else {
                                 let tool_room = tools_cap.saturating_sub(cur_tools);
                                 let made =
@@ -1609,6 +1750,17 @@ impl SimModule for WorkplacesV2Module {
                                         .processed_out
                                         .saturating_add(made as u64);
                                     produced = made;
+                                } else if avail_cu >= 2 && cur_wire < wire_cap && fuel_comm.is_none()
+                                {
+                                    stall_msg = Some("missing fuel for copper_wire".to_string());
+                                } else if avail_ingot == 0
+                                    && avail_ore == 0
+                                    && avail_salvage >= 2
+                                    && fuel_comm.is_none()
+                                {
+                                    stall_msg = Some(
+                                        "missing fuel for salvage reclamation".to_string(),
+                                    );
                                 } else {
                                     stall_msg = Some(
                                         "missing iron_ingot or timber for tools".to_string(),
@@ -1879,9 +2031,11 @@ impl SimModule for WorkplacesV2Module {
                 let inv = ctx.world.region_inventories.entry(rid).or_default();
                 let food_need = (pop_cnt / 18).clamp(2, 32);
                 let ate_bread = inv.take_up_to(CommodityKind::Bread, food_need);
-                let ate_grain =
-                    inv.take_up_to(CommodityKind::Grain, food_need.saturating_sub(ate_bread));
-                let total_eaten = ate_bread + ate_grain;
+                let rem_after_bread = food_need.saturating_sub(ate_bread);
+                let ate_grain = inv.take_up_to(CommodityKind::Grain, rem_after_bread);
+                let rem_after_grain = rem_after_bread.saturating_sub(ate_grain);
+                let ate_livestock = inv.take_up_to(CommodityKind::Livestock, rem_after_grain);
+                let total_eaten = ate_bread + ate_grain + ate_livestock;
                 if total_eaten > 0 {
                     inv.consumed_total = inv.consumed_total.saturating_add(total_eaten as u64);
                     ctx.world.global_conservation.sunk_consumed = ctx
@@ -2213,6 +2367,9 @@ impl SimModule for WorkplacesV2Module {
                             .global_conservation
                             .sunk_consumed
                             .saturating_add(copper_used as u64);
+                        if let Some(grid) = ctx.world.power_grids.get_mut(&rid) {
+                            crate::tech_v2::recompute_grid_losses(grid);
+                        }
                     } else {
                         record_stall(
                             inv,
@@ -2220,6 +2377,7 @@ impl SimModule for WorkplacesV2Module {
                                 .to_string(),
                         );
                         if let Some(grid) = ctx.world.power_grids.get_mut(&rid) {
+                            crate::tech_v2::recompute_grid_losses(grid);
                             let penalty = (grid.generated_watts / 4).max(50);
                             let max_loss = (grid.generated_watts * 90) / 100;
                             grid.line_loss_watts =
@@ -2898,20 +3056,30 @@ impl SimModule for WorkplacesV2Module {
                     let wire = inv.map(|i| i.get(CommodityKind::CopperWire)).unwrap_or(0);
                     let ore = inv.map(|i| i.get(CommodityKind::IronOre)).unwrap_or(0);
                     let ingots = inv.map(|i| i.get(CommodityKind::IronIngot)).unwrap_or(0);
+                    let cu_ore = inv.map(|i| i.get(CommodityKind::CopperOre)).unwrap_or(0);
+                    let salvage = inv.map(|i| i.get(CommodityKind::SalvageAlloy)).unwrap_or(0);
+                    let has_workshop_metal = ore
+                        .saturating_add(ingots)
+                        .saturating_add(cu_ore)
+                        .saturating_add(salvage)
+                        > 0;
 
                     let chosen_kind = if (grain < 24 || bread < 20) && fert >= 30 && farm_cnt < 4 {
                         Some(WorkplaceKind::FarmPlot)
                     } else if bread < 32 && grain >= 24 && bakery_cnt < 3 {
                         Some(WorkplaceKind::Bakery)
-                    } else if (tools < ind_cnt.saturating_mul(4) || wire < 16) && workshop_cnt < 4 {
+                    } else if has_workshop_metal
+                        && (tools < ind_cnt.saturating_mul(4) || wire < 16)
+                        && workshop_cnt < 4
+                    {
                         Some(WorkplaceKind::Workshop)
                     } else if ore >= 16 && ingots < 20 && foundry_cnt < 3 {
                         Some(WorkplaceKind::Foundry)
                     } else if fert >= 30 && farm_cnt < 3 {
                         Some(WorkplaceKind::FarmPlot)
-                    } else if workshop_cnt < 3 {
+                    } else if has_workshop_metal && workshop_cnt < 3 {
                         Some(WorkplaceKind::Workshop)
-                    } else if bakery_cnt < 2 {
+                    } else if bakery_cnt < 2 && (bakery_cnt == 0 || grain >= 12) {
                         Some(WorkplaceKind::Bakery)
                     } else if ore > 0 && foundry_cnt < 2 {
                         Some(WorkplaceKind::Foundry)

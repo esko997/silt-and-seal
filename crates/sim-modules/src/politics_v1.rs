@@ -335,11 +335,58 @@ impl SimModule for PoliticsV1 {
                 let mut reclaimed = false;
                 if new_unrest >= 0.78 {
                     reclaimed = true;
+                    let prev_owner = ctx
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&rid)
+                        .copied()
+                        .flatten();
+                    let was_prev_capital = prev_owner
+                        .map(|po| ctx.world.graph.actor_capital_region(po) == Some(rid))
+                        .unwrap_or(false);
+
                     ctx.world.graph.region_controller.insert(rid, Some(order.actor_id));
                     let site_ids = ctx.world.graph.regions[&rid].site_ids.clone();
                     for sid in site_ids {
                         ctx.world.graph.site_controller.insert(sid, Some(order.actor_id));
                     }
+                    let anchor_xy = ctx
+                        .world
+                        .worldmap
+                        .settlements
+                        .iter_mut()
+                        .find(|s| s.region_id == rid)
+                        .map(|sa| {
+                            sa.controller_actor = Some(order.actor_id);
+                            (sa.x, sa.y)
+                        });
+                    if let Some((sx, sy)) = anchor_xy {
+                        if ctx.world.worldmap.is_initialized() {
+                            ctx.world
+                                .worldmap
+                                .set_owner_actor(sx, sy, order.actor_id.0 as u16);
+                        }
+                    }
+                    for wp in &mut ctx.world.workplaces {
+                        if wp.region_id == rid
+                            && (wp.owner_actor == prev_owner || wp.owner_actor.is_none())
+                        {
+                            wp.owner_actor = Some(order.actor_id);
+                        }
+                    }
+                    ctx.world
+                        .graph
+                        .office_assignment
+                        .remove(&(rid, OfficeKind::Governor));
+                    if self.coup_crisis_until.remove(&rid).is_some() {
+                        if let Some(saved_tax) = self.coup_saved_tax.remove(&rid) {
+                            if ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.0) <= 0.01 {
+                                ctx.world.region_taxes.insert(rid, saved_tax);
+                            }
+                        }
+                    }
+
                     let cap_site = ctx.world.graph.region_primary_site(rid);
                     if let Some(act) = ctx.world.graph.actors.get_mut(&order.actor_id) {
                         act.actor_kind = ActorKind::Sovereign;
@@ -352,6 +399,57 @@ impl SimModule for PoliticsV1 {
                         }
                     }
                     self.region_coup_cooldown.insert(rid, ctx.tick + 60);
+
+                    // Transition previous owner to Playable Exile if that was their last city
+                    if let Some(po) = prev_owner {
+                        if po != order.actor_id {
+                            let remaining = ctx.world.graph.actor_regions(po);
+                            if remaining.is_empty() {
+                                if let Some(prev_act) = ctx.world.graph.actors.get_mut(&po) {
+                                    prev_act.actor_kind = ActorKind::Exile;
+                                    prev_act.active = true;
+                                    prev_act.capital_site_id = None;
+                                }
+                                self.exile_since_tick.insert(po, ctx.tick);
+                                let po_name = ctx
+                                    .world
+                                    .graph
+                                    .actors
+                                    .get(&po)
+                                    .map(|a| a.name.clone())
+                                    .unwrap_or_else(|| po.to_string());
+                                let rname = ctx
+                                    .world
+                                    .graph
+                                    .regions
+                                    .get(&rid)
+                                    .map(|r| r.name.clone())
+                                    .unwrap_or_else(|| rid.to_string());
+                                ctx.bus.emit(
+                                    ctx.tick,
+                                    "politics.v1",
+                                    EventKind::SovereignExiled,
+                                    po,
+                                    vec![rid, order.actor_id],
+                                    serde_json::json!({
+                                        "lost_region": rid,
+                                        "conqueror": order.actor_id,
+                                        "exile_since_tick": ctx.tick,
+                                        "summary": format!(
+                                            "{po_name} lost their last city {rname} to an exile revolt and entered playable exile"
+                                        ),
+                                    }),
+                                    ChronicleTier::Historic,
+                                );
+                            } else if was_prev_capital {
+                                let next_cap =
+                                    ctx.world.graph.region_primary_site(remaining[0]);
+                                if let Some(prev_act) = ctx.world.graph.actors.get_mut(&po) {
+                                    prev_act.capital_site_id = next_cap;
+                                }
+                            }
+                        }
+                    }
                 }
 
                 let tier = if reclaimed {
@@ -600,6 +698,33 @@ impl SimModule for PoliticsV1 {
                     .graph
                     .region_controller
                     .insert(rid, Some(order.actor_id));
+                if ctx.world.worldmap.is_initialized() {
+                    let anchor_xy = ctx
+                        .world
+                        .worldmap
+                        .settlements
+                        .iter_mut()
+                        .find(|s| s.region_id == rid)
+                        .map(|sa| {
+                            sa.controller_actor = Some(order.actor_id);
+                            (sa.x, sa.y)
+                        });
+                    if let Some((sx, sy)) = anchor_xy {
+                        if ctx.world.worldmap.get_structure(sx, sy) == STRUCT_RUIN_SITE {
+                            ctx.world
+                                .worldmap
+                                .set_structure(sx, sy, STRUCT_SETTLEMENT_HALL);
+                        }
+                        ctx.world
+                            .worldmap
+                            .set_owner_actor(sx, sy, order.actor_id.0 as u16);
+                    }
+                }
+                for wp in &mut ctx.world.workplaces {
+                    if wp.region_id == rid && wp.owner_actor.is_none() {
+                        wp.owner_actor = Some(order.actor_id);
+                    }
+                }
                 let site_ids = ctx.world.graph.regions[&rid].site_ids.clone();
                 for sid in site_ids {
                     ctx.world
@@ -751,6 +876,9 @@ impl SimModule for PoliticsV1 {
     fn apply_policy_action(&mut self, action: &PolicyAction, ctx: &mut PolicyCtx) -> bool {
         match action.action_name.as_str() {
             "set_tax" => {
+                if self.coup_crisis_until.contains_key(&action.target_entity) {
+                    return false;
+                }
                 if let Some(rate) = action.arg_f64(0, "rate") {
                     ctx.world.region_taxes.insert(action.target_entity, rate.clamp(0.05, 0.50));
                     return true;
@@ -797,6 +925,21 @@ impl SimModule for PoliticsV1 {
             .map(|e| e.primary_entity)
             .collect();
 
+        let captured_regions: Vec<RegionId> = ctx
+            .bus
+            .events_of_kind(EventKind::RegionCaptured)
+            .map(|e| e.primary_entity)
+            .collect();
+        for cap_rid in captured_regions {
+            if self.coup_crisis_until.remove(&cap_rid).is_some() {
+                if let Some(saved_tax) = self.coup_saved_tax.remove(&cap_rid) {
+                    if ctx.world.region_taxes.get(&cap_rid).copied().unwrap_or(0.0) <= 0.01 {
+                        ctx.world.region_taxes.insert(cap_rid, saved_tax);
+                    }
+                }
+            }
+        }
+
         // 1. Update regional Estates & Cultural Heresy Drift
         let rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
 
@@ -804,14 +947,24 @@ impl SimModule for PoliticsV1 {
             // Check / expire active 48-tick coup governance crisis
             let mut in_coup_crisis = false;
             if let Some(&(until_tick, conspirator_id)) = self.coup_crisis_until.get(&rid) {
-                let conspirator_alive = ctx
+                let conspirator_active_here = ctx
                     .world
                     .graph
                     .characters
                     .get(&conspirator_id)
-                    .map(|c| c.alive)
+                    .map(|c| {
+                        c.alive
+                            && ctx
+                                .world
+                                .graph
+                                .region_controller
+                                .get(&rid)
+                                .copied()
+                                .flatten()
+                                == Some(c.home_actor_id)
+                    })
                     .unwrap_or(false);
-                if ctx.tick < until_tick && conspirator_alive {
+                if ctx.tick < until_tick && conspirator_active_here {
                     in_coup_crisis = true;
                 } else {
                     self.coup_crisis_until.remove(&rid);
@@ -1151,6 +1304,14 @@ impl SimModule for PoliticsV1 {
 
         // 3. Resolve Domestic Palace Crises & Civic Revolts (no NPC Freehold faction spawning!)
         for (conspirator_id, old_owner, rid) in pending_coups {
+            if self
+                .region_coup_cooldown
+                .get(&rid)
+                .map(|&until| ctx.tick < until)
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let owned_regions = ctx.world.graph.actor_regions(old_owner);
             if !owned_regions.contains(&rid) {
                 continue;

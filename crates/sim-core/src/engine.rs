@@ -327,7 +327,7 @@ impl SimEngine {
                                 EventKind::OrderExecuted,
                                 order.actor_id,
                                 vec![],
-                                serde_json::json!({ "verb": order.verb, "note": note }),
+                                serde_json::json!({ "order_id": order.order_id, "verb": order.verb, "note": note }),
                                 ChronicleTier::Minor,
                             );
                             let ledger = self
@@ -349,7 +349,7 @@ impl SimEngine {
                                 EventKind::OrderRejected,
                                 order.actor_id,
                                 vec![],
-                                serde_json::json!({ "verb": order.verb, "reason": reason }),
+                                serde_json::json!({ "order_id": order.order_id, "verb": order.verb, "reason": reason }),
                                 ChronicleTier::Silent,
                             );
                             let target_entity = order
@@ -389,7 +389,7 @@ impl SimEngine {
                     EventKind::OrderRejected,
                     order.actor_id,
                     vec![],
-                    serde_json::json!({ "verb": order.verb, "reason": reason }),
+                    serde_json::json!({ "order_id": order.order_id, "verb": order.verb, "reason": reason }),
                     ChronicleTier::Silent,
                 );
                 let ledger = self
@@ -667,21 +667,25 @@ impl SimEngine {
             None
         }
 
-        fn collect_sovereign(world: &WorldState, eid: EntityId, out: &mut BTreeSet<ActorId>) {
+        fn collect_playable_actor(world: &WorldState, eid: EntityId, out: &mut BTreeSet<ActorId>) {
             if let Some(actor) = world.graph.actors.get(&eid) {
-                if actor.active && actor.actor_kind == ActorKind::Sovereign {
+                if actor.active
+                    && matches!(actor.actor_kind, ActorKind::Sovereign | ActorKind::Exile)
+                {
                     out.insert(eid);
                 }
             } else if let Some(Some(ctrl)) = world.graph.region_controller.get(&eid) {
                 if let Some(actor) = world.graph.actors.get(ctrl) {
-                    if actor.active && actor.actor_kind == ActorKind::Sovereign {
+                    if actor.active
+                        && matches!(actor.actor_kind, ActorKind::Sovereign | ActorKind::Exile)
+                    {
                         out.insert(*ctrl);
                     }
                 }
             }
         }
 
-        const PAYLOAD_ENTITY_KEYS: [&str; 18] = [
+        const PAYLOAD_ENTITY_KEYS: [&str; 22] = [
             "actor",
             "actor_id",
             "actor_a",
@@ -697,6 +701,10 @@ impl SimEngine {
             "rival",
             "old_controller",
             "new_controller",
+            "new_owner",
+            "prev_owner",
+            "conqueror",
+            "lost_region",
             "region",
             "region_id",
             "origin_region_id",
@@ -713,6 +721,8 @@ impl SimEngine {
             let alert_spec: Option<(&'static str, AlertSeverity)> =
                 if ev.kind == EventKind::RegionCaptured {
                     Some(("city_captured", AlertSeverity::High))
+                } else if ev.kind == EventKind::SovereignExiled {
+                    Some(("sovereign_exiled", AlertSeverity::High))
                 } else {
                     match kind_str {
                         "first_contact" => Some(("first_contact", AlertSeverity::High)),
@@ -726,7 +736,6 @@ impl SimEngine {
                         "border_claim_seized" | "claim_seized" | "seam_seized" => {
                             Some(("border_claim_seized", AlertSeverity::High))
                         }
-                        "city_captured" => Some(("city_captured", AlertSeverity::High)),
                         "workplace_strike" => Some(("workplace_strike", AlertSeverity::Med)),
                         "seam_depleted" => Some(("seam_depleted", AlertSeverity::Med)),
                         "credit_extended" => Some(("credit_extended", AlertSeverity::High)),
@@ -752,15 +761,15 @@ impl SimEngine {
             };
 
             let mut affected = BTreeSet::new();
-            collect_sovereign(&self.world, ev.primary_entity, &mut affected);
+            collect_playable_actor(&self.world, ev.primary_entity, &mut affected);
             for &sec in &ev.secondary_entities {
-                collect_sovereign(&self.world, sec, &mut affected);
+                collect_playable_actor(&self.world, sec, &mut affected);
             }
             if let Some(obj) = ev.payload.as_object() {
                 for key in PAYLOAD_ENTITY_KEYS {
                     if let Some(val) = obj.get(key) {
                         if let Some(eid) = json_entity_id(val) {
-                            collect_sovereign(&self.world, eid, &mut affected);
+                            collect_playable_actor(&self.world, eid, &mut affected);
                         }
                     }
                 }

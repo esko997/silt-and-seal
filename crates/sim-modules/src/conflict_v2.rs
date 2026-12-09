@@ -30,6 +30,11 @@ fn quantize_coord(v: f32, max_v: f32) -> f32 {
 }
 
 #[inline]
+fn is_organic_border_militia(name: &str) -> bool {
+    name.contains("Frontier Militia") || name.contains("Border Watch Militia")
+}
+
+#[inline]
 fn dist_sq(x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
     let dx = x1 - x2;
     let dy = y1 - y2;
@@ -2574,7 +2579,9 @@ impl SimModule for ConflictV2Module {
             self.maybe_escalate_border_militias(ctx.world, ctx.bus, tick);
         }
 
+        ctx.world.active_sieges.clear();
         if ctx.world.levies.is_empty() && ctx.world.supply_trains.is_empty() {
+            self.settlement_siege_ticks.clear();
             return;
         }
 
@@ -2827,6 +2834,9 @@ impl SimModule for ConflictV2Module {
                         continue;
                     };
                     for (lid, l_actor, lx, ly, lname) in &active_levies {
+                        if is_organic_border_militia(lname) {
+                            continue;
+                        }
                         if *l_actor != rival
                             && dist_sq(*lx, *ly, seam.x as f32, seam.y as f32) <= 6.0 * 6.0
                         {
@@ -2922,9 +2932,7 @@ impl SimModule for ConflictV2Module {
                         continue;
                     }
                     for (lid, l_actor, lx, ly, lname) in &active_levies {
-                        if lname.contains("Frontier Militia")
-                            || lname.contains("Border Watch Militia")
-                        {
+                        if is_organic_border_militia(lname) {
                             continue;
                         }
                         if *l_actor != claim.actor_id
@@ -3548,16 +3556,31 @@ impl SimModule for ConflictV2Module {
         }
 
         // 5b. Real Settlement Siege & City Capture:
-        //     An active, non-returning CitizenLevy (>= 4 members, rations > 0) holding within 10 tiles
-        //     of a hostile SettlementAnchor with no defending levy within 18 tiles besieges and captures it.
+        //     An active, non-militia CitizenLevy (>= 4 members, rations > 0) holding chokepoint
+        //     within 10 tiles of its targeted hostile SettlementAnchor (or arrived at its destination
+        //     within 10 tiles of it) with no defending levy within 18 tiles besieges and captures it.
         {
             let mut active_siege_levies: BTreeSet<u32> = BTreeSet::new();
             let mut any_city_captured = false;
             let levy_total = ctx.world.levies.len();
 
             for li in 0..levy_total {
-                let (levy_id, attacker_id, lx, ly, levy_name, members_len, rations, status) = {
+                let (
+                    levy_id,
+                    attacker_id,
+                    lx,
+                    ly,
+                    levy_name,
+                    members_len,
+                    rations,
+                    status,
+                    target_region_id,
+                    at_route_end,
+                    route_end_tile,
+                ) = {
                     let lv = &ctx.world.levies[li];
+                    let at_end = lv.route_tiles.is_empty()
+                        || lv.route_idx + 1 >= lv.route_tiles.len();
                     (
                         lv.id,
                         lv.actor_id,
@@ -3567,16 +3590,20 @@ impl SimModule for ConflictV2Module {
                         lv.member_person_ids.len(),
                         lv.supply_rations,
                         lv.status,
+                        lv.target_region_id,
+                        at_end,
+                        lv.route_tiles.last().copied(),
                     )
                 };
-                if matches!(status, LevyStatus::Demobilized | LevyStatus::Returning)
+                if is_organic_border_militia(&levy_name)
+                    || status != LevyStatus::HoldingChokepoint
                     || members_len < 4
                     || rations == 0
                 {
                     continue;
                 }
 
-                // Find nearest hostile SettlementAnchor within 10 tiles
+                // Find nearest targeted hostile SettlementAnchor within 10 tiles
                 let target_anchor: Option<(RegionId, ActorId, u16, u16, u8, String)> = ctx
                     .world
                     .worldmap
@@ -3592,6 +3619,17 @@ impl SimModule for ConflictV2Module {
                             .flatten()
                             .or(sa.controller_actor)?;
                         if owner == attacker_id {
+                            return None;
+                        }
+                        let intended_target = sa.region_id == target_region_id
+                            || (at_route_end
+                                && route_end_tile
+                                    .map(|(dx, dy)| {
+                                        dist_sq(dx as f32, dy as f32, sa.x as f32, sa.y as f32)
+                                            <= 10.0 * 10.0
+                                    })
+                                    .unwrap_or(false));
+                        if !intended_target {
                             return None;
                         }
                         let d2 = dist_sq(lx, ly, sa.x as f32, sa.y as f32);
@@ -3763,6 +3801,51 @@ impl SimModule for ConflictV2Module {
                         }
                     }
 
+                    // Clear defender's old Governor assignment so they cannot linger and block ! purge
+                    if let Some(old_gov_id) = ctx
+                        .world
+                        .graph
+                        .office_assignment
+                        .remove(&(rid, OfficeKind::Governor))
+                    {
+                        if let Some(old_gov) = ctx.world.graph.characters.get_mut(&old_gov_id) {
+                            old_gov.plotting_coup = false;
+                        }
+                    }
+
+                    // Transfer seams tied to the captured region or defender seams within 24 tiles
+                    let mut transferred_seams: Vec<(u32, u16, u16)> = Vec::new();
+                    for seam in &mut ctx.world.worldmap.seams {
+                        let dx = seam.x as i32 - anchor_x as i32;
+                        let dy = seam.y as i32 - anchor_y as i32;
+                        let within_24 = dx * dx + dy * dy <= 24 * 24;
+                        if seam.claimed_region == Some(rid)
+                            || (seam.claimed_by_actor == Some(defender_id) && within_24)
+                        {
+                            seam.claimed_by_actor = Some(attacker_id);
+                            seam.claimed_region = Some(rid);
+                            transferred_seams.push((seam.id, seam.x, seam.y));
+                        }
+                    }
+                    for (sid, sx, sy) in transferred_seams {
+                        if ctx.world.worldmap.is_initialized() {
+                            ctx.world
+                                .worldmap
+                                .set_owner_actor(sx, sy, attacker_id.0 as u16);
+                            ctx.world
+                                .worldmap
+                                .set_controller_region(sx, sy, rid.0 as u16);
+                        }
+                        ctx.world.record_seam_discovery(attacker_id, sid);
+                    }
+
+                    // Redirect in-flight trade convoys bound for the captured city so the conqueror pays
+                    for cv in &mut ctx.world.trade_convoys {
+                        if !cv.intercepted && cv.dest_region_id == rid {
+                            cv.buyer_actor_id = attacker_id;
+                        }
+                    }
+
                     // Transfer overlapping defender LandClaims in settlement radius (protecting other held capitals)
                     let claim_rad = (anchor_radius as i32).max(12);
                     for cl in &mut ctx.world.land_claims {
@@ -3790,6 +3873,28 @@ impl SimModule for ConflictV2Module {
                     }
 
                     // Playable Exile transition if defender now owns 0 regions
+                    let region_name = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or(anchor_name);
+                    let attacker_name = ctx
+                        .world
+                        .graph
+                        .actors
+                        .get(&attacker_id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| attacker_id.to_string());
+                    let defender_name = ctx
+                        .world
+                        .graph
+                        .actors
+                        .get(&defender_id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| defender_id.to_string());
+
                     let remaining_def_regions = ctx.world.graph.actor_regions(defender_id);
                     let defender_exiled = remaining_def_regions.is_empty();
                     if defender_exiled {
@@ -3808,6 +3913,9 @@ impl SimModule for ConflictV2Module {
                                 "lost_region": rid,
                                 "conqueror": attacker_id,
                                 "exile_since_tick": tick,
+                                "summary": format!(
+                                    "{defender_name} lost their last city {region_name} to {attacker_name} and entered playable exile"
+                                ),
                             }),
                             ChronicleTier::Historic,
                         );
@@ -3831,27 +3939,6 @@ impl SimModule for ConflictV2Module {
                     }
                     ctx.world.record_region_discovery(attacker_id, rid);
 
-                    let region_name = ctx
-                        .world
-                        .graph
-                        .regions
-                        .get(&rid)
-                        .map(|r| r.name.clone())
-                        .unwrap_or(anchor_name);
-                    let attacker_name = ctx
-                        .world
-                        .graph
-                        .actors
-                        .get(&attacker_id)
-                        .map(|a| a.name.clone())
-                        .unwrap_or_else(|| attacker_id.to_string());
-                    let defender_name = ctx
-                        .world
-                        .graph
-                        .actors
-                        .get(&defender_id)
-                        .map(|a| a.name.clone())
-                        .unwrap_or_else(|| defender_id.to_string());
                     let exile_note = if defender_exiled {
                         format!("; {defender_name} fled into playable exile")
                     } else {
@@ -3861,7 +3948,7 @@ impl SimModule for ConflictV2Module {
                         "{levy_name} ({attacker_name}) captured {region_name} from {defender_name} after a {new_ticks}-tick siege{exile_note}"
                     );
 
-                    // Emit RegionCaptured (triggers ArchiveCaptured in archives_v1!)
+                    // Emit RegionCaptured (triggers ArchiveCaptured in archives_v1 & WakeAlert in engine!)
                     ctx.bus.emit(
                         tick,
                         "conflict_v2",
@@ -3874,6 +3961,7 @@ impl SimModule for ConflictV2Module {
                             "levy_id": levy_id,
                             "levy_name": levy_name,
                             "siege_ticks": new_ticks,
+                            "summary": summary,
                         }),
                         ChronicleTier::Historic,
                     );
@@ -3904,6 +3992,14 @@ impl SimModule for ConflictV2Module {
                 } else {
                     self.settlement_siege_ticks.insert(levy_id, (rid, new_ticks));
                     active_siege_levies.insert(levy_id);
+                    ctx.world.active_sieges.push(ActiveSiegeInfo {
+                        region_id: rid,
+                        levy_id,
+                        attacker_actor_id: attacker_id,
+                        defender_actor_id: Some(defender_id),
+                        ticks: new_ticks,
+                        required_ticks,
+                    });
                     let members = ctx.world.levies[li].member_person_ids.clone();
                     let label = format!(
                         "Besieging {anchor_name} ({new_ticks}/{required_ticks}) with {levy_name}"
@@ -3923,6 +4019,9 @@ impl SimModule for ConflictV2Module {
 
             self.settlement_siege_ticks
                 .retain(|lid, _| active_siege_levies.contains(lid));
+            ctx.world
+                .active_sieges
+                .sort_by_key(|s| (s.region_id, s.levy_id));
             if any_city_captured {
                 crate::worldmap_v2::refresh_border_disputes(ctx.world, ctx.bus, tick);
             }
@@ -5352,6 +5451,370 @@ mod tests {
         assert!(
             cg_guild > cg_commons + 10,
             "expected region_tenure to persist across 24-tick drift cycles (GuildCharter={cg_guild} vs Commons={cg_commons})"
+        );
+    }
+
+    #[test]
+    fn organic_frontier_militia_cannot_siege_capital_or_seize_seams() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v271_militia_guard", 93101, &cfg);
+        let mut engine = SimEngine::new(w, b, crate::default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let attacker_id = sovereigns[0];
+        let defender_id = sovereigns[1];
+        let att_cap = engine.world.graph.actor_capital_region(attacker_id).unwrap();
+        let def_cap = engine.world.graph.actor_capital_region(defender_id).unwrap();
+        let def_anchor = engine
+            .world
+            .worldmap
+            .settlement_anchor(def_cap)
+            .cloned()
+            .expect("defender capital anchor");
+
+        // Place a rival-claimed seam right at defender's capital
+        let test_seam_id = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        engine.world.worldmap.seams.push(ResourceSeam {
+            id: test_seam_id,
+            name: "Protected Iron Seam".into(),
+            kind: DEPOSIT_IRON_ORE,
+            x: def_anchor.x,
+            y: def_anchor.y,
+            tiles: 4,
+            richness_total: 1200,
+            nearest_region: Some(def_cap),
+            claimed_by_actor: Some(defender_id),
+            claimed_region: Some(def_cap),
+            deep_prospects: 0,
+        });
+
+        let members: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == att_cap)
+            .take(4)
+            .map(|p| p.id)
+            .collect();
+        assert_eq!(members.len(), 4);
+
+        engine.world.levies.push(CitizenLevy {
+            id: 777,
+            name: "Ashmark Frontier Militia #777".into(),
+            actor_id: attacker_id,
+            home_region_id: att_cap,
+            target_region_id: def_cap,
+            x: def_anchor.x as f32,
+            y: def_anchor.y as f32,
+            route_tiles: vec![(def_anchor.x, def_anchor.y)],
+            route_idx: 0,
+            member_person_ids: members,
+            former_workplaces: Vec::new(),
+            gear_tier: GearTier::Improvised,
+            gear_label: GearTier::Improvised.label().to_string(),
+            gear_units_crafted: 0,
+            supply_rations: 90,
+            morale: 80,
+            strength_score: 40,
+            status: LevyStatus::HoldingChokepoint,
+            chokepoint_tile: None,
+            created_tick: 0,
+        });
+
+        engine.step_n(15);
+
+        assert_eq!(
+            engine
+                .world
+                .graph
+                .region_controller
+                .get(&def_cap)
+                .copied()
+                .flatten(),
+            Some(defender_id),
+            "organic Frontier Militia must NEVER conquer a sovereign capital"
+        );
+        assert!(
+            engine.world.active_sieges.is_empty(),
+            "organic Frontier Militia must NEVER register in active_sieges"
+        );
+        let seam = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .find(|s| s.id == test_seam_id)
+            .expect("test seam exists");
+        assert_eq!(
+            seam.claimed_by_actor,
+            Some(defender_id),
+            "organic Frontier Militia must NEVER seize a rival seam"
+        );
+    }
+
+    #[test]
+    fn city_capture_clears_governor_transfers_seams_updates_convoys_and_wakes_exile() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v271_capture_clean", 93102, &cfg);
+        let mut engine = SimEngine::new(w, b, crate::default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let attacker_id = sovereigns[0];
+        let defender_id = sovereigns[1];
+        let att_cap = engine.world.graph.actor_capital_region(attacker_id).unwrap();
+        let def_cap = engine.world.graph.actor_capital_region(defender_id).unwrap();
+
+        // Strip defender down to single last city so capture triggers Exile
+        for rid in engine.world.graph.actor_regions(defender_id) {
+            if rid != def_cap {
+                engine.world.graph.region_controller.insert(rid, None);
+                if let Some(reg) = engine.world.graph.regions.get(&rid) {
+                    for sid in reg.site_ids.clone() {
+                        engine.world.graph.site_controller.insert(sid, None);
+                    }
+                }
+                if let Some(sa) = engine
+                    .world
+                    .worldmap
+                    .settlements
+                    .iter_mut()
+                    .find(|s| s.region_id == rid)
+                {
+                    sa.controller_actor = None;
+                }
+            }
+        }
+
+        // Ensure defender has a Governor assigned at def_cap
+        let gov_id = engine.world.graph.alloc_id();
+        engine.world.graph.characters.insert(
+            gov_id,
+            Character {
+                id: gov_id,
+                name: "Old Warden".into(),
+                home_actor_id: defender_id,
+                estate_id: None,
+                office: OfficeKind::Governor,
+                location_region_id: def_cap,
+                alive: true,
+                loyalty: 0.7,
+                greed: 0.2,
+                ambition: 0.3,
+                self_preservation: 0.4,
+                honor: 0.6,
+                audit_fear: 0.1,
+                plotting_coup: false,
+                secret_food_stash: 0,
+                secret_coin_stash: 0.0,
+                memories: Vec::new(),
+                person_id: None,
+            },
+        );
+        engine
+            .world
+            .graph
+            .office_assignment
+            .insert((def_cap, OfficeKind::Governor), gov_id);
+
+        let def_anchor = engine
+            .world
+            .worldmap
+            .settlement_anchor(def_cap)
+            .cloned()
+            .expect("defender capital anchor");
+
+        // Add a defender seam within 24 tiles of def_cap
+        let local_seam_id = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .map(|s| s.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        engine.world.worldmap.seams.push(ResourceSeam {
+            id: local_seam_id,
+            name: "Capital Coal Seam".into(),
+            kind: DEPOSIT_COAL_SEAM,
+            x: def_anchor.x.saturating_add(4),
+            y: def_anchor.y,
+            tiles: 4,
+            richness_total: 1000,
+            nearest_region: Some(def_cap),
+            claimed_by_actor: Some(defender_id),
+            claimed_region: Some(def_cap),
+            deep_prospects: 0,
+        });
+
+        // Raise an attacking levy targeting def_cap
+        let mut raise_p = BTreeMap::new();
+        raise_p.insert("region".into(), FieldValue::Entity(att_cap));
+        raise_p.insert("target".into(), FieldValue::Entity(def_cap));
+        raise_p.insert("count".into(), FieldValue::Int(8));
+        engine.submit_order(attacker_id, "raise_levy", raise_p);
+        engine.step_n(1);
+
+        let levy_idx = engine
+            .world
+            .levies
+            .iter()
+            .position(|l| l.actor_id == attacker_id && l.status != LevyStatus::Demobilized)
+            .expect("attacking levy raised");
+        {
+            let lv = &mut engine.world.levies[levy_idx];
+            lv.x = def_anchor.x as f32;
+            lv.y = def_anchor.y as f32;
+            lv.route_tiles = vec![(def_anchor.x, def_anchor.y)];
+            lv.route_idx = 0;
+            lv.status = LevyStatus::HoldingChokepoint;
+            lv.supply_rations = 90;
+        }
+
+        // Step 5 ticks -> siege should be active and visible in world.active_sieges
+        engine.step_n(5);
+        assert!(
+            engine
+                .world
+                .active_sieges
+                .iter()
+                .any(|s| s.region_id == def_cap && s.attacker_actor_id == attacker_id && s.ticks > 0),
+            "expected active siege tracked in world.active_sieges mid-siege"
+        );
+
+        // Add an in-flight trade convoy heading to def_cap (long route at attacker capital so it stays in-flight past capture)
+        let att_anchor = engine
+            .world
+            .worldmap
+            .settlement_anchor(att_cap)
+            .cloned()
+            .expect("attacker capital anchor");
+        let convoy_id = 9901u32;
+        engine.world.trade_convoys.push(TradeConvoy {
+            id: convoy_id,
+            origin_region_id: att_cap,
+            dest_region_id: def_cap,
+            seller_actor_id: attacker_id,
+            buyer_actor_id: defender_id,
+            commodity: CommodityKind::Timber,
+            qty: 10,
+            unit_price: 2.0,
+            tariff_paid: 0.0,
+            mode: SupplyMode::PackBearers,
+            x: att_anchor.x as f32,
+            y: att_anchor.y as f32,
+            route_tiles: vec![(att_anchor.x, att_anchor.y); 40],
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: false,
+            is_bullion_settlement: false,
+        });
+
+        // Finish the siege
+        engine.step_n(12);
+
+        assert_eq!(
+            engine
+                .world
+                .graph
+                .region_controller
+                .get(&def_cap)
+                .copied()
+                .flatten(),
+            Some(attacker_id),
+            "def_cap should be captured by attacker"
+        );
+        assert!(
+            !engine
+                .world
+                .graph
+                .office_assignment
+                .contains_key(&(def_cap, OfficeKind::Governor)),
+            "old Governor assignment must be cleared on city capture"
+        );
+        let seam = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .find(|s| s.id == local_seam_id)
+            .expect("local seam exists");
+        assert_eq!(
+            seam.claimed_by_actor,
+            Some(attacker_id),
+            "defender's local seam must transfer to conqueror on city capture"
+        );
+        let convoy = engine
+            .world
+            .trade_convoys
+            .iter()
+            .find(|c| c.id == convoy_id)
+            .expect("in-flight convoy should still exist");
+        assert_eq!(
+            convoy.buyer_actor_id, attacker_id,
+            "in-flight convoy bound for captured city must re-target buyer_actor_id to conqueror"
+        );
+
+        // Newly exiled defender must receive High sovereign_exiled alert and exactly ONE city_captured alert
+        let def_ledger = engine
+            .world
+            .ledgers
+            .get(&defender_id)
+            .expect("exiled defender ledger");
+        assert!(
+            def_ledger
+                .pending_alerts
+                .iter()
+                .any(|a| a.tag == "sovereign_exiled" && a.severity == AlertSeverity::High),
+            "exiled defender must receive High sovereign_exiled WakeAlert"
+        );
+        let def_cap_alerts = def_ledger
+            .pending_alerts
+            .iter()
+            .filter(|a| a.tag == "city_captured")
+            .count();
+        assert_eq!(
+            def_cap_alerts, 1,
+            "city_captured WakeAlert must be deduplicated (got {def_cap_alerts})"
+        );
+        let att_cap_alerts = engine
+            .world
+            .ledgers
+            .get(&attacker_id)
+            .map(|l| {
+                l.pending_alerts
+                    .iter()
+                    .filter(|a| a.tag == "city_captured")
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            att_cap_alerts, 1,
+            "attacker city_captured WakeAlert must be deduplicated (got {att_cap_alerts})"
         );
     }
 }

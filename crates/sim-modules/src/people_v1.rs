@@ -36,15 +36,175 @@ const APPRENTICE_ROLES: &[HumanRole] = &[
     HumanRole::Healer,
 ];
 
-fn charge_civic_coin(world: &mut WorldState, actor_id: ActorId, cost: f64) -> Result<(), String> {
-    if let Some(curr) = world.currencies.get_mut(&actor_id) {
-        if curr.treasury_coin < cost {
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+/// Deterministically seed real non-zero `Aptitudes` (`30..=85`) for a newborn/apprentice citizen,
+/// blending living household parents' aptitudes (when non-zero) with small deterministic variation.
+fn seed_newborn_aptitudes(seed: u64, pid: u32, people: &[Person], members: &[usize]) -> Aptitudes {
+    let h = splitmix64(
+        seed ^ (pid as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA971_70DE,
+    );
+    let mut sum_str = 0u32;
+    let mut sum_dex = 0u32;
+    let mut sum_wit = 0u32;
+    let mut sum_att = 0u32;
+    let mut sum_pre = 0u32;
+    let mut cnt = 0u32;
+    for &idx in members {
+        if let Some(p) = people.get(idx) {
+            if p.aptitudes.strength > 0 || p.aptitudes.dexterity > 0 || p.aptitudes.wit > 0 {
+                sum_str += p.aptitudes.strength as u32;
+                sum_dex += p.aptitudes.dexterity as u32;
+                sum_wit += p.aptitudes.wit as u32;
+                sum_att += p.aptitudes.attunement as u32;
+                sum_pre += p.aptitudes.presence as u32;
+                cnt += 1;
+            }
+        }
+    }
+    let blend = |sum: u32, shift: u32| -> u8 {
+        let byte = ((h >> shift) & 0xFF) as u8;
+        if cnt > 0 {
+            let avg = (sum / cnt) as i16;
+            let delta = (byte % 19) as i16 - 9;
+            (avg + delta).clamp(30, 85) as u8
+        } else {
+            30 + (byte % 56)
+        }
+    };
+    Aptitudes {
+        strength: blend(sum_str, 0),
+        dexterity: blend(sum_dex, 8),
+        wit: blend(sum_wit, 16),
+        attunement: blend(sum_att, 24),
+        presence: blend(sum_pre, 32),
+    }
+}
+
+/// Strictly conserved coin distributor into living citizens' `coin_savings` (capped at `500.0`).
+/// Works in exact integer cents and returns the exact amount absorbed.
+fn distribute_coin_capped(
+    people: &mut [Person],
+    recipient_indices: &[usize],
+    pool: f64,
+) -> f64 {
+    let mut remaining_cents = (pool.max(0.0) * 100.0).round() as i64;
+    if remaining_cents <= 0 || recipient_indices.is_empty() {
+        return 0.0;
+    }
+
+    const CAP_CENTS: i64 = 50_000;
+    let mut eligible_count: i64 = 0;
+    for &pi in recipient_indices {
+        if let Some(p) = people.get(pi) {
+            if p.alive {
+                let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                if cur_cents < CAP_CENTS {
+                    eligible_count += 1;
+                }
+            }
+        }
+    }
+    if eligible_count == 0 {
+        return 0.0;
+    }
+
+    let equal_share = remaining_cents / eligible_count;
+    let mut absorbed_cents: i64 = 0;
+
+    if equal_share > 0 {
+        for &pi in recipient_indices {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = equal_share.min(remaining_cents).min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    if remaining_cents > 0 {
+        for &pi in recipient_indices {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = remaining_cents.min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    round2((absorbed_cents as f64) / 100.0)
+}
+
+/// Strictly conserved civic expenditure: verifies sovereign treasury covers `cost`, then recycles
+/// deducted coin directly into living local citizens' `coin_savings` (capped at `500.0`, deducting
+/// only what citizens absorb so total world coin conservation remains exact).
+fn charge_civic_coin(
+    world: &mut WorldState,
+    actor_id: ActorId,
+    rid: RegionId,
+    cost: f64,
+) -> Result<(), String> {
+    if let Some(curr) = world.currencies.get(&actor_id) {
+        if curr.treasury_coin + 1e-6 < cost {
             return Err(format!(
                 "insufficient treasury coin ({:.1} < {cost:.1})",
                 curr.treasury_coin
             ));
         }
-        curr.treasury_coin = (curr.treasury_coin - cost).max(0.0);
+    } else {
+        return Ok(());
+    }
+
+    let mut local_recipients: Vec<(u32, usize)> = world
+        .people
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.alive && p.region_id == rid)
+        .map(|(pi, p)| (p.id, pi))
+        .collect();
+    local_recipients.sort_by_key(|&(pid, _)| pid);
+    let recipient_indices: Vec<usize> = local_recipients.into_iter().map(|(_, pi)| pi).collect();
+
+    let absorbed = distribute_coin_capped(&mut world.people, &recipient_indices, cost);
+    if absorbed > 0.0 {
+        if let Some(curr) = world.currencies.get_mut(&actor_id) {
+            curr.treasury_coin = round2((curr.treasury_coin - absorbed).max(0.0));
+        }
     }
     Ok(())
 }
@@ -122,32 +282,91 @@ fn compute_region_housing_capacities(
     cap_by_region
 }
 
-/// Strictly conserve coin_savings on citizen death: transfer savings to a living household member
-/// in the same region, or escheat to the region owner's treasury if none remain; also remove the
-/// deceased citizen from their former workplace roster.
+/// Strictly conserve coin_savings on citizen death: transfer savings to living household members
+/// in the same region (capped at `500.0` each), escheat overflow to the region owner's treasury,
+/// or distribute overflow across living same-region citizens in neutral/unowned towns so ZERO coin
+/// is destroyed; also remove the deceased citizen from their former workplace roster.
 fn settle_deceased_estates(
     world: &mut WorldState,
     deaths: Vec<(u32, RegionId, u32, f64, Option<u32>)>,
 ) {
+    const CAP_CENTS: i64 = 50_000;
     for (dead_pid, rid, hh_id, estate_coin, wp_opt) in deaths {
         if let Some(wp_id) = wp_opt {
             if let Some(wp) = world.workplaces.iter_mut().find(|w| w.id == wp_id) {
                 wp.worker_ids.retain(|&id| id != dead_pid);
             }
         }
-        if estate_coin > 0.0 {
-            if let Some(heir) = world.people.iter_mut().find(|other| {
-                other.alive
-                    && other.region_id == rid
-                    && other.household_id == hh_id
-                    && other.id != dead_pid
-            }) {
-                heir.coin_savings = round2(heir.coin_savings + estate_coin);
-            } else if let Some(owner_aid) =
+        let mut rem_cents = (estate_coin.max(0.0) * 100.0).round() as i64;
+        if rem_cents <= 0 {
+            continue;
+        }
+
+        // 1. Transfer to living household heirs in same region, capped at 500.0 each
+        for other in &mut world.people {
+            if rem_cents <= 0 {
+                break;
+            }
+            if other.alive
+                && other.region_id == rid
+                && other.household_id == hh_id
+                && other.id != dead_pid
+            {
+                let cur_cents = (other.coin_savings.max(0.0) * 100.0).round() as i64;
+                let room_cents = (CAP_CENTS - cur_cents).max(0);
+                let give = rem_cents.min(room_cents);
+                if give > 0 {
+                    other.coin_savings = round2(((cur_cents + give) as f64) / 100.0);
+                    rem_cents -= give;
+                }
+            }
+        }
+
+        // 2. Escheat overflow to region owner's treasury, or distribute across living same-region
+        //    citizens in neutral/unowned towns so zero coin is destroyed.
+        if rem_cents > 0 {
+            let rem_coin = round2((rem_cents as f64) / 100.0);
+            let escheated = if let Some(owner_aid) =
                 world.graph.region_controller.get(&rid).copied().flatten()
             {
                 if let Some(curr) = world.currencies.get_mut(&owner_aid) {
-                    curr.treasury_coin = round2(curr.treasury_coin + estate_coin);
+                    curr.treasury_coin = round2(curr.treasury_coin + rem_coin);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !escheated {
+                let mut local_citizens: Vec<(u32, usize)> = world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, other)| {
+                        other.alive && other.region_id == rid && other.id != dead_pid
+                    })
+                    .map(|(pi, other)| (other.id, pi))
+                    .collect();
+                local_citizens.sort_by_key(|&(pid, _)| pid);
+                let local_indices: Vec<usize> =
+                    local_citizens.into_iter().map(|(_, pi)| pi).collect();
+                let absorbed_local =
+                    distribute_coin_capped(&mut world.people, &local_indices, rem_coin);
+                let leftover = round2((rem_coin - absorbed_local).max(0.0));
+                if leftover > 0.0 {
+                    let mut fallback_citizens: Vec<(u32, usize)> = world
+                        .people
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, other)| other.alive && other.id != dead_pid)
+                        .map(|(pi, other)| (other.id, pi))
+                        .collect();
+                    fallback_citizens.sort_by_key(|&(pid, _)| pid);
+                    let fallback_indices: Vec<usize> =
+                        fallback_citizens.into_iter().map(|(_, pi)| pi).collect();
+                    let _ = distribute_coin_capped(&mut world.people, &fallback_indices, leftover);
                 }
             }
         }
@@ -269,7 +488,7 @@ impl SimModule for PeopleV1 {
 
         match order.verb.as_str() {
             "plant_reeds" => {
-                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, 15.0) {
+                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, rid, 15.0) {
                     return Some(OrderOutcome::Rejected { reason });
                 }
                 let mut planted = 0usize;
@@ -322,7 +541,7 @@ impl SimModule for PeopleV1 {
                 })
             }
             "commission_healers" => {
-                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, 35.0) {
+                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, rid, 35.0) {
                     return Some(OrderOutcome::Rejected { reason });
                 }
                 let mut candidates: Vec<(usize, u8, u32)> = ctx
@@ -426,7 +645,7 @@ impl SimModule for PeopleV1 {
                 })
             }
             "sponsor_festival" => {
-                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, 45.0) {
+                if let Err(reason) = charge_civic_coin(ctx.world, order.actor_id, rid, 45.0) {
                     return Some(OrderOutcome::Rejected { reason });
                 }
                 let mut boosted = 0usize;
@@ -496,6 +715,8 @@ impl SimModule for PeopleV1 {
         let mut food_cost_by_region: BTreeMap<RegionId, i32> = BTreeMap::new();
         let mut food_price_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
         let mut has_food_by_region: BTreeMap<RegionId, bool> = BTreeMap::new();
+        let mut inv_food_by_region: BTreeMap<RegionId, i64> = BTreeMap::new();
+        let has_closed_loop = !world.region_inventories.is_empty();
         let mut under_construction_by_region: BTreeMap<RegionId, (u8, u8)> = BTreeMap::new();
         let mut unrest_acc: BTreeMap<RegionId, (f64, usize)> = BTreeMap::new();
         for est in world.graph.estates.values() {
@@ -523,7 +744,9 @@ impl SimModule for PeopleV1 {
                 .region_inventories
                 .get(&rid)
                 .map(|inv| {
-                    inv.get(CommodityKind::Bread) as i64 + inv.get(CommodityKind::Grain) as i64
+                    inv.get(CommodityKind::Bread) as i64
+                        + inv.get(CommodityKind::Grain) as i64
+                        + inv.get(CommodityKind::Livestock) as i64
                 })
                 .unwrap_or(0);
             let legacy_food: i64 = world
@@ -533,6 +756,7 @@ impl SimModule for PeopleV1 {
                 .unwrap_or(0);
             let has_food = inv_food > 0 || legacy_food > 0;
             has_food_by_region.insert(rid, has_food);
+            inv_food_by_region.insert(rid, inv_food);
 
             if let Some(grid) = world.districts.get(&rid) {
                 if let Some(cell) = grid.cells.iter().find(|c| !c.is_complete()) {
@@ -963,13 +1187,21 @@ impl SimModule for PeopleV1 {
                 HumanFsmState::BuyingFood => {
                     if arrived {
                         let has_food = has_food_by_region.get(&rid).copied().unwrap_or(false);
+                        let inv_food = inv_food_by_region.get(&rid).copied().unwrap_or(0);
                         if has_food {
                             let food_cost = food_cost_by_region.get(&rid).copied().unwrap_or(4);
                             if p.coin >= food_cost {
                                 p.coin -= food_cost;
                             }
-                            p.hunger = 12;
-                            p.mood = p.mood.saturating_add(3).min(95);
+                            if has_closed_loop && inv_food < 4 {
+                                // Graduated rationing when food stocks are very thin (< 4):
+                                // hunger drops partially to 90 instead of binary 12 vs 250 wipeout.
+                                p.hunger = p.hunger.min(90);
+                                p.mood = p.mood.saturating_sub(1).max(-100);
+                            } else {
+                                p.hunger = 12;
+                                p.mood = p.mood.saturating_add(3).min(95);
+                            }
                         } else {
                             // Empty granary & bazaar: no free food out of thin air!
                             p.mood = p.mood.saturating_sub(3).max(-100);
@@ -1638,6 +1870,8 @@ impl SimModule for PeopleV1 {
                         HumanRole::Guard => (14, 14),
                     };
 
+                    let aptitudes = seed_newborn_aptitudes(world.seed, new_id, &world.people, &members);
+
                     let mut apprentice = Person {
                         id: new_id,
                         name: format!("{fname} {surname}"),
@@ -1675,7 +1909,7 @@ impl SimModule for PeopleV1 {
                         ties: Vec::new(),
                         journal: Vec::new(),
                         alive: true,
-                        aptitudes: Aptitudes::default(),
+                        aptitudes,
                         skills: Vec::new(),
                         workplace_id: None,
                         world_x,
@@ -1923,11 +2157,12 @@ mod pass3a_tests {
             .expect("expected region with neighbor");
         let sid = engine.world.graph.region_primary_site(rid).unwrap();
 
-        // Drain all Bread/Grain & legacy food in rid (and again right before Tick 2 in case
+        // Drain all Bread/Grain/Livestock & legacy food in rid (and again right before Tick 2 in case
         // any Farmer hauled grain during Tick 1).
         if let Some(inv) = engine.world.region_inventories.get_mut(&rid) {
             inv.stocks.insert(CommodityKind::Bread, 0);
             inv.stocks.insert(CommodityKind::Grain, 0);
+            inv.stocks.insert(CommodityKind::Livestock, 0);
         }
         engine
             .world
@@ -1942,6 +2177,7 @@ mod pass3a_tests {
         if let Some(inv) = engine.world.region_inventories.get_mut(&rid) {
             inv.stocks.insert(CommodityKind::Bread, 0);
             inv.stocks.insert(CommodityKind::Grain, 0);
+            inv.stocks.insert(CommodityKind::Livestock, 0);
         }
 
         // Put one citizen right at the bazaar (16, 16) with hunger = 170 and healthy thirst
@@ -2033,6 +2269,66 @@ mod pass3a_tests {
                 assert_eq!(migrated.home_wx, dest_anc.x);
                 assert_eq!(migrated.home_wy, dest_anc.y);
             }
+        }
+    }
+
+    #[test]
+    fn newborn_apprentices_receive_nonzero_deterministic_aptitudes() {
+        let cfg = LegendsConfig {
+            region_count: 4,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (mut w, b) = LegendsGenerator::generate("v271_newborn_aptitudes", 30306, &cfg);
+        let max_initial_id = w.people.iter().map(|p| p.id).max().unwrap_or(0);
+        // Ensure living parents have happy mood, low hunger, non-zero home coords, and real aptitudes
+        for p in &mut w.people {
+            if p.alive {
+                p.mood = 45;
+                p.hunger = 20;
+                p.thirst = 20;
+                p.health = 230;
+                if p.home_wx == 0 && p.home_wy == 0 {
+                    p.home_wx = 64;
+                    p.home_wy = 64;
+                }
+                if p.aptitudes.strength == 0 {
+                    p.aptitudes = Aptitudes {
+                        strength: 55,
+                        dexterity: 60,
+                        wit: 65,
+                        attunement: 50,
+                        presence: 58,
+                    };
+                }
+            }
+        }
+        // Trigger generational birth cycle at tick 45 with PeopleV1 alone
+        w.tick = 44;
+        let mut engine = SimEngine::new(w, b, vec![Box::new(PeopleV1::default())]);
+        engine.step_n(1);
+
+        let newborns: Vec<&Person> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.id > max_initial_id)
+            .collect();
+        assert!(
+            !newborns.is_empty(),
+            "expected at least one newborn apprentice spawned at tick 45"
+        );
+        for nb in newborns {
+            assert!(
+                (30..=85).contains(&nb.aptitudes.strength)
+                    && (30..=85).contains(&nb.aptitudes.dexterity)
+                    && (30..=85).contains(&nb.aptitudes.wit)
+                    && (30..=85).contains(&nb.aptitudes.attunement)
+                    && (30..=85).contains(&nb.aptitudes.presence),
+                "expected newborn {} to have non-zero aptitudes in 30..=85, got {:?}",
+                nb.id,
+                nb.aptitudes
+            );
         }
     }
 }

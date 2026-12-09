@@ -64,12 +64,124 @@ fn region_name_of(w: &WorldState, rid: RegionId) -> String {
         .unwrap_or_else(|| rid.to_string())
 }
 
+fn clean_zero(v: f64) -> f64 {
+    if v.abs() < 0.005 { 0.0 } else { v }
+}
+
+fn actor_has_readable_bp_codex(
+    w: &WorldState,
+    own_sites: &BTreeSet<SiteId>,
+    bp: &TechBlueprint,
+) -> bool {
+    let direct_key = format!("codex_tech_{}", bp.code);
+    let stolen_key = format!("stolen_codex_tech_{}", bp.code);
+    let licensed_key = format!("licensed_codex_tech_{}", bp.code);
+    let bp_tag = format!("BLUEPRINT #{}", bp.id);
+    w.graph.archives.values().any(|a| {
+        if !own_sites.contains(&a.site_id) {
+            return false;
+        }
+        [direct_key.as_str(), stolen_key.as_str(), licensed_key.as_str()]
+            .iter()
+            .any(|k| {
+                a.entries
+                    .get(*k)
+                    .map(|e| e.kind == EntryKind::CodexChip && e.clarity >= 0.55)
+                    .unwrap_or(false)
+            })
+            || a.entries
+                .values()
+                .any(|e| e.kind == EntryKind::CodexChip && e.clarity >= 0.55 && e.body.contains(&bp_tag))
+    })
+}
+
 fn compute_actor_advisories(w: &WorldState, aid: ActorId) -> Vec<String> {
     let mut adv: Vec<String> = Vec::new();
     let own_regions = w.graph.actor_regions(aid);
     let own_set: BTreeSet<RegionId> = own_regions.iter().copied().collect();
 
+    // 0a. Active Settlement Sieges involving this actor
+    for sg in &w.active_sieges {
+        if own_set.contains(&sg.region_id)
+            || sg.defender_actor_id == Some(aid)
+            || sg.attacker_actor_id == aid
+        {
+            let rname = region_name_of(w, sg.region_id);
+            if sg.attacker_actor_id == aid {
+                adv.push(format!(
+                    "ACTIVE SIEGE (attacking): your levy #{} besieging {} ({}) {}/{}t",
+                    sg.levy_id, rname, sg.region_id, sg.ticks, sg.required_ticks
+                ));
+            } else {
+                adv.push(format!(
+                    "UNDER SIEGE: {} ({}) besieged by {} ({}) levy #{} ({}/{}t) — dispatch defending levy!",
+                    rname,
+                    sg.region_id,
+                    actor_name_of(w, sg.attacker_actor_id),
+                    sg.attacker_actor_id,
+                    sg.levy_id,
+                    sg.ticks,
+                    sg.required_ticks
+                ));
+            }
+        }
+    }
+
+    // 0b. Demographic collapse timers on owned settlements
+    for &rid in &own_regions {
+        if let Some(&cticks) = w.settlement_collapse_ticks.get(&rid) {
+            if cticks > 0 {
+                adv.push(format!(
+                    "COLLAPSE RISK in {} ({rid}): {cticks}/120t before abandonment into ruins",
+                    region_name_of(w, rid)
+                ));
+            }
+        }
+    }
+
+    // 0c. Power grid brownouts (gen - loss < use)
+    for &rid in &own_regions {
+        if let Some(g) = w.power_grids.get(&rid) {
+            let net_w = g.generated_watts.saturating_sub(g.line_loss_watts);
+            if net_w < g.consumed_watts {
+                adv.push(format!(
+                    "POWER BROWNOUT in {} ({rid}): net {net_w}W < use {}W (gen={}W, loss={}W)",
+                    region_name_of(w, rid),
+                    g.consumed_watts,
+                    g.generated_watts,
+                    g.line_loss_watts
+                ));
+            }
+        }
+    }
+
+    // 0d. Water-rights grievances (upstream effluent or river drain)
+    for &rid in &own_regions {
+        let has_ideo_grievance = w
+            .region_ideologies
+            .get(&rid)
+            .map(|id| id.drift_summary.contains("water-rights"))
+            .unwrap_or(false);
+        if let Some(rm) = w.region_river_metrics.get(&rid) {
+            if has_ideo_grievance || rm.effluent >= 0.35 || rm.water_flow < 0.65 {
+                adv.push(format!(
+                    "WATER-RIGHTS GRIEVANCE in {} ({rid}) on {}: flow={:.2} eff={:.2}",
+                    region_name_of(w, rid),
+                    rm.river_name,
+                    rm.water_flow,
+                    rm.effluent
+                ));
+            }
+        } else if has_ideo_grievance {
+            adv.push(format!(
+                "WATER-RIGHTS GRIEVANCE in {} ({rid})",
+                region_name_of(w, rid)
+            ));
+        }
+    }
+
     // 1. Active BorderDisputes involving this actor
+    let mut dispute_adv_count = 0usize;
     for d in &w.border_disputes {
         if d.actor_a != aid && d.actor_b != aid {
             continue;
@@ -86,7 +198,8 @@ fn compute_actor_advisories(w: &WorldState, aid: ActorId) -> Vec<String> {
             "BORDER DISPUTE #{}: own claim #{} vs {} ({}) claim #{} at ({},{}) overlap={}t tension=+{} age={}t{} — resolve via ! raise_levy, ! renounce_claim({}), or diplomacy",
             d.id, own_claim, rname, rival, rival_claim, d.x, d.y, d.overlap_tiles, d.tension_bonus, age, esc, own_claim
         ));
-        if adv.len() >= 3 {
+        dispute_adv_count += 1;
+        if dispute_adv_count >= 3 {
             break;
         }
     }
@@ -248,7 +361,7 @@ fn compute_actor_advisories(w: &WorldState, aid: ActorId) -> Vec<String> {
         }
     }
 
-    adv.truncate(8);
+    adv.truncate(10);
     adv
 }
 
@@ -368,7 +481,7 @@ pub async fn get_brief(
     let pol_load = w.policies.get(&aid).map(|v| v.len()).unwrap_or(0);
     let pol_cap = w.bureaucratic_capacity(aid);
 
-    // Archive summary (slots + newest 3 entries)
+    // Archive summary (slots + newest 3 prose entries, excluding CodexChips)
     let mut arc_used = 0usize;
     let mut arc_cap = 0usize;
     let mut recent_arc: Vec<(u64, String, String)> = Vec::new();
@@ -377,6 +490,9 @@ pub async fn get_brief(
             arc_used += arc.entries.len();
             arc_cap += arc.capacity_slots as usize;
             for e in arc.entries.values() {
+                if e.kind == EntryKind::CodexChip {
+                    continue;
+                }
                 recent_arc.push((e.authored_tick, e.entry_id.clone(), e.title.clone()));
             }
         }
@@ -402,8 +518,9 @@ pub async fn get_brief(
     let _ = writeln!(out, "## 1. REALM & TREASURY");
     let _ = writeln!(
         out,
-        "Actor: {} ({aid}) | Tick: {} | Season: {:?} | Decrees: {}/{} ({} left) | Policies: {}/{} | Reserve Currency: {}",
+        "Actor: {} ({aid}, {:?}) | Tick: {} | Season: {:?} | Decrees: {}/{} ({} left) | Policies: {}/{} | Reserve Currency: {}",
         actor.name,
+        actor.actor_kind,
         w.tick,
         w.season(),
         decree_used,
@@ -414,12 +531,13 @@ pub async fn get_brief(
         reserve_str
     );
     if let Some(cur) = w.currencies.get(&aid) {
-        let debt_total: f64 = w
-            .debts
-            .iter()
-            .filter(|d| d.debtor_actor_id == aid && !d.defaulted)
-            .map(|d| d.principal)
-            .sum();
+        let debt_total: f64 = clean_zero(
+            w.debts
+                .iter()
+                .filter(|d| d.debtor_actor_id == aid && !d.defaulted)
+                .map(|d| d.principal)
+                .sum(),
+        );
         let frozen_note = if cur.credit_frozen_until > w.tick {
             format!(" | CREDIT_FROZEN_UNTIL=t{}", cur.credit_frozen_until)
         } else {
@@ -429,11 +547,11 @@ pub async fn get_brief(
             out,
             "Treasury ({}): coin={:.1} fx={:.2} inf={:.1}% purity={:.0}% salvage_reserves={:.1} debt={:.1}{}",
             cur.code,
-            cur.treasury_coin,
+            clean_zero(cur.treasury_coin),
             cur.fx_vs_salvage,
-            cur.inflation_rate * 100.0,
+            clean_zero(cur.inflation_rate * 100.0),
             cur.purity * 100.0,
-            cur.salvage_reserves,
+            clean_zero(cur.salvage_reserves),
             debt_total,
             frozen_note
         );
@@ -463,7 +581,7 @@ pub async fn get_brief(
         .filter(|a| {
             a.id != aid
                 && a.active
-                && a.actor_kind == ActorKind::Sovereign
+                && matches!(a.actor_kind, ActorKind::Sovereign | ActorKind::Exile)
                 && w.actor_knows_actor(aid, a.id)
         })
         .map(|a| a.id)
@@ -477,12 +595,23 @@ pub async fn get_brief(
                 } else {
                     ""
                 };
+                let exile_tag = if w
+                    .graph
+                    .actors
+                    .get(&rid_a)
+                    .map(|a| a.actor_kind == ActorKind::Exile)
+                    .unwrap_or(false)
+                {
+                    " [EXILE]"
+                } else {
+                    ""
+                };
                 rival_cur_parts.push(format!(
-                    "{} ({rid_a}): coin={:.0} fx={:.2} inf={:.1}%{}",
+                    "{} ({rid_a}){exile_tag}: coin={:.0} fx={:.2} inf={:.1}%{}",
                     actor_name_of(w, rid_a),
-                    rc.treasury_coin,
+                    clean_zero(rc.treasury_coin),
                     rc.fx_vs_salvage,
-                    rc.inflation_rate * 100.0,
+                    clean_zero(rc.inflation_rate * 100.0),
                     res_tag
                 ));
             }
@@ -610,9 +739,20 @@ pub async fn get_brief(
                 .take(4)
                 .map(|&r| format!("{r}:{}", region_name_of(w, r)))
                 .collect();
+            let exile_tag = if w
+                .graph
+                .actors
+                .get(&other)
+                .map(|a| a.actor_kind == ActorKind::Exile)
+                .unwrap_or(false)
+            {
+                " [EXILE]"
+            } else {
+                ""
+            };
             let _ = writeln!(
                 out,
-                "- Contact {} ({other}): corridor={} | known_regions=[{}]",
+                "- Contact {} ({other}){exile_tag}: corridor={} | known_regions=[{}]",
                 actor_name_of(w, other),
                 if has_corridor { "BUILT" } else { "NONE (use ! build_corridor)" },
                 reg_list.join(", ")
@@ -695,9 +835,27 @@ pub async fn get_brief(
         } else {
             notable_goods.into_iter().take(7).collect::<Vec<_>>().join(", ")
         };
+        let mut status_flags = String::new();
+        if let Some(&cticks) = w.settlement_collapse_ticks.get(&rid) {
+            if cticks > 0 {
+                let _ = write!(status_flags, " [COLLAPSE {cticks}/120t]");
+            }
+        }
+        let has_water_grievance = w
+            .region_ideologies
+            .get(&rid)
+            .map(|id| id.drift_summary.contains("water-rights"))
+            .unwrap_or(false)
+            || w.region_river_metrics
+                .get(&rid)
+                .map(|rm| rm.effluent >= 0.35 || rm.water_flow < 0.65)
+                .unwrap_or(false);
+        if has_water_grievance {
+            status_flags.push_str(" [WATER-RIGHTS]");
+        }
         let _ = writeln!(
             out,
-            "- {rid} {rname}: pop={pop} sick={sick} food_d={food_d} unr={unr} tenure={tenure} {river}{sym_str} | goods: {goods_str}"
+            "- {rid} {rname}: pop={pop} sick={sick} food_d={food_d} unr={unr} tenure={tenure} {river}{sym_str}{status_flags} | goods: {goods_str}"
         );
     }
     let known_foreign_regs: Vec<String> = w
@@ -806,15 +964,106 @@ pub async fn get_brief(
         let _ = writeln!(out, "Craft Mastery (max lvl): {}", mastery_parts.join(" | "));
     }
 
-    // Known Blueprints & Power Grids
-    let known_bps: Vec<String> = w
+    // Active Sieges, Collapse Timers & Water-Rights Pressures
+    let visible_sieges: Vec<String> = w
+        .active_sieges
+        .iter()
+        .filter(|sg| {
+            own_set.contains(&sg.region_id)
+                || sg.attacker_actor_id == aid
+                || sg.defender_actor_id == Some(aid)
+                || w.actor_knows_region(aid, sg.region_id)
+        })
+        .map(|sg| {
+            let def_str = sg
+                .defender_actor_id
+                .map(|d| format!(" vs {}({d})", actor_name_of(w, d)))
+                .unwrap_or_default();
+            format!(
+                "{}({}): levy #{} {}({}){} {}/{}t",
+                region_name_of(w, sg.region_id),
+                sg.region_id,
+                sg.levy_id,
+                actor_name_of(w, sg.attacker_actor_id),
+                sg.attacker_actor_id,
+                def_str,
+                sg.ticks,
+                sg.required_ticks
+            )
+        })
+        .collect();
+    if !visible_sieges.is_empty() {
+        let _ = writeln!(out, "Active Sieges: {}", visible_sieges.join("; "));
+    }
+    let collapse_notes: Vec<String> = own_regions
+        .iter()
+        .filter_map(|rid| {
+            let t = w.settlement_collapse_ticks.get(rid).copied().unwrap_or(0);
+            if t > 0 {
+                Some(format!("{rid}:{} {t}/120t", region_name_of(w, *rid)))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let water_notes: Vec<String> = own_regions
+        .iter()
+        .filter_map(|rid| {
+            let ideo_hit = w
+                .region_ideologies
+                .get(rid)
+                .map(|id| id.drift_summary.contains("water-rights"))
+                .unwrap_or(false);
+            let rm = w.region_river_metrics.get(rid);
+            let river_hit = rm
+                .map(|m| m.effluent >= 0.35 || m.water_flow < 0.65)
+                .unwrap_or(false);
+            if ideo_hit || river_hit {
+                if let Some(m) = rm {
+                    Some(format!(
+                        "{rid}:{}({} flow={:.2}/eff={:.2})",
+                        region_name_of(w, *rid),
+                        m.river_name,
+                        m.water_flow,
+                        m.effluent
+                    ))
+                } else {
+                    Some(format!("{rid}:{}", region_name_of(w, *rid)))
+                }
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !collapse_notes.is_empty() || !water_notes.is_empty() {
+        let _ = writeln!(
+            out,
+            "Regional Risks: collapse=[{}] | water_grievances=[{}]",
+            if collapse_notes.is_empty() { "none".into() } else { collapse_notes.join(", ") },
+            if water_notes.is_empty() { "none".into() } else { water_notes.join(", ") }
+        );
+    }
+
+    // Known Blueprints (sorted newest/highest-power first; includes readable stolen CodexChips) & Power Grids
+    let mut matching_bps: Vec<&TechBlueprint> = w
         .tech_blueprints
         .iter()
         .filter(|bp| {
             bp.origin_actor_id == Some(aid)
                 || bp.known_by_actors.contains(&aid)
                 || own_set.contains(&bp.origin_region_id)
+                || actor_has_readable_bp_codex(w, &own_sites, bp)
         })
+        .collect();
+    matching_bps.sort_by(|a, b| {
+        b.discovered_tick
+            .cmp(&a.discovered_tick)
+            .then_with(|| b.power_watts.cmp(&a.power_watts))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    let total_bps = matching_bps.len();
+    let known_bps: Vec<String> = matching_bps
+        .into_iter()
         .take(6)
         .map(|bp| {
             format!(
@@ -827,12 +1076,25 @@ pub async fn get_brief(
             )
         })
         .collect();
+    let bps_summary = if known_bps.is_empty() {
+        "none".to_string()
+    } else if total_bps > 6 {
+        format!("{} (+{} more; see @tech)", known_bps.join("; "), total_bps - 6)
+    } else {
+        known_bps.join("; ")
+    };
     let own_grids: Vec<String> = own_regions
         .iter()
         .filter_map(|rid| w.power_grids.get(rid))
         .map(|g| {
+            let brownout = if g.generated_watts.saturating_sub(g.line_loss_watts) < g.consumed_watts
+            {
+                " [BROWNOUT]"
+            } else {
+                ""
+            };
             format!(
-                "{}:{} {}/{}W loss={}W pow={}",
+                "{}:{} {}/{}W loss={}W pow={}{brownout}",
                 g.region_id,
                 g.conductor_mat.code(),
                 g.generated_watts,
@@ -845,15 +1107,19 @@ pub async fn get_brief(
     let _ = writeln!(
         out,
         "Tech Blueprints: {} | Power Grids: {}",
-        if known_bps.is_empty() { "none".into() } else { known_bps.join("; ") },
+        bps_summary,
         if own_grids.is_empty() { "none".into() } else { own_grids.join("; ") }
     );
 
     // Convoys, Clearing, Credit
-    let own_convoys: Vec<String> = w
+    let all_own_convoys: Vec<&TradeConvoy> = w
         .trade_convoys
         .iter()
         .filter(|c| !c.intercepted && (c.seller_actor_id == aid || c.buyer_actor_id == aid))
+        .collect();
+    let total_convoys = all_own_convoys.len();
+    let mut own_convoys: Vec<String> = all_own_convoys
+        .into_iter()
         .take(4)
         .map(|c| {
             format!(
@@ -866,18 +1132,26 @@ pub async fn get_brief(
             )
         })
         .collect();
+    if total_convoys > 4 {
+        own_convoys.push(format!("(+{} more)", total_convoys - 4));
+    }
     let clearing_str: Vec<String> = w
         .clearing_houses
         .values()
         .filter(|ch| ch.actor_a == aid || ch.actor_b == aid)
         .take(4)
         .map(|ch| {
-            let (partner, net) = if ch.actor_a == aid {
-                (ch.actor_b, ch.net_balance_a)
+            let (partner, net, fx) = if ch.actor_a == aid {
+                (ch.actor_b, clean_zero(ch.net_balance_a), ch.fx_a_per_b)
             } else {
-                (ch.actor_a, -ch.net_balance_a)
+                let inv_fx = if ch.fx_a_per_b > 1e-6 {
+                    1.0 / ch.fx_a_per_b
+                } else {
+                    1.0
+                };
+                (ch.actor_a, clean_zero(-ch.net_balance_a), inv_fx)
             };
-            format!("vs {partner}: net={net:+.1} fx={:.2}", ch.fx_a_per_b)
+            format!("vs {partner}: net={net:+.1} fx={fx:.2}")
         })
         .collect();
     let credit_str: Vec<String> = w
@@ -1563,6 +1837,7 @@ pub async fn post_order(
         )
     })?;
     let oid = rt.engine.submit_order(aid, req.verb, req.params);
+    rt.register_decree_order(aid, oid);
     Ok(Json(OrderSubmitResponse {
         order_id: oid,
         queued_for_tick: rt.engine.world.tick + 1,

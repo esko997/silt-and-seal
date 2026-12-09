@@ -3,265 +3,659 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SILT &amp; SEAL — Command Desk</title>
+  <title>SILT &amp; SEAL // TELEMETRY DESK</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%230d1117'/%3E%3Cpath d='M16 4l10 12-10 12L6 16z' fill='%2338bdf8'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="/style.css" />
 </head>
 <body>
-  <header class="topbar">
+  <!-- ======================== TOP GRAFANA CONTROL BAR ======================== -->
+  <header class="topbar" id="topbar">
     <div class="top-left">
-      <span class="seal-mark">◈</span>
-      <h1 class="brand-title">SILT &amp; SEAL</h1>
-      <span class="top-sep">│</span>
-      <span class="world-readout" id="world-meta">disconnected</span>
-    </div>
-
-    <div class="top-center">
-      <div class="clock-controls">
-        <button id="btn-pause" class="tbtn">[|| PAUSE]</button>
-        <button id="btn-step-1" class="tbtn">[+1]</button>
-        <button id="btn-step-10" class="tbtn">[+10]</button>
-        <button id="btn-step-30" class="tbtn accent">[+30]</button>
-        <label class="inline-ctrl" title="Simulation tick interval (ms)">
-          <span>ms</span>
-          <select id="sel-speed">
-            <option value="250">250</option>
-            <option value="1000">1000</option>
-            <option value="4000" selected>4000</option>
-            <option value="10000">10000</option>
-            <option value="30000">30000</option>
-          </select>
-        </label>
-      </div>
-      <span class="top-sep">│</span>
-      <label class="inline-ctrl">
-        <span>LENS</span>
-        <select id="sel-lens">
-          <option value="god">God-Eye (Ground Truth)</option>
-        </select>
-      </label>
-    </div>
-
-    <div class="top-right">
-      <button id="btn-open-finder" class="tbtn finder-topbtn" title="World Finder (Ctrl+K)">[🔍 FIND]</button>
-      <button id="btn-open-tale" class="tbtn tale-topbtn" data-tip="valley_tale" title="Open Illustrated Valley Chronicle Storybook &amp; HTML Export">[📖 TALE]</button>
-      <button id="btn-lang-library" class="tbtn lang-topbtn" title="Open Cross-Civ SiltLang Program Library &amp; Model Reliability Analytics">[📚 LANG]</button>
-      <button id="btn-open-tour" class="tbtn" title="Start 5-step interactive guided tour">[? TOUR]</button>
-      <button id="btn-open-guide" class="tbtn" title="Open Illustrated Pixel Field Guide &amp; shortcuts">[? GUIDE]</button>
-      <span class="top-sep">│</span>
-      <span class="observatory-pill hidden" id="observatory-pill" data-tip="observatory_mode">👁 LIVE OBSERVATORY</span>
-      <button id="btn-gm-unlock" class="tbtn accent hidden" title="Enter GM Bearer Token to unlock Game Master controls">[🔑 GM]</button>
-      <span class="ws-status" id="ws-status" title="WebSocket stream">
+      <span class="brand-glyph" aria-hidden="true">◈</span>
+      <h1 class="brand-title">SILT &amp; SEAL <span class="brand-sep">//</span> <span class="brand-sub">TELEMETRY DESK</span></h1>
+      <span class="meta-badge" id="world-meta" title="World ID · Seed · Tick · Season">CONNECTING…</span>
+      <span class="ws-pill" id="ws-status" title="WebSocket live telemetry stream">
         <span class="ws-dot" id="ws-dot"></span>
         <span id="ws-text">OFF</span>
       </span>
-      <div class="auth-wrap open" id="auth-wrap">
-        <button id="btn-auth-toggle" class="tbtn">[AUTH]</button>
+      <div class="snap-wrap" title="Time-Travel Snapshot Selector (?tick=T)">
+        <span class="snap-lbl">SNAP</span>
+        <select id="sel-snapshot" class="tselect" aria-label="Time-travel snapshot">
+          <option value="live">LIVE</option>
+        </select>
+        <button type="button" id="btn-live-snap" class="tbtn tbtn-cyan hidden" title="Return to live simulation stream">[⏮ LIVE]</button>
+      </div>
+    </div>
+
+    <div class="top-right">
+      <a href="/broadcast.html" target="_blank" rel="noopener" class="tbtn tbtn-broadcast" id="btn-broadcast" title="Open Three.js HD-2D Broadcast View in a new tab">📺 HD-2D BROADCAST</a>
+      <span class="top-divider" aria-hidden="true"></span>
+      <button type="button" id="btn-open-finder" class="tbtn" title="Open World Finder (Ctrl+K)">🔍 FIND <kbd>^K</kbd></button>
+      <button type="button" id="btn-open-tale" class="tbtn" title="Open Illustrated Valley Chronicle Storybook &amp; HTML Export">📖 TALE</button>
+      <button type="button" id="btn-export-csv" class="tbtn" title="Export active tab's primary telemetry table as CSV">⬇ CSV</button>
+      <button type="button" id="btn-export-json" class="tbtn" title="Export full current telemetry snapshot as JSON">⬇ JSON</button>
+      <span class="top-divider" aria-hidden="true"></span>
+      <div class="auth-wrap" id="auth-wrap">
+        <button type="button" id="btn-auth-toggle" class="tbtn auth-pill" title="GM Bearer Token Authentication">🔐 GM AUTH</button>
         <div class="auth-popover" id="auth-popover">
-          <input id="input-token" type="password" placeholder="GM Bearer Token" autocomplete="off" />
-          <button id="btn-connect" class="tbtn accent">[CONNECT]</button>
+          <div class="auth-pop-title">GM / SPECTATOR TOKEN</div>
+          <div class="auth-pop-row">
+            <input id="input-token" type="password" placeholder="Bearer token (or ?token=…)" autocomplete="off" />
+            <button type="button" id="btn-connect" class="tbtn tbtn-emerald">CONNECT</button>
+          </div>
+          <div class="auth-pop-hint" id="auth-hint">Public observatory mode active if server permits; GM token unlocks clock &amp; injections.</div>
         </div>
       </div>
     </div>
   </header>
 
+  <!-- ======================== AUTO-PAUSE / ALERT BANNER ======================== -->
   <div class="autopause-banner hidden" id="autopause-banner" role="alert">
     <span class="ap-msg" id="autopause-msg"></span>
-    <button id="btn-autopause-resume" class="tbtn danger">[▶ RESUME ANYWAY]</button>
+    <button type="button" id="btn-autopause-resume" class="tbtn tbtn-crimson">▶ RESUME ANYWAY</button>
   </div>
 
-  <main class="workspace">
-    <!-- LEFT RAIL: REALMS & ALERTS -->
-    <aside class="left-rail">
-      <section class="rail-section factions-section">
-        <div class="rail-header">
-          <span>┌─ FACTIONS &amp; MINDS ─┐</span>
-          <span class="rail-count" id="factions-count"></span>
-        </div>
-        <div class="rail-scroll" id="faction-rail">
-          <div class="empty-hint">Awaiting realm telemetry…</div>
-        </div>
-      </section>
+  <!-- ======================== EXECUTIVE KPI STRIP (10 TILES) ======================== -->
+  <section class="kpi-strip" id="kpi-strip" aria-label="Executive World KPIs">
+    <div class="kpi-tile" id="kpi-tick">
+      <div class="kpi-head">TICK / SEASON</div>
+      <div class="kpi-val" id="kpi-tick-val">T0</div>
+      <div class="kpi-sub" id="kpi-tick-sub">—</div>
+    </div>
+    <div class="kpi-tile" id="kpi-pop">
+      <div class="kpi-head">LIVING POP</div>
+      <div class="kpi-val" id="kpi-pop-val">0</div>
+      <div class="kpi-sub" id="kpi-pop-sub">mood — · hunger —</div>
+    </div>
+    <div class="kpi-tile" id="kpi-cities">
+      <div class="kpi-head">CITIES</div>
+      <div class="kpi-val" id="kpi-cities-val">0 / 0</div>
+      <div class="kpi-sub" id="kpi-cities-sub">active / ruined</div>
+    </div>
+    <div class="kpi-tile" id="kpi-coin">
+      <div class="kpi-head">WORLD COIN</div>
+      <div class="kpi-val" id="kpi-coin-val">0</div>
+      <div class="kpi-sub" id="kpi-coin-sub">Tr 0 + Sav 0 + Esc 0</div>
+    </div>
+    <div class="kpi-tile" id="kpi-mass">
+      <div class="kpi-head">MASS CONSERVATION</div>
+      <div class="kpi-val" id="kpi-mass-val">0</div>
+      <div class="kpi-sub" id="kpi-mass-sub">Ext 0 · Proc 0 · Sunk 0</div>
+    </div>
+    <div class="kpi-tile" id="kpi-convoys">
+      <div class="kpi-head">ACTIVE CONVOYS</div>
+      <div class="kpi-val" id="kpi-convoys-val">0</div>
+      <div class="kpi-sub" id="kpi-convoys-sub">bullion settles: 0</div>
+    </div>
+    <div class="kpi-tile" id="kpi-war">
+      <div class="kpi-head">WAR &amp; SIEGES</div>
+      <div class="kpi-val" id="kpi-war-val">0 / 0</div>
+      <div class="kpi-sub" id="kpi-war-sub">levies / sieges / 0 disputes</div>
+    </div>
+    <div class="kpi-tile" id="kpi-tech">
+      <div class="kpi-head">TECH &amp; GRIDS</div>
+      <div class="kpi-val" id="kpi-tech-val">0 · 0W</div>
+      <div class="kpi-sub" id="kpi-tech-sub">brownouts: 0</div>
+    </div>
+    <div class="kpi-tile" id="kpi-ai">
+      <div class="kpi-head">AI AGENTS</div>
+      <div class="kpi-val" id="kpi-ai-val">0/0</div>
+      <div class="kpi-sub" id="kpi-ai-sub">SiltLang err —</div>
+    </div>
+    <div class="kpi-tile" id="kpi-crises">
+      <div class="kpi-head">ACTIVE CRISES</div>
+      <div class="kpi-val" id="kpi-crises-val">0</div>
+      <div class="kpi-sub" id="kpi-crises-sub">high-sev: 0</div>
+    </div>
+  </section>
 
-      <section class="rail-section free-powers-section" id="free-powers-section" hidden>
-        <div class="rail-header">
-          <span>┌─ FREE POWERS ─┐</span>
-          <span class="rail-count" id="free-powers-count"></span>
-        </div>
-        <div class="rail-scroll" id="free-powers-rail">
-          <div class="empty-hint">No autonomous free powers active.</div>
-        </div>
-      </section>
+  <!-- ======================== 7 GRAFANA NAVIGATION TABS ======================== -->
+  <nav class="tab-bar" id="main-tabs" role="tablist" aria-label="Telemetry Dashboards">
+    <div class="tab-group">
+      <button type="button" class="nav-tab active" data-tab="overview" role="tab" aria-selected="true">1. OVERVIEW</button>
+      <button type="button" class="nav-tab" data-tab="economy" role="tab" aria-selected="false">2. ECONOMY &amp; MARKETS</button>
+      <button type="button" class="nav-tab" data-tab="cities" role="tab" aria-selected="false">3. CITIES, WORKPLACES &amp; ECOLOGY</button>
+      <button type="button" class="nav-tab" data-tab="tech" role="tab" aria-selected="false">4. TECH, GRIDS &amp; ARCHIVES</button>
+      <button type="button" class="nav-tab" data-tab="war" role="tab" aria-selected="false">5. WAR, BORDERS &amp; POLITICS</button>
+      <button type="button" class="nav-tab" data-tab="ai" role="tab" aria-selected="false">6. AI MINDS &amp; SILTLANG</button>
+      <button type="button" class="nav-tab" data-tab="chronicle" role="tab" aria-selected="false">7. CHRONICLE &amp; GM DESK</button>
+    </div>
+    <div class="tab-bar-right">
+      <span class="region-filter-pill hidden" id="global-region-pill">
+        <span id="global-region-label">Region Filter</span>
+        <button type="button" id="btn-clear-region-filter" class="pill-x" title="Clear region filter">✕</button>
+      </span>
+      <span class="sample-pill" id="sample-count-pill" title="Buffered client-side time-series samples">0/120 samples</span>
+      <button type="button" id="btn-force-refresh" class="tbtn" title="Refresh all telemetry endpoints">↻ SYNC</button>
+    </div>
+  </nav>
 
-      <section class="rail-section crises-section">
-        <div class="rail-header">
-          <span>┌─ ACTIVE CRISES ─┐</span>
-          <span class="rail-count" id="crises-count"></span>
-        </div>
-        <div class="rail-scroll" id="crisis-rail">
-          <div class="empty-hint">Awaiting basin alerts…</div>
-        </div>
-      </section>
-    </aside>
+  <!-- ======================== MAIN DASHBOARD WORKSPACE ======================== -->
+  <main class="desk-main" id="desk-main">
 
-    <!-- CENTER STAGE: MAX-HEIGHT MAP -->
-    <section class="center-stage">
-      <div class="map-toolbar">
-        <div class="toolbar-group">
-          <button id="btn-view-world" class="chip active" data-view="world">[WORLD 256×256]</button>
-          <button class="chip" data-view="iso">[ISO]</button>
-          <button class="chip" data-view="df">[ASCII]</button>
-          <button class="chip" data-view="matrix">[MATRIX]</button>
-          <button class="chip" data-view="svg">[SVG]</button>
-          <span class="tsep">│</span>
-          <button class="chip active" data-overlay="terrain">[Terrain]</button>
-          <button class="chip" data-overlay="salinity">[Salinity]</button>
-          <button class="chip" data-overlay="water">[Aquifer]</button>
-          <button class="chip" data-overlay="unrest">[Unrest]</button>
-          <button class="chip" data-overlay="market" data-tip="market_price">[Market $]</button>
-          <button class="chip" data-overlay="creed" data-tip="creed_schism">[Creed]</button>
-          <button class="chip" data-overlay="belief" data-tip="Belief Diff">[Belief]</button>
-        </div>
-
-        <div class="toolbar-right">
-          <button class="chip follow-btn" id="btn-cinema-follow" title="Auto-Follow Drama Cinema Mode — smoothly pans to latest major basin event every 12s">[🎬 FOLLOW]</button>
-          <button class="chip zoom-btn" id="btn-zoom-region" title="Double-click a region on the map or click here to open Local Town Zoom">[⌖ ZOOM]</button>
-          <div class="legend-wrap" id="legend-wrap">
-            <button class="chip" id="btn-legend-toggle" title="Toggle glyph legend (hover glyphs to pulse on map)">[? LEGEND]</button>
-            <div class="legend-popover hidden" id="legend-popover">
-              <div class="legend-pop-head">┌─ MAP GLYPHS (hover to highlight) ─┐</div>
-              <div class="legend-grid" id="map-legend">
-                <span class="legend-item" data-glyphs="⌂" data-tip="⌂">⌂ Hold</span>
-                <span class="legend-item" data-glyphs="≡" data-tip="≡" style="color:#52b2a5">≡ Sluice</span>
-                <span class="legend-item" data-glyphs="▤" data-tip="▤" style="color:#f0c451">▤ Archive</span>
-                <span class="legend-item" data-glyphs="Ω" data-tip="Ω" style="color:#b794e6">Ω Ruin</span>
-                <span class="legend-item" data-glyphs="†" data-tip="†" style="color:#8ec06c">† Shrine</span>
-                <span class="legend-item" data-glyphs="░▒▓" data-tip="░" style="color:#c7b07d">░▒▓ Salt</span>
-                <span class="legend-item" data-glyphs="♦" data-tip="♦" style="color:#ffd44d">♦ Caravan</span>
-                <span class="legend-item" data-glyphs="⚔" data-tip="⚔" style="color:#7ab8ff">⚔ Army</span>
-                <span class="legend-item" data-glyphs="✉" data-tip="✉" style="color:#ff5252">✉ Courier</span>
-                <span class="legend-item" data-glyphs="☻" data-tip="☻" style="color:#ff9436">☻ Refugee</span>
-                <span class="legend-item" data-glyphs="✦" data-tip="✦" style="color:#ff4540">✦ Coup</span>
-                <span class="legend-item" data-glyphs="⚡" data-tip="⚡" style="color:#ffe066">⚡ Storm</span>
-              </div>
-            </div>
+    <!-- ==================== TAB 1: OVERVIEW ==================== -->
+    <section class="tab-panel active" id="tab-overview" role="tabpanel">
+      <div class="spark-grid" id="spark-grid">
+        <article class="gpanel spark-card">
+          <div class="gpanel-head">
+            <span class="gpanel-title">SOVEREIGN TREASURIES (COIN)</span>
+            <span class="gpanel-meta" id="spark-meta-treasuries">—</span>
           </div>
-        </div>
+          <div class="spark-canvas-wrap"><canvas id="chart-treasuries"></canvas></div>
+          <div class="spark-legend" id="legend-treasuries"></div>
+        </article>
+        <article class="gpanel spark-card">
+          <div class="gpanel-head">
+            <span class="gpanel-title">FX RATES VS. SALVAGE</span>
+            <span class="gpanel-meta" id="spark-meta-fx">—</span>
+          </div>
+          <div class="spark-canvas-wrap"><canvas id="chart-fx"></canvas></div>
+          <div class="spark-legend" id="legend-fx"></div>
+        </article>
+        <article class="gpanel spark-card">
+          <div class="gpanel-head">
+            <span class="gpanel-title">AVG STAPLE PRICES (BREAD / IRON / COAL / TOOLS)</span>
+            <span class="gpanel-meta" id="spark-meta-prices">—</span>
+          </div>
+          <div class="spark-canvas-wrap"><canvas id="chart-prices"></canvas></div>
+          <div class="spark-legend" id="legend-prices"></div>
+        </article>
+        <article class="gpanel spark-card">
+          <div class="gpanel-head">
+            <span class="gpanel-title">ALIVE CITIZENS &amp; AVG MOOD</span>
+            <span class="gpanel-meta" id="spark-meta-pop">—</span>
+          </div>
+          <div class="spark-canvas-wrap"><canvas id="chart-pop"></canvas></div>
+          <div class="spark-legend" id="legend-pop"></div>
+        </article>
+        <article class="gpanel spark-card">
+          <div class="gpanel-head">
+            <span class="gpanel-title">TRADE VOLUME &amp; ACTIVE CONVOYS</span>
+            <span class="gpanel-meta" id="spark-meta-trade">—</span>
+          </div>
+          <div class="spark-canvas-wrap"><canvas id="chart-trade"></canvas></div>
+          <div class="spark-legend" id="legend-trade"></div>
+        </article>
+        <article class="gpanel spark-card">
+          <div class="gpanel-head">
+            <span class="gpanel-title">TECH BLUEPRINTS &amp; GRID NET WATTS</span>
+            <span class="gpanel-meta" id="spark-meta-tech">—</span>
+          </div>
+          <div class="spark-canvas-wrap"><canvas id="chart-tech"></canvas></div>
+          <div class="spark-legend" id="legend-tech"></div>
+        </article>
       </div>
 
-      <div class="stage-wrap">
-        <div class="worldmap-stage active" id="worldmap-stage">
-          <div class="worldmap-hud" id="worldmap-hud">
-            <span class="wm-tier-pill" id="wm-tier-pill">TIER 1 · CONTINENT 256×256</span>
-            <span class="wm-coords" id="wm-coords">(128, 128) · 0.22×</span>
-            <div class="wm-hud-actions">
-              <button type="button" class="tbtn" id="btn-wm-geology" title="Toggle Geology &amp; Mineral Seams Overlay [G]">[G: GEOLOGY]</button>
-              <button type="button" class="tbtn" id="btn-wm-ecology" title="Toggle Ecology &amp; Herds Overlay [E]">[E: ECOLOGY]</button>
-              <button type="button" class="tbtn" id="btn-wm-power" title="Toggle Conductive Power Grid &amp; Dynamos Overlay [P]">[P: POWER]</button>
-              <button type="button" class="tbtn" id="wm-toggle-topo" title="Toggle Topographic Relief &amp; Contour Map Overlay [T]">[T: TOPO]</button>
-              <button type="button" class="tbtn active wm-overlay-on" id="wm-toggle-borders" title="Toggle Land Claims &amp; Border Disputes Overlay [L]">[L: BORDERS]</button>
-              <button type="button" class="tbtn" id="wm-toggle-rivers" title="Toggle River Flow &amp; Effluent Overlay [H]">[H: RIVERS]</button>
-              <button type="button" class="tbtn" id="btn-wm-zoom-in" title="Zoom In">[+]</button>
-              <button type="button" class="tbtn" id="btn-wm-zoom-out" title="Zoom Out">[-]</button>
-              <button type="button" class="tbtn accent" id="btn-wm-reset" title="Reset to Full 256×256 Continent View [R]">[R: FULL WORLD]</button>
+      <div class="overview-bottom">
+        <article class="gpanel radar-panel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">2D TOPOLOGY RADAR (256×256)</span>
+            <span class="gpanel-meta" id="radar-coords">Click any city to filter</span>
+          </div>
+          <div class="radar-body">
+            <canvas id="radar-canvas" width="320" height="320"></canvas>
+            <div class="radar-legend-row">
+              <span><i class="rdot r-city"></i>City</span>
+              <span><i class="rdot r-ruin"></i>Ruin</span>
+              <span><i class="rdot r-convoy"></i>Convoy</span>
+              <span><i class="rdot r-levy"></i>Levy</span>
+              <span><i class="rdot r-siege"></i>Siege</span>
+              <span><i class="rdot r-dispute"></i>Dispute</span>
             </div>
+            <div class="radar-hover-bar" id="radar-hover">Hover continent · Click city to filter tables · Double-click for Town Citizens</div>
           </div>
-          <div class="worldmap-canvas-wrap">
-            <canvas id="worldmap-canvas"></canvas>
-            <div class="worldmap-legend hidden" id="worldmap-legend"></div>
-            <div class="worldmap-hover-card hidden" id="worldmap-hover-card"></div>
-          </div>
-          <div class="hover-bar" id="worldmap-hover">Drag to pan · Scroll to zoom from 256×256 continent to street citizens · [Ctrl+K] Find · [G] Geology · [E] Ecology · [P] Power · [T] Topo · [L] Borders · [H] Rivers · [R] Full World.</div>
-        </div>
-        <div class="iso-stage" id="view-iso">
-          <div class="iso-breadcrumb" id="iso-breadcrumb">
-            <span class="crumb-root" id="iso-crumb-world">BASIN ATLAS</span>
-            <span class="crumb-sep hidden" id="iso-crumb-sep">›</span>
-            <span class="crumb-region hidden" id="iso-crumb-region">e1 Region</span>
-            <span class="crumb-hint" id="iso-crumb-hint">Drag pan · Scroll zoom · Dbl-click 16×16 district · [R] reset</span>
-            <div class="iso-crumb-actions">
-              <button class="tbtn hidden" id="btn-iso-bio" data-tip="biosphere_ca" title="Toggle 32×32 Cellular Biosphere Overlay [B]">[B: BIO CELLS]</button>
-              <button class="tbtn" id="btn-iso-underground" title="Toggle SimCity 2000 Underground Strata Cutaway [U]">[U: STRATA]</button>
-              <button class="tbtn" id="btn-iso-reset" title="Reset isometric camera [R]">[Reset Cam]</button>
-              <button class="tbtn accent hidden" id="btn-iso-back">[← Back to Basin]</button>
-            </div>
-          </div>
-          <canvas id="iso-canvas"></canvas>
-          <div class="hover-bar" id="iso-hover">Drag to pan · Scroll to zoom · Click a region to inspect · Double-click for 16×16 District Diorama.</div>
-        </div>
-        <div class="df-stage" id="view-df">
-          <div class="zoom-breadcrumb hidden" id="zoom-breadcrumb">
-            <span class="crumb-root" id="crumb-world">WORLD</span>
-            <span class="crumb-sep">›</span>
-            <span class="crumb-region" id="crumb-region">e1 Region</span>
-            <span class="crumb-hint">72×28 LOCAL SCHEMATIC · [Esc]</span>
-            <button class="tbtn accent crumb-back" id="btn-back-world">[← WORLD]</button>
-          </div>
-          <canvas id="df-canvas"></canvas>
-          <div class="hover-bar" id="df-hover">Click a region to inspect · Double-click for 72×28 local schematic.</div>
-        </div>
-        <div class="matrix-stage" id="view-matrix"></div>
-        <div class="svg-stage" id="view-svg">
-          <svg id="world-svg" viewBox="-60 -60 440 440" preserveAspectRatio="xMidYMid meet"></svg>
-        </div>
-        <div class="gm-toast hidden" id="gm-toast" role="status"></div>
-      </div>
+        </article>
 
-      <div class="timeline-bar">
-        <button id="btn-live" class="tbtn accent">[● LIVE]</button>
-        <div class="timeline-track-wrap">
-          <div class="timeline-milestones" id="timeline-milestones"></div>
-          <input id="scrub-range" type="range" min="0" max="0" value="0" />
-        </div>
-        <span class="tbadge" id="scrub-label">LIVE</span>
+        <article class="gpanel crises-panel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">ACTIVE CRISES &amp; SITUATION DIGEST</span>
+            <span class="gpanel-meta" id="overview-crises-meta">0 alerts</span>
+          </div>
+          <div class="digest-box" id="situation-digest">Awaiting basin telemetry…</div>
+          <div class="table-wrap" id="tbl-overview-crises"></div>
+        </article>
       </div>
     </section>
 
-    <!-- RIGHT RAIL: LIVE STORY & INSPECTOR -->
-    <aside class="right-rail">
-      <section class="drama-spotlight" id="drama-spotlight">
-        <div class="spotlight-head">
-          <span>╔═ DRAMA SPOTLIGHT ═╗</span>
-          <span class="spotlight-meta">LIVE WIRE</span>
+    <!-- ==================== TAB 2: ECONOMY & MARKETS ==================== -->
+    <section class="tab-panel" id="tab-economy" role="tabpanel">
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">FACTIONS &amp; SOVEREIGN CURRENCIES</span>
+          <span class="gpanel-meta" id="econ-factions-meta">—</span>
         </div>
-        <div class="spotlight-empty">Connect with your GM token to read live dispatches and basin drama.</div>
-      </section>
+        <div class="table-wrap" id="tbl-econ-factions"></div>
+      </article>
 
-      <nav class="tabs">
-        <button class="tab active" data-tab="story">[STORY]</button>
-        <button class="tab" data-tab="inspect">[INSPECT]</button>
-        <button class="tab" data-tab="mint" id="tab-btn-mint">[MINT]</button>
-        <button class="tab" data-tab="conspiracy">[PLOTS]</button>
-        <button class="tab" data-tab="archives">[ARCHIVES]</button>
-        <button class="tab" data-tab="tech" id="tab-btn-tech">[TECH]</button>
-        <button class="tab" data-tab="war" id="tab-btn-war">[WAR]</button>
-        <button class="tab" data-tab="gm">[GM]</button>
-      </nav>
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">18-COMMODITY × ALL-REGIONS SPREADSHEET MATRIX</span>
+          <div class="panel-controls">
+            <div class="chip-group" id="matrix-mode-group">
+              <button type="button" class="chip active" data-matrix-mode="stock">Stock</button>
+              <button type="button" class="chip" data-matrix-mode="price">Spot Price</button>
+              <button type="button" class="chip" data-matrix-mode="sd">Supply vs Demand</button>
+              <button type="button" class="chip" data-matrix-mode="all">All</button>
+            </div>
+            <select id="econ-matrix-region" class="tselect" aria-label="Filter matrix by region">
+              <option value="">All Regions</option>
+            </select>
+            <input id="econ-matrix-search" class="tinput" type="text" placeholder="Filter commodity…" autocomplete="off" />
+          </div>
+        </div>
+        <div class="table-wrap matrix-scroll" id="tbl-econ-matrix"></div>
+      </article>
 
-      <div class="tab-body active" id="tab-story">
-        <div class="empty-hint">Connect with your GM token to follow the live narrative feed.</div>
+      <div class="two-col-grid">
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">BILATERAL CLEARING HOUSES</span>
+            <span class="gpanel-meta" id="econ-clearing-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-econ-clearing"></div>
+        </article>
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">BILATERAL CREDIT LINES &amp; SOVEREIGN DEBT</span>
+            <span class="gpanel-meta" id="econ-credit-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-econ-credit"></div>
+        </article>
       </div>
-      <div class="tab-body" id="tab-inspect">
-        <div class="empty-hint">Click any Region, Workplace, Citizen, or Courier on the map to inspect.</div>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">FUTURES TAPE &amp; ESCROW POOL</span>
+          <div class="panel-controls">
+            <span class="badge badge-cyan" id="futures-escrow-badge">ESCROW POOL: 0 COIN</span>
+            <span class="gpanel-meta" id="econ-futures-meta">—</span>
+          </div>
+        </div>
+        <div class="table-wrap" id="tbl-econ-futures"></div>
+      </article>
+
+      <div class="two-col-grid">
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">ACTIVE TRADE CONVOYS</span>
+            <span class="gpanel-meta" id="econ-convoys-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-econ-convoys"></div>
+        </article>
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">PHYSICAL MINTING LEDGER</span>
+            <span class="gpanel-meta" id="econ-mint-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-econ-mint"></div>
+        </article>
       </div>
-      <div class="tab-body" id="tab-mint">
-        <div class="empty-hint">Awaiting Closed Physical Economy, Clearing Houses, Commodity Warehouses, Metal Minting &amp; Futures telemetry…</div>
-        <div class="mint-macro-strip" id="mint-macro-strip"></div>
-        <div class="mint-credit-list" id="mint-credit-list"></div>
-        <div class="mint-households-list" id="mint-households-list"></div>
+    </section>
+
+    <!-- ==================== TAB 3: CITIES, WORKPLACES & ECOLOGY ==================== -->
+    <section class="tab-panel" id="tab-cities" role="tabpanel">
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">ALL REGIONS &amp; ECOLOGY SPREADSHEET <span class="head-hint">(click any row for Citizen Drill-Down)</span></span>
+          <div class="panel-controls">
+            <input id="cities-region-search" class="tinput" type="text" placeholder="Filter region / owner / tenure…" autocomplete="off" />
+            <span class="gpanel-meta" id="cities-regions-meta">—</span>
+          </div>
+        </div>
+        <div class="table-wrap" id="tbl-cities-regions"></div>
+      </article>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">ALL WORKPLACES SPREADSHEET</span>
+          <div class="panel-controls">
+            <select id="wp-filter-region" class="tselect" aria-label="Filter workplaces by region">
+              <option value="">All Regions</option>
+            </select>
+            <button type="button" class="chip" id="btn-wp-stalled">Stalled Only</button>
+            <button type="button" class="chip" id="btn-wp-striking">Striking Only</button>
+            <input id="wp-filter-search" class="tinput" type="text" placeholder="Filter kind / name / tech…" autocomplete="off" />
+            <button type="button" class="tbtn" id="btn-wp-scan-towns" title="Fetch workplace rosters from each town endpoint">↻ LOAD ALL</button>
+            <span class="gpanel-meta" id="cities-wp-meta">—</span>
+          </div>
+        </div>
+        <div class="table-wrap" id="tbl-cities-workplaces"></div>
+      </article>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">ALL RESOURCE SEAMS &amp; DEEP PROSPECTS</span>
+          <div class="panel-controls">
+            <input id="seams-filter-search" class="tinput" type="text" placeholder="Filter resource / claimant / seam…" autocomplete="off" />
+            <span class="gpanel-meta" id="cities-seams-meta">—</span>
+          </div>
+        </div>
+        <div class="table-wrap" id="tbl-cities-seams"></div>
+      </article>
+    </section>
+
+    <!-- ==================== TAB 4: TECH, GRIDS & ARCHIVES ==================== -->
+    <section class="tab-panel" id="tab-tech" role="tabpanel">
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">ALL TECH BLUEPRINTS</span>
+          <div class="panel-controls">
+            <input id="tech-bp-search" class="tinput" type="text" placeholder="Filter blueprint / domain / inventor…" autocomplete="off" />
+            <span class="gpanel-meta" id="tech-bp-meta">—</span>
+          </div>
+        </div>
+        <div class="table-wrap" id="tbl-tech-blueprints"></div>
+      </article>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">REGIONAL CONDUCTIVE POWER GRIDS</span>
+          <span class="gpanel-meta" id="tech-grids-meta">—</span>
+        </div>
+        <div class="table-wrap" id="tbl-tech-grids"></div>
+      </article>
+
+      <div class="two-col-grid">
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">SKILL REGISTRY &amp; MASTERS</span>
+            <div class="panel-controls">
+              <input id="tech-skill-search" class="tinput" type="text" placeholder="Filter skill…" autocomplete="off" />
+              <span class="gpanel-meta" id="tech-skills-meta">—</span>
+            </div>
+          </div>
+          <div class="table-wrap" id="tbl-tech-skills"></div>
+        </article>
+
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">ARCHIVES &amp; CODEX-CHIPS</span>
+            <span class="gpanel-meta" id="tech-archives-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-tech-archives"></div>
+        </article>
       </div>
-      <div class="tab-body" id="tab-conspiracy"></div>
-      <div class="tab-body" id="tab-archives"></div>
-      <div id="tab-tech" class="tab-body tab-panel" hidden>
-        <div class="empty-hint">Awaiting basin technology blueprints &amp; conductive power grids…</div>
+    </section>
+
+    <!-- ==================== TAB 5: WAR, BORDERS & POLITICS ==================== -->
+    <section class="tab-panel" id="tab-war" role="tabpanel">
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">ACTIVE LEVIES &amp; SIEGE PROGRESS</span>
+          <span class="gpanel-meta" id="war-levies-meta">—</span>
+        </div>
+        <div class="table-wrap" id="tbl-war-levies"></div>
+      </article>
+
+      <div class="two-col-grid">
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">BORDER DISPUTES &amp; CONTESTED CLAIMS</span>
+            <span class="gpanel-meta" id="war-disputes-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-war-disputes"></div>
+        </article>
+
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">WATER-RIGHTS GRIEVANCES &amp; RIVER EFFLUENT</span>
+            <span class="gpanel-meta" id="war-water-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-war-water"></div>
+        </article>
       </div>
-      <div id="tab-war" class="tab-body tab-panel" hidden>
-        <div class="empty-hint">Awaiting citizen levies, physical supply convoys &amp; ideological telemetry…</div>
-        <div class="war-disputes-list" id="war-disputes-list"></div>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">4-AXIS REGIONAL IDEOLOGY MATRIX</span>
+          <span class="gpanel-meta" id="war-ideology-meta">—</span>
+        </div>
+        <div class="table-wrap" id="tbl-war-ideologies"></div>
+      </article>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">CHOKEPOINT SKIRMISHES (ATTACKER &amp; DEFENDER CASUALTIES)</span>
+          <span class="gpanel-meta" id="war-skirmishes-meta">—</span>
+        </div>
+        <div class="table-wrap" id="tbl-war-skirmishes"></div>
+      </article>
+
+      <div class="two-col-grid">
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">SECTS &amp; PATHOGEN STRAINS</span>
+            <span class="gpanel-meta" id="war-sects-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-war-sects"></div>
+          <div class="subpanel-divider">PATHOGEN LINEAGE</div>
+          <div class="table-wrap" id="tbl-war-pathogens"></div>
+        </article>
+
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">COUP RISK OFFICIALS &amp; ACTIVE COURIERS</span>
+            <span class="gpanel-meta" id="war-coups-meta">—</span>
+          </div>
+          <div class="table-wrap" id="tbl-war-coups"></div>
+          <div class="subpanel-divider">ACTIVE COURIERS &amp; SEAL INTEGRITY</div>
+          <div class="table-wrap" id="tbl-war-couriers"></div>
+        </article>
       </div>
-      <div class="tab-body" id="tab-gm"></div>
-    </aside>
+    </section>
+
+    <!-- ==================== TAB 6: AI MINDS & SILTLANG ==================== -->
+    <section class="tab-panel" id="tab-ai" role="tabpanel">
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">SOVEREIGN &amp; EXILE AI AGENT TELEMETRY</span>
+          <span class="gpanel-meta" id="ai-agents-meta">—</span>
+        </div>
+        <div class="agent-cards-grid" id="ai-agent-cards">
+          <div class="empty-hint">Awaiting AI agent telemetry…</div>
+        </div>
+      </article>
+
+      <div class="two-col-grid">
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">LIVE THOUGHT STREAM</span>
+            <div class="panel-controls">
+              <select id="ai-thought-actor" class="tselect" aria-label="Filter thoughts by actor">
+                <option value="">All Actors</option>
+              </select>
+              <input id="ai-thought-search" class="tinput" type="text" placeholder="Search thoughts…" autocomplete="off" />
+            </div>
+          </div>
+          <div class="thought-stream" id="ai-thought-stream">
+            <div class="empty-hint">No sovereign thoughts recorded yet.</div>
+          </div>
+        </article>
+
+        <article class="gpanel">
+          <div class="gpanel-head">
+            <span class="gpanel-title">POLICY &amp; FSM INSPECTOR · EPISTEMIC TRACES</span>
+            <span class="gpanel-meta" id="ai-policy-meta">—</span>
+          </div>
+          <div class="policy-inspector" id="ai-policy-inspector">
+            <div class="empty-hint">Awaiting policies, FSM automata &amp; epistemic traces…</div>
+          </div>
+        </article>
+      </div>
+
+      <article class="gpanel">
+        <div class="gpanel-head">
+          <span class="gpanel-title">SILTLANG PROGRAM LIBRARY ANALYTICS</span>
+          <div class="panel-controls">
+            <div class="chip-group" id="sl-scope-group">
+              <button type="button" class="chip active" data-sl-scope="global">All Experiments</button>
+              <button type="button" class="chip" data-sl-scope="world">This World</button>
+            </div>
+            <div class="chip-group" id="sl-kind-group">
+              <button type="button" class="chip active" data-sl-kind="">All</button>
+              <button type="button" class="chip" data-sl-kind="fsm">FSM</button>
+              <button type="button" class="chip" data-sl-kind="policy">Policy</button>
+              <button type="button" class="chip" data-sl-kind="exec">Exec</button>
+              <button type="button" class="chip chip-danger" id="btn-sl-errors">Errors Only</button>
+            </div>
+            <select id="sl-model-filter" class="tselect" aria-label="Filter SiltLang by model">
+              <option value="">All Models</option>
+            </select>
+            <input id="sl-search-input" class="tinput" type="text" placeholder="Search SiltLang…" autocomplete="off" />
+            <button type="button" id="btn-sl-refresh" class="tbtn">↻</button>
+          </div>
+        </div>
+        <div class="sl-analytics-wrap" id="sl-analytics">
+          <div class="empty-hint">Loading SiltLang library telemetry…</div>
+        </div>
+        <div class="sl-programs-wrap" id="sl-programs"></div>
+      </article>
+    </section>
+
+    <!-- ==================== TAB 7: CHRONICLE & GM DESK ==================== -->
+    <section class="tab-panel" id="tab-chronicle" role="tabpanel">
+      <div class="chronicle-grid">
+        <div class="chronicle-left">
+          <article class="gpanel">
+            <div class="gpanel-head">
+              <span class="gpanel-title">CHRONICLER DISPATCHES</span>
+              <span class="gpanel-meta" id="chron-dispatches-meta">—</span>
+            </div>
+            <div class="dispatches-feed" id="chron-dispatches">
+              <div class="empty-hint">No chronicler dispatches recorded yet.</div>
+            </div>
+          </article>
+
+          <article class="gpanel">
+            <div class="gpanel-head">
+              <span class="gpanel-title">RAW EVENT STREAM</span>
+              <div class="panel-controls">
+                <div class="chip-group" id="ev-tier-group">
+                  <button type="button" class="chip active" data-ev-tier="all">ALL</button>
+                  <button type="button" class="chip" data-ev-tier="historic">Historic</button>
+                  <button type="button" class="chip" data-ev-tier="notable">Notable</button>
+                  <button type="button" class="chip" data-ev-tier="minor">Minor</button>
+                </div>
+                <select id="ev-module-filter" class="tselect" aria-label="Filter events by module">
+                  <option value="">All Modules</option>
+                </select>
+                <input id="ev-search-input" class="tinput" type="text" placeholder="Search kind / narration…" autocomplete="off" />
+              </div>
+            </div>
+            <div class="table-wrap event-stream-wrap" id="tbl-chron-events"></div>
+          </article>
+        </div>
+
+        <aside class="chronicle-right">
+          <article class="gpanel gm-panel" id="gm-console-panel">
+            <div class="gpanel-head">
+              <span class="gpanel-title">GM CONTROL CONSOLE</span>
+              <span class="badge" id="gm-status-badge">LOCKED</span>
+            </div>
+            <div class="gm-locked-note hidden" id="gm-locked-note">
+              Observatory read-only mode. Enter a GM bearer token via <strong>[🔐 GM AUTH]</strong> or append <code>?token=&lt;gm_token&gt;</code> to unlock clock &amp; injection controls.
+            </div>
+            <div class="gm-body" id="gm-controls-body">
+              <div class="gm-section">
+                <div class="gm-sec-title">SIMULATION CLOCK</div>
+                <div class="gm-btn-row">
+                  <button type="button" id="gm-btn-pause" class="tbtn tbtn-amber">⏸ PAUSE</button>
+                  <button type="button" id="gm-btn-resume" class="tbtn tbtn-emerald">▶ RESUME</button>
+                  <button type="button" id="gm-btn-step-1" class="tbtn">+1</button>
+                  <button type="button" id="gm-btn-step-10" class="tbtn">+10</button>
+                  <button type="button" id="gm-btn-step-30" class="tbtn tbtn-cyan">+30</button>
+                </div>
+                <div class="gm-field-row">
+                  <label for="gm-step-n">Custom Step N</label>
+                  <div class="gm-inline-input">
+                    <input id="gm-step-n" type="number" min="1" max="500" value="5" class="tinput num-input" />
+                    <button type="button" id="gm-btn-step-n" class="tbtn tbtn-cyan">STEP N</button>
+                  </div>
+                </div>
+                <div class="gm-field-row">
+                  <label for="gm-speed-slider">Tick Interval: <strong id="gm-speed-label">4000 ms</strong></label>
+                  <input id="gm-speed-slider" type="range" min="100" max="30000" step="100" value="4000" />
+                  <div class="gm-preset-row">
+                    <button type="button" class="chip" data-gm-ms="250">250ms</button>
+                    <button type="button" class="chip" data-gm-ms="1000">1s</button>
+                    <button type="button" class="chip" data-gm-ms="4000">4s</button>
+                    <button type="button" class="chip" data-gm-ms="10000">10s</button>
+                    <button type="button" class="chip" data-gm-ms="30000">30s</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gm-section">
+                <div class="gm-sec-title">INJECT WEATHER / CRISIS / ORDER</div>
+                <div class="gm-field-row">
+                  <label for="gm-inject-kind">Injection Kind</label>
+                  <select id="gm-inject-kind" class="tselect">
+                    <option value="glass_storm">Glass Storm (Weather)</option>
+                    <option value="unrest_spike">Unrest Spike (Crisis)</option>
+                    <option value="forged_rumor">Forged Rumor (Epistemic)</option>
+                    <option value="forged_courier">Forged Courier (Diplomatic)</option>
+                    <option value="custom_order">Custom GM Event / Order</option>
+                  </select>
+                </div>
+                <div class="gm-field-row">
+                  <label for="gm-inject-region">Target Region</label>
+                  <select id="gm-inject-region" class="tselect"></select>
+                </div>
+                <div class="gm-field-row hidden" id="gm-courier-actors-row">
+                  <label>Claimed Sender → Recipient</label>
+                  <div class="gm-inline-input">
+                    <select id="gm-inject-from" class="tselect"></select>
+                    <span class="muted">→</span>
+                    <select id="gm-inject-to" class="tselect"></select>
+                  </div>
+                </div>
+                <div class="gm-field-row">
+                  <label for="gm-inject-text">Directive / Rumor / Note</label>
+                  <textarea id="gm-inject-text" class="ttextarea" rows="2" placeholder="Optional dispatch text, crisis note, or directive…"></textarea>
+                </div>
+                <button type="button" id="gm-btn-inject" class="tbtn tbtn-crimson gm-full-btn">⚡ EXECUTE GM INJECTION</button>
+              </div>
+
+              <div class="gm-section">
+                <div class="gm-sec-title">TELEMETRY EXPORT</div>
+                <div class="gm-btn-row">
+                  <button type="button" id="gm-btn-export-json" class="tbtn tbtn-cyan gm-full-btn">⬇ EXPORT TELEMETRY JSON SNAPSHOT</button>
+                </div>
+              </div>
+            </div>
+          </article>
+        </aside>
+      </div>
+    </section>
   </main>
 
+  <!-- ======================== TOWN CITIZEN DRILL-DOWN MODAL ======================== -->
+  <div id="town-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="town-modal-title">
+    <div class="town-modal-sheet">
+      <div class="town-modal-head">
+        <div class="town-head-left">
+          <span class="badge badge-cyan" id="town-modal-id">e0</span>
+          <h2 id="town-modal-title" class="town-modal-title">TOWN DRILL-DOWN</h2>
+          <span class="town-head-meta" id="town-modal-meta">—</span>
+        </div>
+        <div class="town-head-actions">
+          <input id="town-citizen-search" class="tinput" type="text" placeholder="Filter citizen / vocation / skill…" autocomplete="off" />
+          <button type="button" id="btn-town-refresh" class="tbtn">↻</button>
+          <button type="button" id="btn-town-close" class="tbtn">✕ CLOSE</button>
+        </div>
+      </div>
+      <div class="town-kpi-bar" id="town-kpi-bar"></div>
+      <div class="town-modal-body">
+        <div class="table-wrap town-citizens-wrap" id="tbl-town-citizens"></div>
+        <div class="town-citizen-detail hidden" id="town-citizen-detail"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================== TOAST ======================== -->
+  <div class="gm-toast hidden" id="gm-toast" role="status"></div>
+
+  <!-- ======================== VALLEY CHRONICLE STORYBOOK MODAL (web/tale.js) ======================== -->
   <div id="tale-modal" class="modal-backdrop tale-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="tale-modal-title">
     <div class="tale-modal-sheet">
       <div class="tale-modal-head">
@@ -272,7 +666,7 @@
         </div>
         <div class="tale-head-actions">
           <button type="button" id="btn-tale-refresh" class="tbtn" title="Refresh chronicle data">[↻ REFRESH]</button>
-          <button type="button" id="btn-tale-export" class="tbtn accent" title="Download a 100% self-contained offline HTML chronicle">[⬇ EXPORT STANDALONE HTML]</button>
+          <button type="button" id="btn-tale-export" class="tbtn tbtn-cyan" title="Download a 100% self-contained offline HTML chronicle">[⬇ EXPORT STANDALONE HTML]</button>
           <button type="button" id="btn-tale-close" class="tbtn" title="Close Storybook [Esc]">[✕ CLOSE]</button>
         </div>
       </div>
@@ -291,6 +685,7 @@
     </div>
   </div>
 
+  <!-- ======================== CTRL+K WORLD FINDER MODAL (web/finder.js) ======================== -->
   <div id="finder-modal" class="modal-backdrop finder-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="finder-modal-title">
     <div class="finder-sheet">
       <div class="finder-head">
@@ -319,50 +714,6 @@
       </div>
       <div class="finder-status" id="finder-status">Searching 256×256 world…</div>
       <div class="finder-results" id="finder-results" role="listbox" aria-label="Search Results"></div>
-    </div>
-  </div>
-
-  <div id="lang-library-modal" class="modal-overlay" role="dialog" aria-modal="true" aria-labelledby="lang-library-title" hidden>
-    <div class="lang-modal-sheet">
-      <div class="lang-modal-head">
-        <div class="lang-head-left">
-          <span class="lang-seal-glyph">📚</span>
-          <h2 id="lang-library-title" class="lang-modal-title">SILTLANG PROGRAM LIBRARY · CROSS-CIV &amp; EXPERIMENTS</h2>
-        </div>
-        <button type="button" id="btn-lang-close" class="tbtn" title="Close SiltLang Program Library [Esc]">[✕ CLOSE]</button>
-      </div>
-      <div class="lang-toolbar">
-        <div class="lang-toolbar-row">
-          <div class="lang-scope-group" role="group" aria-label="Library Scope">
-            <button type="button" id="btn-lang-scope-global" class="chip active" data-lang-scope="global">[ALL EXPERIMENTS]</button>
-            <button type="button" id="btn-lang-scope-world" class="chip" data-lang-scope="world">[THIS WORLD]</button>
-          </div>
-          <span class="tsep">│</span>
-          <div class="lang-kind-chips" id="lang-kind-chips" role="group" aria-label="Program Kind Filter">
-            <button type="button" class="chip active" data-lang-kind="">[ALL]</button>
-            <button type="button" class="chip" data-lang-kind="fsm">[FSM AUTOMATA]</button>
-            <button type="button" class="chip" data-lang-kind="policy">[POLICIES]</button>
-            <button type="button" class="chip" data-lang-kind="exec">[EXEC BATCHES]</button>
-            <button type="button" class="chip lang-err-toggle" data-lang-errors="true">[ERRORS ONLY]</button>
-          </div>
-        </div>
-        <div class="lang-toolbar-row lang-filter-controls">
-          <label class="inline-ctrl">
-            <span>MODEL</span>
-            <select id="lang-model-filter">
-              <option value="">All Models</option>
-            </select>
-          </label>
-          <input id="lang-search-input" class="lang-search-input" type="text" placeholder="Filter by source, actor, world, verb, collection, or error…" autocomplete="off" spellcheck="false" />
-          <button type="button" id="btn-lang-refresh" class="tbtn accent" title="Refresh SiltLang program archive">[↻ REFRESH]</button>
-        </div>
-      </div>
-      <div id="lang-analytics" class="lang-analytics">
-        <div class="empty-hint">Loading SiltLang cross-civ telemetry…</div>
-      </div>
-      <div id="lang-program-list" class="lang-program-list">
-        <div class="empty-hint">Awaiting recorded SiltLang programs…</div>
-      </div>
     </div>
   </div>
 

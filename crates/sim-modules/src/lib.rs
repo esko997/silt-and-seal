@@ -5903,8 +5903,8 @@ mod tests {
             );
         }
         assert!(
-            engine.world.global_conservation.sunk_consumed >= sunk_before + 18,
-            "expected physical Tools + Timber consumed in sunk_consumed"
+            engine.world.global_conservation.sunk_consumed >= sunk_before + 9,
+            "expected physical Tools + Timber (3x [1 Tools + 2 Timber]) consumed in sunk_consumed"
         );
         assert!(
             engine.bus.history.iter().any(|e| {

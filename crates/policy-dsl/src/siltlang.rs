@@ -1526,6 +1526,8 @@ impl SiltParser {
                     | "prospect"
                     | "claim_seam"
                     | "claim_land"
+                    | "renounce_claim"
+                    | "cede_claim"
                     | "land_rights"
                     | "found_city"
                     | "found_fob"
@@ -1671,13 +1673,13 @@ impl SiltParser {
         self.expect(Tok::At, "'@' collection prefix")?;
         let col_tok = self.peek().clone();
         let tag = self.expect_ident(
-            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, fsm, bio, seam, herd, work, skill, tech, grid, ideol, levy, supply, scout, contact, goods, clearing, futures, convoy, land, pioneer, river, credit, house)",
+            "collection tag (r, s, e, c, a, k, o, t, arc, p, m, cur, d, policy, fsm, bio, seam, herd, work, skill, mastery, tech, grid, ideol, levy, supply, scout, contact, goods, clearing, futures, convoy, land, dispute, pioneer, river, credit, house)",
         )?;
         let Some(collection) = Collection::from_tag(&tag) else {
             return Err(SiltParseError {
                 col: col_tok.col,
                 message: format!(
-                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @fsm, @bio, @seam, @herd, @work, @skill, @tech, @grid, @ideol, @levy, @supply, @scout, @contact, @goods, @clearing, @futures, @convoy, @land, @pioneer, @river, @credit, @house)"
+                    "unknown collection '@{tag}' (valid: @r, @s, @e, @c, @a, @k, @o, @t, @arc, @p, @m, @cur, @d, @policy, @fsm, @bio, @seam, @herd, @work, @skill, @mastery, @tech, @grid, @ideol, @levy, @supply, @scout, @contact, @goods, @clearing, @futures, @convoy, @land, @dispute, @pioneer, @river, @credit, @house)"
                 ),
             });
         };
