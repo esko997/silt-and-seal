@@ -779,6 +779,7 @@ class BroadcastStage3D {
     this._setupWeatherParticles();
     this._setupMicroNoiseTexture();
     this._setupPointerControls();
+    this._setupPostFX();
 
     // Raycaster for PiP frustum & click interactions
     this.raycaster = new THREE.Raycaster();
@@ -1148,6 +1149,165 @@ class BroadcastStage3D {
     }, { passive: false });
   }
 
+  _setupPostFX() {
+    this.postFXEnabled = true;
+    this.postFXReady = false;
+    this.postTarget = null;
+    this.postScene = null;
+    this.postCamera = null;
+    this.postMaterial = null;
+
+    try {
+      const pr = this.renderer.getPixelRatio();
+      const rtW = Math.max(1, Math.floor(window.innerWidth * pr));
+      const rtH = Math.max(1, Math.floor(window.innerHeight * pr));
+      const isWebGL2 = Boolean(this.renderer.capabilities?.isWebGL2);
+      const hasHalfFloatRT = isWebGL2
+        ? Boolean(
+            this.renderer.extensions?.has("EXT_color_buffer_float") ||
+            this.renderer.extensions?.has("EXT_color_buffer_half_float")
+          )
+        : Boolean(this.renderer.extensions?.has("EXT_color_buffer_half_float"));
+
+      this.postTarget = new THREE.WebGLRenderTarget(rtW, rtH, {
+        minFilter: THREE.LinearFilter,
+        magFilter: THREE.LinearFilter,
+        format: THREE.RGBAFormat,
+        type: hasHalfFloatRT ? THREE.HalfFloatType : THREE.UnsignedByteType,
+        depthBuffer: true,
+        stencilBuffer: false,
+      });
+
+      this.postScene = new THREE.Scene();
+      this.postCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+      this.postMaterial = new THREE.ShaderMaterial({
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: true,
+        uniforms: {
+          tDiffuse: { value: this.postTarget.texture },
+          uResolution: { value: new THREE.Vector2(rtW, rtH) },
+          uFocusY: { value: 0.48 },
+          uFocusBand: { value: 0.14 },
+          uBlurMaxPx: { value: 4.0 },
+          uBloomThreshold: { value: 0.78 },
+          uBloomIntensity: { value: 0.28 },
+          uSaturation: { value: 1.12 },
+          uVignette: { value: 0.22 },
+        },
+        vertexShader: /* glsl */ `
+          varying vec2 vUv;
+          void main() {
+            vUv = uv;
+            gl_Position = vec4(position.xy, 0.0, 1.0);
+          }
+        `,
+        fragmentShader: /* glsl */ `
+          uniform sampler2D tDiffuse;
+          uniform vec2 uResolution;
+          uniform float uFocusY;
+          uniform float uFocusBand;
+          uniform float uBlurMaxPx;
+          uniform float uBloomThreshold;
+          uniform float uBloomIntensity;
+          uniform float uSaturation;
+          uniform float uVignette;
+          varying vec2 vUv;
+
+          float perceivedLuma(vec3 linCol) {
+            vec3 s = sqrt(max(linCol, vec3(0.0)));
+            return dot(s, vec3(0.2126, 0.7152, 0.0722));
+          }
+
+          vec3 extractBloom(vec3 col) {
+            float luma = perceivedLuma(col);
+            float mask = smoothstep(uBloomThreshold, uBloomThreshold + 0.24, luma);
+            vec3 warmCol = mix(col, col * vec3(1.16, 0.99, 0.82), 0.52);
+            return warmCol * mask;
+          }
+
+          void main() {
+            vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+            float distY = abs(vUv.y - uFocusY);
+            float blurAmt = smoothstep(uFocusBand, 0.50, distY);
+            blurAmt = blurAmt * blurAmt;
+
+            vec3 centerCol = texture2D(tDiffuse, vUv).rgb;
+            vec3 col = centerCol;
+
+            // 1. True Tilt-Shift Macro Focus Band (9-tap circular bokeh blur at top/bottom)
+            if (blurAmt > 0.002) {
+              float radiusPx = blurAmt * uBlurMaxPx * clamp(uResolution.y / 900.0, 0.75, 1.85);
+              vec2 r = texel * radiusPx;
+              vec2 rd = r * 0.48;
+              vec3 acc = centerCol * 0.20;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2( r.x,  0.0), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2(-r.x,  0.0), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2( 0.0,  r.y), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2( 0.0, -r.y), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2( rd.x,  rd.y), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2(-rd.x,  rd.y), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2( rd.x, -rd.y), 0.001, 0.999)).rgb * 0.10;
+              acc += texture2D(tDiffuse, clamp(vUv + vec2(-rd.x, -rd.y), 0.001, 0.999)).rgb * 0.10;
+              col = acc;
+            }
+
+            // 2. Subtle Warm Highlight Bloom (hearths, forge fires, dynamo arcs, decree beams)
+            float bloomPx = clamp(uResolution.y * 0.0052, 2.8, 7.5);
+            vec2 b1 = texel * bloomPx;
+            vec2 b2 = texel * (bloomPx * 0.56);
+            vec3 bloom = extractBloom(centerCol) * 0.20;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2( b1.x,  0.0), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2(-b1.x,  0.0), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2( 0.0,  b1.y), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2( 0.0, -b1.y), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2( b2.x,  b2.y), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2(-b2.x,  b2.y), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2( b2.x, -b2.y), 0.001, 0.999)).rgb) * 0.10;
+            bloom += extractBloom(texture2D(tDiffuse, clamp(vUv + vec2(-b2.x, -b2.y), 0.001, 0.999)).rgb) * 0.10;
+            col += bloom * uBloomIntensity;
+
+            gl_FragColor = vec4(col, 1.0);
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+
+            // 3. Macro Diorama Saturation Boost & Subtle Filmic Vignette
+            float outLuma = dot(gl_FragColor.rgb, vec3(0.2126, 0.7152, 0.0722));
+            gl_FragColor.rgb = clamp(mix(vec3(outLuma), gl_FragColor.rgb, uSaturation), 0.0, 1.0);
+
+            vec2 centered = (vUv - 0.5) * vec2(1.12, 1.05);
+            float vig = 1.0 - smoothstep(0.46, 0.92, dot(centered, centered)) * uVignette;
+            gl_FragColor.rgb *= vig;
+          }
+        `,
+      });
+
+      const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this.postMaterial);
+      quad.frustumCulled = false;
+      this.postScene.add(quad);
+      this.postFXReady = true;
+    } catch (err) {
+      console.warn("WebGL Tilt-Shift Post-FX unavailable; falling back to direct render:", err);
+      this.postFXReady = false;
+    }
+
+    this.syncPostFXBodyClass();
+  }
+
+  isPostFXActive() {
+    return Boolean(this.postFXEnabled && this.postFXReady && this.postTarget && this.postMaterial);
+  }
+
+  syncPostFXBodyClass() {
+    document.body.classList.toggle("webgl-fx-on", this.isPostFXActive());
+  }
+
+  setPostFXEnabled(enabled) {
+    this.postFXEnabled = Boolean(enabled);
+    this.syncPostFXBodyClass();
+  }
+
   onResize() {
     const W = window.innerWidth;
     const H = Math.max(1, window.innerHeight);
@@ -1159,6 +1319,15 @@ class BroadcastStage3D {
     this.splitCamRight.aspect = halfAspect;
     this.splitCamRight.updateProjectionMatrix();
     this.renderer.setSize(W, H);
+    if (this.postTarget) {
+      const pr = this.renderer.getPixelRatio();
+      const rtW = Math.max(1, Math.floor(W * pr));
+      const rtH = Math.max(1, Math.floor(H * pr));
+      this.postTarget.setSize(rtW, rtH);
+      if (this.postMaterial) {
+        this.postMaterial.uniforms.uResolution.value.set(rtW, rtH);
+      }
+    }
   }
 
   setSplitView(leftTarget, rightTarget) {
@@ -2102,7 +2271,56 @@ class BroadcastStage3D {
         this.splitView.rightTarget.z + Math.cos(azR) * sHoriz
       );
       this.splitCamRight.lookAt(this.splitView.rightTarget);
+    }
 
+    if (this.isPostFXActive()) {
+      try {
+        const rtW = this.postTarget.width;
+        const rtH = this.postTarget.height;
+        if (this.splitView.active) {
+          const halfRtW = Math.floor(rtW / 2);
+          this.postTarget.scissorTest = true;
+          this.postTarget.viewport.set(0, 0, halfRtW, rtH);
+          this.postTarget.scissor.set(0, 0, halfRtW, rtH);
+          this.renderer.setRenderTarget(this.postTarget);
+          this.renderer.clear();
+          this.renderer.render(this.scene, this.splitCamLeft);
+
+          const prevAutoClear = this.renderer.autoClear;
+          this.renderer.autoClear = false;
+          this.postTarget.viewport.set(halfRtW, 0, rtW - halfRtW, rtH);
+          this.postTarget.scissor.set(halfRtW, 0, rtW - halfRtW, rtH);
+          this.renderer.setRenderTarget(this.postTarget);
+          this.renderer.clearDepth();
+          this.renderer.render(this.scene, this.splitCamRight);
+          this.renderer.autoClear = prevAutoClear;
+          this.postTarget.scissorTest = false;
+        } else {
+          this.postTarget.scissorTest = false;
+          this.postTarget.viewport.set(0, 0, rtW, rtH);
+          this.postTarget.scissor.set(0, 0, rtW, rtH);
+          this.renderer.setRenderTarget(this.postTarget);
+          this.renderer.clear();
+          this.renderer.render(this.scene, this.camera);
+        }
+
+        this.renderer.setRenderTarget(null);
+        this.renderer.setScissorTest(false);
+        this.renderer.setViewport(0, 0, W, H);
+        this.postMaterial.uniforms.tDiffuse.value = this.postTarget.texture;
+        this.postMaterial.uniforms.uResolution.value.set(rtW, rtH);
+        this.renderer.render(this.postScene, this.postCamera);
+        return;
+      } catch (err) {
+        console.warn("WebGL Post-FX pass failed; disabling post-FX and falling back to direct render:", err);
+        this.renderer.autoClear = true;
+        this.renderer.setRenderTarget(null);
+        this.postFXReady = false;
+        this.syncPostFXBodyClass();
+      }
+    }
+
+    if (this.splitView.active) {
       const halfW = Math.floor(W / 2);
       this.renderer.setScissorTest(true);
 
@@ -3066,6 +3284,14 @@ function renderLeaderboard() {
 
   $("world-seed-tag").textContent = `SEED ${state.world.seed ?? "?"}`;
 
+  // Index optional Phase 3 Cliodynamics telemetry by actor_id (graceful when absent)
+  const clioByActor = new Map();
+  if (Array.isArray(state.world.cliodynamics)) {
+    for (const c of state.world.cliodynamics) {
+      if (c && c.actor_id != null) clioByActor.set(normId(c.actor_id), c);
+    }
+  }
+
   el.innerHTML = actors.slice(0, 8).map((a, idx) => {
     const aid = normId(a.id);
     const her = getFactionHeraldry(a);
@@ -3083,6 +3309,31 @@ function renderLeaderboard() {
       statusCls = "thinking"; statusLbl = "THINKING";
     }
 
+    const clio = clioByActor.get(aid);
+    let clioHtml = "";
+    if (clio) {
+      const psiVal = Number(clio.political_stress_index);
+      const psiNum = Number.isFinite(psiVal) ? Math.round(psiVal) : 0;
+      const phaseRaw = String(clio.secular_phase || "expansion").toLowerCase();
+      const phaseLabel = phaseRaw.replace(/_/g, " ").toUpperCase();
+      let psiTone = "calm";
+      if (phaseRaw.includes("crisis") || phaseRaw.includes("collapse") || psiNum >= 65) {
+        psiTone = "crisis";
+      } else if (phaseRaw.includes("stagflation") || psiNum >= 45) {
+        psiTone = "stagflation";
+      } else if (phaseRaw.includes("depress") || psiNum >= 25) {
+        psiTone = "warn";
+      }
+      const eorStr = Number.isFinite(Number(clio.elite_overproduction_ratio))
+        ? `${Number(clio.elite_overproduction_ratio).toFixed(2)}x`
+        : "—";
+      const ceStr = clio.counter_elites != null ? String(clio.counter_elites) : "0";
+      clioHtml = `
+          <div class="lb-clio-row">
+            <span class="psi-badge psi-${psiTone}" title="Political Stress Index (Turchin SDT) · EOR ${esc(eorStr)} · Counter-Elites ${esc(ceStr)}">PSI ${psiNum} · ${esc(phaseLabel)}</span>
+          </div>`;
+    }
+
     return `
       <div class="lb-row ${statusCls === "thinking" ? "thinking" : ""} ${statusCls === "fallen" ? "fallen" : ""}"
            style="border-left-color:${esc(her.primary)}"
@@ -3097,7 +3348,7 @@ function renderLeaderboard() {
             <span>🏛 ${a.region_count ?? 0}</span>
             <span>👥 ${pop}</span>
             <span>🪙 ${fmtCompact(cur.treasury_coin ?? 0)}</span>
-          </div>
+          </div>${clioHtml}
         </div>
         <div class="lb-status-col">
           <span class="lb-fx">${esc(cur.code || "FX")} ${(cur.fx_vs_salvage ?? 1).toFixed(2)}</span>
@@ -4216,6 +4467,7 @@ function renderLiveMindsDrawer() {
   }
 
   const crises = state.world.crises || [];
+  const allDossiers = Array.isArray(state.world.rival_dossiers) ? state.world.rival_dossiers : [];
   const cardsHtml = [];
 
   for (const a of actors) {
@@ -4253,6 +4505,30 @@ function renderLiveMindsDrawer() {
     const resErr = resTxt.startsWith("[ERR]") || resTxt.includes("rc=1");
     const cap = state.capitalByActor.get(aid);
 
+    // Phase 3: CoALA Theory-of-Mind rival trust chips (omitted cleanly when absent)
+    const actorDossiers = allDossiers.filter((d) => d && normId(d.owner_actor) === aid);
+    let tomChipsHtml = "";
+    if (actorDossiers.length > 0) {
+      const chips = actorDossiers.slice(0, 4).map((d) => {
+        const rivalActor = state.actorMap.get(normId(d.rival_actor));
+        const rivalName = d.rival_name || rivalActor?.name || `Actor ${d.rival_actor ?? "?"}`;
+        const trust = Number(d.trust_score ?? 0);
+        const trustNum = Number.isFinite(trust) ? trust : 0;
+        const trustStr = `${trustNum >= 0 ? "+" : ""}${trustNum.toFixed(2)}`;
+        const kept = Number(d.promises_kept ?? 0);
+        const broken = Number(d.promises_broken ?? 0);
+        const lies = Number(d.suspected_lies ?? 0);
+        const toneCls = trustNum >= 0.25 ? "tom-pos" : trustNum <= -0.25 ? "tom-neg" : "tom-mid";
+        const needsStr = Array.isArray(d.inferred_needs) && d.inferred_needs.length
+          ? `Needs: ${d.inferred_needs.join(", ")}`
+          : "";
+        const hypStr = d.strategic_hypothesis ? `Hypothesis: ${d.strategic_hypothesis}` : "";
+        const tip = [hypStr, needsStr, lies > 0 ? `Suspected lies: ${lies}` : ""].filter(Boolean).join(" · ");
+        return `<span class="mind-tom-chip ${toneCls}" title="${esc(tip || `ToM dossier vs ${rivalName}`)}">ToM vs ${esc(rivalName)}: ${esc(trustStr)} · Kept ${kept} / Broken ${broken}${lies > 0 ? ` · ⚠ ${lies}L` : ""}</span>`;
+      });
+      tomChipsHtml = `<div class="mind-tom-row">${chips.join("")}</div>`;
+    }
+
     cardsHtml.push(`
       <article class="mind-card ${isLive ? "is-live" : ""}">
         <div class="mind-card-head">
@@ -4265,6 +4541,7 @@ function renderLiveMindsDrawer() {
         </div>
         ${deception ? `<div class="mind-deception-alert">⚠ BLINDED BY LIE: ${esc(shortText(deception.summary, 120))}</div>` : ""}
         <div class="mind-stream-box" data-aid="${esc(aid)}">${linkifyMindEntities(displayReasoning)}${st === "thinking" ? '<span class="mind-cursor"></span>' : ""}</div>
+        ${tomChipsHtml}
         ${
           cmdTxt
             ? `<div class="mind-cmd-strip">&gt; ${esc(shortText(cmdTxt, 150))}${
@@ -5260,6 +5537,19 @@ function updateAudioButton() {
   btn.classList.toggle("audio-on", on);
 }
 
+function updatePostFXButton() {
+  const btn = $("btn-post-fx");
+  if (!btn) return;
+  const active = stage.isPostFXActive();
+  btn.classList.toggle("active", active);
+  btn.textContent = active ? "📷 FX" : "📷 FX: OFF";
+}
+
+$("btn-post-fx")?.addEventListener("click", () => {
+  stage.setPostFXEnabled(!stage.postFXEnabled);
+  updatePostFXButton();
+});
+
 $("btn-director")?.addEventListener("click", () => {
   director.setAuto(!director.auto);
   if (director.auto) {
@@ -5351,6 +5641,9 @@ window.addEventListener("keydown", async (e) => {
     $("btn-mode")?.click();
   } else if (k === "e") {
     cycleEpistemicLens();
+  } else if (k === "f") {
+    stage.setPostFXEnabled(!stage.postFXEnabled);
+    updatePostFXButton();
   } else if (k === "t") {
     toggleLiveMindsDrawer();
   } else if (k === "escape") {
@@ -5377,6 +5670,7 @@ window.addEventListener("keydown", async (e) => {
 });
 
 // Boot sequence
+updatePostFXButton();
 renderPollBar();
 if (AUTO_MINDS) {
   toggleLiveMindsDrawer(true);

@@ -134,10 +134,21 @@ function getPropTexture(kind) {
   });
 }
 
-function getWorkplaceTexture(kind, primaryHex = "#d99238", litWindows = false) {
+function getWorkplaceTexture(kind, primaryHex = "#d99238", litWindows = false, animFrame = 0) {
   const k = String(kind || "cottage").toLowerCase();
   const winCol = litWindows ? "#ffe07d" : "#27303c";
-  const key = `wp:${k}:${primaryHex}:${litWindows ? 1 : 0}`;
+  const isAnimKind =
+    k.includes("foundry") ||
+    k.includes("kiln") ||
+    k.includes("smelt") ||
+    k.includes("watermill") ||
+    k.includes("pump") ||
+    k.includes("sluice") ||
+    k.includes("dynamo") ||
+    k.includes("boiler") ||
+    k.includes("power");
+  const frame = isAnimKind && animFrame ? 1 : 0;
+  const key = `wp:${k}:${primaryHex}:${litWindows ? 1 : 0}:${frame}`;
   return getCachedTex(key, 24, (ctx) => {
     // Ground contact shadow
     px(ctx, 2, 21, 20, 3, "rgba(0,0,0,0.42)");
@@ -153,15 +164,29 @@ function getWorkplaceTexture(kind, primaryHex = "#d99238", litWindows = false) {
       px(ctx, 6, 13, 3, 3, "#ff9e44");
       px(ctx, 15, 13, 3, 3, winCol);
     } else if (k.includes("foundry") || k.includes("kiln") || k.includes("smelt")) {
-      // Heavy industrial brick furnace + tall smokestack + molten orange hearth
+      // Heavy industrial brick furnace + tall smokestack + animated flickering molten hearth
       px(ctx, 15, 2, 4, 11, "#3d4048");
       px(ctx, 14, 2, 6, 2, "#25282e");
+      if (frame === 1) {
+        // Chimney mouth ember glint
+        px(ctx, 16, 1, 2, 1, "#ff9b42");
+      }
       px(ctx, 3, 10, 17, 11, "#5c5350");
       px(ctx, 4, 8, 14, 3, "#3c3736");
       px(ctx, 6, 14, 6, 6, "#2a1610");
-      px(ctx, 7, 15, 4, 4, "#ff6b1a");
-      px(ctx, 8, 16, 2, 2, "#ffd166");
-      px(ctx, 14, 14, 3, 3, "#ff9b42");
+      if (frame === 0) {
+        px(ctx, 7, 15, 4, 4, "#ff6b1a");
+        px(ctx, 8, 16, 2, 2, "#ffd166");
+        px(ctx, 14, 14, 3, 3, "#ff9b42");
+      } else {
+        // Flickering leaping forge flame + white-hot core + glowing forge spark
+        px(ctx, 7, 14, 4, 5, "#ff5514");
+        px(ctx, 8, 15, 3, 4, "#ffbe3b");
+        px(ctx, 8, 16, 2, 2, "#fff5b8");
+        px(ctx, 10, 13, 1, 1, "#ffe066");
+        px(ctx, 14, 14, 3, 3, "#ffbe55");
+        px(ctx, 15, 15, 1, 1, "#fff2b2");
+      }
     } else if (k.includes("mine") || k.includes("quarry")) {
       // Timber A-frame shaft headframe + dark tunnel + ore pile
       px(ctx, 4, 12, 16, 9, "#695d54");
@@ -186,24 +211,50 @@ function getWorkplaceTexture(kind, primaryHex = "#d99238", litWindows = false) {
       px(ctx, 8, 5, 8, 2, "#ba5a40");
       px(ctx, 10, 12, 3, 4, "#4f2d18");
     } else if (k.includes("watermill") || k.includes("pump") || k.includes("sluice")) {
-      // Timber millhouse + spinning teal/wooden waterwheel
+      // Timber millhouse + 2-frame spinning teal/wooden waterwheel
       px(ctx, 5, 9, 12, 12, "#bda98b");
       px(ctx, 4, 7, 14, 3, "#49697a");
       px(ctx, 6, 5, 10, 2, "#5f8599");
-      // Waterwheel on right side
+      // Waterwheel rim on right side
       px(ctx, 16, 11, 5, 8, "#6e4728");
       px(ctx, 17, 12, 3, 6, "#3c8ea3");
-      px(ctx, 18, 14, 1, 2, "#c8f4ff");
+      if (frame === 0) {
+        // Cardinal (+) paddles + upper spray
+        px(ctx, 18, 11, 1, 8, "#8c5c34");
+        px(ctx, 16, 14, 5, 2, "#8c5c34");
+        px(ctx, 18, 14, 1, 2, "#c8f4ff");
+        px(ctx, 16, 19, 4, 1, "#7dd3fc");
+      } else {
+        // Rotated (x) diagonal paddles + lower foam splash
+        px(ctx, 16, 12, 2, 2, "#9c693e");
+        px(ctx, 19, 12, 2, 2, "#9c693e");
+        px(ctx, 16, 16, 2, 2, "#9c693e");
+        px(ctx, 19, 16, 2, 2, "#9c693e");
+        px(ctx, 18, 14, 1, 2, "#ffffff");
+        px(ctx, 15, 19, 6, 2, "#52b6cf");
+        px(ctx, 17, 19, 2, 1, "#e0fbff");
+      }
       px(ctx, 8, 13, 3, 3, winCol);
     } else if (k.includes("dynamo") || k.includes("boiler") || k.includes("power")) {
-      // Copper coil tower + glowing cyan capacitor orb
+      // Copper coil tower + 2-frame crackling cyan capacitor orb
       px(ctx, 4, 11, 16, 10, "#4b5563");
       px(ctx, 6, 8, 12, 4, "#b46a3c");
       px(ctx, 10, 3, 4, 7, "#d98245");
-      px(ctx, 10, 2, 4, 3, "#6cfaff");
-      px(ctx, 11, 3, 2, 1, "#ffffff");
-      px(ctx, 7, 14, 3, 3, "#6cfaff");
-      px(ctx, 14, 14, 3, 3, "#6cfaff");
+      if (frame === 0) {
+        px(ctx, 10, 2, 4, 3, "#6cfaff");
+        px(ctx, 11, 3, 2, 1, "#ffffff");
+        px(ctx, 7, 14, 3, 3, "#6cfaff");
+        px(ctx, 14, 14, 3, 3, "#4ad8e8");
+      } else {
+        // Crackling cyan electric corona + alternating surge windows
+        px(ctx, 9, 1, 6, 4, "#6cfaff");
+        px(ctx, 10, 2, 4, 2, "#ffffff");
+        px(ctx, 8, 3, 1, 2, "#b8fbff");
+        px(ctx, 15, 2, 1, 2, "#b8fbff");
+        px(ctx, 7, 14, 3, 3, "#38bdf8");
+        px(ctx, 14, 14, 3, 3, "#a5f3fc");
+        px(ctx, 15, 15, 1, 1, "#ffffff");
+      }
     } else if (k.includes("scribe") || k.includes("archive") || k.includes("apothecary")) {
       // Turquoise/slate domed scholar hall
       px(ctx, 5, 10, 14, 11, "#cfd4d8");
@@ -347,6 +398,16 @@ function getWarmGlowTexture(rgbStr = "255, 196, 92") {
   });
 }
 
+function getSnowflakeTexture() {
+  return getCachedTex("vfx:snowflake", 12, (ctx) => {
+    // Crisp soft-edged pixel snowflake crystal
+    px(ctx, 5, 1, 2, 10, "rgba(232, 246, 255, 0.85)");
+    px(ctx, 1, 5, 10, 2, "rgba(232, 246, 255, 0.85)");
+    px(ctx, 3, 3, 6, 6, "rgba(215, 240, 255, 0.45)");
+    px(ctx, 5, 5, 2, 2, "#ffffff");
+  });
+}
+
 function getTownApronTexture() {
   return getCachedTex("ground:apron", 64, (ctx) => {
     // Radial warm sandstone plaza fading into terraced patchwork farmland
@@ -476,6 +537,8 @@ export class LivingWorldLayer {
     this.thinkingHalos = new Map();  // actorId -> { outerRing, innerRing, wx, wy, wz, active }
     this.stallBadges = [];           // { sprite, baseY, phase }
     this.glowSprites = [];           // { sprite, baseOpacity, baseScale, phase }
+    this.animatedWorkplaces = [];    // { sprite, frames: [tex0, tex1], offset, lastFrame }
+    this.swayingFoliage = [];        // { mesh, kind, items: [{ wx, wy, wz, sc, c, s, phase }] }
     this.dayGlowFactor = 0.25;       // 0.12 midday -> 0.85 twilight/dusk
 
     // World-space floating diegetic action popups (DOM projected)
@@ -488,6 +551,67 @@ export class LivingWorldLayer {
     this.propGeo = createCrossedQuadGeometry(1.5, 1.85);
     this.tallPropGeo = createCrossedQuadGeometry(1.8, 2.5);
     this.lowPropGeo = createCrossedQuadGeometry(1.4, 1.15);
+
+    // Phase 3: Visible seasonal rain streaks (SporeRains) & drifting snowflakes (StaticCold) in vfxGroup
+    this._setupSeasonWeatherDrama();
+  }
+
+  _setupSeasonWeatherDrama() {
+    // 1. Slanted falling rain streaks for SporeRains (1 draw call, wrapped around camera target)
+    const rainCount = 160;
+    const rainPos = new Float32Array(rainCount * 6);
+    this.rainData = [];
+    for (let i = 0; i < rainCount; i++) {
+      this.rainData.push({
+        rx: (Math.random() - 0.5) * 86,
+        ry: Math.random() * 28,
+        rz: (Math.random() - 0.5) * 86,
+        speed: 17 + Math.random() * 8,
+        len: 0.95 + Math.random() * 0.65,
+      });
+    }
+    const rainGeo = new THREE.BufferGeometry();
+    rainGeo.setAttribute("position", new THREE.BufferAttribute(rainPos, 3));
+    const rainMat = new THREE.LineBasicMaterial({
+      color: 0xa6eee2,
+      transparent: true,
+      opacity: 0.44,
+      depthWrite: false,
+    });
+    this.rainLines = new THREE.LineSegments(rainGeo, rainMat);
+    this.rainLines.frustumCulled = false;
+    this.rainLines.visible = false;
+    this.vfxGroup.add(this.rainLines);
+
+    // 2. Soft drifting snowflakes for StaticCold (1 draw call, wrapped around camera target)
+    const snowCount = 160;
+    const snowPos = new Float32Array(snowCount * 3);
+    this.snowData = [];
+    for (let i = 0; i < snowCount; i++) {
+      this.snowData.push({
+        rx: (Math.random() - 0.5) * 86,
+        ry: Math.random() * 26,
+        rz: (Math.random() - 0.5) * 86,
+        speed: 2.2 + Math.random() * 1.8,
+        phase: Math.random() * Math.PI * 2,
+        drift: 1.1 + Math.random() * 1.2,
+      });
+    }
+    const snowGeo = new THREE.BufferGeometry();
+    snowGeo.setAttribute("position", new THREE.BufferAttribute(snowPos, 3));
+    const snowMat = new THREE.PointsMaterial({
+      color: 0xe6f5ff,
+      map: getSnowflakeTexture(),
+      size: 0.72,
+      transparent: true,
+      opacity: 0.76,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.snowPoints = new THREE.Points(snowGeo, snowMat);
+    this.snowPoints.frustumCulled = false;
+    this.snowPoints.visible = false;
+    this.vfxGroup.add(this.snowPoints);
   }
 
   _clearGroup(group) {
@@ -514,6 +638,7 @@ export class LivingWorldLayer {
     this.envBuiltSig = sig;
 
     this._clearGroup(this.envGroup);
+    this.swayingFoliage = [];
 
     const settlements = ov.settlements || [];
     const seams = ov.seams || [];
@@ -663,18 +788,33 @@ export class LivingWorldLayer {
       mesh.castShadow = kind === "pine" || kind === "broadleaf" || kind === "crag" || kind === "ruin_pillar";
       mesh.receiveShadow = true;
 
+      const swayItems = kind === "grain" || kind === "reed" ? [] : null;
       for (let i = 0; i < list.length; i++) {
         const [tx, ty, sc, rotY] = list[i];
         const [wx, wz] = this.stage.tileToWorld(tx, ty);
-        const wy = Math.max(WATER_LEVEL + 0.08, this.stage.sampleHeight(tx, ty));
-        dummy.position.set(wx, wy - 0.08, wz);
+        const wy = Math.max(WATER_LEVEL + 0.08, this.stage.sampleHeight(tx, ty)) - 0.08;
+        dummy.position.set(wx, wy, wz);
         dummy.rotation.set(0, rotY, 0);
         dummy.scale.set(sc, sc, sc);
         dummy.updateMatrix();
         mesh.setMatrixAt(i, dummy.matrix);
+        if (swayItems) {
+          swayItems.push({
+            wx,
+            wy,
+            wz,
+            sc,
+            c: Math.cos(rotY) * sc,
+            s: Math.sin(rotY) * sc,
+            phase: hash2(Math.round(tx * 10), Math.round(ty * 10), 73) * Math.PI * 2,
+          });
+        }
       }
       mesh.instanceMatrix.needsUpdate = true;
       this.envGroup.add(mesh);
+      if (swayItems && swayItems.length > 0) {
+        this.swayingFoliage.push({ mesh, kind, items: swayItems });
+      }
     }
   }
 
@@ -696,6 +836,7 @@ export class LivingWorldLayer {
     this.smokeEmitters = [];
     this.stallBadges = [];
     this.glowSprites = [];
+    this.animatedWorkplaces = [];
 
     // Index stalled/striking workplaces from economy.workplaces_summary
     const wpStatusById = new Map();
@@ -793,13 +934,33 @@ export class LivingWorldLayer {
         const wy = Math.max(WATER_LEVEL + 0.2, this.stage.sampleHeight(bx, by));
         const kindStr = String(wp.kind || wp.kind_label || "workshop").toLowerCase();
 
-        const tex = getWorkplaceTexture(kindStr, her.primary, litWindows);
+        const isAnimWp =
+          kindStr.includes("watermill") ||
+          kindStr.includes("pump") ||
+          kindStr.includes("sluice") ||
+          kindStr.includes("foundry") ||
+          kindStr.includes("kiln") ||
+          kindStr.includes("smelt") ||
+          kindStr.includes("dynamo") ||
+          kindStr.includes("boiler") ||
+          kindStr.includes("power");
+        const tex = getWorkplaceTexture(kindStr, her.primary, litWindows, 0);
         const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
         const sp = new THREE.Sprite(mat);
         const sc = kindStr.includes("foundry") || kindStr.includes("dynamo") || kindStr.includes("scribe") ? 2.05 : 1.78;
         sp.scale.set(sc, sc, 1);
         sp.position.set(wx, wy + sc * 0.44, wz);
         this.townGroup.add(sp);
+
+        if (isAnimWp) {
+          const texAlt = getWorkplaceTexture(kindStr, her.primary, litWindows, 1);
+          this.animatedWorkplaces.push({
+            sprite: sp,
+            frames: [tex, texAlt],
+            offset: wi & 1,
+            lastFrame: 0,
+          });
+        }
 
         // Chimney smoke emitters & twilight forge/dynamo glows!
         if (
@@ -1222,6 +1383,131 @@ export class LivingWorldLayer {
   // E. 60fps Animation Tick (Smoke, Citizens, Herds, Scout Rings, AI Halos)
   // -------------------------------------------------------------------------
   update(dt, elapsed, nowMs) {
+    const seasonKey = this.stage.currentSeasonKey || "dry";
+
+    // 0a. Frame-animated HD-2D workplace sprites (~3.5 Hz: turning waterwheels, crackling forges & dynamos)
+    if (this.animatedWorkplaces.length > 0) {
+      const animTick = Math.floor(elapsed * 3.5);
+      for (const aw of this.animatedWorkplaces) {
+        const fIdx = (animTick + aw.offset) & 1;
+        if (fIdx !== aw.lastFrame) {
+          aw.lastFrame = fIdx;
+          aw.sprite.material.map = aw.frames[fIdx];
+          aw.sprite.material.needsUpdate = true;
+        }
+      }
+    }
+
+    // 0b. Wind-kissed foliage micro-sway for grain & reeds (root-anchored shear scaled by season)
+    if (this.swayingFoliage.length > 0) {
+      let speedMult = 1.0;
+      let ampMult = 1.0;
+      let windBias = 0.005;
+      if (seasonKey === "alkali_wind") {
+        speedMult = 1.9;
+        ampMult = 2.4;
+        windBias = 0.048;
+      } else if (seasonKey === "spore_rains") {
+        speedMult = 1.3;
+        ampMult = 1.45;
+        windBias = 0.018;
+      } else if (seasonKey === "static_cold") {
+        speedMult = 0.95;
+        ampMult = 0.88;
+        windBias = 0.01;
+      }
+      const wBase = elapsed * 2.2 * speedMult;
+      const wCross = elapsed * 1.55 * speedMult;
+      for (const grp of this.swayingFoliage) {
+        const arr = grp.mesh.instanceMatrix.array;
+        const items = grp.items;
+        const reedBoost = grp.kind === "reed" ? 1.18 : 1.0;
+        const amp = 0.035 * ampMult * reedBoost;
+        for (let i = 0; i < items.length; i++) {
+          const it = items[i];
+          const sx = Math.sin(wBase + it.phase) * amp + windBias;
+          const sz = Math.cos(wCross + it.phase * 1.3) * (amp * 0.45) + windBias * 0.35;
+          const off = i * 16;
+          arr[off + 0] = it.c;
+          arr[off + 1] = 0;
+          arr[off + 2] = -it.s;
+          arr[off + 3] = 0;
+          arr[off + 4] = sx * it.sc;
+          arr[off + 5] = it.sc;
+          arr[off + 6] = sz * it.sc;
+          arr[off + 7] = 0;
+          arr[off + 8] = it.s;
+          arr[off + 9] = 0;
+          arr[off + 10] = it.c;
+          arr[off + 11] = 0;
+          arr[off + 12] = it.wx;
+          arr[off + 13] = it.wy;
+          arr[off + 14] = it.wz;
+          arr[off + 15] = 1;
+        }
+        grp.mesh.instanceMatrix.needsUpdate = true;
+      }
+    }
+
+    // 0c. Visible Season Weather Drama: falling rain streaks (SporeRains) & drifting snowflakes (StaticCold)
+    const camTarget = this.stage.cam?.target;
+    const anchorX = camTarget ? camTarget.x : 0;
+    const anchorZ = camTarget ? camTarget.z : 0;
+    const isRain = seasonKey === "spore_rains";
+    const isSnow = seasonKey === "static_cold";
+
+    if (this.rainLines) {
+      this.rainLines.visible = isRain;
+      if (isRain) {
+        const pos = this.rainLines.geometry.attributes.position.array;
+        const list = this.rainData;
+        for (let i = 0; i < list.length; i++) {
+          const d = list[i];
+          d.ry -= d.speed * dt;
+          d.rx += d.speed * 0.18 * dt;
+          d.rz += d.speed * 0.08 * dt;
+          if (d.ry < 0) d.ry += 28;
+          if (d.rx > 43) d.rx -= 86;
+          if (d.rz > 43) d.rz -= 86;
+          const x = anchorX + d.rx;
+          const y = WATER_LEVEL + d.ry;
+          const z = anchorZ + d.rz;
+          const o = i * 6;
+          pos[o + 0] = x;
+          pos[o + 1] = y;
+          pos[o + 2] = z;
+          pos[o + 3] = x - d.len * 0.18;
+          pos[o + 4] = y + d.len;
+          pos[o + 5] = z - d.len * 0.08;
+        }
+        this.rainLines.geometry.attributes.position.needsUpdate = true;
+      }
+    }
+
+    if (this.snowPoints) {
+      this.snowPoints.visible = isSnow;
+      if (isSnow) {
+        const pos = this.snowPoints.geometry.attributes.position.array;
+        const list = this.snowData;
+        for (let i = 0; i < list.length; i++) {
+          const d = list[i];
+          d.ry -= d.speed * dt;
+          d.rx += Math.sin(elapsed * 1.15 + d.phase) * d.drift * dt;
+          d.rz += Math.cos(elapsed * 0.92 + d.phase) * d.drift * 0.7 * dt;
+          if (d.ry < 0) d.ry += 26;
+          if (d.rx > 43) d.rx -= 86;
+          else if (d.rx < -43) d.rx += 86;
+          if (d.rz > 43) d.rz -= 86;
+          else if (d.rz < -43) d.rz += 86;
+          const o = i * 3;
+          pos[o + 0] = anchorX + d.rx;
+          pos[o + 1] = WATER_LEVEL + 0.3 + d.ry;
+          pos[o + 2] = anchorZ + d.rz;
+        }
+        this.snowPoints.geometry.attributes.position.needsUpdate = true;
+      }
+    }
+
     // 0. Pulse twilight hearth, forge & dynamo glow halos
     for (const g of this.glowSprites) {
       const flicker = 0.9 + Math.sin(elapsed * 4.5 + g.phase) * 0.1;

@@ -2435,6 +2435,108 @@ function renderWarTab() {
     { defaultSort: { key: "tension", dir: "desc" }, emptyText: "No regional ideology data yet." }
   );
 
+  // 4b. Cliodynamics & Secular Cycles (Turchin SDT — graceful when absent on pre-restart servers)
+  const clioRaw = Array.isArray(w?.cliodynamics) ? w.cliodynamics : [];
+  const clioRows = clioRaw.map((c) => {
+    const aid = parseNumId(c.actor_id);
+    const phaseRaw = String(c.secular_phase || "expansion").toLowerCase();
+    return {
+      actor_id: aid,
+      actor: c.actor_name || resolveActorName(c.actor_id),
+      secular_phase: phaseRaw,
+      secular_phase_label: phaseRaw.replace(/_/g, " ").toUpperCase(),
+      psi: num(c.political_stress_index, 0),
+      eor: num(c.elite_overproduction_ratio, 1),
+      elite_aspirants: num(c.elite_aspirants, 0),
+      elite_positions: num(c.elite_positions, 0),
+      counter_elites: num(c.counter_elites, 0),
+      real_wage_index: num(c.real_wage_index, 1),
+      fiscal_stress: num(c.fiscal_stress, 0),
+    };
+  });
+  const clioMetaEl = $("war-clio-meta");
+  if (clioMetaEl) {
+    const crisisCnt = clioRows.filter((r) => r.secular_phase.includes("crisis") || r.psi >= 65).length;
+    clioMetaEl.textContent = clioRows.length
+      ? `${clioRows.length} realms${crisisCnt ? ` · ${crisisCnt} crisis` : ""}`
+      : "awaiting SDT cycle";
+  }
+  renderDataTable(
+    "tbl-war-clio",
+    "war_clio",
+    [
+      {
+        key: "actor",
+        label: "Actor",
+        render: (r) => `<strong style="color:${esc(actorColor(r.actor_id))}">${esc(r.actor)}</strong>`,
+      },
+      {
+        key: "secular_phase_label",
+        label: "Secular Phase",
+        render: (r) => {
+          const ph = r.secular_phase;
+          const cls =
+            ph.includes("crisis") || ph.includes("collapse")
+              ? "badge-crimson"
+              : ph.includes("stagflation")
+              ? "badge-amber"
+              : ph.includes("depress")
+              ? "badge-violet"
+              : "badge-emerald";
+          return `<span class="badge ${cls}">${esc(r.secular_phase_label)}</span>`;
+        },
+      },
+      {
+        key: "psi",
+        label: "PSI (0-100)",
+        num: true,
+        render: (r) => {
+          const pct = Math.max(0, Math.min(100, r.psi));
+          const fill = r.psi >= 65 ? "fill-crimson" : r.psi >= 40 ? "fill-amber" : "fill-emerald";
+          const txtCls = r.psi >= 65 ? "c-crit" : r.psi >= 40 ? "c-warn" : "c-ok";
+          return `<div class="pbar"><div class="pbar-track"><div class="pbar-fill ${fill}" style="width:${pct}%"></div></div><span class="${txtCls}">${fmtDec(r.psi, 1)}</span></div>`;
+        },
+      },
+      {
+        key: "eor",
+        label: "Elite Overproduction (EOR)",
+        num: true,
+        render: (r) => {
+          const cls = r.eor >= 1.6 ? "c-crit" : r.eor >= 1.2 ? "c-warn" : "c-ok";
+          return `<span class="${cls}">${fmtDec(r.eor, 2)}×</span><span class="clio-eor-sub">(${fmtInt(r.elite_aspirants)}/${fmtInt(r.elite_positions)})</span>`;
+        },
+      },
+      {
+        key: "counter_elites",
+        label: "Counter-Elites",
+        num: true,
+        render: (r) => `<span class="${r.counter_elites >= 15 ? "c-crit" : r.counter_elites >= 6 ? "c-warn" : ""}">${fmtInt(r.counter_elites)}</span>`,
+      },
+      {
+        key: "real_wage_index",
+        label: "Real Wage Index",
+        num: true,
+        render: (r) => `<span class="${r.real_wage_index < 0.75 ? "c-crit" : r.real_wage_index < 0.95 ? "c-warn" : "c-ok"}">${fmtDec(r.real_wage_index, 2)}</span>`,
+      },
+      {
+        key: "fiscal_stress",
+        label: "Fiscal Stress",
+        num: true,
+        render: (r) => {
+          const pct = r.fiscal_stress * 100;
+          const cls = r.fiscal_stress >= 0.6 ? "c-crit" : r.fiscal_stress >= 0.3 ? "c-warn" : "c-ok";
+          return `<span class="${cls}">${fmtPct(pct, 1)}</span>`;
+        },
+      },
+    ],
+    clioRows,
+    {
+      defaultSort: { key: "psi", dir: "desc" },
+      rowClass: (r) => (r.psi >= 65 || r.secular_phase.includes("crisis") ? "row-alert" : ""),
+      emptyText: "No cliodynamics telemetry recorded yet.",
+    }
+  );
+
   // 5. Skirmishes Table (fixing casualties_attacker + casualties_defender!)
   const skirmishes = (conf?.skirmishes || []).map((sk) => ({
     id: sk.id,
@@ -2786,6 +2888,141 @@ function renderAiTab() {
     }
     polEl.innerHTML = blocks.length ? blocks.join("") : `<div class="empty-hint">No policies, FSMs, or traces active.</div>`;
   }
+
+  // 3b. Rival Theory-of-Mind Dossiers & Diplomatic Promises (Phase 3 — graceful when absent)
+  const dossiersRaw = Array.isArray(w?.rival_dossiers) ? w.rival_dossiers : [];
+  const promisesRaw = Array.isArray(w?.diplomatic_promises) ? w.diplomatic_promises : [];
+  const tomRows = dossiersRaw.map((d) => {
+    const ownerId = parseNumId(d.owner_actor);
+    const rivalId = parseNumId(d.rival_actor);
+    const needs = Array.isArray(d.inferred_needs) ? d.inferred_needs : [];
+    const kept = num(d.promises_kept, 0);
+    const broken = num(d.promises_broken, 0);
+    return {
+      owner_id: ownerId,
+      owner: resolveActorName(d.owner_actor, d.owner_name),
+      rival_id: rivalId,
+      rival: resolveActorName(d.rival_actor, d.rival_name),
+      trust_score: num(d.trust_score, 0),
+      kept,
+      broken,
+      kept_broken_sort: kept - broken * 2,
+      suspected_lies: num(d.suspected_lies, 0),
+      inferred_needs: needs,
+      inferred_needs_csv: needs.join(", "),
+      strategic_hypothesis: d.strategic_hypothesis || "—",
+    };
+  });
+  const promiseRows = promisesRaw.map((p) => {
+    const promisorId = parseNumId(p.promisor);
+    const promiseeId = parseNumId(p.promisee);
+    const stRaw = String(p.status || "open").toLowerCase();
+    return {
+      id: p.id,
+      promisor_id: promisorId,
+      promisee_id: promiseeId,
+      route: `${resolveActorName(p.promisor, p.promisor_name)} → ${resolveActorName(p.promisee, p.promisee_name)}`,
+      summary: p.summary || "—",
+      due_tick: p.due_tick != null ? num(p.due_tick, 0) : null,
+      status: stRaw,
+    };
+  });
+  const tomMetaEl = $("ai-tom-meta");
+  if (tomMetaEl) {
+    tomMetaEl.textContent = `${tomRows.length} dossiers · ${promiseRows.length} promises`;
+  }
+  renderDataTable(
+    "tbl-ai-tom",
+    "ai_tom",
+    [
+      {
+        key: "owner",
+        label: "Owner",
+        render: (r) => `<strong style="color:${esc(actorColor(r.owner_id))}">${esc(r.owner)}</strong>`,
+      },
+      {
+        key: "rival",
+        label: "Rival",
+        render: (r) => `<span style="color:${esc(actorColor(r.rival_id))}">${esc(r.rival)}</span>`,
+      },
+      {
+        key: "trust_score",
+        label: "Trust Score",
+        num: true,
+        render: (r) => {
+          const sign = r.trust_score >= 0 ? "+" : "";
+          const cls = r.trust_score >= 0.25 ? "badge-emerald" : r.trust_score <= -0.25 ? "badge-crimson" : "badge-amber";
+          return `<span class="badge ${cls}">${sign}${fmtDec(r.trust_score, 2)}</span>`;
+        },
+      },
+      {
+        key: "kept_broken_sort",
+        label: "Kept / Broken",
+        num: true,
+        csvVal: (r) => `${r.kept}/${r.broken}`,
+        render: (r) => `<span class="c-ok">${fmtInt(r.kept)}</span> <span class="c-dim">/</span> <span class="${r.broken > 0 ? "c-crit" : "c-muted"}">${fmtInt(r.broken)}</span>`,
+      },
+      {
+        key: "suspected_lies",
+        label: "Suspected Lies",
+        num: true,
+        render: (r) =>
+          r.suspected_lies > 0
+            ? `<span class="badge badge-crimson">${fmtInt(r.suspected_lies)}</span>`
+            : `<span class="c-dim">0</span>`,
+      },
+      {
+        key: "inferred_needs_csv",
+        label: "Inferred Needs",
+        render: (r) =>
+          r.inferred_needs.length
+            ? `<div class="need-chips-row">${r.inferred_needs.map((n) => `<span class="need-chip">${esc(n)}</span>`).join("")}</div>`
+            : `<span class="c-dim">—</span>`,
+      },
+      {
+        key: "strategic_hypothesis",
+        label: "Strategic Hypothesis",
+        wrap: true,
+      },
+    ],
+    tomRows,
+    {
+      defaultSort: { key: "trust_score", dir: "desc" },
+      rowClass: (r) => (r.suspected_lies > 0 || r.trust_score <= -0.4 ? "row-alert" : ""),
+      emptyText: "No rival theory-of-mind dossiers recorded yet.",
+    }
+  );
+
+  renderDataTable(
+    "tbl-ai-promises",
+    "ai_promises",
+    [
+      { key: "id", label: "ID", num: true },
+      { key: "route", label: "Promisor → Promisee" },
+      { key: "summary", label: "Promise Summary", wrap: true },
+      { key: "due_tick", label: "Due Tick", num: true, render: (r) => (r.due_tick != null ? `T${r.due_tick}` : "—") },
+      {
+        key: "status",
+        label: "Status",
+        render: (r) => {
+          const st = r.status;
+          const cls =
+            st === "kept" || st === "fulfilled"
+              ? "badge-emerald"
+              : st === "broken" || st === "breached" || st === "defaulted"
+              ? "badge-crimson"
+              : "badge-cyan";
+          return `<span class="badge ${cls}">${esc(st.toUpperCase())}</span>`;
+        },
+      },
+    ],
+    promiseRows,
+    {
+      defaultSort: { key: "due_tick", dir: "asc" },
+      rowClass: (r) => (r.status === "broken" || r.status === "breached" ? "row-alert" : ""),
+      emptyText: "No diplomatic promises recorded yet.",
+    }
+  );
 
   // 4. SiltLang Program Library Analytics
   renderSiltLangSection();

@@ -566,6 +566,16 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                         notes.push(note);
                         continue;
                     }
+                    if act_lower == "dossier" {
+                        let note = exec_dossier(rt, aid, selector.collection, eid, act)?;
+                        notes.push(note);
+                        continue;
+                    }
+                    if act_lower == "promise" {
+                        let note = exec_promise(rt, aid, selector.collection, eid, act)?;
+                        notes.push(note);
+                        continue;
+                    }
                     let (verb, params) =
                         build_order_from_action(&rt.engine.world, selector.collection, eid, act)?;
                     let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
@@ -921,6 +931,249 @@ fn exec_set_ration(
     }
 }
 
+/// Pure internal CoALA Theory-of-Mind update (`! dossier(rival, trust?, hypothesis?, needs?)`).
+/// Zero decree cost.
+fn exec_dossier(
+    rt: &mut ServerRuntime,
+    aid: ActorId,
+    col: Collection,
+    eid: EntityId,
+    act: &SiltAction,
+) -> Result<String, String> {
+    let extract_actor = |w: &WorldState, v: &ValueLit| -> Option<ActorId> {
+        match v {
+            ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+            ValueLit::Ident(s) | ValueLit::Str(s) => {
+                parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+            }
+            _ => None,
+        }
+    };
+    let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+        for n in names {
+            if let Some(a) = act.args.iter().find(|a| {
+                a.name
+                    .as_deref()
+                    .map(|k| k.eq_ignore_ascii_case(n))
+                    .unwrap_or(false)
+            }) {
+                return Some(&a.value);
+            }
+        }
+        None
+    };
+
+    let (rival_id, trust, hypothesis, needs) = {
+        let w = &rt.engine.world;
+        let mut rival =
+            named_arg(&["rival", "actor", "target", "partner"]).and_then(|v| extract_actor(w, v));
+        let mut trust = named_arg(&["trust", "trust_score"]).and_then(|v| v.as_f64());
+        let mut hypothesis = named_arg(&["hypothesis", "strategic_hypothesis", "note", "model"])
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        let mut needs_raw = named_arg(&["needs", "inferred_needs"])
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+        let mut idx = 0usize;
+        if rival.is_none() {
+            if col == Collection::Tom {
+                rival = Some(eid);
+            } else if let Some(a) = pos.get(idx) {
+                if let Some(r) = extract_actor(w, &a.value) {
+                    rival = Some(r);
+                    idx += 1;
+                }
+            }
+        }
+        if trust.is_none() {
+            if let Some(a) = pos.get(idx) {
+                if let Some(t) = a.value.as_f64() {
+                    trust = Some(t);
+                    idx += 1;
+                }
+            }
+        }
+        if hypothesis.is_none() {
+            if let Some(a) = pos.get(idx) {
+                if let Some(s) = a.value.as_str() {
+                    hypothesis = Some(s.to_string());
+                    idx += 1;
+                }
+            }
+        }
+        if needs_raw.is_none() {
+            if let Some(a) = pos.get(idx) {
+                if let Some(s) = a.value.as_str() {
+                    needs_raw = Some(s.to_string());
+                }
+            }
+        }
+
+        let rival_id = rival.ok_or_else(|| {
+            "dossier requires a contacted rival actor id or name, e.g. `! dossier(e91, 0.3, \"wants grain\", \"grain,coal\")`"
+                .to_string()
+        })?;
+        let needs = needs_raw.map(|raw| {
+            raw.split([',', '|'])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<String>>()
+        });
+        (rival_id, trust, hypothesis, needs)
+    };
+
+    let tick = rt.engine.world.tick;
+    let updated = sim_modules::cliodynamics_v1::apply_dossier_update(
+        &mut rt.engine.world,
+        aid,
+        rival_id,
+        trust,
+        hypothesis,
+        needs,
+        tick,
+    )?;
+    Ok(format!(
+        "dossier@{} updated (trust={:+.2}, 0 decrees)",
+        updated.rival_actor, updated.trust_score
+    ))
+}
+
+/// Pure internal CoALA / CICERO diplomatic commitment log (`! promise(rival, summary, due_ticks?)`
+/// or `! promise(kept=id)` / `! promise(id=N, status=kept|broken)`). Zero decree cost.
+fn exec_promise(
+    rt: &mut ServerRuntime,
+    aid: ActorId,
+    col: Collection,
+    eid: EntityId,
+    act: &SiltAction,
+) -> Result<String, String> {
+    let extract_actor = |w: &WorldState, v: &ValueLit| -> Option<ActorId> {
+        match v {
+            ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+            ValueLit::Ident(s) | ValueLit::Str(s) => {
+                parse_entity_str(s).or_else(|| resolve_actor_ref(w, s))
+            }
+            _ => None,
+        }
+    };
+    let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+        for n in names {
+            if let Some(a) = act.args.iter().find(|a| {
+                a.name
+                    .as_deref()
+                    .map(|k| k.eq_ignore_ascii_case(n))
+                    .unwrap_or(false)
+            }) {
+                return Some(&a.value);
+            }
+        }
+        None
+    };
+
+    let (rival, summary, due_ticks, promise_id, status_override) = {
+        let w = &rt.engine.world;
+        let mut promise_id = named_arg(&["id", "promise_id", "promise"])
+            .and_then(|v| v.as_f64())
+            .filter(|&n| n >= 1.0)
+            .map(|n| n.round() as u32);
+        let mut status_override = named_arg(&["status", "state"])
+            .and_then(|v| v.as_str())
+            .and_then(PromiseStatus::parse);
+
+        if promise_id.is_none() {
+            if let Some(v) = named_arg(&["kept", "keep", "fulfill"]) {
+                if let Some(n) = v.as_f64().filter(|&n| n >= 1.0) {
+                    promise_id = Some(n.round() as u32);
+                    status_override = Some(PromiseStatus::Kept);
+                }
+            } else if let Some(v) = named_arg(&["broken", "break", "betray"]) {
+                if let Some(n) = v.as_f64().filter(|&n| n >= 1.0) {
+                    promise_id = Some(n.round() as u32);
+                    status_override = Some(PromiseStatus::Broken);
+                }
+            }
+        }
+
+        let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+        // Shorthand `! promise(1, kept)` or `! promise(1, broken)`
+        if promise_id.is_none() && pos.len() == 2 {
+            if let (ValueLit::Int(pid), Some(st)) = (
+                &pos[0].value,
+                pos[1].value.as_str().and_then(PromiseStatus::parse),
+            ) {
+                if *pid >= 1 {
+                    promise_id = Some(*pid as u32);
+                    status_override = Some(st);
+                }
+            }
+        }
+
+        if promise_id.is_some() {
+            (None, None, None, promise_id, status_override)
+        } else {
+            let mut rival = named_arg(&["rival", "actor", "target", "partner", "to"])
+                .and_then(|v| extract_actor(w, v));
+            let mut summary = named_arg(&["summary", "text", "terms", "pledge"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut due_ticks = named_arg(&["due_ticks", "due", "ticks", "ttl"])
+                .and_then(|v| v.as_f64())
+                .filter(|&n| n >= 1.0)
+                .map(|n| n.round() as u64);
+
+            let mut idx = 0usize;
+            if rival.is_none() {
+                if col == Collection::Tom {
+                    rival = Some(eid);
+                } else if let Some(a) = pos.get(idx) {
+                    if let Some(r) = extract_actor(w, &a.value) {
+                        rival = Some(r);
+                        idx += 1;
+                    }
+                }
+            }
+            if summary.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(s) = a.value.as_str() {
+                        summary = Some(s.to_string());
+                        idx += 1;
+                    }
+                }
+            }
+            if due_ticks.is_none() {
+                if let Some(a) = pos.get(idx) {
+                    if let Some(n) = a.value.as_f64().filter(|&n| n >= 1.0) {
+                        due_ticks = Some(n.round() as u64);
+                    }
+                }
+            }
+            (rival, summary, due_ticks, None, status_override)
+        }
+    };
+
+    let tick = rt.engine.world.tick;
+    let rec = sim_modules::cliodynamics_v1::apply_promise_action(
+        &mut rt.engine.world,
+        aid,
+        rival,
+        summary,
+        due_ticks,
+        promise_id,
+        status_override,
+        tick,
+    )?;
+    Ok(format!(
+        "promise#{} {}->{} [{}] (due t{}, 0 decrees)",
+        rec.id,
+        rec.promisor,
+        rec.promisee,
+        rec.status.code(),
+        rec.due_tick
+    ))
+}
+
 fn clamp_str(s: String, max_chars: usize) -> String {
     s.trim().chars().take(max_chars).collect()
 }
@@ -1006,6 +1259,8 @@ enum RowRef {
     Policy { actor_id: ActorId, idx: usize },
     Dispute(usize),
     Mastery { region_id: RegionId, skill_id: u32 },
+    Dossier { key: String, rival_actor: ActorId },
+    Clio(ActorId),
 }
 
 fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
@@ -1080,6 +1335,8 @@ impl RowRef {
             RowRef::Policy { actor_id, .. } => *actor_id,
             RowRef::Dispute(idx) => EntityId((*idx as u64) + 1),
             RowRef::Mastery { region_id, .. } => *region_id,
+            RowRef::Dossier { rival_actor, .. } => *rival_actor,
+            RowRef::Clio(actor_id) => *actor_id,
         }
     }
 
@@ -1178,6 +1435,8 @@ impl RowRef {
                 .map(|d| d.actor_a)
                 .unwrap_or(EntityId((*idx as u64) + 1)),
             RowRef::Mastery { region_id, .. } => *region_id,
+            RowRef::Dossier { rival_actor, .. } => *rival_actor,
+            RowRef::Clio(actor_id) => *actor_id,
         }
     }
 }
@@ -1605,6 +1864,26 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             }
             out
         }
+        Collection::Tom => w
+            .rival_dossiers
+            .iter()
+            .filter(|(_, d)| {
+                d.owner_actor == aid
+                    && d.rival_actor != aid
+                    && w.actor_knows_actor(aid, d.rival_actor)
+            })
+            .map(|(k, d)| RowRef::Dossier {
+                key: k.clone(),
+                rival_actor: d.rival_actor,
+            })
+            .collect(),
+        Collection::Clio => w
+            .cliodynamics
+            .keys()
+            .copied()
+            .filter(|&actor_id| actor_id == aid || w.actor_knows_actor(aid, actor_id))
+            .map(RowRef::Clio)
+            .collect(),
     }
 }
 
@@ -1728,6 +2007,8 @@ fn eval_filter(
             RowRef::Mastery { region_id, .. } => {
                 *region_id == *target || w.graph.region_primary_site(*region_id) == Some(*target)
             }
+            RowRef::Dossier { rival_actor, .. } => *rival_actor == *target,
+            RowRef::Clio(actor_id) => *actor_id == *target,
             RowRef::Entity(id) => {
                 *id == *target
                     || (matches!(
@@ -1955,6 +2236,11 @@ fn eval_filter(
                 RowRef::Mastery { region_id, .. } => {
                     w.graph.region_controller.get(region_id).copied().flatten() == Some(aid)
                 }
+                _ => false,
+            },
+            Collection::Tom => true,
+            Collection::Clio => match row {
+                RowRef::Clio(actor_id) => *actor_id == aid,
                 _ => false,
             },
         },
@@ -2336,6 +2622,28 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "id", "actor_a", "actor_b", "claim_a", "claim_b", "overlap", "tension", "age", "x", "y",
         ],
         Collection::Mastery => &["region", "skill", "name", "practitioners", "max_lvl", "avg_lvl"],
+        Collection::Tom => &[
+            "rival",
+            "name",
+            "trust",
+            "kept",
+            "broken",
+            "lies",
+            "needs",
+            "hypothesis",
+        ],
+        Collection::Clio => &[
+            "actor",
+            "name",
+            "phase",
+            "psi",
+            "eor",
+            "aspirants",
+            "positions",
+            "counter_elites",
+            "real_wage",
+            "fiscal_stress",
+        ],
     }
 }
 
@@ -3779,6 +4087,90 @@ fn get_field_value(
                             Some(FieldValue::Float(avg))
                         }
                     }
+                }
+                _ => None,
+            }
+        }
+        Collection::Tom => {
+            let RowRef::Dossier { key, .. } = row else {
+                return None;
+            };
+            let d = w.rival_dossiers.get(key)?;
+            match f.as_str() {
+                "rival" | "rival_actor" | "id" | "actor" => Some(FieldValue::Entity(d.rival_actor)),
+                "name" | "rival_name" => Some(FieldValue::Text(
+                    w.graph
+                        .actors
+                        .get(&d.rival_actor)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| d.rival_actor.to_string()),
+                )),
+                "trust" | "trust_score" => Some(FieldValue::Float(d.trust_score)),
+                "kept" | "promises_kept" => Some(FieldValue::Int(d.promises_kept as i64)),
+                "broken" | "promises_broken" => Some(FieldValue::Int(d.promises_broken as i64)),
+                "lies" | "suspected_lies" => Some(FieldValue::Int(d.suspected_lies as i64)),
+                "needs" | "inferred_needs" => {
+                    if d.inferred_needs.is_empty() {
+                        Some(FieldValue::Text("-".into()))
+                    } else {
+                        Some(FieldValue::List(d.inferred_needs.clone()))
+                    }
+                }
+                "hypothesis" | "strategic_hypothesis" => {
+                    if d.strategic_hypothesis.is_empty() {
+                        Some(FieldValue::Text("-".into()))
+                    } else {
+                        Some(FieldValue::Text(d.strategic_hypothesis.clone()))
+                    }
+                }
+                "updated" | "updated_tick" => Some(FieldValue::Int(d.updated_tick as i64)),
+                "open_promises" => {
+                    let cnt = w
+                        .diplomatic_promises
+                        .iter()
+                        .filter(|p| {
+                            p.status == PromiseStatus::Open
+                                && ((p.promisor == aid && p.promisee == d.rival_actor)
+                                    || (p.promisor == d.rival_actor && p.promisee == aid))
+                        })
+                        .count();
+                    Some(FieldValue::Int(cnt as i64))
+                }
+                _ => None,
+            }
+        }
+        Collection::Clio => {
+            let RowRef::Clio(actor_id) = row else {
+                return None;
+            };
+            let c = w.cliodynamics.get(actor_id)?;
+            match f.as_str() {
+                "actor" | "actor_id" | "id" => Some(FieldValue::Entity(c.actor_id)),
+                "name" | "actor_name" => Some(FieldValue::Text(
+                    w.graph
+                        .actors
+                        .get(&c.actor_id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| c.actor_id.to_string()),
+                )),
+                "phase" | "secular_phase" => {
+                    Some(FieldValue::Text(c.secular_phase.code().to_string()))
+                }
+                "psi" | "political_stress_index" | "stress" => {
+                    Some(FieldValue::Float(c.political_stress_index))
+                }
+                "eor" | "elite_overproduction_ratio" => {
+                    Some(FieldValue::Float(c.elite_overproduction_ratio))
+                }
+                "aspirants" | "elite_aspirants" => Some(FieldValue::Int(c.elite_aspirants as i64)),
+                "positions" | "elite_positions" => Some(FieldValue::Int(c.elite_positions as i64)),
+                "counter_elites" | "counter" => Some(FieldValue::Int(c.counter_elites as i64)),
+                "real_wage" | "real_wage_index" | "wage" => {
+                    Some(FieldValue::Float(c.real_wage_index))
+                }
+                "fiscal_stress" | "fiscal" => Some(FieldValue::Float(c.fiscal_stress)),
+                "last_reform" | "last_reform_tick" => {
+                    Some(FieldValue::Int(c.last_reform_tick as i64))
                 }
                 _ => None,
             }
@@ -6630,8 +7022,16 @@ fn build_order_from_action(
             }
             Ok(("license_blueprint".into(), params))
         }
+        "reform_institutions" | "reform" => {
+            let target_rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid));
+            if let Some(rid) = target_rid {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("reform_institutions".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner), dossier(rival[,trust][,hypothesis][,needs]), promise(rival,summary[,due_ticks]), reform_institutions([eN]))"
         )),
     }
 }

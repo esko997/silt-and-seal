@@ -1,6 +1,7 @@
 pub mod archives_v1;
 pub mod biosphere_ca_v1;
 pub mod city_v1;
+pub mod cliodynamics_v1;
 pub mod conflict_v2;
 pub mod ecology_v1;
 pub mod economy_v1;
@@ -35,6 +36,7 @@ pub fn default_v1_modules() -> Vec<Box<dyn SimModule>> {
         Box::new(pops_v1::PopsV1::default()),
         Box::new(nonstate_v1::NonStateV1::default()),
         Box::new(politics_v1::PoliticsV1::default()),
+        Box::new(cliodynamics_v1::CliodynamicsV1Module::new()),
         Box::new(archives_v1::ArchivesV1::default()),
         Box::new(epistemic_v1::EpistemicV1::default()),
         Box::new(policy_v1::PolicyV1::default()),

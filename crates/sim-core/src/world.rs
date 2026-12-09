@@ -629,6 +629,15 @@ pub struct WorldState {
     /// Conserved coin currently locked in commodity futures margin escrow.
     #[serde(default)]
     pub futures_escrow_coin: f64,
+    /// CoALA + CICERO rival Theory-of-Mind dossiers keyed by canonical `"{owner}:{rival}"`.
+    #[serde(default)]
+    pub rival_dossiers: BTreeMap<String, RivalDossier>,
+    /// Explicit tracked diplomatic promises between sovereign actors.
+    #[serde(default)]
+    pub diplomatic_promises: Vec<DiplomaticPromise>,
+    /// Per-sovereign Turchin Cliodynamics / Structural-Demographic state.
+    #[serde(default)]
+    pub cliodynamics: BTreeMap<ActorId, CliodynamicsState>,
 }
 
 impl WorldState {
@@ -714,6 +723,9 @@ impl WorldState {
             settlement_collapse_ticks: BTreeMap::new(),
             active_sieges: Vec::new(),
             futures_escrow_coin: 0.0,
+            rival_dossiers: BTreeMap::new(),
+            diplomatic_promises: Vec::new(),
+            cliodynamics: BTreeMap::new(),
         }
     }
 
@@ -1039,6 +1051,38 @@ impl WorldState {
             hasher.update(sg.required_ticks.to_le_bytes());
         }
         hasher.update(((self.futures_escrow_coin * 1000.0).round() as i64).to_le_bytes());
+        hasher.update((self.rival_dossiers.len() as u64).to_le_bytes());
+        for (key, d) in &self.rival_dossiers {
+            hasher.update(key.as_bytes());
+            hasher.update(d.owner_actor.0.to_le_bytes());
+            hasher.update(d.rival_actor.0.to_le_bytes());
+            hasher.update(((d.trust_score * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(d.promises_kept.to_le_bytes());
+            hasher.update(d.promises_broken.to_le_bytes());
+            hasher.update(d.suspected_lies.to_le_bytes());
+            hasher.update(d.updated_tick.to_le_bytes());
+        }
+        hasher.update((self.diplomatic_promises.len() as u64).to_le_bytes());
+        for p in &self.diplomatic_promises {
+            hasher.update(p.id.to_le_bytes());
+            hasher.update(p.promisor.0.to_le_bytes());
+            hasher.update(p.promisee.0.to_le_bytes());
+            hasher.update(p.due_tick.to_le_bytes());
+            hasher.update(p.status.code().as_bytes());
+        }
+        hasher.update((self.cliodynamics.len() as u64).to_le_bytes());
+        for (&aid, c) in &self.cliodynamics {
+            hasher.update(aid.0.to_le_bytes());
+            hasher.update(c.elite_aspirants.to_le_bytes());
+            hasher.update(c.elite_positions.to_le_bytes());
+            hasher.update(((c.elite_overproduction_ratio * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((c.real_wage_index * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((c.fiscal_stress * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((c.political_stress_index * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(c.counter_elites.to_le_bytes());
+            hasher.update(c.secular_phase.code().as_bytes());
+            hasher.update(c.last_reform_tick.to_le_bytes());
+        }
         hex::encode(hasher.finalize())
     }
 }

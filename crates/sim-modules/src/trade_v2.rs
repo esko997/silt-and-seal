@@ -747,6 +747,79 @@ fn apply_conserved_empire_upkeep(world: &mut WorldState) {
     }
 }
 
+/// Phase 3 (v3.0) fiscal calibration: conserved Wealth/Estate Tithe (every 24 ticks in closed-loop worlds).
+/// Collects 1.2% per 24t on alive citizens' `coin_savings` strictly above 180.0 (capped at 3.0 coin/citizen/cycle,
+/// scaled by regional tax rate relative to the 15% baseline) and transfers cent-for-cent into the sovereign's
+/// `treasury_coin` so sovereign treasuries stay solvent when citizens accumulate large coin hoards.
+fn apply_conserved_wealth_tithe(world: &mut WorldState) {
+    if world.region_inventories.is_empty() {
+        return;
+    }
+
+    const THRESHOLD_CENTS: i64 = 18_000; // 180.00 coin
+    const MAX_TITHE_CENTS: i64 = 300; // 3.00 coin / citizen / 24-tick cycle
+
+    let mut collected_cents: BTreeMap<ActorId, i64> = BTreeMap::new();
+    for p in &mut world.people {
+        if !p.alive || p.coin_savings <= 180.0 {
+            continue;
+        }
+        let Some(owner) = world
+            .graph
+            .region_controller
+            .get(&p.region_id)
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        let is_active_sovereign = world
+            .graph
+            .actors
+            .get(&owner)
+            .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .unwrap_or(false);
+        if !is_active_sovereign || !world.currencies.contains_key(&owner) {
+            continue;
+        }
+
+        let tax_rate = world
+            .region_taxes
+            .get(&p.region_id)
+            .copied()
+            .unwrap_or(0.15)
+            .clamp(0.0, 0.50);
+        if tax_rate <= 0.0 {
+            continue;
+        }
+
+        let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+        if cur_cents <= THRESHOLD_CENTS {
+            continue;
+        }
+        let excess_coin = ((cur_cents - THRESHOLD_CENTS) as f64) / 100.0;
+        let tax_scale = (tax_rate / 0.15).clamp(0.0, 2.5);
+        let raw_tithe_cents = (excess_coin * 0.012 * tax_scale * 100.0).floor() as i64;
+        let tithe_cents = raw_tithe_cents
+            .clamp(0, MAX_TITHE_CENTS)
+            .min(cur_cents - THRESHOLD_CENTS);
+        if tithe_cents > 0 {
+            p.coin_savings = round2(((cur_cents - tithe_cents) as f64) / 100.0);
+            *collected_cents.entry(owner).or_insert(0) += tithe_cents;
+        }
+    }
+
+    for (aid, cents) in collected_cents {
+        if cents <= 0 {
+            continue;
+        }
+        if let Some(curr) = world.currencies.get_mut(&aid) {
+            let cur_t_cents = (curr.treasury_coin.max(0.0) * 100.0).round() as i64;
+            curr.treasury_coin = round2(((cur_t_cents + cents) as f64) / 100.0);
+        }
+    }
+}
+
 fn spot_price_for(world: &WorldState, rid: RegionId, c: CommodityKind) -> f64 {
     world
         .commodity_markets
@@ -2471,9 +2544,10 @@ impl SimModule for TradeV2Module {
             refresh_commodity_markets(ctx.world);
         }
 
-        // 2. Conserved Empire Upkeep & Balance-of-Payments FX refresh (tick 1 FX seed + every 24 ticks)
+        // 2. Conserved Empire Upkeep, Wealth Tithe & Balance-of-Payments FX refresh (tick 1 FX seed + every 24 ticks)
         if tick > 0 && tick % 24 == 0 {
             apply_conserved_empire_upkeep(ctx.world);
+            apply_conserved_wealth_tithe(ctx.world);
         }
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
             self.refresh_bop_fx_rates(ctx.world);
@@ -3679,6 +3753,83 @@ mod v26_money_tests {
         assert!(
             engine.world.currencies[&hoarder].inflation_rate > 0.0,
             "expected hoarder inflation_rate > 0 from liquid cash overhang"
+        );
+    }
+
+    #[test]
+    fn v30_wealth_tithe_recycles_hoarded_savings_and_conserves_total_coin() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v30_wealth_tithe", 93001, &cfg);
+        let mut engine = SimEngine::new(
+            w,
+            b,
+            vec![
+                Box::new(crate::city_v1::CityV1::default()),
+                Box::new(crate::workplaces_v2::WorkplacesV2Module),
+                Box::new(TradeV2Module::new()),
+            ],
+        );
+
+        let aid = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let owned_set: BTreeSet<RegionId> =
+            engine.world.graph.actor_regions(aid).into_iter().collect();
+
+        engine.step_n(1);
+
+        // Simulate overnight aquarium5 hoard: drained sovereign treasury, wealthy citizens (> 180 coin)
+        if let Some(curr) = engine.world.currencies.get_mut(&aid) {
+            curr.treasury_coin = 40.0;
+        }
+        let mut rich_citizens = 0usize;
+        for p in &mut engine.world.people {
+            if p.alive && owned_set.contains(&p.region_id) {
+                p.coin_savings = 400.0;
+                rich_citizens += 1;
+            }
+        }
+        assert!(rich_citizens >= 5, "expected owned living citizens");
+
+        let total_before = total_world_coin(&engine.world);
+        let treasury_before = engine.world.currencies[&aid].treasury_coin;
+        let savings_before: f64 = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && owned_set.contains(&p.region_id))
+            .map(|p| p.coin_savings)
+            .sum();
+
+        // Cross the tick-24 conserved wealth tithe cycle
+        engine.step_n(24);
+
+        let total_after = total_world_coin(&engine.world);
+        let treasury_after = engine.world.currencies[&aid].treasury_coin;
+        let savings_after: f64 = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && owned_set.contains(&p.region_id))
+            .map(|p| p.coin_savings)
+            .sum();
+
+        assert!(
+            (total_after - total_before).abs() < 0.05,
+            "expected wealth tithe to strictly conserve total_world_coin: before={total_before:.2}, after={total_after:.2}"
+        );
+        assert!(
+            treasury_after > treasury_before + 10.0,
+            "expected wealth tithe to replenish drained sovereign treasury ({treasury_before:.2} -> {treasury_after:.2})"
+        );
+        assert!(
+            savings_after < savings_before,
+            "expected hoarded citizen savings to transfer into treasury ({savings_before:.2} -> {savings_after:.2})"
         );
     }
 

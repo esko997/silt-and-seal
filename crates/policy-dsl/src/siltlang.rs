@@ -52,6 +52,8 @@ pub enum Collection {
     Policies,   // @policy / @pol
     Disputes,   // @dispute / @disputes
     Mastery,    // @mastery
+    Tom,        // @tom
+    Clio,       // @clio
 }
 
 impl Collection {
@@ -97,6 +99,8 @@ impl Collection {
             "river" | "rivers" | "hydro" | "hydrology" => Some(Self::Rivers),
             "credit" | "credits" | "loan" | "loans" => Some(Self::Credits),
             "house" | "houses" | "household" | "households" | "wages" => Some(Self::Households),
+            "tom" | "dossier" | "dossiers" | "rivals" | "mental_model" => Some(Self::Tom),
+            "clio" | "cliodynamics" | "psi" | "sdt" | "secular" => Some(Self::Clio),
             _ => None,
         }
     }
@@ -141,6 +145,8 @@ impl Collection {
             Self::Policies => "@policy",
             Self::Disputes => "@dispute",
             Self::Mastery => "@mastery",
+            Self::Tom => "@tom",
+            Self::Clio => "@clio",
         }
     }
 }
@@ -1535,6 +1541,10 @@ impl SiltParser {
                     | "call_loan"
                     | "settle_clearing"
                     | "license_blueprint"
+                    | "dossier"
+                    | "promise"
+                    | "reform_institutions"
+                    | "reform"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -2176,7 +2186,9 @@ fn compile_selector_to_policy(
         | Collection::Households
         | Collection::Policies
         | Collection::Disputes
-        | Collection::Mastery => {
+        | Collection::Mastery
+        | Collection::Tom
+        | Collection::Clio => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -4438,6 +4450,63 @@ mod tests {
                 assert_eq!(actions[0].args[2].name.as_deref(), Some("price"));
             }
             other => panic!("expected bare license_blueprint Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_v30_tom_clio_dossier_promise_and_reform() {
+        let prog = concat!(
+            "@tom{rival,name,trust,kept,broken,lies,needs,hypothesis}; ",
+            "@clio[own]; ",
+            "! dossier(e91, -0.35, \"hoarding coal\", \"coal,grain\"); ",
+            "! promise(e91, \"no border raids\", 60); ",
+            "! reform_institutions(e1); ",
+            "reform_institutions()"
+        );
+        let stmts = parse_siltlang(prog).expect("v3.0 SiltLang program should parse");
+        assert_eq!(stmts.len(), 6);
+        match &stmts[0] {
+            SiltStmt::Query { selector, fields } => {
+                assert_eq!(selector.collection, Collection::Tom);
+                assert_eq!(fields.len(), 8);
+            }
+            other => panic!("expected @tom Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Clio);
+                assert_eq!(selector.filter, Some(FilterExpr::Own));
+            }
+            other => panic!("expected @clio[own] Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "dossier");
+                assert_eq!(actions[0].args.len(), 4);
+                assert_eq!(actions[0].args[1].value, ValueLit::Float(-0.35));
+            }
+            other => panic!("expected ! dossier Action, got {other:?}"),
+        }
+        match &stmts[3] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "promise");
+                assert_eq!(actions[0].args.len(), 3);
+            }
+            other => panic!("expected ! promise Action, got {other:?}"),
+        }
+        match &stmts[4] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "reform_institutions");
+                assert_eq!(actions[0].args.len(), 1);
+            }
+            other => panic!("expected ! reform_institutions Action, got {other:?}"),
+        }
+        match &stmts[5] {
+            SiltStmt::Action { actions, .. } => {
+                assert_eq!(actions[0].name, "reform_institutions");
+                assert!(actions[0].args.is_empty());
+            }
+            other => panic!("expected bare reform_institutions Action, got {other:?}"),
         }
     }
 }

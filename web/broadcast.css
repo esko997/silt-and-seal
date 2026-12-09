@@ -100,6 +100,12 @@ html, body {
   -webkit-mask-image: linear-gradient(to top, rgba(0, 0, 0, 0.82), rgba(0, 0, 0, 0));
 }
 
+/* Hide CSS fallback edge blur when true 2-pass WebGL Tilt-Shift DOF shader is active */
+body.webgl-fx-on .tilt-blur-top,
+body.webgl-fx-on .tilt-blur-bottom {
+  display: none;
+}
+
 /* -------------------------------------------------------------------------
    Projected 3D -> 2D On-Map Overlay Layer (Labels & Speech Bubbles)
    ------------------------------------------------------------------------- */
@@ -2593,6 +2599,101 @@ body.obs-mode .obs-hide {
   background: rgba(224, 154, 62, 0.38);
   border-color: #ffffff;
   color: #ffffff;
+}
+
+/* -------------------------------------------------------------------------
+   Phase 3 (v3.0): Cliodynamics PSI Micro-Badges & CoALA ToM Trust Chips
+   ------------------------------------------------------------------------- */
+.lb-clio-row {
+  margin-top: 2px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.psi-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-mono);
+  font-size: 8.5px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  padding: 1px 5px;
+  border-radius: 3px;
+  text-transform: uppercase;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  white-space: nowrap;
+}
+
+.psi-badge.psi-calm {
+  color: #86efac;
+  background: rgba(77, 212, 155, 0.12);
+  border-color: rgba(77, 212, 155, 0.42);
+}
+
+.psi-badge.psi-warn {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.42);
+}
+
+.psi-badge.psi-stagflation {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.62);
+}
+
+.psi-badge.psi-crisis {
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.22);
+  border-color: rgba(248, 113, 113, 0.72);
+  box-shadow: 0 0 8px rgba(239, 68, 68, 0.28);
+}
+
+.mind-tom-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.mind-tom-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.2px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  color: #d8e2ee;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mind-tom-chip.tom-pos {
+  background: rgba(77, 212, 155, 0.12);
+  border-color: rgba(77, 212, 155, 0.45);
+  color: #a7f3d0;
+}
+
+.mind-tom-chip.tom-mid {
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+}
+
+.mind-tom-chip.tom-neg {
+  background: rgba(239, 68, 68, 0.16);
+  border-color: rgba(248, 113, 113, 0.55);
+  color: #fecaca;
 }
 
 /* Responsive adjustments for smaller viewports */

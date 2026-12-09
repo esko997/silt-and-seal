@@ -1880,3 +1880,29 @@ pre {
   align-items: center;
   gap: 4px;
 }
+
+/* ======================== PHASE 3 (v3.0): CLIODYNAMICS & CoALA ToM ======================== */
+.need-chips-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.need-chip {
+  display: inline-block;
+  padding: 1px 5px;
+  border-radius: 2px;
+  font-family: var(--mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  white-space: nowrap;
+}
+
+.clio-eor-sub {
+  color: var(--dim);
+  font-size: 9.8px;
+  margin-left: 4px;
+}

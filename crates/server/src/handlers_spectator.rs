@@ -6515,6 +6515,64 @@ pub async fn get_world_snapshot(
         },
     });
 
+    let cliodynamics: Vec<serde_json::Value> = w
+        .cliodynamics
+        .values()
+        .map(|c| {
+            serde_json::json!({
+                "actor_id": c.actor_id,
+                "actor_name": resolve_actor_name(w, c.actor_id),
+                "elite_aspirants": c.elite_aspirants,
+                "elite_positions": c.elite_positions,
+                "elite_overproduction_ratio": c.elite_overproduction_ratio,
+                "real_wage_index": c.real_wage_index,
+                "fiscal_stress": c.fiscal_stress,
+                "political_stress_index": c.political_stress_index,
+                "counter_elites": c.counter_elites,
+                "secular_phase": c.secular_phase,
+                "secular_phase_label": c.secular_phase.label(),
+                "last_reform_tick": c.last_reform_tick,
+            })
+        })
+        .collect();
+
+    let rival_dossiers: Vec<serde_json::Value> = w
+        .rival_dossiers
+        .values()
+        .map(|d| {
+            serde_json::json!({
+                "owner_actor": d.owner_actor,
+                "owner_name": resolve_actor_name(w, d.owner_actor),
+                "rival_actor": d.rival_actor,
+                "rival_name": resolve_actor_name(w, d.rival_actor),
+                "trust_score": d.trust_score,
+                "inferred_needs": d.inferred_needs,
+                "strategic_hypothesis": d.strategic_hypothesis,
+                "promises_kept": d.promises_kept,
+                "promises_broken": d.promises_broken,
+                "suspected_lies": d.suspected_lies,
+                "updated_tick": d.updated_tick,
+            })
+        })
+        .collect();
+
+    let diplomatic_promises: Vec<serde_json::Value> = w
+        .diplomatic_promises
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "promisor": p.promisor,
+                "promisor_name": resolve_actor_name(w, p.promisor),
+                "promisee": p.promisee,
+                "promisee_name": resolve_actor_name(w, p.promisee),
+                "summary": p.summary,
+                "due_tick": p.due_tick,
+                "status": p.status,
+            })
+        })
+        .collect();
+
     Ok(Json(serde_json::json!({
         "access_mode": mode.as_str(),
         "world_id": w.world_id,
@@ -6555,6 +6613,9 @@ pub async fn get_world_snapshot(
         "chronicle_dispatches": chronicle_dispatches,
         "crises": crises,
         "situation_digest": situation_digest,
+        "cliodynamics": cliodynamics,
+        "rival_dossiers": rival_dossiers,
+        "diplomatic_promises": diplomatic_promises,
     })))
 }
 

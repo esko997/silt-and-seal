@@ -361,6 +361,19 @@ fn compute_actor_advisories(w: &WorldState, aid: ActorId) -> Vec<String> {
         }
     }
 
+    // 7. Cliodynamics Political Stress Crisis (Turchin SDT)
+    if let Some(clio) = w.cliodynamics.get(&aid) {
+        if clio.secular_phase == SecularPhase::Crisis || clio.political_stress_index >= 60.0 {
+            adv.push(format!(
+                "POLITICAL STRESS CRISIS: PSI={:.1}/100 ({}, EOR={:.2}, counter_elites={}) — consider ! reform_institutions",
+                clio.political_stress_index,
+                clio.secular_phase.label(),
+                clio.elite_overproduction_ratio,
+                clio.counter_elites
+            ));
+        }
+    }
+
     adv.truncate(10);
     adv
 }
@@ -554,6 +567,20 @@ pub async fn get_brief(
             clean_zero(cur.salvage_reserves),
             debt_total,
             frozen_note
+        );
+    }
+    if let Some(clio) = w.cliodynamics.get(&aid) {
+        let _ = writeln!(
+            out,
+            "Cliodynamics (SDT): phase={} | PSI={:.1}/100 | EOR={:.2} (aspirants={}, positions={}, counter_elites={}) | real_wage={:.2} | fiscal_stress={:.2}",
+            clio.secular_phase.label(),
+            clio.political_stress_index,
+            clio.elite_overproduction_ratio,
+            clio.elite_aspirants,
+            clio.elite_positions,
+            clio.counter_elites,
+            clio.real_wage_index,
+            clio.fiscal_stress
         );
     }
     let _ = writeln!(
@@ -758,6 +785,76 @@ pub async fn get_brief(
                 reg_list.join(", ")
             );
         }
+    }
+    let mut own_dossiers: Vec<&RivalDossier> = w
+        .rival_dossiers
+        .values()
+        .filter(|d| {
+            d.owner_actor == aid && d.rival_actor != aid && w.actor_knows_actor(aid, d.rival_actor)
+        })
+        .collect();
+    own_dossiers.sort_by_key(|d| d.rival_actor);
+    if !own_dossiers.is_empty() {
+        let _ = writeln!(out, "Rival ToM Dossiers (@tom):");
+        for d in own_dossiers.into_iter().take(6) {
+            let needs = if d.inferred_needs.is_empty() {
+                "-".to_string()
+            } else {
+                d.inferred_needs
+                    .iter()
+                    .take(4)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let hyp: String = if d.strategic_hypothesis.is_empty() {
+                "-".to_string()
+            } else {
+                d.strategic_hypothesis
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(72)
+                    .collect()
+            };
+            let _ = writeln!(
+                out,
+                "- {} ({}): trust={:+.2} kept={} broken={} lies={} needs=[{}] hyp=\"{}\"",
+                actor_name_of(w, d.rival_actor),
+                d.rival_actor,
+                d.trust_score,
+                d.promises_kept,
+                d.promises_broken,
+                d.suspected_lies,
+                needs,
+                hyp
+            );
+        }
+    }
+    let open_promises: Vec<&DiplomaticPromise> = w
+        .diplomatic_promises
+        .iter()
+        .filter(|p| p.status == PromiseStatus::Open && (p.promisor == aid || p.promisee == aid))
+        .take(5)
+        .collect();
+    if !open_promises.is_empty() {
+        let parts: Vec<String> = open_promises
+            .into_iter()
+            .map(|p| {
+                let dir = if p.promisor == aid {
+                    format!("to {}", p.promisee)
+                } else {
+                    format!("from {}", p.promisor)
+                };
+                let sum: String = p
+                    .summary
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(48)
+                    .collect();
+                format!("#{} ({dir}, due t{}): \"{sum}\"", p.id, p.due_tick)
+            })
+            .collect();
+        let _ = writeln!(out, "Open Diplomatic Promises: {}", parts.join(" | "));
     }
 
     // -----------------------------------------------------------------------
