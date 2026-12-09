@@ -911,7 +911,7 @@ def call_ollama_petition(
             {"role": "user", "content": briefing},
         ],
         "temperature": 0.5,
-        "max_tokens": 1400,
+        "max_tokens": 2600,
     }
     resp = api_request(url, payload=payload, timeout=timeout)
     choices = resp.get("choices") or []
