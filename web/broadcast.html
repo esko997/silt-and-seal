@@ -16,6 +16,14 @@
     <div class="tilt-shift-frame" aria-hidden="true"></div>
     <!-- Projected 3D -> 2D City Labels & Speech Bubbles -->
     <div id="map-overlay-layer" aria-live="polite"></div>
+    <!-- Diegetic Floating World-Space Action Popups -->
+    <div id="action-popups-layer" aria-hidden="true"></div>
+    <!-- Dual-Viewport WebGL Split-Screen Frame & Camera Badges -->
+    <div id="split-viewport-chrome" aria-hidden="true">
+      <div id="split-v-divider"></div>
+      <div class="split-cam-badge left" id="split-cam-left-tag">CAM A</div>
+      <div class="split-cam-badge right" id="split-cam-right-tag">CAM B</div>
+    </div>
   </div>
 
   <!-- Top-Left Compact Sports-Desk Leaderboard & Live Siege Scorebug -->
@@ -49,6 +57,14 @@
           <span id="war-foot-right">—</span>
         </div>
       </div>
+    </section>
+
+    <section class="hud-panel" id="live-feed-panel">
+      <div class="panel-header">
+        <span>⚡ LIVE ON STAGE</span>
+        <span class="panel-header-sub">CLICK TO FOCUS</span>
+      </div>
+      <div id="live-feed-list"></div>
     </section>
   </aside>
 
@@ -146,6 +162,9 @@
     </div>
     <div class="poll-options" id="poll-options"></div>
   </section>
+
+  <!-- Clickable Live Action Beats Bar (Jump straight to live hotspots) -->
+  <nav id="live-beats-bar" class="obs-hide" aria-label="Live Action Beats"></nav>
 
   <!-- Interactive Corner PiP Continent Minimap -->
   <aside id="pip-minimap-wrap" title="Click or drag on continent minimap to jump camera">

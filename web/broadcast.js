@@ -5,6 +5,7 @@ import * as THREE from "./vendor/three.module.min.js";
 import { getFactionHeraldry, registerWorldActors } from "./iso/heraldry.js";
 import { getPortraitDataUrl } from "./iso/portraits.js";
 import { BroadcastAudio } from "./broadcast_audio.js";
+import { LivingWorldLayer } from "./broadcast_life.js";
 
 // ---------------------------------------------------------------------------
 // URL Params & Query Flags (?obs=1, ?audio=1, ?twitch=1, ?token=...)
@@ -238,6 +239,7 @@ const state = {
   seenConvoyIds: new Set(),
   seenLevyIds: new Set(),
   seenPioneerIds: new Set(),
+  seenOrderOutcomeKeys: new Set(),
   lastThoughtKey: "",
   lastMarketTapeSig: "",
   lastNewsTapeSig: "",
@@ -294,7 +296,7 @@ function getCachedSpriteTex(key, size, drawFn) {
   return tex;
 }
 
-function drawOutline(ctx, size, ink = "#0c0a09") {
+function drawOutline(ctx, size, ink = "rgba(22, 18, 15, 0.72)") {
   const img = ctx.getImageData(0, 0, size, size);
   const d = img.data;
   const pts = [];
@@ -367,7 +369,7 @@ function getSettlementTexture(kind, primary, secondary, dark) {
       r(25, 15, 1, 2, "#ffbe3b");
       r(9, 21, 1, 2, "#ffd966");
       r(22, 21, 1, 2, "#ffd966");
-      drawOutline(ctx, 32, "#120e0b");
+      drawOutline(ctx, 32, "rgba(22, 18, 15, 0.72)");
       return;
     }
 
@@ -619,19 +621,31 @@ class BroadcastStage3D {
     this.scene.background = SEASON_PRESETS.dry.sky.clone();
     this.scene.fog = new THREE.FogExp2(SEASON_PRESETS.dry.fog.getHex(), SEASON_PRESETS.dry.fogDensity);
 
-    // Tilt-Shift Isometric Perspective Camera (FOV 34°)
+    // Tilt-Shift Isometric Perspective Cameras (Main + Dual-Viewport Split-Screen)
     this.camera = new THREE.PerspectiveCamera(34, window.innerWidth / window.innerHeight, 0.5, 420);
+    const halfAspect = Math.max(0.4, (window.innerWidth * 0.5) / Math.max(1, window.innerHeight));
+    this.splitCamLeft = new THREE.PerspectiveCamera(34, halfAspect, 0.5, 420);
+    this.splitCamRight = new THREE.PerspectiveCamera(34, halfAspect, 0.5, 420);
+    this.splitView = {
+      active: false,
+      leftTarget: new THREE.Vector3(0, 2.2, 0),
+      rightTarget: new THREE.Vector3(0, 2.2, 0),
+      leftGoal: new THREE.Vector3(0, 2.2, 0),
+      rightGoal: new THREE.Vector3(0, 2.2, 0),
+      dist: 33,
+      elev: 0.60,
+    };
 
-    // Camera spring-damped state
+    // Camera spring-damped state (tighter tabletop miniature default framing!)
     this.cam = {
       target: new THREE.Vector3(0, 2.2, 0),
       goalTarget: new THREE.Vector3(0, 2.2, 0),
-      distance: 62,
-      goalDistance: 62,
+      distance: 30,
+      goalDistance: 30,
       azimuth: Math.PI * 0.25, // classic 45° isometric angle
       goalAzimuth: Math.PI * 0.25,
-      elevation: 0.66, // ~38° tilt-shift angle
-      goalElevation: 0.66,
+      elevation: 0.58, // rich tabletop HD-2D tilt-shift angle
+      goalElevation: 0.58,
       breathPhase: 0,
       userDragging: false,
     };
@@ -906,9 +920,45 @@ class BroadcastStage3D {
   }
 
   onResize() {
-    this.camera.aspect = window.innerWidth / window.innerHeight;
+    const W = window.innerWidth;
+    const H = Math.max(1, window.innerHeight);
+    this.camera.aspect = W / H;
     this.camera.updateProjectionMatrix();
-    this.renderer.setSize(window.innerWidth, window.innerHeight);
+    const halfAspect = Math.max(0.4, (W * 0.5) / H);
+    this.splitCamLeft.aspect = halfAspect;
+    this.splitCamLeft.updateProjectionMatrix();
+    this.splitCamRight.aspect = halfAspect;
+    this.splitCamRight.updateProjectionMatrix();
+    this.renderer.setSize(W, H);
+  }
+
+  setSplitView(leftTarget, rightTarget) {
+    if (!leftTarget || !rightTarget) {
+      this.clearSplitView();
+      return;
+    }
+    const [lx, lz] = this.tileToWorld(leftTarget.tx, leftTarget.ty);
+    const ly = Math.max(WATER_LEVEL + 0.5, this.sampleHeight(leftTarget.tx, leftTarget.ty));
+    const [rx, rz] = this.tileToWorld(rightTarget.tx, rightTarget.ty);
+    const ry = Math.max(WATER_LEVEL + 0.5, this.sampleHeight(rightTarget.tx, rightTarget.ty));
+    this.splitView.leftGoal.set(lx, ly, lz);
+    this.splitView.rightGoal.set(rx, ry, rz);
+    if (!this.splitView.active) {
+      this.splitView.leftTarget.copy(this.splitView.leftGoal);
+      this.splitView.rightTarget.copy(this.splitView.rightGoal);
+    }
+    this.splitView.active = true;
+    const chrome = $("split-viewport-chrome");
+    if (chrome) chrome.classList.add("active");
+    const lTag = $("split-cam-left-tag");
+    const rTag = $("split-cam-right-tag");
+    if (lTag) lTag.textContent = `CAM A · ${leftTarget.label || "LEFT"}`;
+    if (rTag) rTag.textContent = `CAM B · ${rightTarget.label || "RIGHT"}`;
+  }
+
+  clearSplitView() {
+    this.splitView.active = false;
+    $("split-viewport-chrome")?.classList.remove("active");
   }
 
   // Convert tile coordinates (0..256) to 3D world XZ
@@ -1339,7 +1389,7 @@ class BroadcastStage3D {
       const tex = getSettlementTexture(kind, her.primary, her.secondary, her.dark);
       const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
       const sp = new THREE.Sprite(mat);
-      const scale = kind === "capital" ? 5.6 : kind === "ruin" ? 3.8 : 4.4;
+      const scale = kind === "capital" ? 3.8 : kind === "ruin" ? 2.6 : 3.0;
       sp.scale.set(scale, scale, 1);
 
       const [wx, wz] = this.tileToWorld(s.x, s.y);
@@ -1369,7 +1419,7 @@ class BroadcastStage3D {
       const tex = getSeamTexture(seam.kind_name || seam.name, isDeep);
       const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false });
       const sp = new THREE.Sprite(mat);
-      const scale = isDeep ? 3.0 : 2.35;
+      const scale = isDeep ? 2.2 : 1.75;
       sp.scale.set(scale, scale, 1);
       const [wx, wz] = this.tileToWorld(seam.x, seam.y);
       const wy = Math.max(WATER_LEVEL + 0.2, this.sampleHeight(seam.x, seam.y));
@@ -1445,15 +1495,15 @@ class BroadcastStage3D {
       }
     };
 
-    // Trade Convoys
+    // Trade Convoys (sleeker scale so busy trade corridors look crisp instead of crowded!)
     for (const cv of ov.trade_convoys || []) {
       const extra = cv.is_bullion_settlement ? "bullion" : (cv.commodity || "");
-      upsert(`convoy:${cv.id}`, cv.x, cv.y, "convoy", cv.seller_actor_id, 2.35, extra, 0xf2c649, false);
+      upsert(`convoy:${cv.id}`, cv.x, cv.y, "convoy", cv.seller_actor_id, 1.55, extra, 0xf2c649, false);
     }
 
     // Citizen Levies & Militias
     for (const lv of ov.levies || []) {
-      upsert(`levy:${lv.id}`, lv.x, lv.y, "levy", lv.actor_id, 2.95, lv.gear_tier || "", 0xef4444, false);
+      upsert(`levy:${lv.id}`, lv.x, lv.y, "levy", lv.actor_id, 2.1, lv.gear_tier || "", 0xef4444, false);
       if (lv.status === "engaging" || lv.status === "sieging" || lv.status === "clashing") {
         const [wx, wz] = this.tileToWorld(lv.x, lv.y);
         const wy = Math.max(WATER_LEVEL + 0.3, this.sampleHeight(lv.x, lv.y)) + 1.0;
@@ -1463,29 +1513,26 @@ class BroadcastStage3D {
 
     // Supply Trains
     for (const st of ov.supply_trains || []) {
-      upsert(`supply:${st.id}`, st.x, st.y, "supply", st.actor_id, 2.0, "", null, false);
+      upsert(`supply:${st.id}`, st.x, st.y, "supply", st.actor_id, 1.4, "", null, false);
     }
 
     // Wilderness Scouts
     for (const sp of ov.scouts || []) {
-      upsert(`scout:${sp.id}`, sp.x, sp.y, "scout", sp.actor_id, 2.25, "", 0xf5d07a, true);
+      upsert(`scout:${sp.id}`, sp.x, sp.y, "scout", sp.actor_id, 1.65, "", 0xf5d07a, true);
     }
 
     // Pioneer Convoys
     for (const pc of ov.pioneer_convoys || []) {
-      upsert(`pioneer:${pc.id}`, pc.x, pc.y, "pioneer", pc.actor_id, 2.65, "", 0xa7f3d0, true);
+      upsert(`pioneer:${pc.id}`, pc.x, pc.y, "pioneer", pc.actor_id, 1.9, "", 0xa7f3d0, true);
     }
 
     // Overland Diplomatic Couriers (prefer overview.couriers if present, fallback to world.couriers)
     const couriers = collectOverlandCouriers(ov, world);
     for (const cr of couriers) {
-      upsert(`courier:${cr.id}`, cr.x, cr.y, "courier", cr.senderActorId, 2.2, "", 0xffd56b, true);
+      upsert(`courier:${cr.id}`, cr.x, cr.y, "courier", cr.senderActorId, 1.6, "", 0xffd56b, true);
     }
 
-    // Peaceful Herds (capped at 18 so scene stays crisp & legible)
-    for (const h of (ov.herds || []).slice(0, 18)) {
-      upsert(`herd:${h.id}`, h.x, h.y, "herd", null, 1.55, "", null, false);
-    }
+    // Multi-animal herds are rendered richly by livingLayer (skip legacy single dot)
 
     // Prune departed entities
     for (const [key, entry] of this.movingSprites.entries()) {
@@ -1580,11 +1627,29 @@ class BroadcastStage3D {
   }
 
   projectToScreen(wx, wy, wz) {
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    if (this.splitView.active) {
+      const halfW = W * 0.5;
+      const vL = new THREE.Vector3(wx, wy, wz);
+      vL.project(this.splitCamLeft);
+      const inLeft = vL.z <= 1 && vL.x >= -0.96 && vL.x <= 0.96 && vL.y >= -0.96 && vL.y <= 0.96;
+      const vR = new THREE.Vector3(wx, wy, wz);
+      vR.project(this.splitCamRight);
+      const inRight = vR.z <= 1 && vR.x >= -0.96 && vR.x <= 0.96 && vR.y >= -0.96 && vR.y <= 0.96;
+      if (inLeft && (!inRight || Math.abs(vL.x) <= Math.abs(vR.x))) {
+        return { x: (vL.x * 0.5 + 0.5) * halfW, y: (-vL.y * 0.5 + 0.5) * H, ndcZ: vL.z };
+      }
+      if (inRight) {
+        return { x: halfW + (vR.x * 0.5 + 0.5) * halfW, y: (-vR.y * 0.5 + 0.5) * H, ndcZ: vR.z };
+      }
+      return null;
+    }
     const v = new THREE.Vector3(wx, wy, wz);
     v.project(this.camera);
     if (v.z > 1) return null;
-    const sx = (v.x * 0.5 + 0.5) * window.innerWidth;
-    const sy = (-v.y * 0.5 + 0.5) * window.innerHeight;
+    const sx = (v.x * 0.5 + 0.5) * W;
+    const sy = (-v.y * 0.5 + 0.5) * H;
     return { x: sx, y: sy, ndcZ: v.z };
   }
 
@@ -1772,7 +1837,49 @@ class BroadcastStage3D {
     this.camera.position.set(camX, camY, camZ);
     this.camera.lookAt(this.cam.target);
 
-    this.renderer.render(this.scene, this.camera);
+    const W = window.innerWidth;
+    const H = window.innerHeight;
+    if (this.splitView.active) {
+      const sDamp = 1 - Math.exp(-dt * 3.2);
+      this.splitView.leftTarget.lerp(this.splitView.leftGoal, sDamp);
+      this.splitView.rightTarget.lerp(this.splitView.rightGoal, sDamp);
+      const sDist = this.splitView.dist;
+      const sEl = this.splitView.elev;
+      const sHoriz = Math.cos(sEl) * sDist;
+      const azL = Math.PI * 0.25 + Math.sin(this.cam.breathPhase) * 0.08;
+      const azR = Math.PI * 0.25 - Math.sin(this.cam.breathPhase + 1.1) * 0.08;
+
+      this.splitCamLeft.position.set(
+        this.splitView.leftTarget.x + Math.sin(azL) * sHoriz,
+        this.splitView.leftTarget.y + Math.sin(sEl) * sDist,
+        this.splitView.leftTarget.z + Math.cos(azL) * sHoriz
+      );
+      this.splitCamLeft.lookAt(this.splitView.leftTarget);
+
+      this.splitCamRight.position.set(
+        this.splitView.rightTarget.x + Math.sin(azR) * sHoriz,
+        this.splitView.rightTarget.y + Math.sin(sEl) * sDist,
+        this.splitView.rightTarget.z + Math.cos(azR) * sHoriz
+      );
+      this.splitCamRight.lookAt(this.splitView.rightTarget);
+
+      const halfW = Math.floor(W / 2);
+      this.renderer.setScissorTest(true);
+
+      this.renderer.setViewport(0, 0, halfW, H);
+      this.renderer.setScissor(0, 0, halfW, H);
+      this.renderer.render(this.scene, this.splitCamLeft);
+
+      this.renderer.setViewport(halfW, 0, W - halfW, H);
+      this.renderer.setScissor(halfW, 0, W - halfW, H);
+      this.renderer.render(this.scene, this.splitCamRight);
+
+      this.renderer.setScissorTest(false);
+    } else {
+      this.renderer.setScissorTest(false);
+      this.renderer.setViewport(0, 0, W, H);
+      this.renderer.render(this.scene, this.camera);
+    }
   }
 }
 
@@ -2032,6 +2139,7 @@ class CameraDirector {
     $("sovereign-pov")?.classList.remove("visible");
     $("split-screen")?.classList.remove("visible");
     $("citizen-spotlight")?.classList.remove("visible");
+    stage.clearSplitView();
   }
 
   _setCaption(modeTag, tagClass, text) {
@@ -2135,8 +2243,10 @@ class CameraDirector {
     $("split-screen")?.classList.add("visible");
     this._setCaption("SPLIT-SCREEN", "split", scenario.caption);
 
-    if (scenario.tx != null && scenario.ty != null) {
-      stage.focusTile(scenario.tx, scenario.ty, 44, 0.66);
+    if (scenario.leftTarget && scenario.rightTarget) {
+      stage.setSplitView(scenario.leftTarget, scenario.rightTarget);
+    } else if (scenario.tx != null && scenario.ty != null) {
+      stage.focusTile(scenario.tx, scenario.ty, 30, 0.6);
     }
     if (scenario.sfx === "war") audio.playWarHorn();
     else audio.playFocusWhoosh();
@@ -2201,7 +2311,7 @@ class CameraDirector {
     const sieges = collectActiveSieges(ov, state.conflict);
     for (const sg of sieges) {
       pois.push({
-        tx: sg.x, ty: sg.y, dist: 32, elev: 0.6,
+        tx: sg.x, ty: sg.y, dist: 24, elev: 0.56,
         caption: `Frontline watch: Siege at ${sg.name}`,
         weight: pollWinner === 0 ? 5 : 2,
         sfx: "war",
@@ -2209,7 +2319,7 @@ class CameraDirector {
     }
     for (const lv of (ov.levies || []).slice(0, 3)) {
       pois.push({
-        tx: lv.x, ty: lv.y, dist: 36, elev: 0.64,
+        tx: lv.x, ty: lv.y, dist: 26, elev: 0.58,
         caption: `Tracking ${lv.name} (${lv.member_count} militia · ${lv.status})`,
         weight: pollWinner === 0 ? 4 : 1,
       });
@@ -2218,54 +2328,76 @@ class CameraDirector {
     // Trade convoys & power grids (boosted if pollWinner === 1)
     for (const cv of (ov.trade_convoys || []).slice(0, 3)) {
       pois.push({
-        tx: cv.x, ty: cv.y, dist: 34, elev: 0.62,
+        tx: cv.x, ty: cv.y, dist: 24, elev: 0.56,
         caption: `Trade corridor: ${cv.qty} ${cv.commodity_label || cv.commodity} convoy`,
-        weight: pollWinner === 1 ? 4 : 1,
+        weight: pollWinner === 1 ? 4 : 2,
         sfx: "trade",
+      });
+    }
+    for (const sp of (ov.scouts || []).slice(0, 3)) {
+      pois.push({
+        tx: sp.x, ty: sp.y, dist: 25, elev: 0.58,
+        caption: `Frontier scout expedition charting the basin (${sp.discoveries || 0} finds)`,
+        weight: 2,
       });
     }
     for (const pg of (state.tech?.power_grids || []).slice(0, 2)) {
       const brown = Boolean(pg.brownout || (pg.generated_watts > 0 && pg.consumed_watts > pg.generated_watts));
       pois.push({
-        tx: pg.x, ty: pg.y, dist: 32, elev: 0.62,
+        tx: pg.x, ty: pg.y, dist: 24, elev: 0.56,
         caption: brown ? `⚠ Power brownout in ${pg.region_name}!` : `⚡ Electric grid humming across ${pg.region_name} (${pg.generated_watts}W)`,
-        weight: pollWinner === 1 ? 4 : 1,
+        weight: pollWinner === 1 ? 4 : 2,
         sfx: brown ? "brownout" : "dynamo",
         bubble: brown ? { speaker: "GRID ALERT", text: `Brownout! ${pg.consumed_watts}W load vs ${pg.generated_watts}W gen`, kind: "brownout" } : null,
       });
     }
 
-    // Active settlements / capitals
-    for (const s of (ov.settlements || []).filter((x) => !x.abandoned).slice(0, 6)) {
+    // Active settlements / capitals — tight lush tabletop diorama framing!
+    const liveSettlements = (ov.settlements || []).filter((x) => !x.abandoned);
+    for (const s of liveSettlements.slice(0, 6)) {
       pois.push({
-        tx: s.x, ty: s.y, dist: 38, elev: 0.66,
+        tx: s.x, ty: s.y, dist: 25, elev: 0.56,
         caption: `${s.name} · ${s.controller_name || "Independent"} (${s.pop_total || 0} pop)`,
-        weight: 1,
+        weight: s.controller_actor ? 3 : 1,
       });
     }
 
     // Pioneer frontiers & deep seams
     for (const pc of (ov.pioneer_convoys || []).slice(0, 2)) {
       pois.push({
-        tx: pc.x, ty: pc.y, dist: 34, elev: 0.62,
+        tx: pc.x, ty: pc.y, dist: 25, elev: 0.56,
         caption: `Pioneer wagon bound for ${pc.target_name || "the frontier"} (${pc.settlers} settlers)`,
         weight: 2,
       });
     }
 
-    // Scenic wide continental overview beat
-    pois.push({
-      tx: 128, ty: 128, dist: 76, elev: 0.72,
-      caption: `Wide continental sweep · Season: ${SEASON_PRESETS[stage.currentSeasonKey]?.label || "DRY"}`,
-      weight: 1,
-    });
-
-    // Weighted round-robin selection
-    const weighted = [];
-    for (const p of pois) {
-      for (let k = 0; k < (p.weight || 1); k++) weighted.push(p);
+    // Only include a wide continental overview beat in denser multi-city worlds
+    if (liveSettlements.length >= 6) {
+      pois.push({
+        tx: 128, ty: 128, dist: 62, elev: 0.68,
+        caption: `Wide continental sweep · Season: ${SEASON_PRESETS[stage.currentSeasonKey]?.label || "DRY"}`,
+        weight: 1,
+      });
     }
-    const pick = weighted[this.cruiseCursor % weighted.length];
+
+    // On initial launch (cursor === 0), always land cleanly on a bustling capital city!
+    let pick = null;
+    if (this.cruiseCursor === 0) {
+      const capFirst = liveSettlements.find((s) => s.controller_actor) || liveSettlements[0];
+      if (capFirst) {
+        pick = {
+          tx: capFirst.x, ty: capFirst.y, dist: 27, elev: 0.58,
+          caption: `${capFirst.name} · ${capFirst.controller_name || "Independent"} (${capFirst.pop_total || 0} pop)`,
+        };
+      }
+    }
+    if (!pick) {
+      const weighted = [];
+      for (const p of pois) {
+        for (let k = 0; k < (p.weight || 1); k++) weighted.push(p);
+      }
+      pick = weighted[this.cruiseCursor % weighted.length];
+    }
     this.cruiseCursor++;
 
     if (pick) {
@@ -2283,6 +2415,7 @@ class CameraDirector {
 }
 
 const stage = new BroadcastStage3D($("stage-canvas"));
+const livingLayer = new LivingWorldLayer(stage);
 const director = new CameraDirector();
 
 // ---------------------------------------------------------------------------
@@ -2353,6 +2486,7 @@ function buildSplitScreenScenario() {
     const defReg = state.regionMap.get(sg.regionId);
     const defIdeo = (state.conflict?.ideologies || []).find((i) => normId(i.region_id) === sg.regionId);
 
+    const attCap = state.capitalByActor.get(sg.attackerActorId);
     return {
       headerLeft: "⚔ CONFLICT SPLIT · ACTIVE SIEGE",
       headerRight: sg.name.toUpperCase(),
@@ -2360,6 +2494,8 @@ function buildSplitScreenScenario() {
       caption: `Split-Screen Siege: ${att?.name || "Attacker"} vs ${def?.name || "Defenders"} at ${sg.name}`,
       tx: sg.x,
       ty: sg.y,
+      leftTarget: attCap ? { tx: attCap.x, ty: attCap.y, label: `${attCap.name} (${att?.name || "ATTACKER"})` } : { tx: sg.x, ty: sg.y, label: sg.name },
+      rightTarget: { tx: sg.x, ty: sg.y, label: `${sg.name} (UNDER SIEGE)` },
       sfx: "war",
       left: {
         img: attHer.crestDataUrl,
@@ -2397,6 +2533,8 @@ function buildSplitScreenScenario() {
     const b = state.actorMap.get(normId(bd.actor_b));
     const herA = getFactionHeraldry(a || bd.actor_a, null, bd.actor_a_name);
     const herB = getFactionHeraldry(b || bd.actor_b, null, bd.actor_b_name);
+    const capA = state.capitalByActor.get(normId(bd.actor_a));
+    const capB = state.capitalByActor.get(normId(bd.actor_b));
     return {
       headerLeft: "⚔ FRONTIER SPLIT · BORDER DISPUTE",
       headerRight: `${bd.overlap_tiles} OVERLAPPING TILES`,
@@ -2404,6 +2542,8 @@ function buildSplitScreenScenario() {
       caption: `Border Dispute: ${bd.actor_a_name} vs ${bd.actor_b_name}`,
       tx: bd.x,
       ty: bd.y,
+      leftTarget: capA ? { tx: capA.x, ty: capA.y, label: `${capA.name} (${bd.actor_a_name})` } : { tx: bd.x, ty: bd.y, label: bd.actor_a_name },
+      rightTarget: capB ? { tx: capB.x, ty: capB.y, label: `${capB.name} (${bd.actor_b_name})` } : { tx: bd.x, ty: bd.y, label: bd.actor_b_name },
       sfx: "war",
       left: {
         img: herA.crestDataUrl,
@@ -2446,6 +2586,8 @@ function buildSplitScreenScenario() {
         ? shortText(relCourier.body || `Sealed overland dispatch riding across the basin.`, 165)
         : `Maintaining ${actor.region_count} regions under ${String(actor.realm_status || "stable").toUpperCase()} governance.`;
 
+      const otherCaps = Array.from(state.capitalByActor.entries()).filter(([k]) => k !== aid);
+      const rivalCap = otherCaps.length > 0 ? otherCaps[0][1] : null;
       return {
         headerLeft: "🎭 INTRIGUE SPLIT · PRIVATE MIND vs PUBLIC DECREE",
         headerRight: actor.name.toUpperCase(),
@@ -2453,6 +2595,12 @@ function buildSplitScreenScenario() {
         caption: `Intrigue Split: ${actor.name}'s secret thought vs public diplomacy`,
         tx: cap?.x ?? 128,
         ty: cap?.y ?? 128,
+        leftTarget: cap ? { tx: cap.x, ty: cap.y, label: `${cap.name} (${actor.name})` } : null,
+        rightTarget: relCourier
+          ? { tx: relCourier.x, ty: relCourier.y, label: `COURIER · ${shortText(relCourier.subject, 22)}` }
+          : rivalCap
+            ? { tx: rivalCap.x, ty: rivalCap.y, label: `${rivalCap.name} (${rivalCap.controller_name || "RIVAL"})` }
+            : null,
         left: {
           img: portrait,
           tag: "PRIVATE THOUGHT",
@@ -2481,6 +2629,7 @@ function buildSplitScreenScenario() {
   if (rMetrics.length >= 2) {
     const up = rMetrics[0];
     const down = rMetrics[rMetrics.length - 1];
+    const sUp = state.settlementMap.get(normId(up.region_id));
     const sDown = state.settlementMap.get(normId(down.region_id));
     return {
       headerLeft: "🌊 WATERSHED SPLIT · UPSTREAM vs DOWNSTREAM",
@@ -2489,6 +2638,8 @@ function buildSplitScreenScenario() {
       caption: `Watershed Contrast: ${up.region_name} upstream vs ${down.region_name} downstream`,
       tx: sDown?.x ?? 128,
       ty: sDown?.y ?? 128,
+      leftTarget: sUp ? { tx: sUp.x, ty: sUp.y, label: `${up.region_name} (UPSTREAM)` } : null,
+      rightTarget: sDown ? { tx: sDown.x, ty: sDown.y, label: `${down.region_name} (DOWNSTREAM)` } : null,
       left: {
         img: getFactionHeraldry(sDown?.controller_actor).crestDataUrl,
         tag: "UPSTREAM",
@@ -2513,6 +2664,8 @@ function buildSplitScreenScenario() {
     const ch = chs[0];
     const herA = getFactionHeraldry(ch.actor_a, null, ch.actor_a_name);
     const herB = getFactionHeraldry(ch.actor_b, null, ch.actor_b_name);
+    const capA = state.capitalByActor.get(normId(ch.actor_a));
+    const capB = state.capitalByActor.get(normId(ch.actor_b));
     return {
       headerLeft: "⚖ CLEARING HOUSE SPLIT · TRADE IMBALANCE",
       headerRight: `FX ${Number(ch.fx_a_per_b || 1).toFixed(2)}`,
@@ -2520,6 +2673,8 @@ function buildSplitScreenScenario() {
       caption: `Trade Clearing: ${ch.actor_a_name} vs ${ch.actor_b_name}`,
       tx: 128,
       ty: 128,
+      leftTarget: capA ? { tx: capA.x, ty: capA.y, label: `${capA.name} (${ch.actor_a_name})` } : null,
+      rightTarget: capB ? { tx: capB.x, ty: capB.y, label: `${capB.name} (${ch.actor_b_name})` } : null,
       left: {
         img: herA.crestDataUrl,
         tag: ch.net_balance_a >= 0 ? "CREDITOR" : "DEBTOR",
@@ -2535,6 +2690,43 @@ function buildSplitScreenScenario() {
         title: ch.actor_b_name,
         body: `Counter-shipments totaled ${fmtCompact(ch.gross_b_to_a)} through ${ch.region_b_name}.`,
         stats: [`Net ${ch.net_balance_a < 0 ? "+" : "-"}${fmtCompact(Math.abs(ch.net_balance_a))}`],
+      },
+    };
+  }
+
+  // 5. Fallback: Head-to-Head Sovereign Capitals Split (always renders dual live 3D capitals!)
+  const activeSovs = (world.actors || []).filter((a) => a.active && state.capitalByActor.has(normId(a.id)));
+  if (activeSovs.length >= 2) {
+    const a = activeSovs[0];
+    const b = activeSovs[1];
+    const capA = state.capitalByActor.get(normId(a.id));
+    const capB = state.capitalByActor.get(normId(b.id));
+    const herA = getFactionHeraldry(a);
+    const herB = getFactionHeraldry(b);
+    return {
+      headerLeft: "🏛 REALM MATCHUP · DUAL LIVE CAM",
+      headerRight: `${capA.name.toUpperCase()} vs ${capB.name.toUpperCase()}`,
+      vsLabel: "VS",
+      caption: `Dual Live View: ${a.name} (${capA.name}) vs ${b.name} (${capB.name})`,
+      tx: capA.x,
+      ty: capA.y,
+      leftTarget: { tx: capA.x, ty: capA.y, label: `${capA.name} (${a.name})` },
+      rightTarget: { tx: capB.x, ty: capB.y, label: `${capB.name} (${b.name})` },
+      left: {
+        img: herA.crestDataUrl,
+        tag: a.currency?.code || "REALM A",
+        tagClass: "defend",
+        title: `${a.name} · ${capA.name}`,
+        body: `Pop ${capA.pop_total || 0} · Decrees ${a.decrees_used ?? 0}/${a.decrees_cap ?? 8} · ${a.activity?.model || "AI Sovereign"}`,
+        stats: [`🪙 ${fmtCompact(a.currency?.treasury_coin ?? 0)}`, `FX ${(a.currency?.fx_vs_salvage ?? 1).toFixed(2)}`],
+      },
+      right: {
+        img: herB.crestDataUrl,
+        tag: b.currency?.code || "REALM B",
+        tagClass: "public",
+        title: `${b.name} · ${capB.name}`,
+        body: `Pop ${capB.pop_total || 0} · Decrees ${b.decrees_used ?? 0}/${b.decrees_cap ?? 8} · ${b.activity?.model || "AI Sovereign"}`,
+        stats: [`🪙 ${fmtCompact(b.currency?.treasury_coin ?? 0)}`, `FX ${(b.currency?.fx_vs_salvage ?? 1).toFixed(2)}`],
       },
     };
   }
@@ -2888,12 +3080,17 @@ function updateProjectedOverlays(nowMs) {
     const isBrown = brownoutRegions.has(rid);
 
     const [wx, wz] = stage.tileToWorld(s.x, s.y);
-    const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(s.x, s.y)) + (isCap ? 5.1 : 3.9);
+    const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(s.x, s.y)) + (isCap ? 3.8 : 2.9);
     const scr = stage.projectToScreen(wx, wy, wz);
     if (!scr || scr.x < 40 || scr.x > W - 40 || scr.y < 52 || scr.y > H - 72) continue;
 
     const actor = aid ? state.actorMap.get(aid) : null;
     const her = getFactionHeraldry(actor || s.controller_actor, null, s.controller_name);
+    const townDetail = state.townCache.get(rid)?.data;
+    const avgMood = townDetail?.summary?.avg_mood;
+    const sickCnt = townDetail?.summary?.sick_count || 0;
+    const moodPct = avgMood != null ? clamp(Math.round(((avgMood + 40) / 120) * 100), 8, 100) : 72;
+    const moodTone = sickCnt > 0 ? "warn" : moodPct >= 62 ? "good" : moodPct >= 38 ? "mid" : "bad";
 
     const cls = [
       "map-city-tag",
@@ -2908,13 +3105,68 @@ function updateProjectedOverlays(nowMs) {
         ? `<span class="map-city-badge ruin">RUIN</span>`
         : isBrown
           ? `<span class="map-city-badge brownout">⚡LOW</span>`
-          : `<span class="map-city-pop">${s.pop_total || 0}</span>`;
+          : sickCnt > 0
+            ? `<span class="map-city-badge brownout">☣${sickCnt}</span>`
+            : `<span class="map-city-pop">${s.pop_total || 0}</span>`;
+
+    const vitalityBar = !isAbandoned
+      ? `<span class="map-city-vitality"><span class="vfill ${moodTone}" style="width:${moodPct}%"></span></span>`
+      : "";
 
     html.push(`
       <div class="${cls}" style="left:${scr.x.toFixed(1)}px;top:${scr.y.toFixed(1)}px;">
-        ${!isAbandoned ? `<img class="map-city-crest" src="${esc(her.crestDataUrl)}" alt="" />` : ""}
-        <span>${esc(s.name)}</span>
-        ${badge}
+        <div class="map-city-row">
+          ${!isAbandoned ? `<img class="map-city-crest" src="${esc(her.crestDataUrl)}" alt="" />` : ""}
+          <span>${esc(s.name)}</span>
+          ${badge}
+        </div>
+        ${vitalityBar}
+      </div>
+    `);
+
+    // Live AI Sovereign Thinking Pill directly above deliberating capitals!
+    if (isCap && actor && actor.active) {
+      const actSt = String(actor.activity?.state || "").toLowerCase();
+      if (actSt === "thinking" || actSt === "tool") {
+        const modelShort = String(actor.activity?.model || "AI").split(":")[0];
+        const verb = actSt === "tool" ? "EXECUTING DECREE…" : "DELIBERATING…";
+        html.push(`
+          <div class="map-thinking-pill" style="left:${scr.x.toFixed(1)}px;top:${scr.y.toFixed(1)}px;">
+            <span>🧠 ${esc(modelShort.toUpperCase())}</span>
+            <span>${verb}</span>
+          </div>
+        `);
+      }
+    }
+  }
+
+  // Project Courier Envelope Subject Tags above physical overland couriers
+  for (const cr of collectOverlandCouriers(state.overview, state.world).slice(0, 6)) {
+    const [wx, wz] = stage.tileToWorld(cr.x, cr.y);
+    const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(cr.x, cr.y)) + 2.6;
+    const scr = stage.projectToScreen(wx, wy, wz);
+    if (!scr || scr.x < 50 || scr.x > W - 50 || scr.y < 60 || scr.y > H - 72) continue;
+    html.push(`
+      <div class="map-courier-tag" style="left:${scr.x.toFixed(1)}px;top:${scr.y.toFixed(1)}px;">
+        <span>✉</span><span>${esc(shortText(cr.subject || "Dispatch", 28))}</span>
+      </div>
+    `);
+  }
+
+  // Project Lead Trade Convoy Commodity Micro-Tags (max 3 well-spaced so roads stay crisp!)
+  const labeledConvoys = [];
+  for (const cv of (state.overview.trade_convoys || []).slice(0, 12)) {
+    if (labeledConvoys.length >= 3) break;
+    const [wx, wz] = stage.tileToWorld(cv.x, cv.y);
+    const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(cv.x, cv.y)) + 1.9;
+    const scr = stage.projectToScreen(wx, wy, wz);
+    if (!scr || scr.x < 90 || scr.x > W - 90 || scr.y < 80 || scr.y > H - 96) continue;
+    if (labeledConvoys.some((p) => Math.hypot(p.x - scr.x, p.y - scr.y) < 110)) continue;
+    labeledConvoys.push(scr);
+    const ico = cv.is_bullion_settlement ? "🪙" : "📦";
+    html.push(`
+      <div class="map-convoy-tag" style="left:${scr.x.toFixed(1)}px;top:${scr.y.toFixed(1)}px;">
+        <span>${ico}</span><span>${cv.qty} ${esc(cv.commodity_label || cv.commodity || "Cargo")}</span>
       </div>
     `);
   }
@@ -3381,13 +3633,34 @@ function detectDramaticChanges() {
     state.seenPioneerIds.add(pid);
   }
 
-  // 6. Notable World Events (Coups, Scars, Outbreaks)
+  // 6. Notable World Events (Coups, Scars, Outbreaks + Diegetic World-Space Action Popups!)
   for (const ev of world.recent_events || []) {
     const seq = ev.seq ?? `${ev.tick}:${ev.kind}:${ev.narration}`;
     if (!isFirst && !state.seenEventSeqs.has(seq)) {
       const k = String(ev.kind || "").toLowerCase();
+      const s = state.settlementMap.get(normId(ev.primary_entity));
+      const tx = s?.x ?? null;
+      const ty = s?.y ?? null;
+
+      if (tx != null && ty != null) {
+        if (k.includes("festival")) {
+          livingLayer.spawnActionPopup(tx, ty, "🎉", `Festival in ${s.name}!`, "gold", 4800);
+        } else if (k.includes("mint") || k.includes("coin")) {
+          livingLayer.spawnActionPopup(tx, ty, "🪙", shortText(ev.narration || "Coin Minted", 34), "gold", 4400);
+        } else if (k.includes("blueprint") || k.includes("tech") || k.includes("invent")) {
+          livingLayer.spawnActionPopup(tx, ty, "⚙", shortText(ev.narration || "New Tech!", 36), "tech", 5000);
+        } else if (k.includes("contagion") || k.includes("outbreak") || k.includes("pathogen")) {
+          livingLayer.spawnActionPopup(tx, ty, "☣", `Outbreak in ${s.name}`, "war", 4800);
+        } else if (k.includes("strike")) {
+          livingLayer.spawnActionPopup(tx, ty, "✊", `Workers Striking`, "war", 4500);
+        } else if (k.includes("seam") || k.includes("prospect")) {
+          livingLayer.spawnActionPopup(tx, ty, "⛏", shortText(ev.narration || "Seam Prospected", 34), "eco", 4400);
+        } else if (k.includes("reed") || k.includes("harvest") || k.includes("trial")) {
+          livingLayer.spawnActionPopup(tx, ty, "🌿", shortText(ev.narration || "Ecological Trial", 34), "eco", 4200);
+        }
+      }
+
       if (k.includes("coup") || k.includes("scar") || k.includes("exile") || k.includes("mutin")) {
-        const s = state.settlementMap.get(normId(ev.primary_entity));
         director.enqueueBreaking({
           tag: "CRISIS",
           kicker: String(ev.kind || "EVENT").replace(/_/g, " ").toUpperCase(),
@@ -3400,6 +3673,29 @@ function detectDramaticChanges() {
       }
     }
     state.seenEventSeqs.add(seq);
+  }
+
+  // 7. AI Sovereign Order Outcomes -> Fire 3D Decree Beams + Floating Decree Popups!
+  for (const a of world.actors || []) {
+    const aid = normId(a.id);
+    const cap = state.capitalByActor.get(aid);
+    const her = getFactionHeraldry(a);
+    for (const rec of a.recent_order_outcomes || []) {
+      const oKey = `${aid}:${rec.tick}:${rec.order_id ?? rec.verb}:${rec.accepted}`;
+      if (!isFirst && !state.seenOrderOutcomeKeys.has(oKey) && rec.accepted !== false) {
+        const verb = String(rec.verb || rec.action || "decree").replace(/_/g, " ");
+        const tgtSett = rec.target_region != null ? state.settlementMap.get(normId(rec.target_region)) : cap;
+        const tx = tgtSett?.x ?? cap?.x;
+        const ty = tgtSett?.y ?? cap?.y;
+        if (tx != null && ty != null) {
+          livingLayer.spawnActionPopup(tx, ty, "✦", `${a.name}: ${verb}`, "decree", 4600);
+          if (cap && (cap.x !== tx || cap.y !== ty)) {
+            stage.launchOrderArc(cap.x, cap.y, tx, ty, her.secondary || "#ffd452");
+          }
+        }
+      }
+      state.seenOrderOutcomeKeys.add(oKey);
+    }
   }
 
   state.initializedEvents = true;
@@ -3442,7 +3738,9 @@ async function refreshAll(force = false) {
     if (economy) state.economy = economy;
     if (tech) state.tech = tech;
     if (conflict) state.conflict = conflict;
-    if (Array.isArray(thoughts)) state.thoughts = thoughts;
+    if (Array.isArray(thoughts)) {
+      state.thoughts = thoughts.slice().sort((a, b) => (b.tick || 0) - (a.tick || 0) || (b.id || 0) - (a.id || 0));
+    }
     if (chronicles && Array.isArray(chronicles.dispatches)) state.dispatches = chronicles.dispatches;
 
     state.lastFullFetchMs = performance.now();
@@ -3459,12 +3757,43 @@ async function refreshAll(force = false) {
     stage.rebuildStaticSprites(overview, state.conflict);
     stage.syncMovingEntities(overview, world);
 
+    // Prefetch town workplaces & living citizens for up to 6 active settlements (cached 15s)
+    const activeTowns = (overview.settlements || [])
+      .filter((s) => !s.abandoned && (s.pop_total || 0) > 0)
+      .sort((a, b) => (b.controller_actor ? 1 : 0) - (a.controller_actor ? 1 : 0) || (b.pop_total || 0) - (a.pop_total || 0))
+      .slice(0, 6);
+    await Promise.all(activeTowns.map((s) => fetchTownDetail(normId(s.region_id))));
+    const townDetailMap = new Map();
+    for (const [k, v] of state.townCache.entries()) {
+      if (v && v.data) townDetailMap.set(k, v.data);
+    }
+
+    // Update Show-Don't-Tell Living World Layer (instanced biome foliage, multi-building town sprawls, walking citizens, herds, AI halos)
+    livingLayer.rebuildEnvironmentProps(overview);
+    livingLayer.rebuildTownSprawls(
+      overview,
+      townDetailMap,
+      state.economy,
+      world,
+      (actorOrId, fallback, name) => getFactionHeraldry(state.actorMap.get(normId(actorOrId)) || actorOrId, fallback, name),
+      normId
+    );
+    livingLayer.syncLivingActors(
+      overview,
+      townDetailMap,
+      world,
+      (actorOrId, fallback, name) => getFactionHeraldry(state.actorMap.get(normId(actorOrId)) || actorOrId, fallback, name),
+      normId
+    );
+
     // Update 2D PiP & HUD
     updatePipTerrainCache(overview);
     detectDramaticChanges();
     renderLeaderboard();
     renderWarScorebug();
+    renderLiveEventFeed();
     renderChyron();
+    renderLiveBeatsBar();
 
     if (director.mode === "SOVEREIGN_POV" && director.activeActorId) {
       const activeActor = state.actorMap.get(director.activeActorId);
@@ -3476,6 +3805,154 @@ async function refreshAll(force = false) {
     }
   } finally {
     state.refreshInFlight = false;
+  }
+}
+
+function renderLiveEventFeed() {
+  const list = $("live-feed-list");
+  if (!list || !state.world || !state.overview) return;
+
+  const items = [];
+  const seenText = new Set();
+
+  // Pull newest interesting real world events
+  const evs = (state.world.recent_events || []).slice().sort((a, b) => (b.tick || 0) - (a.tick || 0) || (b.seq || 0) - (a.seq || 0));
+  for (const ev of evs) {
+    if (items.length >= 3) break;
+    const raw = String(ev.narration || "").trim();
+    if (!raw || raw.length < 8) continue;
+    const k = String(ev.kind || "").toLowerCase();
+    // Skip noisy low-signal decay/routine lines
+    if (k.includes("decay") || k.includes("heartbeat")) continue;
+    const short = shortText(raw, 68);
+    if (seenText.has(short)) continue;
+    seenText.add(short);
+
+    let ico = "✦";
+    let tone = "gold";
+    if (k.includes("festival")) { ico = "🎉"; tone = "gold"; }
+    else if (k.includes("blueprint") || k.includes("tech") || k.includes("invent") || k.includes("grid")) { ico = "⚙"; tone = "tech"; }
+    else if (k.includes("skirmish") || k.includes("siege") || k.includes("levy") || k.includes("coup") || k.includes("outbreak")) { ico = "⚔"; tone = "war"; }
+    else if (k.includes("mint") || k.includes("trade") || k.includes("convoy")) { ico = "🪙"; tone = "gold"; }
+    else if (k.includes("reed") || k.includes("seam") || k.includes("harvest") || k.includes("trial") || k.includes("pioneer")) { ico = "🌿"; tone = "eco"; }
+
+    const sett = state.settlementMap.get(normId(ev.primary_entity));
+    items.push({
+      tick: ev.tick ?? state.world.tick ?? 0,
+      ico,
+      tone,
+      text: short,
+      tx: sett?.x ?? null,
+      ty: sett?.y ?? null,
+    });
+  }
+
+  // Top up with latest Chronicler dispatches if fewer than 3
+  for (const d of state.dispatches || []) {
+    if (items.length >= 3) break;
+    const hl = shortText(d.headline || "", 66);
+    if (!hl || seenText.has(hl)) continue;
+    seenText.add(hl);
+    items.push({
+      tick: d.tick_to ?? d.tick ?? state.world.tick ?? 0,
+      ico: "📜",
+      tone: "gold",
+      text: hl,
+      tx: null,
+      ty: null,
+    });
+  }
+
+  list.innerHTML = "";
+  if (items.length === 0) {
+    list.innerHTML = `<div class="live-feed-item"><span class="live-feed-ico">◈</span><span class="live-feed-txt">Observing the basin…</span></div>`;
+    return;
+  }
+  for (const it of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `live-feed-item tone-${it.tone}`;
+    btn.innerHTML = `<span class="live-feed-ico">${it.ico}</span><span class="live-feed-txt"><span class="live-feed-tick">T${it.tick}</span>${esc(it.text)}</span>`;
+    btn.onclick = () => {
+      if (it.tx != null && it.ty != null) {
+        director.setAuto(false);
+        director._hideAllModeCards();
+        stage.focusTile(it.tx, it.ty, 25, 0.56);
+        director._setCaption("EVENT", "", it.text);
+      }
+    };
+    list.appendChild(btn);
+  }
+}
+
+function renderLiveBeatsBar() {
+  const bar = $("live-beats-bar");
+  if (!bar || !state.overview || !state.world) return;
+  const chips = [];
+
+  // 1. Active Capitals / Towns
+  const settlements = (state.overview.settlements || []).filter((s) => !s.abandoned);
+  for (const s of settlements.slice(0, 4)) {
+    const aid = normId(s.controller_actor);
+    const actor = aid ? state.actorMap.get(aid) : null;
+    const actSt = String(actor?.activity?.state || "").toLowerCase();
+    const isThinking = actSt === "thinking" || actSt === "tool";
+    chips.push({
+      key: `town:${s.region_id}`,
+      label: `${isThinking ? "🧠" : s.controller_actor ? "🏛" : "🏘"} ${s.name} (${s.pop_total || 0})`,
+      cls: isThinking ? "thinking-beat" : "",
+      onClick: () => {
+        director.setAuto(false);
+        director._hideAllModeCards();
+        stage.focusTile(s.x, s.y, 24, 0.56);
+        director._setCaption("FOCUS", "", `${s.name} · ${s.controller_name || "Independent"} (${s.pop_total || 0} pop)`);
+      },
+    });
+  }
+
+  // 2. Active Scout / Convoy / Levy
+  const scout = (state.overview.scouts || [])[0];
+  if (scout) {
+    chips.push({
+      key: `scout:${scout.id}`,
+      label: `🔍 Scout #${scout.id}`,
+      cls: "",
+      onClick: () => {
+        director.setAuto(false);
+        director._hideAllModeCards();
+        stage.focusTile(scout.x, scout.y, 24, 0.56);
+        director._setCaption("SCOUT", "", `Tracking Scout Expedition #${scout.id}`);
+      },
+    });
+  }
+
+  // 3. One-click Dual-Viewport Split-Screen toggle
+  if (buildSplitScreenScenario()) {
+    chips.push({
+      key: "split:vs",
+      label: director.mode === "SPLIT_SCREEN" ? "⚡ EXIT SPLIT" : "⚡ SPLIT CAM",
+      cls: director.mode === "SPLIT_SCREEN" ? "active-beat" : "",
+      onClick: () => {
+        if (director.mode === "SPLIT_SCREEN") {
+          director.forcedMode = "AUTO";
+          director._enterCruise(performance.now());
+        } else {
+          director.forcedMode = "SPLIT";
+          director._enterSplitScreen(performance.now());
+        }
+        renderLiveBeatsBar();
+      },
+    });
+  }
+
+  bar.innerHTML = "";
+  for (const ch of chips) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `beat-chip ${ch.cls}`;
+    btn.textContent = ch.label;
+    btn.onclick = ch.onClick;
+    bar.appendChild(btn);
   }
 }
 
@@ -3641,6 +4118,7 @@ function animate(nowMs) {
   const elapsed = (nowMs - startMs) / 1000;
 
   director.tick(nowMs, false);
+  livingLayer.update(dt, elapsed, nowMs);
   stage.update(dt, elapsed);
   updateProjectedOverlays(nowMs);
   renderPipMinimap(nowMs);
