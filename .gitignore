@@ -22,6 +22,11 @@ web/.vite/
 .env.local
 *.token
 
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
 # OS / Editor
 .DS_Store
 .vscode/
