@@ -576,6 +576,14 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
                         notes.push(note);
                         continue;
                     }
+                    if matches!(
+                        act_lower.as_str(),
+                        "respond_petition" | "answer_petition" | "reply_petition"
+                    ) {
+                        let note = exec_respond_petition(rt, aid, act)?;
+                        notes.push(note);
+                        continue;
+                    }
                     let (verb, params) =
                         build_order_from_action(&rt.engine.world, selector.collection, eid, act)?;
                     let (used, limit) = rt.consume_decree_budget(aid).map_err(|(u, l)| {
@@ -1172,6 +1180,133 @@ fn exec_promise(
         rec.status.code(),
         rec.due_tick
     ))
+}
+
+fn exec_respond_petition(
+    rt: &mut ServerRuntime,
+    aid: ActorId,
+    act: &SiltAction,
+) -> Result<String, String> {
+    let mut pet_id: Option<u32> = None;
+    let mut response_text: Option<String> = None;
+
+    for a in &act.args {
+        if let Some(k) = a.name.as_deref() {
+            match k.to_ascii_lowercase().as_str() {
+                "id" | "petition" | "petition_id" => {
+                    if let Some(n) = a.value.as_f64() {
+                        if n >= 1.0 {
+                            pet_id = Some(n.round() as u32);
+                        }
+                    } else if let Some(s) = a.value.as_str() {
+                        if let Ok(n) = s.trim_start_matches('#').parse::<u32>() {
+                            pet_id = Some(n);
+                        }
+                    }
+                }
+                "response" | "reply" | "answer" | "body" | "text" | "note" => {
+                    if let Some(s) = a.value.as_str() {
+                        response_text = Some(s.to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for a in act.args.iter().filter(|a| a.name.is_none()) {
+        if pet_id.is_none() {
+            if let Some(n) = a.value.as_f64().filter(|&n| n >= 1.0) {
+                pet_id = Some(n.round() as u32);
+                continue;
+            }
+        }
+        if response_text.is_none() {
+            if let Some(s) = a.value.as_str() {
+                response_text = Some(s.to_string());
+            }
+        }
+    }
+
+    let reply = clamp_str(
+        response_text.unwrap_or_else(|| "Petition acknowledged by the Crown.".to_string()),
+        220,
+    );
+    if reply.is_empty() {
+        return Err("respond_petition requires non-empty response text".to_string());
+    }
+
+    let tick = rt.engine.world.tick;
+    let idx = if let Some(wanted) = pet_id {
+        rt.engine
+            .world
+            .domestic_petitions
+            .iter()
+            .position(|p| p.id == wanted && p.target_actor_id == aid)
+            .ok_or_else(|| format!("petition #{wanted} not found for actor {aid}"))?
+    } else {
+        rt.engine
+            .world
+            .domestic_petitions
+            .iter()
+            .rposition(|p| p.target_actor_id == aid && !p.acknowledged)
+            .or_else(|| {
+                rt.engine
+                    .world
+                    .domestic_petitions
+                    .iter()
+                    .rposition(|p| p.target_actor_id == aid)
+            })
+            .ok_or_else(|| format!("no domestic petitions addressed to {aid}"))?
+    };
+
+    let (pid, rid, author, title, was_ack) = {
+        let p = &mut rt.engine.world.domestic_petitions[idx];
+        let was_ack = p.acknowledged;
+        p.acknowledged = true;
+        p.sovereign_response = reply.clone();
+        p.response_tick = tick;
+        (
+            p.id,
+            p.region_id,
+            p.author_name.clone(),
+            p.title.clone(),
+            was_ack,
+        )
+    };
+
+    // First-time sovereign acknowledgment modestly calms local unrest & Cliodynamics PSI.
+    if !was_ack {
+        if let Some(clio) = rt.engine.world.cliodynamics.get_mut(&aid) {
+            clio.political_stress_index = (clio.political_stress_index - 2.5).max(0.0);
+        }
+        for est in rt.engine.world.graph.estates.values_mut() {
+            if est.region_id == rid {
+                est.unrest = (est.unrest - 0.03).max(0.0);
+            }
+        }
+    }
+
+    rt.engine.bus.emit(
+        tick,
+        "siltlang",
+        EventKind::CitizenMilestone,
+        rid,
+        vec![aid],
+        serde_json::json!({
+            "kind": "petition_responded",
+            "petition_id": pid,
+            "region_id": rid,
+            "actor_id": aid,
+            "author_name": author,
+            "title": title,
+            "response": reply,
+            "summary": format!("Crown answered petition #{pid} from '{author}': \"{reply}\""),
+        }),
+        ChronicleTier::Notable,
+    );
+
+    Ok(format!("petition#{pid} answered@t{tick} (0 decrees)"))
 }
 
 fn clamp_str(s: String, max_chars: usize) -> String {
@@ -7427,7 +7562,7 @@ fn build_order_from_action(
             Ok(("upgrade_corridor".into(), params))
         }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), upgrade_corridor(from=eN,to=eM), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner), dossier(rival[,trust][,hypothesis][,needs]), promise(rival,summary[,due_ticks]), reform_institutions([eN]), charter_bank(region=eN), build_dam(region=eN), breach_dam(region=eN), enact_edict(name=\"...\",region=eN,kind=\"...\"))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), upgrade_corridor(from=eN,to=eM), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner), dossier(rival[,trust][,hypothesis][,needs]), promise(rival,summary[,due_ticks]), reform_institutions([eN]), charter_bank(region=eN), build_dam(region=eN), breach_dam(region=eN), enact_edict(name=\"...\",region=eN,kind=\"...\"), respond_petition([id,]\"reply\"))"
         )),
     }
 }

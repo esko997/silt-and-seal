@@ -753,21 +753,24 @@ fn apply_conserved_empire_upkeep(world: &mut WorldState) {
     }
 }
 
-/// Phase 3 (v3.0) fiscal calibration: conserved Wealth/Estate Tithe (every 24 ticks in closed-loop worlds).
-/// Collects 1.2% per 24t on alive citizens' `coin_savings` strictly above 180.0 (capped at 3.0 coin/citizen/cycle,
-/// scaled by regional tax rate relative to the 15% baseline) and transfers cent-for-cent into the sovereign's
-/// `treasury_coin` so sovereign treasuries stay solvent when citizens accumulate large coin hoards.
+/// Phase 3/4.1 fiscal calibration: conserved Wealth/Estate Tithe + Low-Treasury Civic Hearth Levy
+/// (every 24 ticks in closed-loop worlds). Collects 1.8% per 24t on alive citizens' `coin_savings`
+/// above 90.0 (capped at 3.50 coin/citizen/cycle, scaled by regional tax rate relative to 15%), plus
+/// a gentle 0.6% hearth levy on savings above 30.0 (capped at 0.50/citizen) whenever a sovereign's
+/// treasury dips below 250.0 coin. Every cent is conserved strictly between `coin_savings` and `treasury_coin`.
 fn apply_conserved_wealth_tithe(world: &mut WorldState) {
     if world.region_inventories.is_empty() {
         return;
     }
 
-    const THRESHOLD_CENTS: i64 = 18_000; // 180.00 coin
-    const MAX_TITHE_CENTS: i64 = 300; // 3.00 coin / citizen / 24-tick cycle
+    const THRESHOLD_CENTS: i64 = 9_000; // 90.00 coin estate threshold
+    const MAX_TITHE_CENTS: i64 = 350; // 3.50 coin / citizen / 24-tick cycle
+    const HEARTH_THRESHOLD_CENTS: i64 = 3_000; // 30.00 coin hearth floor
+    const MAX_HEARTH_CENTS: i64 = 50; // 0.50 coin / citizen when treasury < 250.0
 
     let mut collected_cents: BTreeMap<ActorId, i64> = BTreeMap::new();
     for p in &mut world.people {
-        if !p.alive || p.coin_savings <= 180.0 {
+        if !p.alive || p.coin_savings <= 30.0 {
             continue;
         }
         let Some(owner) = world
@@ -785,9 +788,12 @@ fn apply_conserved_wealth_tithe(world: &mut WorldState) {
             .get(&owner)
             .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
             .unwrap_or(false);
-        if !is_active_sovereign || !world.currencies.contains_key(&owner) {
+        if !is_active_sovereign {
             continue;
         }
+        let Some(owner_treas) = world.currencies.get(&owner).map(|c| c.treasury_coin) else {
+            continue;
+        };
 
         let tax_rate = world
             .region_taxes
@@ -800,18 +806,29 @@ fn apply_conserved_wealth_tithe(world: &mut WorldState) {
         }
 
         let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
-        if cur_cents <= THRESHOLD_CENTS {
-            continue;
-        }
-        let excess_coin = ((cur_cents - THRESHOLD_CENTS) as f64) / 100.0;
         let tax_scale = (tax_rate / 0.15).clamp(0.0, 2.5);
-        let raw_tithe_cents = (excess_coin * 0.012 * tax_scale * 100.0).floor() as i64;
-        let tithe_cents = raw_tithe_cents
-            .clamp(0, MAX_TITHE_CENTS)
-            .min(cur_cents - THRESHOLD_CENTS);
-        if tithe_cents > 0 {
-            p.coin_savings = round2(((cur_cents - tithe_cents) as f64) / 100.0);
-            *collected_cents.entry(owner).or_insert(0) += tithe_cents;
+        let mut total_levy_cents: i64 = 0;
+
+        if cur_cents > THRESHOLD_CENTS {
+            let excess_coin = ((cur_cents - THRESHOLD_CENTS) as f64) / 100.0;
+            let raw_tithe_cents = (excess_coin * 0.018 * tax_scale * 100.0).floor() as i64;
+            total_levy_cents += raw_tithe_cents
+                .clamp(0, MAX_TITHE_CENTS)
+                .min(cur_cents - THRESHOLD_CENTS);
+        }
+
+        let rem_cents = cur_cents - total_levy_cents;
+        if owner_treas < 250.0 && rem_cents > HEARTH_THRESHOLD_CENTS {
+            let hearth_excess = ((rem_cents - HEARTH_THRESHOLD_CENTS) as f64) / 100.0;
+            let raw_hearth_cents = (hearth_excess * 0.006 * tax_scale * 100.0).floor() as i64;
+            total_levy_cents += raw_hearth_cents
+                .clamp(0, MAX_HEARTH_CENTS)
+                .min(rem_cents - HEARTH_THRESHOLD_CENTS);
+        }
+
+        if total_levy_cents > 0 {
+            p.coin_savings = round2(((cur_cents - total_levy_cents) as f64) / 100.0);
+            *collected_cents.entry(owner).or_insert(0) += total_levy_cents;
         }
     }
 
@@ -869,7 +886,7 @@ fn step_exchange_houses(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
         let can_fund = world
             .currencies
             .get(&owner)
-            .map(|c| (c.treasury_coin.max(0.0) * 100.0).round() as i64 >= 12_000)
+            .map(|c| (c.treasury_coin.max(0.0) * 100.0).round() as i64 >= 18_000)
             .unwrap_or(false);
         if !can_fund {
             continue;

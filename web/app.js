@@ -2862,6 +2862,9 @@ function renderWarTab() {
       title: p.title || p.subject || "Institutional Petition",
       demand_kind: String(p.demand_kind || p.kind || "reform").replace(/_/g, " "),
       body: p.body || p.text || p.summary || "—",
+      acknowledged: Boolean(p.acknowledged),
+      sovereign_response: p.sovereign_response || "",
+      response_tick: p.response_tick || 0,
     };
   });
   if (state.regionFilterId != null) {
@@ -2896,7 +2899,18 @@ function renderWarTab() {
         label: "Demand Kind",
         render: (r) => `<span class="badge badge-violet">${esc(r.demand_kind)}</span>`,
       },
-      { key: "body", label: "Body", wrap: true },
+      {
+        key: "body",
+        label: "Body & Crown Reply",
+        wrap: true,
+        render: (r) => {
+          const base = esc(r.body);
+          if (r.sovereign_response) {
+            return `${base}<div class="mono" style="margin-top:4px;font-size:11px;color:#34d399"><span class="badge badge-ok" style="margin-right:4px">CROWN T${esc(r.response_tick)}</span>${esc(r.sovereign_response)}</div>`;
+          }
+          return base;
+        },
+      },
     ],
     petRows,
     { emptyText: "No domestic institutional petitions submitted yet." }

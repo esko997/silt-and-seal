@@ -269,4 +269,8 @@ pub struct DomesticPetition {
     pub body: String,
     #[serde(default)]
     pub acknowledged: bool,
+    #[serde(default)]
+    pub sovereign_response: String,
+    #[serde(default)]
+    pub response_tick: u64,
 }

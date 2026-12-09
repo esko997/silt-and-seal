@@ -1460,7 +1460,16 @@ pub async fn get_brief(
                 .chars()
                 .take(96)
                 .collect();
-            let ack = if p.acknowledged { " [ack]" } else { "" };
+            let ack = if p.acknowledged {
+                if p.sovereign_response.is_empty() {
+                    " [ack]".to_string()
+                } else {
+                    let rsnip: String = p.sovereign_response.chars().take(48).collect();
+                    format!(" [replied t{}: \"{}\"]", p.response_tick, rsnip)
+                }
+            } else {
+                String::new()
+            };
             let _ = writeln!(
                 out,
                 "- #{} [t{}] {} '{}' @{} ({}){ack}: \"{}\" — {}",

@@ -1015,6 +1015,8 @@ pub async fn post_gm_petition(
         demand_kind: demand_kind.clone(),
         body: body.clone(),
         acknowledged: false,
+        sovereign_response: String::new(),
+        response_tick: 0,
     };
 
     rt.engine.world.domestic_petitions.push(petition.clone());
@@ -4852,6 +4854,8 @@ fn build_domestic_petitions_json(w: &sim_core::WorldState) -> Vec<serde_json::Va
                 "demand_kind": p.demand_kind,
                 "body": p.body,
                 "acknowledged": p.acknowledged,
+                "sovereign_response": p.sovereign_response,
+                "response_tick": p.response_tick,
             })
         })
         .collect()
@@ -10975,6 +10979,36 @@ mod tests {
             assert!(!econ_json["river_dams"].as_array().unwrap().is_empty());
             assert!(!econ_json["civic_edicts"].as_array().unwrap().is_empty());
             assert!(!econ_json["domestic_petitions"].as_array().unwrap().is_empty());
+
+            // 4. Sovereign responds to domestic petition via ! respond_petition (0 decrees)
+            let mut reply_resp = client
+                .post(&format!("{base}/v1/actor/exec"))
+                .header("Authorization", &format!("Bearer {actor_token}"))
+                .send_json(serde_json::json!({
+                    "program": "! respond_petition(id=1, response=\"The Crown lowers quay dues and backs your corridor.\")"
+                }))
+                .unwrap();
+            assert_eq!(reply_resp.status().as_u16(), 200);
+            let reply_json: serde_json::Value = reply_resp.body_mut().read_json().unwrap();
+            assert!(
+                reply_json["results"][0]["ok"].as_bool().unwrap_or(false),
+                "respond_petition failed: {reply_json}"
+            );
+
+            let mut world_after_reply = client
+                .get(&format!("{base}/v1/spectator/world"))
+                .call()
+                .unwrap();
+            let world_after_json: serde_json::Value = world_after_reply.body_mut().read_json().unwrap();
+            let pet0 = &world_after_json["domestic_petitions"].as_array().unwrap()[0];
+            assert_eq!(pet0["acknowledged"].as_bool(), Some(true));
+            assert!(
+                pet0["sovereign_response"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("lowers quay dues"),
+                "expected sovereign_response persisted on petition: {pet0}"
+            );
         });
         stage2.await.unwrap();
         server_task.abort();

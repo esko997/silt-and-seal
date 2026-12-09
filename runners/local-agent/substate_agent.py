@@ -563,7 +563,25 @@ def extract_region_context(
 
     food_price = float(market.get("food_price") or 1.0) if isinstance(market, dict) else 1.0
     water_price = float(market.get("water_price") or 1.0) if isinstance(market, dict) else 1.0
-    inflation_ema = float(market.get("inflation_ema") or 0.0) if isinstance(market, dict) else 0.0
+    # Prefer the sovereign currency's real v2.8+ CPI inflation_rate over legacy SiteMarket.inflation_ema
+    cpi_inflation: float | None = None
+    for src in (world.get("currencies"), econ.get("currencies")):
+        cur_items = src.values() if isinstance(src, dict) else (src if isinstance(src, list) else [])
+        for cur in cur_items:
+            if not isinstance(cur, dict):
+                continue
+            cid = parse_entity_id(cur.get("actor_id") or cur.get("actor"))
+            if owner_id is not None and cid == owner_id:
+                raw_inf = cur.get("inflation_rate") if cur.get("inflation_rate") is not None else cur.get("cpi_inflation")
+                if isinstance(raw_inf, (int, float)):
+                    cpi_inflation = float(raw_inf)
+                    break
+        if cpi_inflation is not None:
+            break
+    if cpi_inflation is not None:
+        inflation_ema = cpi_inflation
+    else:
+        inflation_ema = float(market.get("inflation_ema") or 0.0) if isinstance(market, dict) else 0.0
 
     return {
         "tick": int(world.get("tick") or 0),
@@ -827,6 +845,16 @@ def build_briefing(role: str, author_name: str, ctx: dict[str, Any]) -> str:
             f"Recent Petitions: {len(ctx['recent_petitions'])}."
         ),
     ]
+    answered = [
+        p for p in ctx["recent_petitions"]
+        if isinstance(p, dict) and p.get("sovereign_response")
+    ]
+    if answered:
+        latest_ans = answered[-1]
+        lines.append(
+            f"Latest Crown Response (to #{latest_ans.get('id', '?')} at T{latest_ans.get('response_tick', '?')}): "
+            f"\"{str(latest_ans.get('sovereign_response'))[:160]}\""
+        )
     return "\n".join(lines)
 
 
@@ -1111,7 +1139,7 @@ def run_cycle(args: argparse.Namespace, world: dict[str, Any]) -> dict[str, Any]
             model=args.model,
             role=args.role,
             briefing=briefing,
-            timeout=90.0,
+            timeout=180.0,
         )
     except Exception as exc:
         source = "heuristic-fallback"

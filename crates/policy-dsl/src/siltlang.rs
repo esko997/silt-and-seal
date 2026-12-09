@@ -1559,6 +1559,9 @@ impl SiltParser {
                     | "breach_dam"
                     | "enact_edict"
                     | "upgrade_corridor"
+                    | "respond_petition"
+                    | "answer_petition"
+                    | "reply_petition"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {

@@ -71,11 +71,11 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
   - Aliases: `ration(x)` (alias for `set_ration`), `tax(x)`, `tariff(res,r)`, `treat(tag)`, `audit()`, `scribes(n)`, `estate(k,n)`, `garrison(n)`, `inspect(r)`, `repair(n)`, `!H:tag`/`!M:tag`/`!L:tag`.
   - Codex-Chip Espionage: `@r[id=eN] ! spy(copy_archive)` steals chips; `! adopt_codex(entry_id)` adopts stolen FSM/policy chips.
 - **RIVAL THEORY-OF-MIND & CLIODYNAMICS (v3.0)**:
-  - `@tom{rival,name,trust,kept,broken,lies,needs,hypothesis}` inspects your contacted rival dossiers; `! dossier(rival, trust?, hypothesis?, needs?)` and `! promise(rival, summary, due_ticks?)` (or `! promise(kept=id)`) update your mental model & diplomatic commitments at **0 decree cost** (embargoes/skirmishes/seizures auto-break promises and slash trust).
+  - `@tom{rival,name,trust,kept,broken,lies,needs,hypothesis}` inspects your contacted rival dossiers; after first contact or courier pacts, log explicit rival beliefs & commitments via `! dossier(rival, trust?, hypothesis?, needs?)` and `! promise(rival, summary, due_ticks?)` (or `! promise(kept=id)`) at **0 decree cost** (embargoes/skirmishes/seizures auto-break promises and slash trust).
   - `@clio[own]{actor,phase,psi,eor,aspirants,positions,counter_elites,real_wage,fiscal_stress}` tracks Turchin structural-demographic stress; when `PSI >= 60` (`crisis`), enact `! reform_institutions(region?)` (120 conserved coin -> +40% elite seats for 180t, -18 PSI, `reform` phase).
 - **INSTITUTIONS, HYDRO-DAMS, CORRIDORS & PETITIONS (v4.0)**:
   - Queries: `@banks` (chartered houses of exchange & liquidity), `@edicts` (civic edicts & river sluice dams), `@petitions` (domestic petitions & pamphlets from guilds/governors/counter-elites).
-  - Verbs: `! charter_bank(region=eN)`, `! build_dam(region=eN)`, `! breach_dam(region=eN)`, `! enact_edict(name="...", region=eN, kind="free_port|salt_tithe|guild_patent|conscription_oath|open_archives")`, `! upgrade_corridor(from=eN, to=eM)`.
+  - Verbs: `! charter_bank(region=eN)`, `! build_dam(region=eN)`, `! breach_dam(region=eN)`, `! enact_edict(name="...", region=eN, kind="free_port|salt_tithe|guild_patent|conscription_oath|open_archives")`, `! upgrade_corridor(from=eN, to=eM)`, `! respond_petition(id=N, response="...")` (0 decrees; formally answers a domestic petition & eases local unrest/PSI).
 - Royal Agenda (persisted across wake-ups in `status`): `ag: doing=... | why=... | next=...` (keep `ag:` text free of `;` characters since `;` splits statements).
 - Exile actions (0 regions): `! incite_revolt(e5); ! petition_sanctuary(e145); ! abdicate("epitaph")`.
 
