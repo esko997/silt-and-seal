@@ -675,8 +675,9 @@ def select_target_region(
     economy: dict[str, Any] | None,
     role: str,
     explicit_region: str | None,
+    explicit_actor: str | None = None,
 ) -> dict[str, Any]:
-    """Select either the requested --region or the most relevant owned settlement for the role."""
+    """Select either the requested --region or the most relevant owned settlement for the role/actor."""
     regions = [r for r in (world.get("regions") or []) if isinstance(r, dict)]
     if not regions:
         raise RuntimeError("world snapshot contains no regions")
@@ -697,6 +698,22 @@ def select_target_region(
     owned = [r for r in regions if parse_entity_id(r.get("controller")) is not None]
     if not owned:
         raise RuntimeError("no owned settlements found in world snapshot")
+
+    if explicit_actor:
+        wanted_aid = parse_entity_id(explicit_actor)
+        if wanted_aid is None:
+            needle = explicit_actor.strip().lower()
+            for a in world.get("actors") or []:
+                if isinstance(a, dict) and needle in str(a.get("name") or "").lower():
+                    wanted_aid = parse_entity_id(a.get("id"))
+                    if wanted_aid is not None:
+                        break
+        if wanted_aid is None:
+            raise RuntimeError(f"actor '{explicit_actor}' not found in world snapshot")
+        actor_owned = [r for r in owned if parse_entity_id(r.get("controller")) == wanted_aid]
+        if actor_owned:
+            owned = actor_owned
+
     living_owned = [r for r in owned if not _is_abandoned_region(r)]
     pool = living_owned if living_owned else owned
 
@@ -894,7 +911,7 @@ def call_ollama_petition(
             {"role": "user", "content": briefing},
         ],
         "temperature": 0.5,
-        "max_tokens": 320,
+        "max_tokens": 1400,
     }
     resp = api_request(url, payload=payload, timeout=timeout)
     choices = resp.get("choices") or []
@@ -1059,7 +1076,7 @@ def run_cycle(args: argparse.Namespace, world: dict[str, Any]) -> dict[str, Any]
     except Exception as exc:
         print(f"[substate:{args.role}] warning: /v1/spectator/economy unavailable ({exc})", file=sys.stderr)
 
-    region = select_target_region(world, economy, args.role, args.region)
+    region = select_target_region(world, economy, args.role, args.region, getattr(args, "actor", None))
     rid = parse_entity_id(region.get("id"))
     assert rid is not None
 
@@ -1138,8 +1155,9 @@ def _infer_last_petition_tick(
     explicit_region: str | None,
     current_tick: int,
     interval_ticks: int,
+    initial_tick: int = 18,
 ) -> int:
-    """Initialize last_petition_tick from existing server petitions (if present) or current_tick."""
+    """Initialize last_petition_tick from existing server petitions (if present) or initial_tick stagger."""
     wanted_rid = parse_entity_id(explicit_region) if explicit_region else None
     existing = world.get("petitions") or world.get("domestic_petitions") or []
     matching_ticks: list[int] = []
@@ -1158,6 +1176,8 @@ def _infer_last_petition_tick(
                 matching_ticks.append(int(t))
     if matching_ticks:
         return max(matching_ticks)
+    if current_tick < initial_tick:
+        return initial_tick - interval_ticks
     return max(0, current_tick - interval_ticks)
 
 
@@ -1188,6 +1208,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--region",
         default=None,
         help="Optional settlement region ID (e.g. e4); auto-selects most dramatic owned town if omitted",
+    )
+    ap.add_argument(
+        "--actor",
+        default=None,
+        help="Optional sovereign actor ID (e.g. e28) or faction name substring to scope auto-selected towns",
+    )
+    ap.add_argument(
+        "--initial-tick",
+        type=int,
+        default=18,
+        help="First tick to fire an opening petition on a fresh world (default: 18)",
     )
     ap.add_argument(
         "--author",
@@ -1276,7 +1307,7 @@ def main() -> int:
 
                 if last_petition_tick is None:
                     last_petition_tick = _infer_last_petition_tick(
-                        world, args.role, args.region, current_tick, args.interval_ticks
+                        world, args.role, args.region, current_tick, args.interval_ticks, args.initial_tick
                     )
                     print(
                         f"[substate:{args.role}] initialized at tick={current_tick}, "
