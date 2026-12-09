@@ -83,6 +83,7 @@
     <span class="pill-sep obs-hide"></span>
     <button class="b-btn active obs-hide" id="btn-director" title="Toggle AI Camera Director (D)">🎬 DIRECTOR: AUTO</button>
     <button class="b-btn obs-hide" id="btn-mode" title="Cycle Broadcast Mode (M)">📐 MODE: AUTO</button>
+    <button class="b-btn obs-hide" id="btn-minds" title="Toggle Live Model Thinking Stream (T)">🧠 MINDS</button>
     <button class="b-btn obs-hide" id="btn-audio" title="Toggle Procedural DMCA-Safe Audio (A)">🔇 AUDIO</button>
     <button class="b-btn obs-hide" id="btn-poll" title="Toggle Viewer Poll Bar (P)">🗳 POLL</button>
     <a class="b-btn desk-link obs-hide" href="/index.html" title="Return to Telemetry Command Desk">📊 TELEMETRY DESK</a>
@@ -161,6 +162,35 @@
       <span id="poll-total-votes">0 VOTES</span>
     </div>
     <div class="poll-options" id="poll-options"></div>
+  </section>
+
+  <!-- Toggleable Glass-Box Live Model Thinking Stream Drawer (Hotkey: T / ?minds=1) -->
+  <aside id="live-minds-drawer" class="hidden" aria-label="Live Model Thinking Stream">
+    <div class="minds-header">
+      <div class="minds-title-wrap">
+        <span class="minds-live-dot"></span>
+        <span>🧠 LIVE GLASS-BOX MINDS</span>
+        <span class="minds-sub" id="minds-status-sub">REAL-TIME REASONING</span>
+      </div>
+      <div class="minds-controls">
+        <button type="button" class="minds-ctrl-btn" id="btn-minds-compare" title="Toggle side-by-side compare view">◫ COMPARE</button>
+        <button type="button" class="minds-ctrl-btn" id="btn-minds-close" title="Close (T)">✕</button>
+      </div>
+    </div>
+    <div id="live-minds-grid"></div>
+  </aside>
+
+  <!-- Click-Anything 3D Entity Inspector Popover -->
+  <section id="entity-inspector" class="hidden" aria-label="3D Entity Inspector">
+    <div class="ei-head">
+      <div class="ei-title-wrap">
+        <span class="ei-kind-tag" id="ei-kind">TOWN</span>
+        <span class="ei-title" id="ei-title">—</span>
+      </div>
+      <button type="button" class="minds-ctrl-btn" id="btn-ei-close" title="Close (Esc)">✕</button>
+    </div>
+    <div class="ei-body" id="ei-body"></div>
+    <div class="ei-actions" id="ei-actions"></div>
   </section>
 
   <!-- Clickable Live Action Beats Bar (Jump straight to live hotspots) -->

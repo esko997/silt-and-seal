@@ -174,17 +174,47 @@ def post_activity(
     max_steps: int | None = None,
     model: str | None = None,
     error_count: int | None = None,
+    reasoning: str | None = None,
+    command: str | None = None,
+    result_preview: str | None = None,
+    tokens_per_sec: float | None = None,
 ) -> None:
     try:
         url = f"{server.rstrip('/')}/v1/actor/activity"
-        body = {
+        summary = (detail or "").strip()[:120]
+        # Pack optional Glass-Box Mind Stream envelope inside detail for seamless zero-restart
+        # compatibility with running servers, alongside first-class top-level typed fields.
+        detail_wire = summary
+        mind_meta: dict[str, object] = {}
+        if reasoning:
+            r_tail = reasoning.strip()[-1800:]
+            mind_meta["r"] = r_tail
+        if command:
+            mind_meta["c"] = command.strip()[:300]
+        if result_preview:
+            mind_meta["o"] = result_preview.strip()[:320]
+        if tokens_per_sec is not None and tokens_per_sec >= 0:
+            mind_meta["tps"] = round(float(tokens_per_sec), 1)
+        if mind_meta:
+            detail_wire = f"{summary}\n<<MIND>>{json.dumps(mind_meta, separators=(',', ':'))}"
+
+        body: dict[str, object] = {
             "state": state,
-            "detail": detail[:120],
+            "detail": detail_wire,
             "step": step,
             "max_steps": max_steps,
             "model": model,
             "error_count": error_count,
         }
+        if reasoning:
+            body["reasoning"] = reasoning.strip()[-3600:]
+        if command:
+            body["command"] = command.strip()[:380]
+        if result_preview:
+            body["result_preview"] = result_preview.strip()[:460]
+        if tokens_per_sec is not None and tokens_per_sec >= 0:
+            body["tokens_per_sec"] = round(float(tokens_per_sec), 1)
+
         req = urllib.request.Request(
             url,
             data=json.dumps(body).encode("utf-8"),
@@ -194,7 +224,7 @@ def post_activity(
             },
             method="POST",
         )
-        urllib.request.urlopen(req, timeout=3).read()
+        urllib.request.urlopen(req, timeout=2.0).read()
     except Exception:
         pass
 
@@ -231,6 +261,18 @@ def _compact_archive_summary(archive_out: str, max_entries: int = 3) -> str:
     return f"Archives: {len(rows)} entries (newest {len(newest)}):\n{header}\n" + "\n".join(newest)
 
 
+def _extract_inline_think(raw_content: str) -> tuple[str, str]:
+    """Split optional <think>...</think> reasoning block from visible assistant content."""
+    if not raw_content:
+        return "", ""
+    m = re.search(r"<think>(.*?)(?:</think>|$)", raw_content, flags=re.DOTALL)
+    if not m:
+        return "", raw_content
+    think_txt = m.group(1).strip()
+    rest = (raw_content[: m.start()] + raw_content[m.end() :]).strip()
+    return think_txt, rest
+
+
 def chat_completion(
     api_base: str,
     api_key: str,
@@ -238,22 +280,138 @@ def chat_completion(
     messages: list[dict],
     temperature: float,
     tools: list[dict] | None = None,
+    on_stream_delta=None,
 ) -> dict:
     url = f"{api_base.rstrip('/')}/chat/completions"
+    use_stream = on_stream_delta is not None
     payload = {
         "model": model,
         "messages": messages,
         "tools": tools if tools is not None else TOOLS,
         "tool_choice": "auto",
         "temperature": temperature,
+        "stream": use_stream,
     }
+    if use_stream:
+        payload["stream_options"] = {"include_usage": True}
     data = json.dumps(payload).encode("utf-8")
     headers = {"Content-Type": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=180) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        ctype = str(resp.headers.get("Content-Type") or "").lower()
+        if not use_stream or "text/event-stream" not in ctype:
+            obj = json.loads(resp.read().decode("utf-8"))
+            if on_stream_delta is not None:
+                try:
+                    msg = (obj.get("choices") or [{}])[0].get("message") or {}
+                    r_txt = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+                    c_txt = str(msg.get("content") or "")
+                    if not r_txt and "<think>" in c_txt:
+                        r_txt, c_txt = _extract_inline_think(c_txt)
+                    if r_txt or c_txt:
+                        on_stream_delta(r_txt or c_txt, 0.0)
+                except Exception:
+                    pass
+            return obj
+
+        # Parse OpenAI/Ollama SSE stream cleanly & emit throttled live reasoning deltas
+        t_start = time.monotonic()
+        last_emit = 0.0
+        chunk_count = 0
+        reasoning_parts: list[str] = []
+        content_parts: list[str] = []
+        tc_acc: dict[int, dict] = {}
+        usage: dict = {}
+        role = "assistant"
+
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if not line or not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "[DONE]":
+                break
+            try:
+                ev = json.loads(data_str)
+            except json.JSONDecodeError:
+                continue
+            if ev.get("usage"):
+                usage = ev["usage"]
+            choices = ev.get("choices") or []
+            if not choices:
+                continue
+            delta = choices[0].get("delta") or {}
+            if delta.get("role"):
+                role = str(delta["role"])
+            r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+            c_piece = delta.get("content") or ""
+            if r_piece:
+                reasoning_parts.append(str(r_piece))
+                chunk_count += 1
+            if c_piece:
+                content_parts.append(str(c_piece))
+                chunk_count += 1
+            for tc in delta.get("tool_calls") or []:
+                idx = int(tc.get("index", 0))
+                slot = tc_acc.setdefault(
+                    idx,
+                    {
+                        "id": f"call_{idx}",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                if tc.get("id"):
+                    slot["id"] = str(tc["id"])
+                fn = tc.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += str(fn["name"])
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += str(fn["arguments"])
+                chunk_count += 1
+
+            now = time.monotonic()
+            if now - last_emit >= 0.35:
+                last_emit = now
+                elapsed = max(0.1, now - t_start)
+                tps = chunk_count / elapsed
+                live_r = "".join(reasoning_parts)
+                live_c = "".join(content_parts)
+                if not live_r and "<think>" in live_c:
+                    live_r, _ = _extract_inline_think(live_c)
+                preview_txt = live_r or live_c
+                if not preview_txt and tc_acc:
+                    fn_names = [s["function"]["name"] for _, s in sorted(tc_acc.items()) if s["function"]["name"]]
+                    if fn_names:
+                        preview_txt = f"Preparing tool call: {', '.join(fn_names)}..."
+                if preview_txt:
+                    try:
+                        on_stream_delta(preview_txt, tps)
+                    except Exception:
+                        pass
+
+        full_r = "".join(reasoning_parts).strip()
+        full_c = "".join(content_parts)
+        if not full_r and "<think>" in full_c:
+            full_r, full_c = _extract_inline_think(full_c)
+        if full_r or full_c:
+            try:
+                elapsed = max(0.1, time.monotonic() - t_start)
+                on_stream_delta(full_r or full_c, chunk_count / elapsed)
+            except Exception:
+                pass
+
+        msg_out: dict[str, object] = {"role": role, "content": full_c}
+        if full_r:
+            msg_out["reasoning_content"] = full_r
+        if tc_acc:
+            msg_out["tool_calls"] = [slot for _, slot in sorted(tc_acc.items())]
+        return {
+            "choices": [{"index": 0, "message": msg_out}],
+            "usage": usage,
+        }
 
 
 def _count_valid_actions_in_silt_x(output: str) -> int:
@@ -488,13 +646,36 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
     last_failed_cmd = ""
     aborted_on_errors = False
 
+    last_reasoning_text = ""
     for step in range(1, args.max_steps + 1):
         think_state = "exiled" if is_exile else "thinking"
         think_detail = "planning comeback from exile" if is_exile else "deliberating"
         post_activity(args.server, args.token, think_state, think_detail, step, args.max_steps, args.model)
+
+        def _on_delta(live_txt: str, tps: float, _step: int = step) -> None:
+            nonlocal last_reasoning_text
+            last_reasoning_text = live_txt
+            post_activity(
+                args.server,
+                args.token,
+                think_state,
+                f"streaming step {_step}/{args.max_steps}",
+                _step,
+                args.max_steps,
+                args.model,
+                reasoning=live_txt,
+                tokens_per_sec=tps,
+            )
+
         try:
             resp = chat_completion(
-                args.api_base, args.api_key, args.model, messages, args.temperature, tools=tools
+                args.api_base,
+                args.api_key,
+                args.model,
+                messages,
+                args.temperature,
+                tools=tools,
+                on_stream_delta=_on_delta,
             )
         except Exception as exc:
             post_activity(
@@ -543,7 +724,17 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 program = str(parsed.get("program", "")).strip()
                 metrics["cli_calls"] += 1
                 metrics["silt_x_calls"] += 1
-                post_activity(args.server, args.token, "tool", f"silt x {program}", step, args.max_steps, args.model)
+                post_activity(
+                    args.server,
+                    args.token,
+                    "tool",
+                    f"silt x {program[:95]}",
+                    step,
+                    args.max_steps,
+                    args.model,
+                    reasoning=last_reasoning_text or None,
+                    command=f"silt x {program}",
+                )
                 rc, output = exec_silt_argv(args.silt_bin, args.server, args.token, ["x", program])
                 cmd_sig = f"x:{program}"
                 failed = rc != 0 or "syntax_error:" in output or ">> [ERR]" in output
@@ -563,6 +754,18 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                     last_failed_cmd = ""
                 metrics["valid_actions"] += _count_valid_actions_in_silt_x(output)
                 preview = output.replace("\n", " | ")[:180]
+                post_activity(
+                    args.server,
+                    args.token,
+                    "tool",
+                    f"silt x ({'ERR' if failed else 'OK'})",
+                    step,
+                    args.max_steps,
+                    args.model,
+                    reasoning=last_reasoning_text or None,
+                    command=f"silt x {program}",
+                    result_preview=f"[{'ERR' if failed else 'OK'}] {preview}",
+                )
                 print(f"[step {step}] silt x {program[:90]} -> rc={rc} :: {preview}")
                 messages.append(
                     {
@@ -594,7 +797,17 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 if cli_args.startswith("silt "):
                     cli_args = cli_args[5:].strip()
                 metrics["cli_calls"] += 1
-                post_activity(args.server, args.token, "tool", f"silt {cli_args}", step, args.max_steps, args.model)
+                post_activity(
+                    args.server,
+                    args.token,
+                    "tool",
+                    f"silt {cli_args[:95]}",
+                    step,
+                    args.max_steps,
+                    args.model,
+                    reasoning=last_reasoning_text or None,
+                    command=f"silt {cli_args}",
+                )
                 rc, output = exec_silt(args.silt_bin, args.server, args.token, cli_args)
                 cmd_sig = f"cli:{cli_args}"
                 failed = rc != 0 or "syntax_error:" in output or ">> [ERR]" in output
@@ -615,6 +828,18 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                     if _is_mutating_silt_cmd(cli_args):
                         metrics["valid_actions"] += 1
                 preview = output.replace("\n", " | ")[:180]
+                post_activity(
+                    args.server,
+                    args.token,
+                    "tool",
+                    f"silt ({'ERR' if failed else 'OK'})",
+                    step,
+                    args.max_steps,
+                    args.model,
+                    reasoning=last_reasoning_text or None,
+                    command=f"silt {cli_args}",
+                    result_preview=f"[{'ERR' if failed else 'OK'}] {preview}",
+                )
                 print(f"[step {step}] silt {cli_args} -> rc={rc} :: {preview}")
                 messages.append(
                     {
@@ -665,6 +890,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
             None,
             args.model,
             error_count=0,
+            reasoning=last_reasoning_text or None,
         )
     return metrics
 
@@ -852,7 +1078,16 @@ def _run_codex_wakeup_turn(
                     if etype == "item.started":
                         step_num += 1
                         metrics["cli_calls"] += 1
-                        post_activity(args.server, args.token, "tool", cmd_str[:110], step_num, args.max_steps, args.model)
+                        post_activity(
+                            args.server,
+                            args.token,
+                            "tool",
+                            cmd_str[:110],
+                            step_num,
+                            args.max_steps,
+                            args.model,
+                            command=cmd_str,
+                        )
                     else:
                         if item.get("exit_code") in (0, None) and thought_cmd_re.search(cmd_str):
                             logged_thought = True
@@ -862,11 +1097,45 @@ def _run_codex_wakeup_turn(
                         agg = str(item.get("aggregated_output") or "")
                         metrics["valid_actions"] += _count_valid_actions_in_silt_x(agg)
                         preview = agg.replace("\n", " | ")[:160]
+                        post_activity(
+                            args.server,
+                            args.token,
+                            "tool",
+                            cmd_str[:90],
+                            step_num,
+                            args.max_steps,
+                            args.model,
+                            command=cmd_str,
+                            result_preview=f"[rc={item.get('exit_code')}] {preview}",
+                        )
                         print(f"[codex step {step_num}] {cmd_str[:90]} -> rc={item.get('exit_code')} :: {preview}")
+                elif itype == "reasoning":
+                    r_text = str(item.get("text") or "").strip()
+                    if r_text:
+                        post_activity(
+                            args.server,
+                            args.token,
+                            think_state,
+                            "codex reasoning",
+                            max(1, step_num),
+                            args.max_steps,
+                            args.model,
+                            reasoning=r_text,
+                        )
                 elif itype == "agent_message" and etype == "item.completed":
                     text = str(item.get("text") or "").strip()
                     if text:
                         last_msg = text
+                        post_activity(
+                            args.server,
+                            args.token,
+                            think_state,
+                            "codex concluding turn",
+                            max(1, step_num),
+                            args.max_steps,
+                            args.model,
+                            reasoning=text,
+                        )
             elif etype == "turn.completed":
                 usage = ev.get("usage") or {}
                 metrics["prompt_tokens"] += int(usage.get("input_tokens") or 0)

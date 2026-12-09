@@ -7957,6 +7957,10 @@ mod tests {
                     tick: 0,
                     updated_at_epoch: 0,
                     error_count: 0,
+                    reasoning: None,
+                    command: None,
+                    result_preview: None,
+                    tokens_per_sec: None,
                 },
             );
             let own_regions = rt.engine.world.graph.actor_regions(a1.actor_id);

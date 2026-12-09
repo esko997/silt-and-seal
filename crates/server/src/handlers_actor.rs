@@ -1967,6 +1967,22 @@ pub struct ActivityPostBody {
     pub model: Option<String>,
     #[serde(default)]
     pub error_count: Option<u32>,
+    #[serde(default)]
+    pub reasoning: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub result_preview: Option<String>,
+    #[serde(default)]
+    pub tokens_per_sec: Option<f64>,
+}
+
+fn clamp_utf8(s: String, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s
+    } else {
+        s.chars().take(max_chars).collect()
+    }
 }
 
 pub async fn post_activity(
@@ -1994,13 +2010,17 @@ pub async fn post_activity(
     let act = crate::state::ActorActivity {
         actor_id: aid,
         state: req.state,
-        detail: req.detail.unwrap_or_default(),
+        detail: clamp_utf8(req.detail.unwrap_or_default(), 4096),
         step: req.step,
         max_steps: req.max_steps,
         model: req.model,
         tick,
         updated_at_epoch: now_epoch,
         error_count,
+        reasoning: req.reasoning.map(|s| clamp_utf8(s, 4000)),
+        command: req.command.map(|s| clamp_utf8(s, 400)),
+        result_preview: req.result_preview.map(|s| clamp_utf8(s, 500)),
+        tokens_per_sec: req.tokens_per_sec.filter(|v| v.is_finite() && *v >= 0.0),
     };
     let is_healthy = matches!(act.state.as_str(), "thinking" | "tool" | "sleeping" | "exiled");
     rt.actor_activities.insert(aid, act.clone());

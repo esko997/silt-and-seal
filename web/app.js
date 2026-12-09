@@ -2608,6 +2608,16 @@ function renderAiTab() {
         .map((a) => {
           const aid = parseNumId(a.id);
           const act = a.activity || {};
+          const rawActDetail = String(act.detail || "");
+          const mindSep = rawActDetail.indexOf("\n<<MIND>>");
+          let actSummary = mindSep !== -1 ? rawActDetail.slice(0, mindSep).trim() : rawActDetail;
+          let liveReasoning = String(act.reasoning || "");
+          if (!liveReasoning && mindSep !== -1) {
+            try {
+              const m = JSON.parse(rawActDetail.slice(mindSep + 9));
+              if (m && m.r) liveReasoning = String(m.r);
+            } catch {}
+          }
           const st = String(act.state || "idle").toLowerCase();
           const cardCls =
             st === "error" || st === "offline"
@@ -2645,9 +2655,11 @@ function renderAiTab() {
                 <span>decrees: <strong>${esc(decTxt)}</strong></span>
                 <span>pol/fsm: <strong>${polCnt}/${fsmCnt}</strong></span>
               </div>
-              ${act.detail ? `<div class="c-muted" style="font-size:10.5px">${esc(act.detail)}</div>` : ""}
+              ${actSummary ? `<div class="c-muted" style="font-size:10.5px">${esc(actSummary)}</div>` : ""}
               ${
-                thoughtTxt
+                liveReasoning
+                  ? `<div class="agent-thought" style="border-left-color:#38bdf8"><span class="c-cyan">LIVE</span> ${esc(liveReasoning.slice(-260))}</div>`
+                  : thoughtTxt
                   ? `<div class="agent-thought"><span class="c-cyan">T${latestTh?.tick ?? "?"}</span> ${esc(thoughtTxt)}</div>`
                   : `<div class="c-dim" style="font-size:10.5px">No recent thought recorded.</div>`
               }

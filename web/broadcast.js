@@ -14,6 +14,7 @@ const URL_PARAMS = new URLSearchParams(window.location.search);
 const OBS_MODE = URL_PARAMS.get("obs") === "1" || URL_PARAMS.get("obs") === "true";
 const AUTO_AUDIO = URL_PARAMS.get("audio") === "1" || URL_PARAMS.get("audio") === "true";
 const AUTO_TWITCH_POLL = URL_PARAMS.get("twitch") === "1" || URL_PARAMS.get("poll") === "1";
+const AUTO_MINDS = URL_PARAMS.get("minds") === "1" || URL_PARAMS.get("minds") === "true";
 const URL_TOKEN = URL_PARAMS.get("token") || "";
 
 if (OBS_MODE) {
@@ -261,7 +262,83 @@ const state = {
   pollOpen: AUTO_TWITCH_POLL,
   pollVotes: [1, 1, 1, 1], // 0: Siege/War, 1: Trade/Tech, 2: Citizen, 3: Sovereign Minds
   pollTotalRealVotes: 0,
+
+  // Glass-Box Live Mind Stream drawer state
+  mindsOpen: AUTO_MINDS,
+  mindsCompare: false,
+  mindStreams: new Map(), // actorIdStr -> { state, model, step, maxSteps, tps, summary, reasoning, command, result, updatedMs }
+  inspectedEntity: null,
 };
+
+function parseActivityMind(act) {
+  if (!act || typeof act !== "object") {
+    return { summary: "", reasoning: "", command: "", result: "", tps: null };
+  }
+  const rawDetail = String(act.detail || "");
+  let summary = rawDetail;
+  let meta = null;
+  const markerIdx = rawDetail.indexOf("\n<<MIND>>");
+  if (markerIdx !== -1) {
+    summary = rawDetail.slice(0, markerIdx).trim();
+    try {
+      meta = JSON.parse(rawDetail.slice(markerIdx + 9));
+    } catch {
+      meta = null;
+    }
+  }
+  return {
+    summary,
+    reasoning: String(act.reasoning || (meta && meta.r) || "").trim(),
+    command: String(act.command || (meta && meta.c) || "").trim(),
+    result: String(act.result_preview || (meta && meta.o) || "").trim(),
+    tps: act.tokens_per_sec != null ? Number(act.tokens_per_sec) : (meta && meta.tps != null ? Number(meta.tps) : null),
+  };
+}
+
+function recordActorMindStream(actorIdStr, act) {
+  if (!actorIdStr || !act) return;
+  const parsed = parseActivityMind(act);
+  const prev = state.mindStreams.get(actorIdStr) || {
+    state: "sleeping",
+    model: "",
+    step: null,
+    maxSteps: null,
+    tps: null,
+    summary: "",
+    reasoning: "",
+    command: "",
+    result: "",
+    updatedMs: 0,
+  };
+  const nextState = String(act.state || prev.state || "sleeping").toLowerCase();
+  state.mindStreams.set(actorIdStr, {
+    state: nextState,
+    model: act.model || prev.model || "",
+    step: act.step ?? prev.step,
+    maxSteps: act.max_steps ?? prev.maxSteps,
+    tps: parsed.tps != null ? parsed.tps : (nextState === "thinking" ? prev.tps : null),
+    summary: parsed.summary || prev.summary,
+    // Keep the most recent reasoning & command visible even after the turn finishes sleeping
+    reasoning: parsed.reasoning || prev.reasoning,
+    command: parsed.command || prev.command,
+    result: parsed.result || (parsed.command && parsed.command !== prev.command ? "" : prev.result),
+    updatedMs: performance.now(),
+  });
+}
+
+function computeDaylightPhase(tick) {
+  const phase = ((Number(tick) || 0) % 24) / 24;
+  if (phase < 0.20) {
+    return { key: "dawn", icon: "🌅", label: "DAWN", sunMult: 0.90, ambMult: 0.92, tint: new THREE.Color(0xffc99e), glow: 0.48, sunAzShift: -0.45 };
+  }
+  if (phase < 0.62) {
+    return { key: "day", icon: "☀", label: "DAY", sunMult: 1.06, ambMult: 1.04, tint: new THREE.Color(0xffffff), glow: 0.16, sunAzShift: 0.0 };
+  }
+  if (phase < 0.79) {
+    return { key: "dusk", icon: "🌇", label: "DUSK", sunMult: 0.86, ambMult: 0.88, tint: new THREE.Color(0xffad6e), glow: 0.68, sunAzShift: 0.55 };
+  }
+  return { key: "twilight", icon: "🌙", label: "TWILIGHT", sunMult: 0.62, ambMult: 0.76, tint: new THREE.Color(0x88a8e6), glow: 0.92, sunAzShift: 0.95 };
+}
 
 const audio = new BroadcastAudio();
 
@@ -866,6 +943,9 @@ class BroadcastStage3D {
   _setupPointerControls() {
     let dragging = false;
     let mode = "pan"; // "pan" | "orbit"
+    let downX = 0;
+    let downY = 0;
+    let downBtn = 0;
     let lastX = 0;
     let lastY = 0;
 
@@ -874,6 +954,9 @@ class BroadcastStage3D {
       dragging = true;
       this.cam.userDragging = true;
       mode = (e.button === 2 || e.shiftKey) ? "orbit" : "pan";
+      downX = e.clientX;
+      downY = e.clientY;
+      downBtn = e.button;
       lastX = e.clientX;
       lastY = e.clientY;
       this.canvas.setPointerCapture(e.pointerId);
@@ -885,7 +968,7 @@ class BroadcastStage3D {
       const dy = e.clientY - lastY;
       lastX = e.clientX;
       lastY = e.clientY;
-      if (Math.abs(dx) + Math.abs(dy) > 1 && director.auto) {
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) > 5 && director.auto) {
         director.setAuto(false);
       }
 
@@ -905,9 +988,14 @@ class BroadcastStage3D {
       }
     });
 
-    const endDrag = () => {
+    const endDrag = (e) => {
+      const moved = e ? Math.hypot(e.clientX - downX, e.clientY - downY) : 99;
+      const wasLeftClick = dragging && downBtn === 0 && moved < 6 && e && e.type === "pointerup";
       dragging = false;
       this.cam.userDragging = false;
+      if (wasLeftClick) {
+        handleStageClickInspect(e.clientX, e.clientY);
+      }
     };
     this.canvas.addEventListener("pointerup", endDrag);
     this.canvas.addEventListener("pointercancel", endDrag);
@@ -1685,21 +1773,29 @@ class BroadcastStage3D {
   }
 
   update(dt, elapsed) {
-    // 1. Smoothly lerp seasonal lighting & fog
+    // 1. Smoothly lerp seasonal lighting & 24-tick Day / Golden-Hour / Twilight cycle!
     const preset = SEASON_PRESETS[this.currentSeasonKey] || SEASON_PRESETS.dry;
+    const dl = computeDaylightPhase(state.world?.tick ?? state.overview?.tick ?? 6);
     const lightLerp = Math.min(1, dt * 1.4);
-    this.scene.background.lerp(preset.sky, lightLerp);
-    this.scene.fog.color.lerp(preset.fog, lightLerp);
+    const targetSky = preset.sky.clone().multiply(dl.tint).lerp(preset.sky, 0.35);
+    const targetFog = preset.fog.clone().multiply(dl.tint).lerp(preset.fog, 0.4);
+    const targetSunCol = preset.sunColor.clone().multiply(dl.tint).lerp(preset.sunColor, 0.25);
+
+    this.scene.background.lerp(targetSky, lightLerp);
+    this.scene.fog.color.lerp(targetFog, lightLerp);
     this.scene.fog.density = lerp(this.scene.fog.density, preset.fogDensity, lightLerp);
-    this.sunLight.color.lerp(preset.sunColor, lightLerp);
-    this.sunLight.intensity = lerp(this.sunLight.intensity, preset.sunIntensity, lightLerp);
-    this.sunLight.position.lerp(preset.sunPos, lightLerp * 0.5);
+    this.sunLight.color.lerp(targetSunCol, lightLerp);
+    this.sunLight.intensity = lerp(this.sunLight.intensity, preset.sunIntensity * dl.sunMult, lightLerp);
+    const sunGoal = preset.sunPos.clone();
+    sunGoal.x += dl.sunAzShift * 26;
+    this.sunLight.position.lerp(sunGoal, lightLerp * 0.5);
     this.hemiLight.color.lerp(preset.hemiSky, lightLerp);
     this.hemiLight.groundColor.lerp(preset.hemiGround, lightLerp);
-    this.hemiLight.intensity = lerp(this.hemiLight.intensity, preset.hemiIntensity, lightLerp);
+    this.hemiLight.intensity = lerp(this.hemiLight.intensity, preset.hemiIntensity * dl.ambMult, lightLerp);
     this.rimLight.color.lerp(preset.rimColor, lightLerp);
-    this.rimLight.intensity = lerp(this.rimLight.intensity, preset.rimIntensity, lightLerp);
+    this.rimLight.intensity = lerp(this.rimLight.intensity, preset.rimIntensity * (0.9 + dl.glow * 0.45), lightLerp);
     this.waterMat.color.lerp(preset.waterColor, lightLerp);
+    livingLayer.setDayGlow(dl.glow);
 
     // 2. Animate water shimmer & drifting cloud shadows
     this.waterTex.offset.x = (elapsed * 0.018) % 1;
@@ -3706,11 +3802,12 @@ function updateLiveHeader() {
   const tick = state.world.tick ?? state.overview?.tick ?? 0;
   const seasonKey = normalizeSeason(state.world.season ?? state.overview?.season);
   const seasonLabel = SEASON_PRESETS[seasonKey]?.label || "DRY";
+  const dl = computeDaylightPhase(tick);
   const paused = Boolean(state.world.paused);
 
   const badge = $("live-badge");
   if (badge) badge.classList.toggle("paused", paused);
-  $("live-status-text").textContent = `${paused ? "PAUSED" : "LIVE"} · TICK ${tick} · ${seasonLabel}`;
+  $("live-status-text").textContent = `${paused ? "PAUSED" : "LIVE"} · T${tick} · ${seasonLabel} · ${dl.icon} ${dl.label}`;
 
   stage.setSeason(seasonKey);
   audio.setSeason(seasonKey);
@@ -3786,6 +3883,11 @@ async function refreshAll(force = false) {
       normId
     );
 
+    // Record per-actor live mind stream state from world snapshot
+    for (const a of world.actors || []) {
+      if (a.activity) recordActorMindStream(normId(a.id), a.activity);
+    }
+
     // Update 2D PiP & HUD
     updatePipTerrainCache(overview);
     detectDramaticChanges();
@@ -3794,6 +3896,8 @@ async function refreshAll(force = false) {
     renderLiveEventFeed();
     renderChyron();
     renderLiveBeatsBar();
+    if (state.mindsOpen) renderLiveMindsDrawer();
+    if (state.inspectedEntity) renderEntityInspector(state.inspectedEntity);
 
     if (director.mode === "SOVEREIGN_POV" && director.activeActorId) {
       const activeActor = state.actorMap.get(director.activeActorId);
@@ -3805,6 +3909,255 @@ async function refreshAll(force = false) {
     }
   } finally {
     state.refreshInFlight = false;
+  }
+}
+
+function linkifyMindEntities(rawText) {
+  let out = esc(rawText || "");
+  // Highlight clickable e<N> region references inside live AI thoughts
+  out = out.replace(/\be(\d+)\b/g, (full, num) => {
+    const s = state.settlementMap.get(String(num));
+    if (!s) return full;
+    return `<button type="button" class="mind-entity-link" data-jump-x="${s.x}" data-jump-y="${s.y}" data-jump-label="${esc(s.name)}">${full}·${esc(s.name)}</button>`;
+  });
+  return out;
+}
+
+function toggleLiveMindsDrawer(forceState = null) {
+  state.mindsOpen = forceState != null ? Boolean(forceState) : !state.mindsOpen;
+  const drawer = $("live-minds-drawer");
+  if (drawer) drawer.classList.toggle("hidden", !state.mindsOpen);
+  const btn = $("btn-minds");
+  if (btn) btn.classList.toggle("active", state.mindsOpen);
+  if (state.mindsOpen) renderLiveMindsDrawer();
+}
+
+function renderLiveMindsDrawer() {
+  const drawer = $("live-minds-drawer");
+  const grid = $("live-minds-grid");
+  if (!drawer || !grid || !state.world) return;
+  drawer.classList.toggle("compare-mode", state.mindsCompare);
+  $("btn-minds-compare")?.classList.toggle("active", state.mindsCompare);
+
+  const actors = (state.world.actors || []).filter((a) => a.active);
+  const streamingCount = actors.filter((a) => {
+    const st = String(state.mindStreams.get(normId(a.id))?.state || a.activity?.state || "").toLowerCase();
+    return st === "thinking" || st === "tool";
+  }).length;
+  const subEl = $("minds-status-sub");
+  if (subEl) {
+    subEl.textContent = streamingCount > 0 ? `${streamingCount} STREAMING LIVE` : `${actors.length} SOVEREIGNS WATCHING`;
+  }
+
+  // Remember scroll position for each stream box so manual scroll isn't fought
+  const prevScroll = new Map();
+  for (const box of grid.querySelectorAll(".mind-stream-box[data-aid]")) {
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 28;
+    prevScroll.set(box.dataset.aid, { top: box.scrollTop, nearBottom });
+  }
+
+  const crises = state.world.crises || [];
+  const cardsHtml = [];
+
+  for (const a of actors) {
+    const aid = normId(a.id);
+    const her = getFactionHeraldry(a);
+    const ms = state.mindStreams.get(aid) || {};
+    const parsedAct = parseActivityMind(a.activity);
+    const st = String(ms.state || a.activity?.state || "sleeping").toLowerCase();
+    const isLive = st === "thinking" || st === "tool";
+    const model = String(ms.model || a.activity?.model || "AI").split(":")[0];
+    const step = ms.step ?? a.activity?.step;
+    const maxSteps = ms.maxSteps ?? a.activity?.max_steps;
+    const tps = ms.tps ?? parsedAct.tps;
+
+    const pillCls = st === "thinking" ? "thinking" : st === "tool" ? "tool" : "sleeping";
+    const pillTxt =
+      st === "thinking"
+        ? `● THINKING${tps ? ` · ${tps.toFixed(1)} t/s` : ""}`
+        : st === "tool"
+          ? `⚙ EXECUTING${step ? ` ${step}/${maxSteps || 8}` : ""}`
+          : "○ WATCHING";
+
+    // Detect active epistemic deception blinding this sovereign!
+    const deception = crises.find(
+      (c) =>
+        String(c.kind || "").toLowerCase().includes("deception") &&
+        String(c.summary || "").toLowerCase().includes(String(a.name || "").toLowerCase())
+    );
+
+    const latestThought = state.thoughts.find((t) => normId(t.actor_id) === aid);
+    const liveReasoning = ms.reasoning || parsedAct.reasoning || "";
+    const displayReasoning = liveReasoning || (latestThought ? `[T${latestThought.tick}] ${latestThought.body}` : "Awaiting next wake-up deliberation…");
+    const cmdTxt = ms.command || parsedAct.command || "";
+    const resTxt = ms.result || parsedAct.result || "";
+    const resErr = resTxt.startsWith("[ERR]") || resTxt.includes("rc=1");
+    const cap = state.capitalByActor.get(aid);
+
+    cardsHtml.push(`
+      <article class="mind-card ${isLive ? "is-live" : ""}">
+        <div class="mind-card-head">
+          <div class="mind-actor-id">
+            <img src="${esc(her.crestDataUrl)}" alt="" />
+            <span class="mind-actor-name" style="color:${esc(her.secondary)}">${esc(a.name)}</span>
+            <span class="mind-model-tag">${esc(model)}</span>
+          </div>
+          <span class="mind-state-pill ${pillCls}">${esc(pillTxt)}</span>
+        </div>
+        ${deception ? `<div class="mind-deception-alert">⚠ BLINDED BY LIE: ${esc(shortText(deception.summary, 120))}</div>` : ""}
+        <div class="mind-stream-box" data-aid="${esc(aid)}">${linkifyMindEntities(displayReasoning)}${st === "thinking" ? '<span class="mind-cursor"></span>' : ""}</div>
+        ${
+          cmdTxt
+            ? `<div class="mind-cmd-strip">&gt; ${esc(shortText(cmdTxt, 150))}${
+                resTxt ? `<div class="mind-res-strip ${resErr ? "is-err" : ""}">${esc(shortText(resTxt, 140))}</div>` : ""
+              }</div>`
+            : ""
+        }
+        <div class="mind-card-foot">
+          <span>🪙 ${fmtCompact(a.currency?.treasury_coin ?? 0)} ${esc(a.currency?.code || "")} · FX ${(a.currency?.fx_vs_salvage ?? 1).toFixed(2)} · Dec ${a.decrees_used ?? 0}/${a.decrees_cap ?? 8}</span>
+          ${cap ? `<button type="button" class="minds-ctrl-btn" data-jump-x="${cap.x}" data-jump-y="${cap.y}" data-jump-label="${esc(cap.name)}">📍 ${esc(cap.name)}</button>` : ""}
+        </div>
+      </article>
+    `);
+  }
+
+  grid.innerHTML = cardsHtml.join("");
+
+  // Restore scroll positions (auto-follow bottom while streaming)
+  for (const box of grid.querySelectorAll(".mind-stream-box[data-aid]")) {
+    const prev = prevScroll.get(box.dataset.aid);
+    if (!prev || prev.nearBottom) box.scrollTop = box.scrollHeight;
+    else box.scrollTop = prev.top;
+  }
+
+  // Wire clickable map jump chips inside Mind Stream cards
+  for (const btn of grid.querySelectorAll("[data-jump-x]")) {
+    btn.onclick = () => {
+      const tx = Number(btn.dataset.jumpX);
+      const ty = Number(btn.dataset.jumpY);
+      const lbl = btn.dataset.jumpLabel || "Focus";
+      director.setAuto(false);
+      director._hideAllModeCards();
+      stage.focusTile(tx, ty, 24, 0.56);
+      director._setCaption("MIND FOCUS", "pov", `Inspecting ${lbl} from live AI reasoning`);
+    };
+  }
+}
+
+function handleStageClickInspect(clientX, clientY) {
+  if (!state.overview) return;
+
+  // Screen-space projection picking (pixel-exact across mountain peaks, tall sprites, and dual split-screen!)
+  let best = null;
+  let bestPx = 64;
+
+  const testCand = (tx, ty, yOff, cand) => {
+    const [wx, wz] = stage.tileToWorld(tx, ty);
+    const wy = Math.max(WATER_LEVEL + 0.25, stage.sampleHeight(tx, ty)) + yOff;
+    const scr = stage.projectToScreen(wx, wy, wz);
+    if (!scr) return;
+    const d = Math.hypot(scr.x - clientX, scr.y - clientY);
+    if (d < bestPx) {
+      bestPx = d;
+      best = cand;
+    }
+  };
+
+  for (const s of state.overview.settlements || []) {
+    testCand(s.x, s.y, 1.8, { kind: "settlement", id: normId(s.region_id), data: s });
+  }
+  for (const sm of state.overview.seams || []) {
+    testCand(sm.x, sm.y, 0.9, { kind: "seam", id: String(sm.id), data: sm });
+  }
+  for (const cv of state.overview.trade_convoys || []) {
+    testCand(cv.x, cv.y, 0.8, { kind: "convoy", id: String(cv.id), data: cv });
+  }
+  for (const sp of state.overview.scouts || []) {
+    testCand(sp.x, sp.y, 0.8, { kind: "scout", id: String(sp.id), data: sp });
+  }
+  for (const lv of state.overview.levies || []) {
+    testCand(lv.x, lv.y, 1.0, { kind: "levy", id: String(lv.id), data: lv });
+  }
+
+  if (best) {
+    state.inspectedEntity = best;
+    renderEntityInspector(best);
+  } else {
+    state.inspectedEntity = null;
+    $("entity-inspector")?.classList.add("hidden");
+  }
+}
+
+function renderEntityInspector(item) {
+  const panel = $("entity-inspector");
+  if (!panel || !item) return;
+  panel.classList.remove("hidden");
+
+  const kindEl = $("ei-kind");
+  const titleEl = $("ei-title");
+  const bodyEl = $("ei-body");
+  const actEl = $("ei-actions");
+
+  if (item.kind === "settlement") {
+    const s = state.settlementMap.get(item.id) || item.data;
+    const town = state.townCache.get(item.id)?.data;
+    const wh = (state.economy?.warehouses || []).find((w) => normId(w.region_id) === item.id);
+    const quotes = wh?.quotes || [];
+    const stockOf = (code) => quotes.find((q) => q.code === code)?.stock ?? "—";
+    kindEl.textContent = s.abandoned ? "RUIN" : "CITY";
+    titleEl.textContent = `${s.name} (${s.controller_name || "Independent"})`;
+    bodyEl.innerHTML = `
+      <div class="ei-kv-grid">
+        <div class="ei-kv">Pop: <strong>${s.pop_total || 0}</strong></div>
+        <div class="ei-kv">Mood: <strong>${town?.summary?.avg_mood ?? "—"}</strong></div>
+        <div class="ei-kv">Workplaces: <strong>${town?.workplaces?.length ?? "—"}</strong></div>
+        <div class="ei-kv">Sick: <strong>${town?.summary?.sick_count ?? 0}</strong></div>
+        <div class="ei-kv">Bread/Grain: <strong>${stockOf("bread")} / ${stockOf("grain")}</strong></div>
+        <div class="ei-kv">Iron/Tools: <strong>${stockOf("iron_ingot")} / ${stockOf("tools")}</strong></div>
+      </div>
+    `;
+    actEl.innerHTML = `
+      <button type="button" class="minds-ctrl-btn" id="ei-btn-lock">📍 Focus Camera</button>
+      ${s.controller_actor ? `<button type="button" class="minds-ctrl-btn" id="ei-btn-mind">🧠 View Live Mind</button>` : ""}
+    `;
+    $("ei-btn-lock")?.addEventListener("click", () => {
+      director.setAuto(false);
+      stage.focusTile(s.x, s.y, 23, 0.56);
+    });
+    $("ei-btn-mind")?.addEventListener("click", () => toggleLiveMindsDrawer(true));
+  } else if (item.kind === "seam") {
+    const sm = (state.overview?.seams || []).find((x) => String(x.id) === item.id) || item.data;
+    kindEl.textContent = "SEAM";
+    titleEl.textContent = sm.name || `${sm.kind_name} Vein`;
+    bodyEl.innerHTML = `
+      <div class="ei-kv-grid">
+        <div class="ei-kv">Mineral: <strong>${esc(sm.kind_name)}</strong></div>
+        <div class="ei-kv">Richness: <strong>${fmtCompact(sm.richness_total)}</strong></div>
+        <div class="ei-kv">Deep Shafts: <strong>${sm.deep_prospects || 0}/3</strong></div>
+        <div class="ei-kv">Claimed: <strong>${esc(sm.claimed_by_name || "Wilderness")}</strong></div>
+      </div>
+    `;
+    actEl.innerHTML = `<button type="button" class="minds-ctrl-btn" id="ei-btn-lock">📍 Focus Seam</button>`;
+    $("ei-btn-lock")?.addEventListener("click", () => { director.setAuto(false); stage.focusTile(sm.x, sm.y, 24, 0.56); });
+  } else if (item.kind === "convoy") {
+    const cv = (state.overview?.trade_convoys || []).find((x) => String(x.id) === item.id) || item.data;
+    kindEl.textContent = cv.is_bullion_settlement ? "BULLION" : "CONVOY";
+    titleEl.textContent = `${cv.qty} ${cv.commodity_label || cv.commodity}`;
+    bodyEl.innerHTML = `
+      <div class="ei-kv-grid">
+        <div class="ei-kv">Mode: <strong>${esc(cv.mode || "wagon")}</strong></div>
+        <div class="ei-kv">Pos: <strong>${Math.round(cv.x)}, ${Math.round(cv.y)}</strong></div>
+      </div>
+    `;
+    actEl.innerHTML = `<button type="button" class="minds-ctrl-btn" id="ei-btn-lock">📍 Track Convoy</button>`;
+    $("ei-btn-lock")?.addEventListener("click", () => { director.setAuto(false); stage.focusTile(cv.x, cv.y, 22, 0.55); });
+  } else {
+    const d = item.data;
+    kindEl.textContent = item.kind.toUpperCase();
+    titleEl.textContent = d.name || `${item.kind} #${item.id}`;
+    bodyEl.innerHTML = `<div>Coordinates: <strong>${Math.round(d.x)}, ${Math.round(d.y)}</strong> · Status: <strong>${esc(d.status || "active")}</strong></div>`;
+    actEl.innerHTML = `<button type="button" class="minds-ctrl-btn" id="ei-btn-lock">📍 Focus</button>`;
+    $("ei-btn-lock")?.addEventListener("click", () => { director.setAuto(false); stage.focusTile(d.x, d.y, 23, 0.56); });
   }
 }
 
@@ -3978,10 +4331,13 @@ function connectWebSocket() {
         refreshAll(false);
       } else if (msg.type === "activity" && msg.activity) {
         const aid = normId(msg.activity.actor_id);
+        recordActorMindStream(aid, msg.activity);
         const actor = state.actorMap.get(aid);
         if (actor) {
           actor.activity = msg.activity;
           renderLeaderboard();
+          renderLiveBeatsBar();
+          if (state.mindsOpen) renderLiveMindsDrawer();
           const st = String(msg.activity.state || "").toLowerCase();
           if (st === "thinking" || st === "tool") {
             director.triggerThinkingPov(aid);
@@ -3993,6 +4349,7 @@ function connectWebSocket() {
       } else if (msg.type === "thought" && msg.thought) {
         state.thoughts.unshift(msg.thought);
         if (state.thoughts.length > 50) state.thoughts.pop();
+        if (state.mindsOpen) renderLiveMindsDrawer();
         const aid = normId(msg.thought.actor_id);
         const actor = state.actorMap.get(aid);
         if (actor && director.mode === "SOVEREIGN_POV" && director.activeActorId === aid) {
@@ -4044,6 +4401,24 @@ $("btn-mode")?.addEventListener("click", () => {
   director.cycleForcedMode();
 });
 
+$("btn-minds")?.addEventListener("click", () => {
+  toggleLiveMindsDrawer();
+});
+
+$("btn-minds-compare")?.addEventListener("click", () => {
+  state.mindsCompare = !state.mindsCompare;
+  renderLiveMindsDrawer();
+});
+
+$("btn-minds-close")?.addEventListener("click", () => {
+  toggleLiveMindsDrawer(false);
+});
+
+$("btn-ei-close")?.addEventListener("click", () => {
+  state.inspectedEntity = null;
+  $("entity-inspector")?.classList.add("hidden");
+});
+
 $("btn-audio")?.addEventListener("click", async () => {
   await audio.toggle();
   updateAudioButton();
@@ -4074,6 +4449,11 @@ window.addEventListener("keydown", async (e) => {
     $("btn-director")?.click();
   } else if (k === "m") {
     $("btn-mode")?.click();
+  } else if (k === "t") {
+    toggleLiveMindsDrawer();
+  } else if (k === "escape") {
+    state.inspectedEntity = null;
+    $("entity-inspector")?.classList.add("hidden");
   } else if (k === "a") {
     await audio.toggle();
     updateAudioButton();
@@ -4092,6 +4472,9 @@ window.addEventListener("keydown", async (e) => {
 
 // Boot sequence
 renderPollBar();
+if (AUTO_MINDS) {
+  toggleLiveMindsDrawer(true);
+}
 if (AUTO_AUDIO) {
   audio.armAutoEnableOnGesture();
   setTimeout(updateAudioButton, 300);

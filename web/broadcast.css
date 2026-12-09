@@ -1741,6 +1741,364 @@ body.obs-mode .obs-hide {
   margin-right: 4px;
 }
 
+/* -------------------------------------------------------------------------
+   Phase 1: Toggleable Glass-Box Live Mind Stream Drawer & 3D Entity Inspector
+   ------------------------------------------------------------------------- */
+#live-minds-drawer {
+  position: fixed;
+  top: 62px;
+  right: 16px;
+  max-height: calc(100vh - 358px);
+  width: 416px;
+  max-width: calc(100vw - 32px);
+  z-index: 28;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(165deg, rgba(10, 14, 22, 0.94) 0%, rgba(7, 10, 16, 0.93) 100%);
+  border: 1.5px solid rgba(108, 250, 255, 0.45);
+  border-radius: 10px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.72), 0 0 28px rgba(56, 189, 248, 0.16);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  overflow: hidden;
+  transition: width 0.22s ease, opacity 0.2s ease, transform 0.22s ease;
+}
+
+#live-minds-drawer.compare-mode {
+  width: min(860px, calc(100vw - 340px));
+}
+
+#live-minds-drawer.hidden {
+  display: none;
+}
+
+.minds-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(16, 24, 38, 0.75);
+}
+
+.minds-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.05em;
+  color: #e6f9ff;
+}
+
+.minds-live-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #38bdf8;
+  box-shadow: 0 0 10px #38bdf8;
+  animation: pulseFast 1.5s ease-in-out infinite;
+}
+
+.minds-sub {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #7dd3fc;
+  opacity: 0.85;
+}
+
+.minds-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.minds-ctrl-btn {
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #cbd5e1;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.minds-ctrl-btn:hover,
+.minds-ctrl-btn.active {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: rgba(108, 250, 255, 0.65);
+  color: #e0f9ff;
+}
+
+#live-minds-grid {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding: 8px;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 8px;
+  align-content: start;
+}
+
+#live-minds-drawer.compare-mode #live-minds-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.mind-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(14, 20, 30, 0.82);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.mind-card.is-live {
+  border-color: rgba(108, 250, 255, 0.55);
+  box-shadow: inset 0 0 18px rgba(56, 189, 248, 0.08);
+}
+
+.mind-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.mind-actor-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mind-actor-id img {
+  width: 20px;
+  height: 20px;
+  image-rendering: pixelated;
+  border-radius: 3px;
+}
+
+.mind-actor-name {
+  font-size: 12px;
+  font-weight: 800;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mind-model-tag {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  color: #94a3b8;
+  background: rgba(255, 255, 255, 0.05);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+
+.mind-state-pill {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.mind-state-pill.thinking {
+  background: rgba(56, 189, 248, 0.22);
+  border: 1px solid rgba(108, 250, 255, 0.6);
+  color: #b8fbff;
+}
+
+.mind-state-pill.tool {
+  background: rgba(245, 194, 92, 0.22);
+  border: 1px solid rgba(245, 194, 92, 0.6);
+  color: #fde68a;
+}
+
+.mind-state-pill.sleeping {
+  background: rgba(148, 163, 184, 0.14);
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  color: #94a3b8;
+}
+
+.mind-deception-alert {
+  padding: 4px 7px;
+  border-radius: 5px;
+  background: rgba(127, 29, 29, 0.45);
+  border: 1px solid rgba(248, 113, 113, 0.65);
+  color: #fecaca;
+  font-size: 10px;
+  line-height: 1.3;
+}
+
+.mind-stream-box {
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 7px 8px;
+  border-radius: 6px;
+  background: rgba(6, 9, 14, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #dbe7f5;
+  font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-size: 11px;
+  line-height: 1.42;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mind-cursor {
+  display: inline-block;
+  width: 6px;
+  height: 11px;
+  margin-left: 2px;
+  vertical-align: -1px;
+  background: #6cfaff;
+  animation: pulseFast 0.8s steps(2, start) infinite;
+}
+
+.mind-entity-link {
+  display: inline;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(245, 194, 92, 0.18);
+  border: 1px solid rgba(245, 194, 92, 0.42);
+  color: #fde68a;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.mind-entity-link:hover {
+  background: rgba(245, 194, 92, 0.35);
+}
+
+.mind-cmd-strip {
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: rgba(18, 28, 42, 0.8);
+  border-left: 2.5px solid #f5c25c;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10px;
+  color: #fde68a;
+  word-break: break-all;
+}
+
+.mind-res-strip {
+  margin-top: 3px;
+  font-size: 9.5px;
+  color: #86efac;
+}
+
+.mind-res-strip.is-err {
+  color: #fca5a5;
+}
+
+.mind-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  color: #94a3b8;
+}
+
+/* Click-Anything 3D Entity Inspector Popover */
+#entity-inspector {
+  position: fixed;
+  left: 16px;
+  bottom: 120px;
+  z-index: 27;
+  width: 348px;
+  max-width: calc(100vw - 32px);
+  background: linear-gradient(160deg, rgba(12, 17, 26, 0.94) 0%, rgba(8, 12, 18, 0.94) 100%);
+  border: 1.5px solid rgba(245, 194, 92, 0.55);
+  border-radius: 10px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow: hidden;
+}
+
+#entity-inspector.hidden {
+  display: none;
+}
+
+.ei-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(20, 28, 40, 0.75);
+}
+
+.ei-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.ei-kind-tag {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(245, 194, 92, 0.2);
+  border: 1px solid rgba(245, 194, 92, 0.55);
+  color: #fde68a;
+}
+
+.ei-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ei-body {
+  padding: 9px 11px;
+  font-size: 11px;
+  color: #cbd5e1;
+  line-height: 1.45;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ei-kv-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px 10px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 10.5px;
+}
+
+.ei-kv strong {
+  color: #f8fafc;
+}
+
+.ei-actions {
+  display: flex;
+  gap: 6px;
+  padding: 7px 10px 9px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
 /* Responsive adjustments for smaller viewports */
 @media (max-width: 1200px) {
   #hud-top-left { width: 264px; }

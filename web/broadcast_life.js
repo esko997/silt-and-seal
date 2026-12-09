@@ -336,6 +336,17 @@ function getEffluentWispTexture() {
   });
 }
 
+function getWarmGlowTexture(rgbStr = "255, 196, 92") {
+  return getCachedTex(`vfx:glow:${rgbStr}`, 32, (ctx) => {
+    const grad = ctx.createRadialGradient(16, 16, 1, 16, 16, 15.5);
+    grad.addColorStop(0, `rgba(${rgbStr}, 0.85)`);
+    grad.addColorStop(0.42, `rgba(${rgbStr}, 0.34)`);
+    grad.addColorStop(1, `rgba(${rgbStr}, 0)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 32, 32);
+  });
+}
+
 function getTownApronTexture() {
   return getCachedTex("ground:apron", 64, (ctx) => {
     // Radial warm sandstone plaza fading into terraced patchwork farmland
@@ -464,6 +475,8 @@ export class LivingWorldLayer {
     this.scoutRings = new Map();     // scoutId -> { ring, curX, curY, curZ }
     this.thinkingHalos = new Map();  // actorId -> { outerRing, innerRing, wx, wy, wz, active }
     this.stallBadges = [];           // { sprite, baseY, phase }
+    this.glowSprites = [];           // { sprite, baseOpacity, baseScale, phase }
+    this.dayGlowFactor = 0.25;       // 0.12 midday -> 0.85 twilight/dusk
 
     // World-space floating diegetic action popups (DOM projected)
     this.actionPopups = [];          // { id, tx, ty, wx, wy, wz, icon, label, tone, createdMs, durationMs, el }
@@ -682,6 +695,7 @@ export class LivingWorldLayer {
     this._clearGroup(this.townGroup);
     this.smokeEmitters = [];
     this.stallBadges = [];
+    this.glowSprites = [];
 
     // Index stalled/striking workplaces from economy.workplaces_summary
     const wpStatusById = new Map();
@@ -698,7 +712,7 @@ export class LivingWorldLayer {
       const [cx, cz] = this.stage.tileToWorld(s.x, s.y);
       const cy = Math.max(WATER_LEVEL + 0.18, this.stage.sampleHeight(s.x, s.y));
 
-      // 1. Ground cobbled plaza + farmland halo disc hugging the settlement
+      // 1. Ground cobbled plaza + farmland halo disc + warm twilight hearth glow
       if (!isAbandoned) {
         const apronRadius = clamp(3.6 + Math.sqrt(s.pop_total || 100) * 0.16, 4.2, 8.2);
         const discGeo = new THREE.PlaneGeometry(apronRadius * 2, apronRadius * 2, 1, 1);
@@ -712,6 +726,21 @@ export class LivingWorldLayer {
         const disc = new THREE.Mesh(discGeo, discMat);
         disc.position.set(cx, cy + 0.08, cz);
         this.townGroup.add(disc);
+
+        // Warm twilight lantern/hearth halo (blooms dramatically at Dusk & Twilight!)
+        const glowMat = new THREE.SpriteMaterial({
+          map: getWarmGlowTexture("255, 198, 96"),
+          transparent: true,
+          opacity: 0.22,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        });
+        const glowSp = new THREE.Sprite(glowMat);
+        const gScale = clamp(4.8 + Math.sqrt(s.pop_total || 100) * 0.22, 5.5, 9.5);
+        glowSp.scale.set(gScale, gScale, 1);
+        glowSp.position.set(cx, cy + 1.4, cz);
+        this.townGroup.add(glowSp);
+        this.glowSprites.push({ sprite: glowSp, baseOpacity: 0.62, baseScale: gScale, phase: hash2(s.x, s.y, 88) * Math.PI * 2 });
       }
 
       const town = townDetailsMap.get(rid);
@@ -772,7 +801,7 @@ export class LivingWorldLayer {
         sp.position.set(wx, wy + sc * 0.44, wz);
         this.townGroup.add(sp);
 
-        // Chimney smoke emitters on real industrial & baking workplaces!
+        // Chimney smoke emitters & twilight forge/dynamo glows!
         if (
           kindStr.includes("bakery") ||
           kindStr.includes("foundry") ||
@@ -787,6 +816,22 @@ export class LivingWorldLayer {
             rate: kindStr.includes("foundry") ? 0.6 : 0.95,
             acc: Math.random(),
           });
+        }
+        if (kindStr.includes("foundry") || kindStr.includes("kiln") || kindStr.includes("dynamo")) {
+          const isElec = kindStr.includes("dynamo");
+          const gMat = new THREE.SpriteMaterial({
+            map: getWarmGlowTexture(isElec ? "108, 250, 255" : "255, 132, 48"),
+            transparent: true,
+            opacity: 0.25,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false,
+          });
+          const gSp = new THREE.Sprite(gMat);
+          const gSc = isElec ? 3.2 : 2.8;
+          gSp.scale.set(gSc, gSc, 1);
+          gSp.position.set(wx, wy + sc * 0.52, wz);
+          this.townGroup.add(gSp);
+          this.glowSprites.push({ sprite: gSp, baseOpacity: isElec ? 0.8 : 0.72, baseScale: gSc, phase: Math.random() * Math.PI * 2 });
         }
 
         // Sleek subtle stall / strike indicator floating cleanly above roof (never covering facades!)
@@ -1169,10 +1214,21 @@ export class LivingWorldLayer {
     });
   }
 
+  setDayGlow(factor) {
+    this.dayGlowFactor = clamp(Number(factor) || 0.15, 0.08, 1.0);
+  }
+
   // -------------------------------------------------------------------------
   // E. 60fps Animation Tick (Smoke, Citizens, Herds, Scout Rings, AI Halos)
   // -------------------------------------------------------------------------
   update(dt, elapsed, nowMs) {
+    // 0. Pulse twilight hearth, forge & dynamo glow halos
+    for (const g of this.glowSprites) {
+      const flicker = 0.9 + Math.sin(elapsed * 4.5 + g.phase) * 0.1;
+      g.sprite.material.opacity = clamp(g.baseOpacity * this.dayGlowFactor * flicker, 0.05, 0.92);
+      const sc = g.baseScale * (0.96 + Math.sin(elapsed * 2.8 + g.phase) * 0.05);
+      g.sprite.scale.set(sc, sc, 1);
+    }
     // 1. Spawn & advance smoke, spore, and effluent particles
     for (const em of this.smokeEmitters) {
       em.acc += dt;
