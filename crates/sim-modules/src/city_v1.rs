@@ -544,7 +544,7 @@ impl SimModule for CityV1 {
                             (farms - 6) * 4,
                         ));
                     }
-                    if workshops > 0 {
+                    if workshops > 0 && ctx.world.region_inventories.is_empty() {
                         if let Some(owner) = ctx
                             .world
                             .graph
@@ -554,8 +554,7 @@ impl SimModule for CityV1 {
                             .flatten()
                         {
                             if let Some(curr) = ctx.world.currencies.get_mut(&owner) {
-                                curr.treasury_coin =
-                                    (curr.treasury_coin + (workshops as f64) * 5.0).min(50_000.0);
+                                curr.treasury_coin += (workshops as f64) * 5.0;
                             }
                         }
                     }

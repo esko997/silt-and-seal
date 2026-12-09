@@ -872,10 +872,10 @@ impl SimModule for EconomyV1 {
                 .unwrap_or(0.0);
 
             let curr = ensure_currency(ctx.world, aid);
-            curr.treasury_coin = (curr.treasury_coin + tax_inc).min(50_000.0);
             if closed_economy_v2 {
-                // v2.3 closed economy: preserve physical metal-backed reserves and let
-                // trade_v2::refresh_bop_fx_rates own fx_vs_salvage without v1 snap-back.
+                // v2.6 closed economy: household taxes are strictly conserved inside
+                // workplaces_v2 (no thin-air v1 tax_inc faucet or 50,000 cap), and
+                // trade_v2 owns fx_vs_salvage + monetary inflation_rate.
                 curr.salvage_reserves = curr.salvage_reserves.clamp(15.0, 5000.0);
                 if curr.credit_frozen_until > ctx.tick {
                     let computed_fx = compute_fx(curr);
@@ -883,6 +883,7 @@ impl SimModule for EconomyV1 {
                         .clamp(0.15, 2.50);
                 }
             } else {
+                curr.treasury_coin = (curr.treasury_coin + tax_inc).min(50_000.0);
                 let target_reserves = (cap_salvage * 1.8).clamp(30.0, 500.0);
                 curr.salvage_reserves =
                     (curr.salvage_reserves * 0.96 + target_reserves * 0.04).clamp(15.0, 600.0);
@@ -894,8 +895,8 @@ impl SimModule for EconomyV1 {
                 } else {
                     curr.fx_vs_salvage = computed_fx;
                 }
+                curr.inflation_rate = avg_inf;
             }
-            curr.inflation_rate = avg_inf;
         }
 
         if ctx.tick % 30 == 0 {

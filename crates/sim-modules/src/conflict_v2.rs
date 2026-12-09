@@ -1055,17 +1055,22 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
             }
         }
 
-        // Active border disputes involving this region's controller (+18 tension each)
-        let dispute_count: u32 = my_owner
+        // Active border disputes involving this region's controller (escalating tension_bonus each)
+        let dispute_term: u32 = my_owner
             .map(|me| {
                 world
                     .border_disputes
                     .iter()
                     .filter(|d| d.actor_a == me || d.actor_b == me)
-                    .count() as u32
+                    .map(|d| {
+                        let age_bonus = crate::worldmap_v2::border_dispute_tension_bonus(
+                            tick.saturating_sub(d.opened_tick),
+                        );
+                        d.tension_bonus.max(age_bonus).max(0) as u32
+                    })
+                    .sum()
             })
             .unwrap_or(0);
-        let dispute_term: u32 = dispute_count.saturating_mul(18);
 
         if contacted_rivals.is_empty() {
             // Pre-contact calm isolation (5..=18), escalated if border disputes are active
@@ -1318,6 +1323,352 @@ fn ensure_route_starts_at_home(world: &WorldState, levy: &mut CitizenLevy) {
     }
 }
 
+fn canonical_actor_pair_key(a: ActorId, b: ActorId) -> String {
+    let lo = a.0.min(b.0);
+    let hi = a.0.max(b.0);
+    format!("{lo}:{hi}")
+}
+
+fn closest_owned_region_to(
+    world: &WorldState,
+    actor: ActorId,
+    x: u16,
+    y: u16,
+) -> Option<(RegionId, i64)> {
+    world
+        .graph
+        .actor_regions(actor)
+        .into_iter()
+        .map(|rid| {
+            let (ax, ay) = settlement_coords(world, rid);
+            let dx = ax as i64 - x as i64;
+            let dy = ay as i64 - y as i64;
+            (rid, dx * dx + dy * dy)
+        })
+        .min_by_key(|&(rid, d2)| (d2, rid))
+}
+
+fn frontier_regions_near_dispute(
+    world: &WorldState,
+    actor: ActorId,
+    bx: u16,
+    by: u16,
+) -> Vec<RegionId> {
+    let mut owned: Vec<(i64, RegionId)> = world
+        .graph
+        .actor_regions(actor)
+        .into_iter()
+        .map(|rid| {
+            let (ax, ay) = settlement_coords(world, rid);
+            let dx = ax as i64 - bx as i64;
+            let dy = ay as i64 - by as i64;
+            (dx * dx + dy * dy, rid)
+        })
+        .collect();
+    owned.sort_by_key(|&(d2, rid)| (d2, rid));
+
+    let nearby: Vec<RegionId> = owned
+        .iter()
+        .filter(|&&(d2, _)| d2 <= 45 * 45)
+        .map(|&(_, rid)| rid)
+        .collect();
+    if !nearby.is_empty() {
+        nearby
+    } else {
+        owned.into_iter().take(1).map(|(_, rid)| rid).collect()
+    }
+}
+
+fn apply_border_dispute_pain(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
+    if world.border_disputes.is_empty() {
+        return;
+    }
+
+    const RAW_DISRUPT_ORDER: [CommodityKind; 6] = [
+        CommodityKind::IronOre,
+        CommodityKind::Coal,
+        CommodityKind::CopperOre,
+        CommodityKind::Timber,
+        CommodityKind::Stone,
+        CommodityKind::Grain,
+    ];
+
+    let mut disputes: Vec<BorderDispute> = world.border_disputes.clone();
+    disputes.sort_by_key(|d| d.id);
+
+    // Keep stored tension_bonus fresh with dispute age even if conflict_v2 ticks standalone.
+    for d in &mut world.border_disputes {
+        d.tension_bonus =
+            crate::worldmap_v2::border_dispute_tension_bonus(tick.saturating_sub(d.opened_tick));
+    }
+
+    let mut harassed_convoys: BTreeSet<u32> = BTreeSet::new();
+
+    for bd in disputes {
+        let age = tick.saturating_sub(bd.opened_tick);
+        let tier: u32 = if age >= 180 {
+            3
+        } else if age >= 60 {
+            2
+        } else {
+            1
+        };
+
+        let rids_a = frontier_regions_near_dispute(world, bd.actor_a, bd.x, bd.y);
+        let rids_b = frontier_regions_near_dispute(world, bd.actor_b, bd.x, bd.y);
+
+        // 1. Civic unrest drain on estates in frontier regions (+0.012 * tier, clamped <= 0.85)
+        let mut frontier_set: BTreeSet<RegionId> = BTreeSet::new();
+        for &rid in rids_a.iter().chain(rids_b.iter()) {
+            frontier_set.insert(rid);
+        }
+        if !frontier_set.is_empty() {
+            let unrest_delta = 0.012 * (tier as f64);
+            for est in world.graph.estates.values_mut() {
+                if frontier_set.contains(&est.region_id) && est.unrest < 0.85 {
+                    est.unrest = (est.unrest + unrest_delta).min(0.85);
+                }
+            }
+        }
+
+        // 2. Contested-border seam/stock disruption (strictly mass-conserved into sunk_consumed)
+        let nearby_seam_commodity: Option<CommodityKind> = world
+            .worldmap
+            .seams
+            .iter()
+            .filter_map(|sm| {
+                let dx = sm.x as i64 - bd.x as i64;
+                let dy = sm.y as i64 - bd.y as i64;
+                let d2 = dx * dx + dy * dy;
+                if d2 <= 24 * 24 {
+                    CommodityKind::from_deposit_kind(sm.kind).map(|c| (d2, sm.id, c))
+                } else {
+                    None
+                }
+            })
+            .min_by_key(|&(d2, sid, _)| (d2, sid))
+            .map(|(_, _, c)| c);
+
+        let mut primary_rids: Vec<RegionId> = Vec::new();
+        if let Some(&ra) = rids_a.first() {
+            primary_rids.push(ra);
+        }
+        if let Some(&rb) = rids_b.first() {
+            if !primary_rids.contains(&rb) {
+                primary_rids.push(rb);
+            }
+        }
+        for rid in primary_rids {
+            let chosen: Option<(CommodityKind, u32)> =
+                world.region_inventories.get(&rid).and_then(|inv| {
+                    if let Some(sc) = nearby_seam_commodity {
+                        let cur = inv.get(sc);
+                        if cur > 8 {
+                            return Some((sc, cur));
+                        }
+                    }
+                    let mut best: Option<(CommodityKind, u32)> = None;
+                    for &c in &RAW_DISRUPT_ORDER {
+                        let cur = inv.get(c);
+                        if cur > 8 {
+                            match best {
+                                None => best = Some((c, cur)),
+                                Some((_, best_cur)) if cur > best_cur => best = Some((c, cur)),
+                                _ => {}
+                            }
+                        }
+                    }
+                    best
+                });
+
+            if let Some((comm, cur)) = chosen {
+                let want = tier.min(cur.saturating_sub(8)).max(1);
+                let taken = world
+                    .region_inventories
+                    .entry(rid)
+                    .or_default()
+                    .take_up_to(comm, want);
+                if taken > 0 {
+                    if let Some(inv) = world.region_inventories.get_mut(&rid) {
+                        inv.consumed_total = inv.consumed_total.saturating_add(taken as u64);
+                    }
+                    world.global_conservation.sunk_consumed = world
+                        .global_conservation
+                        .sunk_consumed
+                        .saturating_add(taken as u64);
+                }
+            }
+        }
+
+        // 3. Border customs/convoy harassment on active non-bullion trade convoys within 18 tiles
+        let convoy_count = world.trade_convoys.len();
+        for ci in 0..convoy_count {
+            let (cv_id, commodity, origin_rid, cx, cy, victim_actor, rival_actor, skim) = {
+                let cv = &world.trade_convoys[ci];
+                if cv.intercepted
+                    || cv.is_bullion_settlement
+                    || cv.qty == 0
+                    || harassed_convoys.contains(&cv.id)
+                {
+                    continue;
+                }
+                if dist_sq(cv.x, cv.y, bd.x as f32, bd.y as f32) > 18.0 * 18.0 {
+                    continue;
+                }
+                if (tick + cv.id as u64) % 5 != 0 {
+                    continue;
+                }
+                let (victim, rival) = if cv.seller_actor_id == bd.actor_a {
+                    (bd.actor_a, bd.actor_b)
+                } else if cv.seller_actor_id == bd.actor_b {
+                    (bd.actor_b, bd.actor_a)
+                } else if cv.buyer_actor_id == bd.actor_a {
+                    (bd.actor_a, bd.actor_b)
+                } else if cv.buyer_actor_id == bd.actor_b {
+                    (bd.actor_b, bd.actor_a)
+                } else {
+                    continue;
+                };
+                let raw_skim = ((cv.qty as f64) * 0.15).round() as u32;
+                let skim = raw_skim.clamp(1, 4).min(cv.qty);
+                if skim == 0 {
+                    continue;
+                }
+                (
+                    cv.id,
+                    cv.commodity,
+                    cv.origin_region_id,
+                    cv.x,
+                    cv.y,
+                    victim,
+                    rival,
+                    skim,
+                )
+            };
+
+            harassed_convoys.insert(cv_id);
+            {
+                let cv = &mut world.trade_convoys[ci];
+                cv.qty = cv.qty.saturating_sub(skim);
+                if cv.qty == 0 {
+                    cv.intercepted = true;
+                }
+            }
+            world.global_conservation.in_transit = world
+                .global_conservation
+                .in_transit
+                .saturating_sub(skim as u64);
+
+            let seized_to: Option<RegionId> =
+                closest_owned_region_to(world, rival_actor, bd.x, bd.y)
+                    .filter(|&(_, d2)| d2 <= 45 * 45)
+                    .map(|(rid, _)| rid);
+
+            if let Some(rival_rid) = seized_to {
+                let rinv = world.region_inventories.entry(rival_rid).or_default();
+                rinv.add(commodity, skim);
+                rinv.imported_total = rinv.imported_total.saturating_add(skim as u64);
+            } else {
+                world.global_conservation.sunk_consumed = world
+                    .global_conservation
+                    .sunk_consumed
+                    .saturating_add(skim as u64);
+                let oinv = world.region_inventories.entry(origin_rid).or_default();
+                oinv.consumed_total = oinv.consumed_total.saturating_add(skim as u64);
+            }
+
+            let victim_name = world
+                .graph
+                .actors
+                .get(&victim_actor)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| victim_actor.to_string());
+            let rival_name = world
+                .graph
+                .actors
+                .get(&rival_actor)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| rival_actor.to_string());
+            let primary_ent = seized_to.unwrap_or(origin_rid);
+            let fate_note = if let Some(rrid) = seized_to {
+                format!("diverted to {rival_name} ({rrid})")
+            } else {
+                "lost in border skirmishing".to_string()
+            };
+            let summary = format!(
+                "Border irregulars harassed {victim_name} convoy #{cv_id} near dispute #{} ({},{}), skimming {skim} {} ({fate_note})",
+                bd.id,
+                bd.x,
+                bd.y,
+                commodity.label()
+            );
+            bus.emit(
+                tick,
+                "conflict_v2",
+                EventKind::CitizenMilestone,
+                primary_ent,
+                vec![victim_actor, rival_actor],
+                serde_json::json!({
+                    "kind": "border_harassment",
+                    "dispute_id": bd.id,
+                    "convoy_id": cv_id,
+                    "commodity": commodity.code(),
+                    "skimmed_qty": skim,
+                    "victim_actor": victim_actor,
+                    "rival_actor": rival_actor,
+                    "seized_to_region": seized_to,
+                    "x": cx.round().max(0.0) as u16,
+                    "y": cy.round().max(0.0) as u16,
+                    "summary": summary,
+                }),
+                ChronicleTier::Minor,
+            );
+        }
+    }
+}
+
+fn find_qualifying_militia_region(
+    world: &WorldState,
+    actor: ActorId,
+    bx: u16,
+    by: u16,
+    min_tension: u8,
+    max_weariness: u8,
+    min_adults: usize,
+    busy_ids: &BTreeSet<u32>,
+) -> Option<(RegionId, u8, usize)> {
+    let mut regions: Vec<(i64, RegionId)> = world
+        .graph
+        .actor_regions(actor)
+        .into_iter()
+        .map(|rid| {
+            let (ax, ay) = settlement_coords(world, rid);
+            let dx = ax as i64 - bx as i64;
+            let dy = ay as i64 - by as i64;
+            (dx * dx + dy * dy, rid)
+        })
+        .collect();
+    regions.sort_by_key(|&(d2, rid)| (d2, rid));
+
+    for (_, rid) in regions {
+        let Some(ideo) = world.region_ideologies.get(&rid) else {
+            continue;
+        };
+        if ideo.tension_score < min_tension || ideo.war_weariness >= max_weariness {
+            continue;
+        }
+        let avail = world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == rid && !busy_ids.contains(&p.id))
+            .count();
+        if avail >= min_adults {
+            return Some((rid, ideo.tension_score, avail));
+        }
+    }
+    None
+}
+
 /// Milestone 4 module: downstream regional ideologies, real citizen conscription from workplaces,
 /// crafted gear tiers, physical supply trains with interception, and contiguous chokepoint skirmishes.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -1330,6 +1681,8 @@ pub struct ConflictV2Module {
     pub next_skirmish_id: u32,
     #[serde(default, with = "protocol::vec_map")]
     pub pair_skirmish_tick: BTreeMap<(u32, u32), u64>,
+    #[serde(default)]
+    pub last_organic_clash_tick: BTreeMap<String, u64>,
 }
 
 impl ConflictV2Module {
@@ -1339,6 +1692,7 @@ impl ConflictV2Module {
             next_train_id: 1,
             next_skirmish_id: 1,
             pair_skirmish_tick: BTreeMap::new(),
+            last_organic_clash_tick: BTreeMap::new(),
         }
     }
 
@@ -1436,6 +1790,419 @@ impl ConflictV2Module {
         world.supply_trains.push(train.clone());
         train
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn muster_border_militia(
+        &mut self,
+        world: &mut WorldState,
+        tick: u64,
+        actor_id: ActorId,
+        home_rid: RegionId,
+        target_rid: RegionId,
+        target_xy: (u16, u16),
+        desired_count: usize,
+        role_label: &str,
+        busy_ids: &mut BTreeSet<u32>,
+    ) -> Option<(u32, String, usize)> {
+        let mut wp_remaining_workers: BTreeMap<u32, usize> = world
+            .workplaces
+            .iter()
+            .filter(|wp| wp.region_id == home_rid)
+            .map(|wp| (wp.id, wp.worker_ids.len()))
+            .collect();
+
+        let mut employed: Vec<(u16, u32, u32)> = Vec::new();
+        let mut unemployed: Vec<(u16, u32)> = Vec::new();
+        for p in &world.people {
+            if !p.alive || p.region_id != home_rid || busy_ids.contains(&p.id) {
+                continue;
+            }
+            let score = p.aptitudes.strength as u16 + p.aptitudes.dexterity as u16;
+            if let Some(wid) = p.workplace_id {
+                employed.push((score, p.id, wid));
+            } else {
+                unemployed.push((score, p.id));
+            }
+        }
+        employed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        unemployed.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut chosen_ids: Vec<u32> = Vec::with_capacity(desired_count);
+        let mut deferred_last_workers: Vec<u32> = Vec::new();
+
+        for &(_, pid, wid) in &employed {
+            if chosen_ids.len() >= desired_count {
+                break;
+            }
+            let rem = wp_remaining_workers.get(&wid).copied().unwrap_or(0);
+            if rem > 1 {
+                chosen_ids.push(pid);
+                wp_remaining_workers.insert(wid, rem - 1);
+            } else {
+                deferred_last_workers.push(pid);
+            }
+        }
+        for &(_, pid) in &unemployed {
+            if chosen_ids.len() >= desired_count {
+                break;
+            }
+            chosen_ids.push(pid);
+        }
+        for pid in deferred_last_workers {
+            if chosen_ids.len() >= desired_count {
+                break;
+            }
+            chosen_ids.push(pid);
+        }
+
+        if chosen_ids.is_empty() {
+            return None;
+        }
+
+        let levy_id = self.alloc_levy_id(world);
+        let region_name = world
+            .graph
+            .regions
+            .get(&home_rid)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| format!("{home_rid}"));
+
+        let needed_gear = (chosen_ids.len() as u32).saturating_mul(2);
+        let preliminary_name = format!("{region_name} {role_label} #{levy_id}");
+        let (gear_units_crafted, gear_tier) = draw_crafted_gear(
+            world,
+            home_rid,
+            actor_id,
+            needed_gear,
+            tick,
+            &preliminary_name,
+        );
+        let levy_name = preliminary_name;
+        let soldier_title = soldier_title_for_tier(gear_tier);
+
+        let mut former_workplaces: Vec<(u32, u32)> = Vec::new();
+        for &pid in &chosen_ids {
+            busy_ids.insert(pid);
+            let Some(pi) = world.people.iter().position(|p| p.id == pid) else {
+                continue;
+            };
+            let former_wp_id = world.people[pi].workplace_id;
+            let wp_name = if let Some(wid) = former_wp_id {
+                if let Some(wp) = world.workplaces.iter_mut().find(|w| w.id == wid) {
+                    wp.worker_ids.retain(|&id| id != pid);
+                    former_workplaces.push((pid, wid));
+                    let pname = world.people[pi].name.clone();
+                    push_workplace_log(
+                        wp,
+                        format!("t{tick}: {pname} rallied into {levy_name}"),
+                    );
+                    Some(wp.name.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let p = &mut world.people[pi];
+            p.workplace_id = None;
+            p.emergent_title = soldier_title.to_string();
+            p.activity_label = format!("Marching in {levy_name}");
+            if let Some(wname) = wp_name {
+                p.log_event(tick, format!("Rallied from {wname} into {levy_name}"));
+            } else {
+                p.log_event(tick, format!("Rallied from {region_name} into {levy_name}"));
+            }
+        }
+
+        stamp_barracks_near(world, home_rid, actor_id);
+
+        let home_pos = settlement_coords(world, home_rid);
+        let mut route_tiles = bresenham_line(home_pos, target_xy);
+        if route_tiles.is_empty() {
+            route_tiles.push(home_pos);
+        }
+        let start_tile = route_tiles.first().copied().unwrap_or(home_pos);
+
+        // Draw real local grain/bread rations (zero coin cost, strictly conserved)
+        let wp_food = draw_local_rations(world, home_rid, 6, tick, &levy_name);
+        let mut inv_food = 0u32;
+        if wp_food < 6 {
+            let need = 6 - wp_food;
+            if let Some(inv) = world.region_inventories.get_mut(&home_rid) {
+                let bread_avail = inv.get(CommodityKind::Bread).saturating_sub(4);
+                let take_b = inv.take_up_to(CommodityKind::Bread, need.min(bread_avail));
+                let rem = need.saturating_sub(take_b);
+                let grain_avail = inv.get(CommodityKind::Grain).saturating_sub(4);
+                let take_g = inv.take_up_to(CommodityKind::Grain, rem.min(grain_avail));
+                inv_food = take_b + take_g;
+                if inv_food > 0 {
+                    inv.consumed_total = inv.consumed_total.saturating_add(inv_food as u64);
+                    world.global_conservation.sunk_consumed = world
+                        .global_conservation
+                        .sunk_consumed
+                        .saturating_add(inv_food as u64);
+                }
+            }
+        }
+        let food_drawn = wp_food + inv_food;
+        let initial_rations = (55 + (food_drawn * 5).min(35)).min(95) as u16;
+        let initial_morale = 78u8;
+        let strength_score = compute_levy_strength(
+            world,
+            &chosen_ids,
+            gear_tier,
+            initial_rations,
+            initial_morale,
+        );
+        let count = chosen_ids.len();
+
+        let levy = CitizenLevy {
+            id: levy_id,
+            name: levy_name.clone(),
+            actor_id,
+            home_region_id: home_rid,
+            target_region_id: target_rid,
+            x: start_tile.0 as f32,
+            y: start_tile.1 as f32,
+            route_tiles,
+            route_idx: 0,
+            member_person_ids: chosen_ids,
+            former_workplaces,
+            gear_tier,
+            gear_label: gear_tier.label().to_string(),
+            gear_units_crafted,
+            supply_rations: initial_rations,
+            morale: initial_morale,
+            strength_score,
+            status: LevyStatus::Mustering,
+            chokepoint_tile: None,
+            created_tick: tick,
+        };
+        world.levies.push(levy);
+        let levy_idx = world.levies.len() - 1;
+        let _train = self.spawn_supply_train_for_levy(world, levy_idx, tick);
+
+        if let Some(ideo) = world.region_ideologies.get_mut(&home_rid) {
+            ideo.war_weariness = ideo.war_weariness.saturating_add(6).min(100);
+        }
+
+        Some((levy_id, levy_name, count))
+    }
+
+    fn maybe_escalate_border_militias(
+        &mut self,
+        world: &mut WorldState,
+        bus: &mut EventBus,
+        tick: u64,
+    ) {
+        if world.border_disputes.is_empty() {
+            return;
+        }
+
+        let mut disputes: Vec<BorderDispute> = world.border_disputes.clone();
+        disputes.sort_by_key(|d| d.id);
+
+        let mut busy_ids: BTreeSet<u32> = BTreeSet::new();
+        for lv in &world.levies {
+            if lv.status != LevyStatus::Demobilized {
+                for &pid in &lv.member_person_ids {
+                    busy_ids.insert(pid);
+                }
+            }
+        }
+        for cv in &world.pioneer_convoys {
+            if !cv.intercepted {
+                for &pid in &cv.settler_person_ids {
+                    busy_ids.insert(pid);
+                }
+            }
+        }
+
+        for bd in disputes {
+            if tick.saturating_sub(bd.opened_tick) < 96 {
+                continue;
+            }
+            let pair_key = canonical_actor_pair_key(bd.actor_a, bd.actor_b);
+            let on_cooldown = self
+                .last_organic_clash_tick
+                .get(&pair_key)
+                .map(|&last| tick.saturating_sub(last) < 144)
+                .unwrap_or(false);
+            if on_cooldown {
+                continue;
+            }
+
+            let active_levies_total = world
+                .levies
+                .iter()
+                .filter(|l| l.status != LevyStatus::Demobilized)
+                .count();
+            if active_levies_total >= 4 {
+                break;
+            }
+
+            let cand_a = find_qualifying_militia_region(
+                world,
+                bd.actor_a,
+                bd.x,
+                bd.y,
+                72,
+                55,
+                14,
+                &busy_ids,
+            );
+            let cand_b = find_qualifying_militia_region(
+                world,
+                bd.actor_b,
+                bd.x,
+                bd.y,
+                72,
+                55,
+                14,
+                &busy_ids,
+            );
+
+            let (primary_actor, rival_actor, primary_rid, primary_tension, primary_avail) =
+                match (cand_a, cand_b) {
+                    (Some((ra, ta, aa)), Some((rb, tb, ab))) => {
+                        if tb > ta {
+                            (bd.actor_b, bd.actor_a, rb, tb, ab)
+                        } else {
+                            (bd.actor_a, bd.actor_b, ra, ta, aa)
+                        }
+                    }
+                    (Some((ra, ta, aa)), None) => (bd.actor_a, bd.actor_b, ra, ta, aa),
+                    (None, Some((rb, tb, ab))) => (bd.actor_b, bd.actor_a, rb, tb, ab),
+                    (None, None) => continue,
+                };
+
+            let primary_count = if primary_tension >= 90 && primary_avail >= 22 {
+                6
+            } else if primary_tension >= 80 && primary_avail >= 18 {
+                5
+            } else {
+                4
+            };
+            let primary_target_rid = closest_owned_region_to(world, rival_actor, bd.x, bd.y)
+                .map(|(rid, _)| rid)
+                .unwrap_or(primary_rid);
+
+            let Some((p_levy_id, p_levy_name, p_members)) = self.muster_border_militia(
+                world,
+                tick,
+                primary_actor,
+                primary_rid,
+                primary_target_rid,
+                (bd.x, bd.y),
+                primary_count,
+                "Frontier Militia",
+                &mut busy_ids,
+            ) else {
+                continue;
+            };
+
+            let mut counter_info: Option<(u32, String, usize)> = None;
+            let active_after_primary = world
+                .levies
+                .iter()
+                .filter(|l| l.status != LevyStatus::Demobilized)
+                .count();
+            let rival_has_active_levy = world
+                .levies
+                .iter()
+                .any(|l| l.actor_id == rival_actor && l.status != LevyStatus::Demobilized);
+
+            if active_after_primary < 4 && !rival_has_active_levy {
+                if let Some((rival_rid, rival_tension, rival_avail)) =
+                    find_qualifying_militia_region(
+                        world,
+                        rival_actor,
+                        bd.x,
+                        bd.y,
+                        60,
+                        60,
+                        14,
+                        &busy_ids,
+                    )
+                {
+                    let rival_count = if rival_tension >= 85 && rival_avail >= 22 {
+                        6
+                    } else if rival_tension >= 72 && rival_avail >= 18 {
+                        5
+                    } else {
+                        4
+                    };
+                    counter_info = self.muster_border_militia(
+                        world,
+                        tick,
+                        rival_actor,
+                        rival_rid,
+                        primary_rid,
+                        (bd.x, bd.y),
+                        rival_count,
+                        "Border Watch Militia",
+                        &mut busy_ids,
+                    );
+                }
+            }
+
+            self.last_organic_clash_tick.insert(pair_key, tick);
+
+            let p_actor_name = world
+                .graph
+                .actors
+                .get(&primary_actor)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| primary_actor.to_string());
+            let r_actor_name = world
+                .graph
+                .actors
+                .get(&rival_actor)
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| rival_actor.to_string());
+
+            let (counter_levy_id, summary) = if let Some((c_id, c_name, c_members)) = &counter_info
+            {
+                (
+                    Some(*c_id),
+                    format!(
+                        "Festering border dispute #{} at ({},{}) sparked organic muster: {p_actor_name} rallied {p_levy_name} ({p_members} citizens) while {r_actor_name} answered with {c_name} ({c_members} citizens)",
+                        bd.id, bd.x, bd.y
+                    ),
+                )
+            } else {
+                (
+                    None,
+                    format!(
+                        "Festering border dispute #{} at ({},{}) sparked organic muster: {p_actor_name} rallied {p_levy_name} ({p_members} citizens) to march on the contested border with {r_actor_name}",
+                        bd.id, bd.x, bd.y
+                    ),
+                )
+            };
+
+            bus.emit(
+                tick,
+                "conflict_v2",
+                EventKind::CitizenMilestone,
+                primary_rid,
+                vec![primary_actor, rival_actor],
+                serde_json::json!({
+                    "kind": "border_militia_mustered",
+                    "dispute_id": bd.id,
+                    "primary_levy_id": p_levy_id,
+                    "primary_levy_name": p_levy_name,
+                    "counter_levy_id": counter_levy_id,
+                    "primary_actor": primary_actor,
+                    "rival_actor": rival_actor,
+                    "x": bd.x,
+                    "y": bd.y,
+                    "summary": summary,
+                }),
+                ChronicleTier::Historic,
+            );
+        }
+    }
 }
 
 impl SimModule for ConflictV2Module {
@@ -1490,9 +2257,19 @@ impl SimModule for ConflictV2Module {
     fn tick(&mut self, ctx: &mut TickCtx) {
         let tick = ctx.tick;
 
+        // 0. Economic & Civic Pain from active BorderDisputes (every 24 ticks, before tension update)
+        if tick > 0 && tick % 24 == 0 && !ctx.world.border_disputes.is_empty() {
+            apply_border_dispute_pain(ctx.world, ctx.bus, tick);
+        }
+
         // 1. Downstream Ideological Drift (initial seed on tick 1, then every 24 ticks)
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
             update_ideologies(ctx.world, tick);
+        }
+
+        // 1b. Organic Frontier Militia Escalation when border disputes fester (every 48 ticks)
+        if tick > 0 && tick % 48 == 0 && !ctx.world.border_disputes.is_empty() {
+            self.maybe_escalate_border_militias(ctx.world, ctx.bus, tick);
         }
 
         if ctx.world.levies.is_empty() && ctx.world.supply_trains.is_empty() {
@@ -1822,7 +2599,32 @@ impl SimModule for ConflictV2Module {
             if !active_levies.is_empty() {
                 let mut claim_seizures: Vec<(usize, u32, ActorId, ActorId, String)> = Vec::new();
                 for (cidx, claim) in ctx.world.land_claims.iter().enumerate() {
+                    let is_capital_charter = claim.claimed_tick == 0
+                        && ctx.world.worldmap.settlements.iter().any(|s| {
+                            s.controller_actor == Some(claim.actor_id) && {
+                                let dx = s.x as i32 - claim.x as i32;
+                                let dy = s.y as i32 - claim.y as i32;
+                                dx * dx + dy * dy <= 10 * 10
+                            }
+                        });
+                    if is_capital_charter {
+                        continue;
+                    }
+                    let has_defender = ctx.world.levies.iter().any(|dl| {
+                        dl.actor_id == claim.actor_id
+                            && !matches!(dl.status, LevyStatus::Demobilized | LevyStatus::Returning)
+                            && !dl.member_person_ids.is_empty()
+                            && dist_sq(dl.x, dl.y, claim.x as f32, claim.y as f32) <= 22.0 * 22.0
+                    });
+                    if has_defender {
+                        continue;
+                    }
                     for (lid, l_actor, lx, ly, lname) in &active_levies {
+                        if lname.contains("Frontier Militia")
+                            || lname.contains("Border Watch Militia")
+                        {
+                            continue;
+                        }
                         if *l_actor != claim.actor_id
                             && dist_sq(*lx, *ly, claim.x as f32, claim.y as f32) <= 8.0 * 8.0
                         {
@@ -2424,6 +3226,261 @@ impl SimModule for ConflictV2Module {
                 ChronicleTier::Historic,
             );
         }
+
+        // 6. Military Resolution of a Disputed Border Claim:
+        //    When an active levy holds a BorderDispute within 10 tiles (at or near march end)
+        //    with no rival levy within 22 tiles, seize the rival's non-capital frontier claim
+        //    (or extract conserved border tribute & reset truce on a capital charter) and demobilize cleanly.
+        if !ctx.world.border_disputes.is_empty() {
+            let mut dispute_ids: Vec<u32> =
+                ctx.world.border_disputes.iter().map(|d| d.id).collect();
+            dispute_ids.sort_unstable();
+
+            for dispute_id in dispute_ids {
+                let Some(bd) = ctx
+                    .world
+                    .border_disputes
+                    .iter()
+                    .find(|d| d.id == dispute_id)
+                    .cloned()
+                else {
+                    continue;
+                };
+
+                let holder = ctx
+                    .world
+                    .levies
+                    .iter()
+                    .enumerate()
+                    .find(|(_, lv)| {
+                        (lv.actor_id == bd.actor_a || lv.actor_id == bd.actor_b)
+                            && !matches!(lv.status, LevyStatus::Demobilized | LevyStatus::Returning)
+                            && !lv.member_person_ids.is_empty()
+                            && dist_sq(lv.x, lv.y, bd.x as f32, bd.y as f32) <= 10.0 * 10.0
+                            && (lv.status == LevyStatus::HoldingChokepoint
+                                || lv.route_tiles.is_empty()
+                                || lv.route_idx + 4 >= lv.route_tiles.len())
+                    })
+                    .map(|(i, _)| i);
+                let Some(li) = holder else {
+                    continue;
+                };
+
+                let victor_actor = ctx.world.levies[li].actor_id;
+                let rival_actor = if victor_actor == bd.actor_a {
+                    bd.actor_b
+                } else {
+                    bd.actor_a
+                };
+
+                let rival_contesting = ctx.world.levies.iter().any(|other| {
+                    other.actor_id == rival_actor
+                        && !matches!(other.status, LevyStatus::Demobilized | LevyStatus::Returning)
+                        && !other.member_person_ids.is_empty()
+                        && dist_sq(other.x, other.y, bd.x as f32, bd.y as f32) <= 22.0 * 22.0
+                });
+                if rival_contesting {
+                    continue;
+                }
+
+                let levy_id = ctx.world.levies[li].id;
+                let levy_name = ctx.world.levies[li].name.clone();
+                let rival_claim_id = if victor_actor == bd.actor_a {
+                    bd.claim_b_id
+                } else {
+                    bd.claim_a_id
+                };
+                let rival_claim_idx = ctx
+                    .world
+                    .land_claims
+                    .iter()
+                    .position(|c| c.id == rival_claim_id && c.actor_id == rival_actor);
+
+                let is_non_capital_frontier = if let Some(cidx) = rival_claim_idx {
+                    let rc = &ctx.world.land_claims[cidx];
+                    let near_rival_anchor = ctx.world.worldmap.settlements.iter().any(|s| {
+                        s.controller_actor == Some(rival_actor) && {
+                            let dx = s.x as i32 - rc.x as i32;
+                            let dy = s.y as i32 - rc.y as i32;
+                            dx * dx + dy * dy <= 10 * 10
+                        }
+                    });
+                    !near_rival_anchor || rc.claimed_tick > 0
+                } else {
+                    false
+                };
+
+                let victor_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&victor_actor)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| victor_actor.to_string());
+                let rival_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&rival_actor)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| rival_actor.to_string());
+                let primary_ent = ctx
+                    .world
+                    .graph
+                    .actor_capital_region(victor_actor)
+                    .or_else(|| ctx.world.graph.actor_regions(victor_actor).into_iter().next())
+                    .unwrap_or(victor_actor);
+
+                if is_non_capital_frontier {
+                    if let Some(cidx) = rival_claim_idx {
+                        let (cx, cy, radius_i32, claim_id, claim_name) = {
+                            let cl = &mut ctx.world.land_claims[cidx];
+                            cl.actor_id = victor_actor;
+                            cl.is_contested = false;
+                            cl.contested_by = None;
+                            (cl.x, cl.y, cl.radius as i32, cl.id, cl.name.clone())
+                        };
+
+                        if ctx.world.worldmap.is_initialized() {
+                            let map_w = ctx.world.worldmap.width as i32;
+                            let map_h = ctx.world.worldmap.height as i32;
+                            let r2 = radius_i32 * radius_i32;
+                            let new_u16 = victor_actor.0 as u16;
+                            let prev_u16 = rival_actor.0 as u16;
+                            for dy in -radius_i32..=radius_i32 {
+                                let ty = cy as i32 + dy;
+                                if ty < 0 || ty >= map_h {
+                                    continue;
+                                }
+                                for dx in -radius_i32..=radius_i32 {
+                                    if dx * dx + dy * dy > r2 {
+                                        continue;
+                                    }
+                                    let tx = cx as i32 + dx;
+                                    if tx < 0 || tx >= map_w {
+                                        continue;
+                                    }
+                                    let ux = tx as u16;
+                                    let uy = ty as u16;
+                                    if ctx.world.worldmap.get_biome(ux, uy) == BIOME_RIVER_WATER {
+                                        continue;
+                                    }
+                                    if ctx.world.worldmap.get_structure(ux, uy)
+                                        == STRUCT_SETTLEMENT_HALL
+                                    {
+                                        continue;
+                                    }
+                                    let cur_owner = ctx.world.worldmap.get_owner_actor(ux, uy);
+                                    if cur_owner == 0 || cur_owner == prev_u16 {
+                                        ctx.world.worldmap.set_owner_actor(ux, uy, new_u16);
+                                    }
+                                }
+                            }
+                        }
+
+                        crate::worldmap_v2::refresh_border_disputes(ctx.world, ctx.bus, tick);
+
+                        let summary = format!(
+                            "{levy_name} ({victor_name}) secured border dispute #{} at ({},{}) and seized frontier claim #{claim_id} ({claim_name}) from {rival_name}",
+                            bd.id, bd.x, bd.y
+                        );
+                        ctx.bus.emit(
+                            tick,
+                            "conflict_v2",
+                            EventKind::CitizenMilestone,
+                            primary_ent,
+                            vec![victor_actor, rival_actor],
+                            serde_json::json!({
+                                "kind": "border_claim_seized",
+                                "resolution": "claim_seized",
+                                "dispute_id": bd.id,
+                                "claim_id": claim_id,
+                                "claim_name": claim_name,
+                                "levy_id": levy_id,
+                                "levy_name": levy_name,
+                                "victor_actor": victor_actor,
+                                "rival_actor": rival_actor,
+                                "tribute_coin": 0.0,
+                                "x": bd.x,
+                                "y": bd.y,
+                                "summary": summary,
+                            }),
+                            ChronicleTier::Historic,
+                        );
+                    }
+                } else {
+                    let mut tribute = 0.0f64;
+                    if ctx.world.currencies.contains_key(&rival_actor)
+                        && ctx.world.currencies.contains_key(&victor_actor)
+                    {
+                        let rival_treasury = ctx.world.currencies[&rival_actor].treasury_coin;
+                        if rival_treasury >= 10.0 {
+                            let raw = (rival_treasury * 0.25).min(60.0);
+                            tribute = ((raw * 100.0).round() / 100.0).min(rival_treasury);
+                            if tribute > 0.0 {
+                                if let Some(rc) = ctx.world.currencies.get_mut(&rival_actor) {
+                                    rc.treasury_coin =
+                                        (((rc.treasury_coin - tribute).max(0.0)) * 100.0).round()
+                                            / 100.0;
+                                }
+                                if let Some(vc) = ctx.world.currencies.get_mut(&victor_actor) {
+                                    vc.treasury_coin =
+                                        ((vc.treasury_coin + tribute) * 100.0).round() / 100.0;
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(d) = ctx
+                        .world
+                        .border_disputes
+                        .iter_mut()
+                        .find(|d| d.id == bd.id)
+                    {
+                        d.opened_tick = tick;
+                        d.tension_bonus = crate::worldmap_v2::border_dispute_tension_bonus(0);
+                    }
+                    self.last_organic_clash_tick
+                        .insert(canonical_actor_pair_key(bd.actor_a, bd.actor_b), tick);
+
+                    let summary = if tribute > 0.0 {
+                        format!(
+                            "{levy_name} ({victor_name}) enforced a border armistice on dispute #{} at ({},{}), exacting {tribute:.2} coin tribute from {rival_name}",
+                            bd.id, bd.x, bd.y
+                        )
+                    } else {
+                        format!(
+                            "{levy_name} ({victor_name}) enforced a temporary border armistice on dispute #{} at ({},{}) against {rival_name}",
+                            bd.id, bd.x, bd.y
+                        )
+                    };
+                    ctx.bus.emit(
+                        tick,
+                        "conflict_v2",
+                        EventKind::CitizenMilestone,
+                        primary_ent,
+                        vec![victor_actor, rival_actor],
+                        serde_json::json!({
+                            "kind": "border_claim_seized",
+                            "resolution": "border_tribute",
+                            "dispute_id": bd.id,
+                            "claim_id": rival_claim_id,
+                            "levy_id": levy_id,
+                            "levy_name": levy_name,
+                            "victor_actor": victor_actor,
+                            "rival_actor": rival_actor,
+                            "tribute_coin": tribute,
+                            "x": bd.x,
+                            "y": bd.y,
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Historic,
+                    );
+                }
+
+                demobilize_levy(ctx.world, ctx.bus, tick, li);
+            }
+        }
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
@@ -2860,5 +3917,489 @@ impl SimModule for ConflictV2Module {
         }
         *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn total_warehouse_stock(world: &WorldState) -> u64 {
+        world
+            .region_inventories
+            .values()
+            .flat_map(|inv| inv.stocks.values())
+            .map(|&v| v as u64)
+            .sum()
+    }
+
+    #[test]
+    fn border_dispute_escalates_tension_raises_unrest_and_conserves_goods() {
+        let cfg = LegendsConfig::default();
+        let (mut world, mut bus) = LegendsGenerator::generate("v26_p2_pain", 92601, &cfg);
+
+        let sovereigns: Vec<ActorId> = world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let cap_a = world.graph.actor_capital_region(actor_a).unwrap();
+        let cap_b = world.graph.actor_capital_region(actor_b).unwrap();
+
+        world.land_claims.retain(|c| {
+            let dx = c.x as i32 - 130;
+            let dy = c.y as i32 - 124;
+            dx * dx + dy * dy > 45 * 45
+        });
+        world.border_disputes.clear();
+        let next_cid = world.land_claims.iter().map(|c| c.id).max().unwrap_or(0) + 1;
+        world.land_claims.push(LandClaim {
+            id: next_cid,
+            actor_id: actor_a,
+            name: "West Ford Claim".into(),
+            x: 120,
+            y: 124,
+            radius: 16,
+            claimed_tick: 1,
+            is_contested: false,
+            contested_by: None,
+        });
+        world.land_claims.push(LandClaim {
+            id: next_cid + 1,
+            actor_id: actor_b,
+            name: "East Ford Claim".into(),
+            x: 140,
+            y: 124,
+            radius: 16,
+            claimed_tick: 1,
+            is_contested: false,
+            contested_by: None,
+        });
+
+        // Verify escalating tension_bonus across age tiers (0 -> 18, 70 -> 28, 200 -> 40)
+        crate::worldmap_v2::refresh_border_disputes(&mut world, &mut bus, 10);
+        assert_eq!(world.border_disputes.len(), 1);
+        assert_eq!(world.border_disputes[0].opened_tick, 10);
+        assert_eq!(world.border_disputes[0].tension_bonus, 18);
+
+        crate::worldmap_v2::refresh_border_disputes(&mut world, &mut bus, 80);
+        assert_eq!(world.border_disputes[0].opened_tick, 10);
+        assert_eq!(world.border_disputes[0].tension_bonus, 28);
+
+        crate::worldmap_v2::refresh_border_disputes(&mut world, &mut bus, 200);
+        assert_eq!(world.border_disputes[0].opened_tick, 10);
+        assert_eq!(world.border_disputes[0].tension_bonus, 40);
+
+        // Seed raw stocks, low unrest, and a trade convoy near the dispute midpoint (130, 124)
+        let owned_rids: BTreeSet<RegionId> = world
+            .graph
+            .actor_regions(actor_a)
+            .into_iter()
+            .chain(world.graph.actor_regions(actor_b))
+            .collect();
+        for &rid in &owned_rids {
+            world
+                .region_inventories
+                .entry(rid)
+                .or_default()
+                .add(CommodityKind::IronOre, 25);
+        }
+        for est in world.graph.estates.values_mut() {
+            if owned_rids.contains(&est.region_id) {
+                est.unrest = 0.20;
+            }
+        }
+        let unrest_before: f64 = world
+            .graph
+            .estates
+            .values()
+            .filter(|e| owned_rids.contains(&e.region_id))
+            .map(|e| e.unrest)
+            .sum();
+
+        // Pick convoy id=1 so at tick=204: (204 + 1) % 5 == 0 triggers deterministic harassment
+        world.trade_convoys.push(TradeConvoy {
+            id: 1,
+            origin_region_id: cap_a,
+            dest_region_id: cap_b,
+            seller_actor_id: actor_a,
+            buyer_actor_id: actor_b,
+            commodity: CommodityKind::Timber,
+            qty: 20,
+            unit_price: 2.0,
+            tariff_paid: 0.0,
+            mode: SupplyMode::FreightCarts,
+            x: 130.0,
+            y: 124.0,
+            route_tiles: vec![(130, 124)],
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: false,
+            is_bullion_settlement: false,
+        });
+        world.global_conservation.in_transit =
+            world.global_conservation.in_transit.saturating_add(20);
+
+        let mass_before = total_warehouse_stock(&world)
+            + world.global_conservation.in_transit
+            + world.global_conservation.sunk_consumed;
+        let sunk_before = world.global_conservation.sunk_consumed;
+
+        apply_border_dispute_pain(&mut world, &mut bus, 204);
+
+        let unrest_after: f64 = world
+            .graph
+            .estates
+            .values()
+            .filter(|e| owned_rids.contains(&e.region_id))
+            .map(|e| e.unrest)
+            .sum();
+        assert!(
+            unrest_after > unrest_before,
+            "expected frontier unrest to rise under active border dispute"
+        );
+        assert!(
+            world.global_conservation.sunk_consumed > sunk_before,
+            "expected disrupted raw stocks to record in global_conservation.sunk_consumed"
+        );
+        assert!(
+            world
+                .trade_convoys
+                .iter()
+                .find(|c| c.id == 1)
+                .map(|c| c.qty < 20)
+                .unwrap_or(false),
+            "expected trade convoy near border dispute to lose skimmed cargo"
+        );
+        assert!(
+            bus.history
+                .iter()
+                .any(|e| e.payload["kind"] == "border_harassment"),
+            "expected border_harassment event to be emitted"
+        );
+
+        let mass_after = total_warehouse_stock(&world)
+            + world.global_conservation.in_transit
+            + world.global_conservation.sunk_consumed;
+        assert_eq!(
+            mass_before, mass_after,
+            "expected strict physical commodity conservation across stock disruption & convoy harassment"
+        );
+    }
+
+    #[test]
+    fn festering_border_dispute_musters_organic_militia_and_resolves_claim() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v26_p2_organic", 92602, &cfg);
+        let mut engine = SimEngine::new(w, b, crate::default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let cap_b = engine.world.graph.actor_capital_region(actor_b).unwrap();
+
+        // Establish first contact & polarized ideologies so tension_score cleanly exceeds 72
+        engine.world.record_first_contact(
+            actor_a,
+            actor_b,
+            0,
+            128,
+            124,
+            cap_b,
+            "Frontier clash contact".into(),
+        );
+        engine.world.land_claims.retain(|c| {
+            let dx = c.x as i32 - 128;
+            let dy = c.y as i32 - 124;
+            dx * dx + dy * dy > 45 * 45
+        });
+        engine.world.border_disputes.clear();
+
+        let next_cid = engine
+            .world
+            .land_claims
+            .iter()
+            .map(|c| c.id)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let claim_a_id = next_cid;
+        let claim_b_id = next_cid + 1;
+        engine.world.land_claims.push(LandClaim {
+            id: claim_a_id,
+            actor_id: actor_a,
+            name: "North Basin Claim".into(),
+            x: 118,
+            y: 124,
+            radius: 16,
+            claimed_tick: 1,
+            is_contested: false,
+            contested_by: None,
+        });
+        engine.world.land_claims.push(LandClaim {
+            id: claim_b_id,
+            actor_id: actor_b,
+            name: "South Basin Claim".into(),
+            x: 138,
+            y: 124,
+            radius: 16,
+            claimed_tick: 1,
+            is_contested: false,
+            contested_by: None,
+        });
+        crate::worldmap_v2::refresh_border_disputes(&mut engine.world, &mut engine.bus, 1);
+        assert_eq!(engine.world.border_disputes.len(), 1);
+        engine.world.border_disputes[0].opened_tick = 0;
+
+        // Seed divergent ideology profiles & low war weariness across owned regions so tick 192 triggers organic muster
+        for rid in engine.world.graph.actor_regions(actor_a) {
+            engine.world.region_ideologies.insert(
+                rid,
+                RegionIdeologyState {
+                    region_id: rid,
+                    profile: IdeologyProfile {
+                        commons_vs_guild: -90,
+                        ecology_vs_industry: -90,
+                        open_vs_secret: -90,
+                        autonomy_vs_state: -90,
+                    },
+                    dominant_ethos: "Ecological Commons".into(),
+                    drift_summary: "Test polar A".into(),
+                    war_weariness: 0,
+                    tension_score: 90,
+                },
+            );
+        }
+        for rid in engine.world.graph.actor_regions(actor_b) {
+            engine.world.region_ideologies.insert(
+                rid,
+                RegionIdeologyState {
+                    region_id: rid,
+                    profile: IdeologyProfile {
+                        commons_vs_guild: 90,
+                        ecology_vs_industry: 90,
+                        open_vs_secret: 90,
+                        autonomy_vs_state: 90,
+                    },
+                    dominant_ethos: "Industrial State".into(),
+                    drift_summary: "Test polar B".into(),
+                    war_weariness: 0,
+                    tension_score: 90,
+                },
+            );
+        }
+
+        // Advance to tick 192 (divisible by 48, dispute age 192 >= 96)
+        engine.world.tick = 191;
+        engine.step_n(1);
+
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "border_militia_mustered"
+            }),
+            "expected Historic border_militia_mustered milestone on festering dispute"
+        );
+        let active_militias: Vec<usize> = engine
+            .world
+            .levies
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.status != LevyStatus::Demobilized)
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            !active_militias.is_empty(),
+            "expected organic frontier militia(s) to be mustered"
+        );
+        let victor_idx = active_militias[0];
+        let victor_actor = engine.world.levies[victor_idx].actor_id;
+        let rival_claim_id = if victor_actor == actor_a {
+            claim_b_id
+        } else {
+            claim_a_id
+        };
+        assert!(
+            (4..=6).contains(&engine.world.levies[victor_idx].member_person_ids.len()),
+            "expected organic militia size in 4..=6"
+        );
+
+        // Move the victor uncontested onto the dispute midpoint (128, 124) & demobilize any rival militia
+        for (idx, lv) in engine.world.levies.iter_mut().enumerate() {
+            if idx == victor_idx {
+                lv.x = 128.0;
+                lv.y = 124.0;
+                lv.status = LevyStatus::HoldingChokepoint;
+                lv.route_tiles = vec![(128, 124)];
+                lv.route_idx = 0;
+            } else {
+                lv.status = LevyStatus::Demobilized;
+            }
+        }
+
+        engine.step_n(1);
+
+        let seized = engine
+            .world
+            .land_claims
+            .iter()
+            .find(|c| c.id == rival_claim_id)
+            .expect("rival claim should still exist under new owner");
+        assert_eq!(
+            seized.actor_id, victor_actor,
+            "expected uncontested militia holding border to seize rival frontier claim"
+        );
+        assert!(
+            engine.world.border_disputes.is_empty(),
+            "expected border dispute to resolve after frontier claim seizure"
+        );
+        assert_eq!(
+            engine.world.levies[victor_idx].status,
+            LevyStatus::Demobilized,
+            "expected victorious militia to demobilize cleanly after securing border"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "border_claim_seized"
+            }),
+            "expected Historic border_claim_seized milestone"
+        );
+    }
+
+    #[test]
+    fn renounce_claim_withdraws_frontier_claim_and_clears_dispute() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v26_p2_renounce", 92603, &cfg);
+        let mut engine = SimEngine::new(w, b, crate::default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let cap_b = engine.world.graph.actor_capital_region(actor_b).unwrap();
+
+        if let Some(c) = engine.world.currencies.get_mut(&actor_a) {
+            c.treasury_coin = 300.0;
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&actor_b) {
+            c.treasury_coin = 300.0;
+        }
+        engine.world.record_first_contact(
+            actor_a,
+            actor_b,
+            0,
+            128,
+            124,
+            cap_b,
+            "Diplomatic frontier contact".into(),
+        );
+        engine.world.land_claims.retain(|c| {
+            let dx = c.x as i32 - 128;
+            let dy = c.y as i32 - 124;
+            dx * dx + dy * dy > 45 * 45
+        });
+        engine.world.border_disputes.clear();
+
+        let mut claim_a = BTreeMap::new();
+        claim_a.insert("x".into(), FieldValue::Int(122));
+        claim_a.insert("y".into(), FieldValue::Int(124));
+        claim_a.insert("radius".into(), FieldValue::Int(16));
+        claim_a.insert("name".into(), FieldValue::Text("Saltmark Claim".into()));
+        engine.submit_order(actor_a, "claim_land", claim_a);
+
+        let mut claim_b = BTreeMap::new();
+        claim_b.insert("x".into(), FieldValue::Int(136));
+        claim_b.insert("y".into(), FieldValue::Int(124));
+        claim_b.insert("radius".into(), FieldValue::Int(16));
+        claim_b.insert("name".into(), FieldValue::Text("Duskstep Claim".into()));
+        engine.submit_order(actor_b, "claim_land", claim_b);
+        engine.step_n(1);
+
+        assert!(
+            !engine.world.border_disputes.is_empty(),
+            "expected overlapping claims to create a border dispute"
+        );
+        let frontier_b_id = engine
+            .world
+            .land_claims
+            .iter()
+            .find(|c| c.actor_id == actor_b && c.name == "Duskstep Claim")
+            .map(|c| c.id)
+            .expect("expected Duskstep Claim to exist");
+
+        // Attempting to renounce actor_b's capital charter should be rejected
+        if let Some(cap_anc) = engine.world.worldmap.settlement_anchor(cap_b) {
+            if let Some(cap_claim_id) = engine
+                .world
+                .land_claims
+                .iter()
+                .find(|c| {
+                    c.actor_id == actor_b
+                        && (c.x as i32 - cap_anc.x as i32).pow(2)
+                            + (c.y as i32 - cap_anc.y as i32).pow(2)
+                            <= 8 * 8
+                })
+                .map(|c| c.id)
+            {
+                let mut bad_renounce = BTreeMap::new();
+                bad_renounce.insert("claim_id".into(), FieldValue::Int(cap_claim_id as i64));
+                engine.submit_order(actor_b, "renounce_claim", bad_renounce);
+                engine.step_n(1);
+                assert!(
+                    engine.world.land_claims.iter().any(|c| c.id == cap_claim_id),
+                    "capital founding charter must not be renounced"
+                );
+            }
+        }
+
+        // Peacefully renounce the non-capital frontier claim
+        let mut renounce = BTreeMap::new();
+        renounce.insert("claim_id".into(), FieldValue::Int(frontier_b_id as i64));
+        engine.submit_order(actor_b, "renounce_claim", renounce);
+        engine.step_n(1);
+
+        assert!(
+            engine
+                .world
+                .land_claims
+                .iter()
+                .all(|c| c.id != frontier_b_id),
+            "expected Duskstep Claim to be removed after renounce_claim"
+        );
+        assert!(
+            engine.world.border_disputes.is_empty(),
+            "expected border dispute to clear after renouncing overlapping frontier claim"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "claim_renounced"
+            }),
+            "expected Notable claim_renounced milestone"
+        );
     }
 }

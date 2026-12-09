@@ -376,11 +376,16 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
             if len(brief_x) > 5200:
                 brief_x = brief_x[:5200] + "\n...[snapshot truncated for brevity]..."
             v24_hint = (
-                "V2.4 HINTS: `! claim_land(x, y, radius?, \"Name\")` stakes territory (overlaps spark disputes); "
+                "V2.4 HINTS: `! claim_land(x, y, radius?, \"Name\")` stakes territory (overlaps spark disputes; `! renounce_claim(claim_id)` drops a claim); "
                 "`! found_city(x, y, \"Name\", from?)` / `! found_fob(x, y, \"Name\", from?)` sends settlers when crowded or near rich seams/bridges; "
                 "`! land_rights(eN, commons|freehold|guild_charter|crown_lease)` sets tenure.\n"
                 "FINANCE & AUTOMATION: `! extend_credit(eA, limit, rate)` / `! call_loan(eA)` / `! settle_clearing(eA)` manage credit & bullion; "
                 "`! license_blueprint(bp_id, eA, price)` sells tech; install economic `p:`/`fsm:` triggers (e.g. `p:coal_guard @r[own] coal < 30 -> prospect`) alongside `! prospect`, `! claim_seam`, `! mint_coin`, `! future`.\n"
+                "STRATEGIC CHECKLIST (beyond food/healers):\n"
+                "1. Seams (`@seam`): run `! prospect(eN)` on depleted/low seams or `! found_city(x, y, \"Name\")` near active seams.\n"
+                "2. Border disputes (`@land`): resolve painful unrest/harassment via `! raise_levy(eN, n, target)`, `! renounce_claim(claim_id)`, or diplomacy.\n"
+                "3. Cash surplus / liquidity (`@clearing`/`@credit`): recycle surplus via `! extend_credit(eA, limit, rate)` or `! mint_coin(eN, metal, qty)`.\n"
+                "4. Custom physical R&D (`@tech`/`@goods`): compose alloy/compound chains via `! prototype(eN, heat_vessel:coal:salvage_alloy, pressure_to_torque:steam:salvage_alloy, pipe_conduit:copper)` or `! prototype(eN, current_to_torque:copper, edge_tool:iron)`, then `! adopt_blueprint(bp_id, eN)` or `! license_blueprint(bp_id, eA, price)`.\n"
             )
             boot_brief = (
                 f"WAKE TRIGGER:\n{wake_note}\n\n"
@@ -404,13 +409,13 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
     steward_hint = (
         "\nSTEWARD V2.4 ORDERS (Frontier Claims, Rivers, Credit, Closed Physical Economy, Living Earth, Guilds, Physical Tech & Levies):\n"
         "Inspect `@bio[own]`, `@work[own]`, `@goods[own]`, `@convoy[own]`, `@clearing`, `@land[own]`, `@river[own]`, `@credit[own]`, `@scout`, `@contact`, `@tech`, `@grid`, `@ideol[own]`, and `@levy` each wake-up (query `@seam`, `@pioneer`, `@house[own]`, and `@futures` as needed). "
-        "Wilderness, frontier & borders: send scouts with `! scout(eN, center|se|x,y)` to find seams and make First Contact, `! claim_seam(seam_id)` on central seams, `! prospect(eN)` on depleted seams, `! build_corridor(e_own, e_discovered)` for roads/bridges, `! claim_land(x, y, radius?, \"Name\")` to stake territory, `! found_city`/`! found_fob(x, y, \"Name\", from?)` when crowded or near rich seams/bridges, and `! land_rights(eN, commons|freehold|guild_charter|crown_lease)` for tenure. "
+        "Wilderness, frontier & borders: send scouts with `! scout(eN, center|se|x,y)` to find seams and make First Contact, `! claim_seam(seam_id)` on central seams, `! prospect(eN)` on depleted seams, `! build_corridor(e_own, e_discovered)` for roads/bridges, `! claim_land(x, y, radius?, \"Name\")` to stake territory, `! renounce_claim(claim_id)` to yield a costly border dispute, `! found_city`/`! found_fob(x, y, \"Name\", from?)` when crowded or near rich seams/bridges, and `! land_rights(eN, commons|freehold|guild_charter|crown_lease)` for tenure. "
         "Closed economy, credit, minting & futures (zero thin-air goods): "
         "`! mint_coin(region, salvage_alloy|copper_wire|copper_ore|iron_ingot, amt)`, `! extend_credit(eA, limit, rate)`, `! call_loan(eA)`, `! settle_clearing(eA)`, "
         "`! ship_good(from_eN, to_eM, commodity, qty)`, `! tariff_good(commodity, rate)`, `! embargo(eActor, commodity|all)`, `! export_floor(eN, commodity, min_stock)`, `! future(buy|sell, region, commodity, qty, 36)`, and economic `p:`/`fsm:` triggers (`coal`, `iron`, `copper`, `oil`, `grain`, `tools`, `fx`, `clearing_net`, `disputes`, `effluent`, `strikes` -> `prospect`, `mint_coin`, `export_floor`, `settle_clearing`, `raise_levy`). "
         "Grounded orders: `! plant_reeds(eN)`, `! healers(eN)`, `! quarantine(eN)`, `! festival(eN)`, "
         "`@r[id=eN] ! repair(2)`, `! settle(eN)`, `! found_guild(code, Name, eN, wit|dexterity|strength|attunement|presence)`, "
-        "`! prototype(eN, freight_cart|watermill|hydro_dynamo|steam_piston|steam_dynamo|combustion_engine|electric_motor|blast_furnace)`, "
+        "`! prototype(eN, preset_or_coupler_chain)` (presets: `freight_cart|watermill|hydro_dynamo|steam_piston|steam_dynamo|combustion_engine|electric_motor|blast_furnace`, or custom 2–4 coupler alloy/compound chains like `heat_vessel:coal:salvage_alloy, pressure_to_torque:steam:salvage_alloy, pipe_conduit:copper` or `current_to_torque:copper, edge_tool:iron`), "
         "`! adopt_blueprint(bp_id, eN)`, `! license_blueprint(bp_id, to_actor, price)`, and when diplomacy fails `! raise_levy(eN, count, target_eM)` / `! demobilize(id)`.\n"
         if use_siltlang and not is_exile
         else ""

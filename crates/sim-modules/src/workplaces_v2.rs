@@ -13,6 +13,92 @@ fn round2(v: f64) -> f64 {
     }
 }
 
+/// Strictly conserved coin distributor into alive citizens' `coin_savings` (capped at 500.0).
+/// Works in exact integer cents so zero coin is created or lost to rounding, and returns
+/// the exact amount of coin actually absorbed into citizen pockets (always `<= pool`).
+fn distribute_coin_to_people(
+    people: &mut [Person],
+    recipients: &[(usize, u32)],
+    pool: f64,
+) -> f64 {
+    let mut remaining_cents = (pool.max(0.0) * 100.0).round() as i64;
+    if remaining_cents <= 0 || recipients.is_empty() {
+        return 0.0;
+    }
+
+    const CAP_CENTS: i64 = 50_000;
+    let mut total_weight: u64 = 0;
+    for &(pi, w) in recipients {
+        if let Some(p) = people.get(pi) {
+            if p.alive {
+                let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                if cur_cents < CAP_CENTS {
+                    total_weight = total_weight.saturating_add(w.max(1) as u64);
+                }
+            }
+        }
+    }
+    if total_weight == 0 {
+        return 0.0;
+    }
+
+    let initial_cents = remaining_cents;
+    let mut absorbed_cents: i64 = 0;
+
+    // Pass 1: proportional weighted shares (floor division prevents overspending)
+    for &(pi, w) in recipients {
+        if remaining_cents <= 0 {
+            break;
+        }
+        let Some(p) = people.get_mut(pi) else {
+            continue;
+        };
+        if !p.alive {
+            continue;
+        }
+        let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+        let room_cents = (CAP_CENTS - cur_cents).max(0);
+        if room_cents == 0 {
+            continue;
+        }
+        let share = ((initial_cents as i128 * w.max(1) as i128) / total_weight as i128) as i64;
+        let pay = share.min(remaining_cents).min(room_cents);
+        if pay > 0 {
+            p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+            remaining_cents -= pay;
+            absorbed_cents += pay;
+        }
+    }
+
+    // Pass 2: absorb rounding remainder / capped-worker overflow into uncapped recipients
+    if remaining_cents > 0 {
+        for &(pi, _) in recipients {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = remaining_cents.min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    round2((absorbed_cents as f64) / 100.0)
+}
+
 fn carry_kind_for_item(item: &str) -> CarryKind {
     match item {
         "grain" | "livestock" => CarryKind::Grain,
@@ -1369,31 +1455,31 @@ impl SimModule for WorkplacesV2Module {
                 }
             }
 
-            // Closed Household Coin-Velocity Loop (every 12 ticks):
-            // Real wages -> household coin_savings -> local Bazaar food spending -> bounded tax remittance
-            let mut total_wages_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
-            let mut wage_offer_sum_by_region: BTreeMap<RegionId, (f64, u32)> = BTreeMap::new();
-            for wp in &ctx.world.workplaces {
-                let entry = wage_offer_sum_by_region
-                    .entry(wp.region_id)
-                    .or_insert((0.0, 0));
-                entry.0 += wp.wage_offer as f64;
-                entry.1 += 1;
-                if striking_wp_ids.contains(&wp.id) || wp.striking_until_tick > tick {
-                    continue;
-                }
-                let wage = round2((wp.wage_offer as f64) * 0.12);
-                for &wid in &wp.worker_ids {
-                    if let Some(pi) = person_idx_by_id.get(wid as usize).copied().flatten() {
-                        let p = &mut ctx.world.people[pi];
-                        p.coin_savings = round2((p.coin_savings + wage).clamp(0.0, 500.0));
-                        let tw = total_wages_by_region.entry(wp.region_id).or_insert(0.0);
-                        *tw = round2(*tw + wage);
+            // Strictly Conserved Household Coin-Velocity Loop (every 12 ticks):
+            // Citizen bazaar spending -> tax remittance to treasury + untaxed merchant receipts
+            // recirculated to local non-striking workers + conserved treasury-funded wage stimulus
+            // (Hume domestic wage inflation when cash-flush). Zero thin-air coin is created.
+            let all_rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
+            let mut owned_regions_count: BTreeMap<ActorId, u32> = BTreeMap::new();
+            let mut actor_has_positive_tax: BTreeMap<ActorId, bool> = BTreeMap::new();
+            for &rid in &all_rids {
+                if let Some(owner) = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                {
+                    *owned_regions_count.entry(owner).or_insert(0) += 1;
+                    let rtax = ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.15);
+                    let entry = actor_has_positive_tax.entry(owner).or_insert(false);
+                    if rtax > 0.0 {
+                        *entry = true;
                     }
                 }
             }
 
-            let all_rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
             let mut bread_spot_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
             for &rid in &all_rids {
                 let spot = ctx
@@ -1406,9 +1492,10 @@ impl SimModule for WorkplacesV2Module {
                 bread_spot_by_region.insert(rid, spot);
             }
 
-            let mut bazaar_spending_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
-            let mut savings_acc_by_region: BTreeMap<RegionId, (f64, u32)> = BTreeMap::new();
-            for p in &mut ctx.world.people {
+            // 1. Citizens spend at the local Bazaar directly out of their coin_savings
+            let mut bazaar_spending_cents_by_region: BTreeMap<RegionId, i64> = BTreeMap::new();
+            let mut residents_by_region: BTreeMap<RegionId, Vec<(usize, u32)>> = BTreeMap::new();
+            for (pi, p) in ctx.world.people.iter_mut().enumerate() {
                 if !p.alive {
                     continue;
                 }
@@ -1416,32 +1503,86 @@ impl SimModule for WorkplacesV2Module {
                     .get(&p.region_id)
                     .copied()
                     .unwrap_or_else(|| CommodityKind::Bread.base_price());
-                let food_spend = round2((bread_spot * 0.35).min(p.coin_savings.max(0.0)));
-                if food_spend > 0.0 {
-                    p.coin_savings = round2((p.coin_savings - food_spend).max(0.0));
-                    let bs = bazaar_spending_by_region.entry(p.region_id).or_insert(0.0);
-                    *bs = round2(*bs + food_spend);
+                let prev_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                let desired_cents = (bread_spot * 0.35 * 100.0).round() as i64;
+                let spend_cents = desired_cents.max(0).min(prev_cents);
+                if spend_cents > 0 {
+                    p.coin_savings = round2(((prev_cents - spend_cents) as f64) / 100.0);
+                    *bazaar_spending_cents_by_region
+                        .entry(p.region_id)
+                        .or_insert(0) += spend_cents;
                 }
-                let sa = savings_acc_by_region.entry(p.region_id).or_insert((0.0, 0));
-                sa.0 += p.coin_savings;
-                sa.1 += 1;
+                residents_by_region
+                    .entry(p.region_id)
+                    .or_default()
+                    .push((pi, 1));
             }
 
+            // 2. Hume wage-offer pressure + collect non-striking workers & wage offers per region
+            let mut wage_offer_sum_by_region: BTreeMap<RegionId, (f64, u32)> = BTreeMap::new();
+            let mut active_workers_by_region: BTreeMap<RegionId, BTreeMap<usize, u32>> =
+                BTreeMap::new();
+            for wp in &mut ctx.world.workplaces {
+                if let Some(owner) = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&wp.region_id)
+                    .copied()
+                    .flatten()
+                {
+                    if let Some(curr) = ctx.world.currencies.get(&owner) {
+                        if curr.treasury_coin > 2000.0 {
+                            wp.wage_offer = wp.wage_offer.saturating_add(1).min(45);
+                        } else if curr.treasury_coin < 120.0 {
+                            wp.wage_offer = wp.wage_offer.saturating_sub(1).max(8);
+                        }
+                    }
+                }
+                let entry = wage_offer_sum_by_region
+                    .entry(wp.region_id)
+                    .or_insert((0.0, 0));
+                entry.0 += wp.wage_offer as f64;
+                entry.1 += 1;
+                if striking_wp_ids.contains(&wp.id) || wp.striking_until_tick > tick {
+                    continue;
+                }
+                let weight = (wp.wage_offer as u32).max(1);
+                let worker_map = active_workers_by_region.entry(wp.region_id).or_default();
+                for &wid in &wp.worker_ids {
+                    if let Some(pi) = person_idx_by_id.get(wid as usize).copied().flatten() {
+                        if ctx.world.people[pi].alive {
+                            worker_map
+                                .entry(pi)
+                                .and_modify(|w| *w = (*w).max(weight))
+                                .or_insert(weight);
+                        }
+                    }
+                }
+            }
+
+            // 3. Per-region tax remittance, merchant payroll recirculation, and treasury wage stimulus
             for rid in all_rids {
-                let bazaar_spending = bazaar_spending_by_region.get(&rid).copied().unwrap_or(0.0);
-                let total_wages_paid = total_wages_by_region.get(&rid).copied().unwrap_or(0.0);
+                let bazaar_cents = bazaar_spending_cents_by_region
+                    .get(&rid)
+                    .copied()
+                    .unwrap_or(0);
+                let bazaar_spending = round2((bazaar_cents as f64) / 100.0);
                 let (w_sum, w_cnt) = wage_offer_sum_by_region.get(&rid).copied().unwrap_or((0.0, 0));
                 let avg_wage = if w_cnt > 0 {
                     round2(w_sum / (w_cnt as f64))
                 } else {
                     0.0
                 };
-                let (s_sum, s_cnt) = savings_acc_by_region.get(&rid).copied().unwrap_or((0.0, 0));
-                let avg_savings = if s_cnt > 0 {
-                    round2(s_sum / (s_cnt as f64))
-                } else {
-                    0.0
-                };
+
+                let owner = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    .filter(|aid| ctx.world.currencies.contains_key(aid));
 
                 let region_tax_rate = ctx
                     .world
@@ -1463,21 +1604,103 @@ impl SimModule for WorkplacesV2Module {
                     LandTenure::Commons => 0.80,
                 };
                 let effective_rate = (region_tax_rate * tenure_tax_mult).clamp(0.0, 0.65);
-                let tax_collected = round2((bazaar_spending * effective_rate).min(bazaar_spending));
+                let tax_cents = if owner.is_some() {
+                    ((bazaar_cents as f64) * effective_rate)
+                        .round()
+                        .clamp(0.0, bazaar_cents as f64) as i64
+                } else {
+                    0
+                };
+                let tax_collected = round2((tax_cents as f64) / 100.0);
                 if tax_collected > 0.0 {
-                    if let Some(owner) = ctx
-                        .world
-                        .graph
-                        .region_controller
-                        .get(&rid)
-                        .copied()
-                        .flatten()
-                    {
-                        if let Some(curr) = ctx.world.currencies.get_mut(&owner) {
+                    if let Some(owner_id) = owner {
+                        if let Some(curr) = ctx.world.currencies.get_mut(&owner_id) {
                             curr.treasury_coin = round2(curr.treasury_coin + tax_collected);
                         }
                     }
                 }
+
+                // Recirculate untaxed merchant receipts directly to local non-striking workers
+                let merchant_payroll = round2(((bazaar_cents - tax_cents).max(0) as f64) / 100.0);
+                let workers: Vec<(usize, u32)> = active_workers_by_region
+                    .get(&rid)
+                    .map(|m| m.iter().map(|(&pi, &w)| (pi, w)).collect())
+                    .unwrap_or_default();
+                let absorbed_merchant =
+                    distribute_coin_to_people(&mut ctx.world.people, &workers, merchant_payroll);
+                let unabsorbed_merchant = round2((merchant_payroll - absorbed_merchant).max(0.0));
+                if unabsorbed_merchant > 0.0 {
+                    if let Some(owner_id) = owner {
+                        if let Some(curr) = ctx.world.currencies.get_mut(&owner_id) {
+                            curr.treasury_coin = round2(curr.treasury_coin + unabsorbed_merchant);
+                        }
+                    } else if let Some(residents) = residents_by_region.get(&rid) {
+                        distribute_coin_to_people(
+                            &mut ctx.world.people,
+                            residents,
+                            unabsorbed_merchant,
+                        );
+                    }
+                }
+
+                // Strictly conserved treasury-funded civic wage stimulus / Hume domestic wage inflation
+                let mut absorbed_stim = 0.0;
+                if let Some(owner_id) = owner {
+                    if !workers.is_empty() {
+                        let owner_treasury = ctx
+                            .world
+                            .currencies
+                            .get(&owner_id)
+                            .map(|c| c.treasury_coin)
+                            .unwrap_or(0.0);
+                        let has_tax = actor_has_positive_tax
+                            .get(&owner_id)
+                            .copied()
+                            .unwrap_or(true);
+                        if owner_treasury > 250.0 && (has_tax || owner_treasury > 600.0) {
+                            let reg_cnt = owned_regions_count
+                                .get(&owner_id)
+                                .copied()
+                                .unwrap_or(1)
+                                .max(1) as f64;
+                            let worker_cnt = workers.len() as f64;
+                            let max_draw = (owner_treasury - 250.0).max(0.0);
+                            let desired_stim = round2(
+                                (((owner_treasury - 250.0) * 0.015) / reg_cnt)
+                                    .clamp(0.0, worker_cnt * 4.0)
+                                    .min(max_draw),
+                            );
+                            if desired_stim > 0.0 {
+                                absorbed_stim = distribute_coin_to_people(
+                                    &mut ctx.world.people,
+                                    &workers,
+                                    desired_stim,
+                                );
+                                if absorbed_stim > 0.0 {
+                                    if let Some(curr) = ctx.world.currencies.get_mut(&owner_id) {
+                                        curr.treasury_coin =
+                                            round2((curr.treasury_coin - absorbed_stim).max(0.0));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let total_wages_paid = round2(absorbed_merchant + absorbed_stim);
+                let avg_savings = if let Some(residents) = residents_by_region.get(&rid) {
+                    if !residents.is_empty() {
+                        let s_sum: f64 = residents
+                            .iter()
+                            .map(|&(pi, _)| ctx.world.people[pi].coin_savings)
+                            .sum();
+                        round2(s_sum / (residents.len() as f64))
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
 
                 let (prev_out, prev_in) = ctx
                     .world

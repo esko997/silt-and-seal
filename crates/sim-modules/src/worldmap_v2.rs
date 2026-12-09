@@ -77,6 +77,17 @@ fn claim_overlap_tiles(c1: &LandClaim, c2: &LandClaim, map_w: u16, map_h: u16) -
     count
 }
 
+/// Escalating tension bonus for an active border dispute based on its age in ticks.
+pub fn border_dispute_tension_bonus(age: u64) -> i16 {
+    if age >= 180 {
+        40
+    } else if age >= 60 {
+        28
+    } else {
+        18
+    }
+}
+
 /// Recompute overlapping rival sovereign `LandClaim`s, mark `is_contested`, update `world.border_disputes`,
 /// and emit a Notable `CitizenMilestone` (`border_dispute_opened`) for each newly opened dispute.
 pub fn refresh_border_disputes(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
@@ -148,6 +159,8 @@ pub fn refresh_border_disputes(world: &mut WorldState, bus: &mut EventBus, tick:
                     (next_dispute_id, tick, true)
                 };
 
+                let age = tick.saturating_sub(opened_tick);
+                let tension_bonus = border_dispute_tension_bonus(age);
                 let dispute = BorderDispute {
                     id: dispute_id,
                     claim_a_id,
@@ -158,7 +171,7 @@ pub fn refresh_border_disputes(world: &mut WorldState, bus: &mut EventBus, tick:
                     y: my,
                     overlap_tiles: overlap,
                     opened_tick,
-                    tension_bonus: 18,
+                    tension_bonus,
                 };
                 if is_new {
                     newly_opened.push(dispute.clone());
@@ -877,6 +890,10 @@ impl SimModule for WorldmapV2Module {
                 OrderVerbSpec {
                     verb: "claim_land".into(),
                     summary: "Claim wilderness territory around (x, y) (x, y, radius?, name?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "renounce_claim".into(),
+                    summary: "Peacefully withdraw an owned non-capital frontier land claim to defuse a border dispute (claim_id|name)".into(),
                 },
                 OrderVerbSpec {
                     verb: "land_rights".into(),
@@ -2010,6 +2027,13 @@ impl SimModule for WorldmapV2Module {
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
             refresh_river_hydrology(ctx.world, tick);
         }
+
+        // 10. Escalate active border dispute tension_bonus with dispute age (every 24 ticks)
+        if tick > 0 && tick % 24 == 0 && !ctx.world.border_disputes.is_empty() {
+            for d in &mut ctx.world.border_disputes {
+                d.tension_bonus = border_dispute_tension_bonus(tick.saturating_sub(d.opened_tick));
+            }
+        }
     }
 
     fn handle_order(&mut self, order: &Order, ctx: &mut OrderCtx) -> Option<OrderOutcome> {
@@ -2856,6 +2880,180 @@ impl SimModule for WorldmapV2Module {
                         "y": y,
                         "radius": radius,
                         "stamped_tiles": stamped_tiles,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "renounce_claim" | "cede_claim" => {
+                let claim_id_param = order
+                    .params
+                    .get("claim_id")
+                    .or_else(|| order.params.get("id"))
+                    .and_then(|v| v.as_i64())
+                    .and_then(|n| u32::try_from(n).ok());
+                let name_param = order
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let claim_idx = if let Some(cid) = claim_id_param {
+                    let Some(idx) = ctx.world.land_claims.iter().position(|c| c.id == cid) else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!("land claim #{cid} not found"),
+                        });
+                    };
+                    if ctx.world.land_claims[idx].actor_id != order.actor_id {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!("actor does not own land claim #{cid}"),
+                        });
+                    }
+                    idx
+                } else if let Some(cname) = name_param {
+                    let Some(idx) = ctx.world.land_claims.iter().position(|c| {
+                        c.actor_id == order.actor_id && c.name.eq_ignore_ascii_case(cname)
+                    }) else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!("owned land claim '{cname}' not found"),
+                        });
+                    };
+                    idx
+                } else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "renounce_claim requires 'claim_id' or 'name'".into(),
+                    });
+                };
+
+                let owned_claim_count = ctx
+                    .world
+                    .land_claims
+                    .iter()
+                    .filter(|c| c.actor_id == order.actor_id)
+                    .count();
+                let target_claim = &ctx.world.land_claims[claim_idx];
+                if owned_claim_count <= 1 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "cannot renounce claim #{} ({}): it is the actor's only land claim",
+                            target_claim.id, target_claim.name
+                        ),
+                    });
+                }
+
+                let near_capital = ctx
+                    .world
+                    .graph
+                    .actor_capital_region(order.actor_id)
+                    .and_then(|cap_rid| ctx.world.worldmap.settlement_anchor(cap_rid))
+                    .map(|anc| {
+                        let dx = anc.x as i32 - target_claim.x as i32;
+                        let dy = anc.y as i32 - target_claim.y as i32;
+                        dx * dx + dy * dy <= 8 * 8
+                    })
+                    .unwrap_or(false);
+                if near_capital {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "cannot renounce claim #{} ({}): cannot withdraw a capital's founding charter within 8 tiles of the capital",
+                            target_claim.id, target_claim.name
+                        ),
+                    });
+                }
+
+                let removed = ctx.world.land_claims.remove(claim_idx);
+
+                if ctx.world.worldmap.is_initialized() {
+                    let remaining_claims: Vec<(ActorId, i32, i32, i32)> = ctx
+                        .world
+                        .land_claims
+                        .iter()
+                        .map(|c| {
+                            let r = c.radius as i32;
+                            (c.actor_id, c.x as i32, c.y as i32, r * r)
+                        })
+                        .collect();
+                    let r_i32 = removed.radius as i32;
+                    let r2 = r_i32 * r_i32;
+                    let map_w = ctx.world.worldmap.width as i32;
+                    let map_h = ctx.world.worldmap.height as i32;
+                    let owner_u16 = order.actor_id.0 as u16;
+                    for dy in -r_i32..=r_i32 {
+                        let ty = removed.y as i32 + dy;
+                        if ty < 0 || ty >= map_h {
+                            continue;
+                        }
+                        for dx in -r_i32..=r_i32 {
+                            if dx * dx + dy * dy > r2 {
+                                continue;
+                            }
+                            let tx = removed.x as i32 + dx;
+                            if tx < 0 || tx >= map_w {
+                                continue;
+                            }
+                            let ux = tx as u16;
+                            let uy = ty as u16;
+                            if ctx.world.worldmap.get_owner_actor(ux, uy) != owner_u16 {
+                                continue;
+                            }
+                            if ctx.world.worldmap.get_structure(ux, uy) == STRUCT_SETTLEMENT_HALL
+                                || ctx.world.worldmap.get_controller_region(ux, uy) != 0
+                            {
+                                continue;
+                            }
+                            let still_owned = remaining_claims.iter().any(|&(aid, cx, cy, cr2)| {
+                                aid == order.actor_id
+                                    && (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy) <= cr2
+                            });
+                            if still_owned {
+                                continue;
+                            }
+                            let fallback_owner = remaining_claims
+                                .iter()
+                                .find(|&&(aid, cx, cy, cr2)| {
+                                    aid != order.actor_id
+                                        && (tx - cx) * (tx - cx) + (ty - cy) * (ty - cy) <= cr2
+                                })
+                                .map(|&(aid, _, _, _)| aid.0 as u16)
+                                .unwrap_or(0);
+                            ctx.world.worldmap.set_owner_actor(ux, uy, fallback_owner);
+                        }
+                    }
+                }
+
+                refresh_border_disputes(ctx.world, ctx.bus, ctx.tick);
+
+                let primary_ent = ctx
+                    .world
+                    .graph
+                    .actor_capital_region(order.actor_id)
+                    .or_else(|| ctx.world.graph.actor_regions(order.actor_id).into_iter().next())
+                    .unwrap_or(order.actor_id);
+                let actor_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&order.actor_id)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| order.actor_id.to_string());
+                let summary = format!(
+                    "{actor_name} peacefully renounced frontier claim #{} ({}) at ({},{})",
+                    removed.id, removed.name, removed.x, removed.y
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    primary_ent,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "claim_renounced",
+                        "claim_id": removed.id,
+                        "name": removed.name,
+                        "x": removed.x,
+                        "y": removed.y,
                         "summary": summary,
                     }),
                     ChronicleTier::Notable,

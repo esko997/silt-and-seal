@@ -368,14 +368,15 @@ pub fn check_mastery_prerequisites_with_bonus(
         }
         TechDomain::ThermalSmelting | TechDomain::FluidConduit | TechDomain::SteamPower => {
             if eval.domain == TechDomain::SteamPower {
-                if !mats.contains(&MaterialKind::Iron) {
+                if !mats.contains(&MaterialKind::Iron) && !mats.contains(&MaterialKind::SalvageAlloy)
+                {
                     return Err(format!(
-                        "Requires physical Iron stock in warehouse for {rname} (mine locally or import via trade corridor)"
+                        "Requires physical Iron or Salvage Alloy stock in warehouse for {rname} (mine locally or import via trade corridor)"
                     ));
                 }
-                if !mats.contains(&MaterialKind::Coal) {
+                if !mats.contains(&MaterialKind::Coal) && !mats.contains(&MaterialKind::CrudeOil) {
                     return Err(format!(
-                        "Requires physical Coal stock in warehouse for {rname} (mine locally or import via trade corridor)"
+                        "Requires physical Coal or Crude Oil stock in warehouse for {rname} (mine locally or import via trade corridor)"
                     ));
                 }
             }
@@ -395,9 +396,10 @@ pub fn check_mastery_prerequisites_with_bonus(
             }
         }
         TechDomain::ElectricalGrid => {
-            if !mats.contains(&MaterialKind::Copper) {
+            if !mats.contains(&MaterialKind::Copper) && !mats.contains(&MaterialKind::SalvageAlloy)
+            {
                 return Err(format!(
-                    "Requires physical Copper stock in warehouse for {rname} (mine locally or import via trade corridor)"
+                    "Requires physical Copper or Salvage Alloy stock in warehouse for {rname} (mine locally or import via trade corridor)"
                 ));
             }
             let req_mill = 45u8.saturating_add(extra_mastery).min(90);
@@ -1083,7 +1085,15 @@ fn upgrade_region_workplaces(
     max_workplaces: usize,
 ) -> (u32, Vec<u32>) {
     let cap = max_workplaces.max(1);
-    // Prefer matching kinds without active_tech_name yet, then any matching kind, then any workplace in rid
+    let mut watts_by_name: BTreeMap<&str, u32> = BTreeMap::new();
+    for bp in &world.tech_blueprints {
+        watts_by_name
+            .entry(bp.name.as_str())
+            .and_modify(|w| *w = (*w).max(bp.power_watts))
+            .or_insert(bp.power_watts);
+    }
+
+    // 1. Prefer matching kinds without active_tech_name yet
     let mut matched_indices: Vec<usize> = world
         .workplaces
         .iter()
@@ -1096,27 +1106,57 @@ fn upgrade_region_workplaces(
         .map(|(i, _)| i)
         .collect();
 
+    // 2. If all matching workplaces already have active tech, prefer replacing those with the
+    //    lowest existing power_watts so evolved high-output machinery upgrades weaker stations first.
     if matched_indices.len() < cap {
-        for (i, wp) in world.workplaces.iter().enumerate() {
-            if wp.region_id == rid
-                && target_kinds.contains(&wp.kind)
-                && !matched_indices.contains(&i)
-            {
-                matched_indices.push(i);
-                if matched_indices.len() >= cap {
-                    break;
-                }
-            }
-        }
-    }
-    if matched_indices.is_empty() {
-        if let Some((i, _)) = world
+        let mut upgradeable: Vec<(u32, u32, usize)> = world
             .workplaces
             .iter()
             .enumerate()
-            .find(|(_, wp)| wp.region_id == rid)
-        {
-            matched_indices.push(i);
+            .filter(|(i, wp)| {
+                wp.region_id == rid
+                    && target_kinds.contains(&wp.kind)
+                    && !matched_indices.contains(i)
+                    && wp.active_tech_name.as_deref() != Some(bp_name)
+            })
+            .map(|(i, wp)| {
+                let cur_w = wp
+                    .active_tech_name
+                    .as_deref()
+                    .and_then(|n| watts_by_name.get(n).copied())
+                    .unwrap_or(0);
+                (cur_w, wp.id, i)
+            })
+            .collect();
+        upgradeable.sort();
+        for (_, _, idx) in upgradeable {
+            matched_indices.push(idx);
+            if matched_indices.len() >= cap {
+                break;
+            }
+        }
+    }
+
+    // 3. Fallback if no workplace in rid matches target_kinds: pick unupgraded or weakest workplace
+    if matched_indices.is_empty() {
+        let mut fallback: Vec<(u8, u32, u32, usize)> = world
+            .workplaces
+            .iter()
+            .enumerate()
+            .filter(|(_, wp)| wp.region_id == rid)
+            .map(|(i, wp)| {
+                let has_tech = u8::from(wp.active_tech_name.is_some());
+                let cur_w = wp
+                    .active_tech_name
+                    .as_deref()
+                    .and_then(|n| watts_by_name.get(n).copied())
+                    .unwrap_or(0);
+                (has_tech, cur_w, wp.id, i)
+            })
+            .collect();
+        fallback.sort();
+        if let Some((_, _, _, idx)) = fallback.first().copied() {
+            matched_indices.push(idx);
         }
     }
     matched_indices.truncate(cap);
@@ -1481,13 +1521,167 @@ fn pick_lead_artisan(world: &WorldState, rid: RegionId) -> (Option<u32>, String)
         .unwrap_or_else(|| (None, "Town Artisans".to_string()))
 }
 
+struct EvolutionaryCandidate {
+    couplers: Vec<Coupler>,
+    eval: TechPhysicsEval,
+    extra_mastery: u8,
+    tier: u8,
+    leap_score: u32,
+}
+
+fn coupler_slot_id(c: &Coupler) -> u8 {
+    match c {
+        Coupler::RollingContact { .. } => 0,
+        Coupler::EdgeTool { .. } => 1,
+        Coupler::HeatVessel { .. } => 2,
+        Coupler::PressureToTorque { .. } => 3,
+        Coupler::TorqueToCurrent { .. } => 4,
+        Coupler::CurrentToTorque { .. } => 5,
+        Coupler::KilnSmelt { .. } => 6,
+        Coupler::PipeConduit { .. } => 7,
+        Coupler::DistillRefine { .. } => 8,
+        Coupler::Preservation { .. } => 9,
+    }
+}
+
+fn blueprint_uses_water_torque(couplers: &[Coupler]) -> bool {
+    couplers.iter().any(|c| match c {
+        Coupler::PressureToTorque { fluid, .. } => {
+            let fl = fluid.trim().to_ascii_lowercase();
+            matches!(fl.as_str(), "water" | "river" | "hydro")
+        }
+        _ => false,
+    })
+}
+
+fn best_stocked(mats: &BTreeSet<MaterialKind>, order: &[MaterialKind]) -> Option<MaterialKind> {
+    order.iter().copied().find(|m| mats.contains(m))
+}
+
+fn structural_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
+    match m {
+        MaterialKind::Wood => &[
+            MaterialKind::Stone,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::Clay => &[
+            MaterialKind::Stone,
+            MaterialKind::SilicaGlass,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::Leather => &[
+            MaterialKind::SilicaGlass,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::Stone => &[
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::SilicaGlass => &[
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::Copper => &[MaterialKind::Iron, MaterialKind::SalvageAlloy],
+        MaterialKind::Iron => &[MaterialKind::SalvageAlloy],
+        _ => &[],
+    }
+}
+
+fn fuel_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
+    match m {
+        MaterialKind::Wood => &[MaterialKind::Coal, MaterialKind::CrudeOil],
+        MaterialKind::Coal => &[MaterialKind::CrudeOil],
+        _ => &[],
+    }
+}
+
+fn coil_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
+    match m {
+        MaterialKind::Iron => &[MaterialKind::SalvageAlloy, MaterialKind::Copper],
+        MaterialKind::SalvageAlloy => &[MaterialKind::Copper],
+        MaterialKind::Copper => &[MaterialKind::SalvageAlloy],
+        _ => &[],
+    }
+}
+
+fn ore_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
+    match m {
+        MaterialKind::Clay => &[
+            MaterialKind::Stone,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::Stone => &[
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
+        MaterialKind::Copper => &[MaterialKind::Iron, MaterialKind::SalvageAlloy],
+        MaterialKind::Iron => &[MaterialKind::SalvageAlloy],
+        _ => &[],
+    }
+}
+
+fn preservation_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
+    match m {
+        MaterialKind::Clay => &[MaterialKind::Salt, MaterialKind::SilicaGlass],
+        MaterialKind::Salt => &[MaterialKind::SilicaGlass],
+        _ => &[],
+    }
+}
+
+fn tier1_bucket(eval: &TechPhysicsEval, couplers: &[Coupler]) -> (TechDomain, bool, bool) {
+    let has_motor = couplers
+        .iter()
+        .any(|c| matches!(c, Coupler::CurrentToTorque { .. }));
+    let has_dynamo = couplers
+        .iter()
+        .any(|c| matches!(c, Coupler::TorqueToCurrent { .. }));
+    (eval.domain, has_motor, has_dynamo)
+}
+
+fn insert_evolutionary_candidate(
+    by_code: &mut BTreeMap<String, EvolutionaryCandidate>,
+    existing_codes: &BTreeSet<String>,
+    cand: EvolutionaryCandidate,
+) {
+    let code = blueprint_code(&cand.couplers);
+    if existing_codes.contains(&code) {
+        return;
+    }
+    match by_code.get(&code) {
+        Some(prev)
+            if prev.extra_mastery < cand.extra_mastery
+                || (prev.extra_mastery == cand.extra_mastery
+                    && prev.leap_score >= cand.leap_score) => {}
+        _ => {
+            by_code.insert(code, cand);
+        }
+    }
+}
+
+/// 3-Tier Evolutionary Artisan Invention Engine:
+/// - Tier 1 (Foundational Discovery): viable 1-2 coupler seeds (plus Steam Dynamo) from stocked materials.
+/// - Tier 2 (Material Evolution): substitute material slots on known blueprints with superior stocked materials.
+/// - Tier 3 (Compound Multi-Coupler Synthesis): append complementary couplers (up to 4 total) for real breakthroughs.
 fn propose_local_candidate_graphs(
     world: &WorldState,
     rid: RegionId,
+    actor_id: Option<ActorId>,
     mats: &BTreeSet<MaterialKind>,
     has_river: bool,
-) -> Vec<Vec<Coupler>> {
-    let mut out: Vec<Vec<Coupler>> = Vec::new();
+    existing_codes: &BTreeSet<String>,
+) -> Vec<EvolutionaryCandidate> {
+    let mut by_code: BTreeMap<String, EvolutionaryCandidate> = BTreeMap::new();
     let has_grid = world.power_grids.contains_key(&rid);
     let has_corridors = world
         .worldmap
@@ -1497,176 +1691,716 @@ fn propose_local_candidate_graphs(
 
     let has = |m: MaterialKind| mats.contains(&m);
 
-    // 1. River + Copper + Iron -> Hydro-Electric Dynamo (zero coal!)
-    if has_river && has(MaterialKind::Copper) && (has(MaterialKind::Iron) || has(MaterialKind::SalvageAlloy)) {
-        let core = if has(MaterialKind::Iron) {
-            MaterialKind::Iron
-        } else {
-            MaterialKind::SalvageAlloy
-        };
-        let rotor = if has(MaterialKind::Wood) {
-            MaterialKind::Wood
-        } else {
-            core
-        };
-        out.push(vec![
-            Coupler::PressureToTorque {
-                fluid: "water".to_string(),
-                chamber_mat: rotor,
-            },
-            Coupler::TorqueToCurrent {
-                coil_mat: MaterialKind::Copper,
-                core_mat: core,
-            },
-        ]);
+    let local_active_names: BTreeSet<&str> = world
+        .workplaces
+        .iter()
+        .filter(|wp| wp.region_id == rid)
+        .filter_map(|wp| wp.active_tech_name.as_deref())
+        .collect();
+    let known_bps: Vec<&TechBlueprint> = world
+        .tech_blueprints
+        .iter()
+        .filter(|bp| {
+            bp.origin_region_id == rid
+                || actor_id.map_or(false, |aid| {
+                    bp.origin_actor_id == Some(aid) || bp.known_by_actors.contains(&aid)
+                })
+                || local_active_names.contains(bp.name.as_str())
+        })
+        .collect();
+
+    let known_evals: Vec<(&TechBlueprint, TechPhysicsEval, (TechDomain, bool, bool))> = known_bps
+        .iter()
+        .map(|bp| {
+            let ev = evaluate_blueprint(&bp.couplers);
+            let bucket = tier1_bucket(&ev, &bp.couplers);
+            (*bp, ev, bucket)
+        })
+        .collect();
+
+    // --- TIER 1: Foundational Discovery across stocked material variants ---
+    let mut tier1_seeds: Vec<Vec<Coupler>> = Vec::new();
+
+    // 1a. River + Conductor + Core -> Hydro-Electric Dynamo (zero coal!)
+    if has_river {
+        if let (Some(coil), Some(core)) = (
+            best_stocked(mats, &[MaterialKind::Copper, MaterialKind::SalvageAlloy]),
+            best_stocked(mats, &[MaterialKind::Iron, MaterialKind::SalvageAlloy]),
+        ) {
+            for &rotor in &[
+                MaterialKind::Wood,
+                MaterialKind::Stone,
+                MaterialKind::Copper,
+                MaterialKind::Iron,
+                MaterialKind::SalvageAlloy,
+            ] {
+                if has(rotor) {
+                    tier1_seeds.push(vec![
+                        Coupler::PressureToTorque {
+                            fluid: "water".to_string(),
+                            chamber_mat: rotor,
+                        },
+                        Coupler::TorqueToCurrent {
+                            coil_mat: coil,
+                            core_mat: core,
+                        },
+                    ]);
+                }
+            }
+        }
     }
 
-    // 2. Coal + Iron -> Steam Piston (and Steam-Electric Dynamo if Copper available)
-    if has(MaterialKind::Coal) && (has(MaterialKind::Iron) || has(MaterialKind::SalvageAlloy)) {
-        let metal = if has(MaterialKind::Iron) {
-            MaterialKind::Iron
-        } else {
-            MaterialKind::SalvageAlloy
-        };
-        out.push(vec![
-            Coupler::HeatVessel {
-                fuel: MaterialKind::Coal,
-                vessel_mat: metal,
-            },
-            Coupler::PressureToTorque {
-                fluid: "steam".to_string(),
-                chamber_mat: metal,
-            },
-        ]);
-        if has(MaterialKind::Copper) {
-            out.push(vec![
+    // 1b. Fuel + High-Seal Metal -> Steam Piston & Steam-Electric Dynamo
+    for &fuel in &[MaterialKind::Coal, MaterialKind::CrudeOil, MaterialKind::Wood] {
+        if !has(fuel) {
+            continue;
+        }
+        for &metal in &[MaterialKind::Iron, MaterialKind::SalvageAlloy] {
+            if !has(metal) {
+                continue;
+            }
+            tier1_seeds.push(vec![
                 Coupler::HeatVessel {
-                    fuel: MaterialKind::Coal,
+                    fuel,
                     vessel_mat: metal,
                 },
                 Coupler::PressureToTorque {
                     fluid: "steam".to_string(),
                     chamber_mat: metal,
                 },
-                Coupler::TorqueToCurrent {
-                    coil_mat: MaterialKind::Copper,
-                    core_mat: metal,
-                },
             ]);
+            if let Some(coil) =
+                best_stocked(mats, &[MaterialKind::Copper, MaterialKind::SalvageAlloy])
+            {
+                tier1_seeds.push(vec![
+                    Coupler::HeatVessel {
+                        fuel,
+                        vessel_mat: metal,
+                    },
+                    Coupler::PressureToTorque {
+                        fluid: "steam".to_string(),
+                        chamber_mat: metal,
+                    },
+                    Coupler::TorqueToCurrent {
+                        coil_mat: coil,
+                        core_mat: metal,
+                    },
+                ]);
+            }
         }
     }
 
-    // 3. CrudeOil + Iron + fuel -> Internal Combustion Engine
-    if has(MaterialKind::CrudeOil) && (has(MaterialKind::Iron) || has(MaterialKind::SalvageAlloy)) {
-        let fuel = if has(MaterialKind::Coal) {
-            MaterialKind::Coal
-        } else if has(MaterialKind::Wood) {
-            MaterialKind::Wood
-        } else {
-            MaterialKind::CrudeOil
-        };
-        let chamber = if has(MaterialKind::SalvageAlloy) {
-            MaterialKind::SalvageAlloy
-        } else {
-            MaterialKind::Iron
-        };
-        out.push(vec![
-            Coupler::DistillRefine {
+    // 1c. CrudeOil + High-Seal Chamber + Fuel -> Internal Combustion Engine
+    if has(MaterialKind::CrudeOil) {
+        if let Some(fuel) = best_stocked(
+            mats,
+            &[MaterialKind::Coal, MaterialKind::CrudeOil, MaterialKind::Wood],
+        ) {
+            for &chamber in &[MaterialKind::Iron, MaterialKind::SalvageAlloy] {
+                if has(chamber) {
+                    tier1_seeds.push(vec![
+                        Coupler::DistillRefine {
+                            fuel,
+                            input: MaterialKind::CrudeOil,
+                        },
+                        Coupler::PressureToTorque {
+                            fluid: "combusted_gas".to_string(),
+                            chamber_mat: chamber,
+                        },
+                    ]);
+                }
+            }
+        }
+    }
+
+    // 1d. Active PowerGrid + Conductor -> Electric Motor
+    if has_grid {
+        for &coil in &[
+            MaterialKind::Copper,
+            MaterialKind::SalvageAlloy,
+            MaterialKind::Iron,
+        ] {
+            if has(coil) {
+                tier1_seeds.push(vec![Coupler::CurrentToTorque { coil_mat: coil }]);
+            }
+        }
+    }
+
+    // 1e. Rolling Contact (Freight Carts) across stocked structural materials
+    if has_corridors
+        || has(MaterialKind::Wood)
+        || has(MaterialKind::Iron)
+        || has(MaterialKind::SalvageAlloy)
+    {
+        for &rm in &[
+            MaterialKind::Wood,
+            MaterialKind::Stone,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ] {
+            if has(rm) {
+                tier1_seeds.push(vec![Coupler::RollingContact { mat: rm }]);
+            }
+        }
+    }
+
+    // 1f. River Watermills across stocked rotor materials
+    if has_river {
+        for &rotor in &[
+            MaterialKind::Wood,
+            MaterialKind::Stone,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ] {
+            if has(rotor) {
+                tier1_seeds.push(vec![Coupler::PressureToTorque {
+                    fluid: "water".to_string(),
+                    chamber_mat: rotor,
+                }]);
+            }
+        }
+    }
+
+    // 1g. Blast Furnaces (KilnSmelt) across stocked fuels & ores
+    for &fuel in &[MaterialKind::Coal, MaterialKind::CrudeOil, MaterialKind::Wood] {
+        if !has(fuel) {
+            continue;
+        }
+        for &ore in &[
+            MaterialKind::Iron,
+            MaterialKind::Copper,
+            MaterialKind::SalvageAlloy,
+        ] {
+            if has(ore) {
+                tier1_seeds.push(vec![Coupler::KilnSmelt { fuel, ore }]);
+            }
+        }
+    }
+
+    // 1h. Pipe Conduits across stocked pressure-seal materials
+    for &pm in &[
+        MaterialKind::Clay,
+        MaterialKind::Stone,
+        MaterialKind::Leather,
+        MaterialKind::SilicaGlass,
+        MaterialKind::Copper,
+        MaterialKind::Iron,
+        MaterialKind::SalvageAlloy,
+    ] {
+        if has(pm) {
+            tier1_seeds.push(vec![Coupler::PipeConduit { mat: pm }]);
+        }
+    }
+
+    // 1i. Precision Edge Tools across stocked hard materials
+    for &em in &[
+        MaterialKind::Stone,
+        MaterialKind::SilicaGlass,
+        MaterialKind::Copper,
+        MaterialKind::Iron,
+        MaterialKind::SalvageAlloy,
+    ] {
+        if has(em) {
+            tier1_seeds.push(vec![Coupler::EdgeTool { mat: em }]);
+        }
+    }
+
+    // 1j. Fractional Refineries (CrudeOil / Salt)
+    if let Some(fuel) = best_stocked(
+        mats,
+        &[MaterialKind::Coal, MaterialKind::CrudeOil, MaterialKind::Wood],
+    ) {
+        if has(MaterialKind::CrudeOil) {
+            tier1_seeds.push(vec![Coupler::DistillRefine {
                 fuel,
                 input: MaterialKind::CrudeOil,
-            },
-            Coupler::PressureToTorque {
-                fluid: "combusted_gas".to_string(),
-                chamber_mat: chamber,
-            },
-        ]);
-    }
-
-    // 4. Active PowerGrid + Copper/Iron -> Electric Motor
-    if has_grid && (has(MaterialKind::Copper) || has(MaterialKind::SalvageAlloy)) {
-        let coil = if has(MaterialKind::Copper) {
-            MaterialKind::Copper
-        } else {
-            MaterialKind::SalvageAlloy
-        };
-        out.push(vec![Coupler::CurrentToTorque { coil_mat: coil }]);
-    }
-
-    // 5. Timber / Iron + corridors -> Freight Cart (RollingContact)
-    if has_corridors || has(MaterialKind::Wood) {
-        if has(MaterialKind::Wood) {
-            out.push(vec![Coupler::RollingContact {
-                mat: MaterialKind::Wood,
             }]);
         }
-        if has(MaterialKind::Iron) {
-            out.push(vec![Coupler::RollingContact {
-                mat: MaterialKind::Iron,
+        if has(MaterialKind::Salt) {
+            tier1_seeds.push(vec![Coupler::DistillRefine {
+                fuel,
+                input: MaterialKind::Salt,
             }]);
         }
+    }
+
+    // 1k. Preservation Vaults across stocked agents
+    for &agent in &[
+        MaterialKind::Salt,
+        MaterialKind::SilicaGlass,
+        MaterialKind::Clay,
+    ] {
+        if has(agent) {
+            tier1_seeds.push(vec![Coupler::Preservation { agent }]);
+        }
+    }
+
+    // 1l. Thermal Boilers (HeatVessel)
+    if let (Some(fuel), Some(vessel)) = (
+        best_stocked(mats, &[MaterialKind::Coal, MaterialKind::Wood, MaterialKind::CrudeOil]),
+        best_stocked(
+            mats,
+            &[
+                MaterialKind::Iron,
+                MaterialKind::SalvageAlloy,
+                MaterialKind::Stone,
+                MaterialKind::Copper,
+                MaterialKind::Clay,
+            ],
+        ),
+    ) {
+        tier1_seeds.push(vec![Coupler::HeatVessel {
+            fuel,
+            vessel_mat: vessel,
+        }]);
+    }
+
+    for couplers in tier1_seeds {
+        let code = blueprint_code(&couplers);
+        if existing_codes.contains(&code) {
+            continue;
+        }
+        let eval = evaluate_blueprint(&couplers);
+        if !eval.viable {
+            continue;
+        }
+        let bucket = tier1_bucket(&eval, &couplers);
+        let already_dominated = known_evals.iter().any(|(_, old_ev, old_bucket)| {
+            *old_bucket == bucket
+                && old_ev.power_watts >= eval.power_watts
+                && old_ev.grid_watts >= eval.grid_watts
+                && old_ev.efficiency_pct >= eval.efficiency_pct
+                && old_ev.rolling_factor_x10 >= eval.rolling_factor_x10
+        });
+        if already_dominated {
+            continue;
+        }
+        let leap_score = eval
+            .power_watts
+            .saturating_add(eval.grid_watts)
+            .saturating_add((eval.efficiency_pct as u32) * 8)
+            .saturating_add((eval.rolling_factor_x10 as u32) * 20);
+        insert_evolutionary_candidate(
+            &mut by_code,
+            existing_codes,
+            EvolutionaryCandidate {
+                couplers,
+                eval,
+                extra_mastery: 0,
+                tier: 1,
+                leap_score,
+            },
+        );
+    }
+
+    // --- TIER 2: Material Evolution / Substitution on known blueprints ---
+    for (bp, old_eval, _) in &known_evals {
+        if blueprint_uses_water_torque(&bp.couplers) && !has_river {
+            continue;
+        }
+        let mut mutations: Vec<Vec<Coupler>> = Vec::new();
+        for (idx, coupler) in bp.couplers.iter().enumerate() {
+            match coupler {
+                Coupler::RollingContact { mat } => {
+                    for &next_m in structural_upgrade_ladder(*mat) {
+                        if has(next_m) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::RollingContact { mat: next_m };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::EdgeTool { mat } => {
+                    for &next_m in structural_upgrade_ladder(*mat) {
+                        if has(next_m) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::EdgeTool { mat: next_m };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::PipeConduit { mat } => {
+                    for &next_m in structural_upgrade_ladder(*mat) {
+                        if has(next_m) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::PipeConduit { mat: next_m };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::CurrentToTorque { coil_mat } => {
+                    for &next_m in coil_upgrade_ladder(*coil_mat) {
+                        if has(next_m) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::CurrentToTorque { coil_mat: next_m };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::Preservation { agent } => {
+                    for &next_m in preservation_upgrade_ladder(*agent) {
+                        if has(next_m) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::Preservation { agent: next_m };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::HeatVessel { fuel, vessel_mat } => {
+                    for &next_f in fuel_upgrade_ladder(*fuel) {
+                        if has(next_f) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::HeatVessel {
+                                fuel: next_f,
+                                vessel_mat: *vessel_mat,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                    for &next_v in structural_upgrade_ladder(*vessel_mat) {
+                        if has(next_v) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::HeatVessel {
+                                fuel: *fuel,
+                                vessel_mat: next_v,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::PressureToTorque { fluid, chamber_mat } => {
+                    for &next_c in structural_upgrade_ladder(*chamber_mat) {
+                        if has(next_c) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::PressureToTorque {
+                                fluid: fluid.clone(),
+                                chamber_mat: next_c,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::TorqueToCurrent { coil_mat, core_mat } => {
+                    for &next_coil in coil_upgrade_ladder(*coil_mat) {
+                        if has(next_coil) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::TorqueToCurrent {
+                                coil_mat: next_coil,
+                                core_mat: *core_mat,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                    for &next_core in structural_upgrade_ladder(*core_mat) {
+                        if has(next_core) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::TorqueToCurrent {
+                                coil_mat: *coil_mat,
+                                core_mat: next_core,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::KilnSmelt { fuel, ore } => {
+                    for &next_f in fuel_upgrade_ladder(*fuel) {
+                        if has(next_f) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::KilnSmelt {
+                                fuel: next_f,
+                                ore: *ore,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                    for &next_o in ore_upgrade_ladder(*ore) {
+                        if has(next_o) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::KilnSmelt {
+                                fuel: *fuel,
+                                ore: next_o,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                }
+                Coupler::DistillRefine { fuel, input } => {
+                    for &next_f in fuel_upgrade_ladder(*fuel) {
+                        if has(next_f) {
+                            let mut m = bp.couplers.clone();
+                            m[idx] = Coupler::DistillRefine {
+                                fuel: next_f,
+                                input: *input,
+                            };
+                            mutations.push(m);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Paired boiler + steam-chamber Alloy upgrade
         if has(MaterialKind::SalvageAlloy) {
-            out.push(vec![Coupler::RollingContact {
-                mat: MaterialKind::SalvageAlloy,
-            }]);
+            let mut paired = bp.couplers.clone();
+            let mut changed_hv = false;
+            let mut changed_sc = false;
+            for c in &mut paired {
+                match c {
+                    Coupler::HeatVessel { vessel_mat, .. }
+                        if *vessel_mat != MaterialKind::SalvageAlloy =>
+                    {
+                        *vessel_mat = MaterialKind::SalvageAlloy;
+                        changed_hv = true;
+                    }
+                    Coupler::PressureToTorque { fluid, chamber_mat }
+                        if fluid.eq_ignore_ascii_case("steam")
+                            && *chamber_mat != MaterialKind::SalvageAlloy =>
+                    {
+                        *chamber_mat = MaterialKind::SalvageAlloy;
+                        changed_sc = true;
+                    }
+                    _ => {}
+                }
+            }
+            if changed_hv && changed_sc {
+                mutations.push(paired);
+            }
+        }
+
+        for mutated in mutations {
+            let code = blueprint_code(&mutated);
+            if existing_codes.contains(&code) {
+                continue;
+            }
+            let new_eval = evaluate_blueprint(&mutated);
+            if !new_eval.viable || new_eval.emergent_name == bp.name {
+                continue;
+            }
+            let strictly_better = new_eval.power_watts >= old_eval.power_watts.saturating_add(150)
+                || new_eval.grid_watts >= old_eval.grid_watts.saturating_add(150)
+                || new_eval.efficiency_pct >= old_eval.efficiency_pct.saturating_add(5)
+                || new_eval.rolling_factor_x10 >= old_eval.rolling_factor_x10.saturating_add(4);
+            if !strictly_better {
+                continue;
+            }
+            let extra_mastery = if mutated.len() >= 4 {
+                10
+            } else if mutated.len() == 3 {
+                4
+            } else {
+                0
+            };
+            let dp = new_eval.power_watts.saturating_sub(old_eval.power_watts);
+            let dg = new_eval.grid_watts.saturating_sub(old_eval.grid_watts);
+            let de = (new_eval.efficiency_pct.saturating_sub(old_eval.efficiency_pct) as u32) * 60;
+            let dr = (new_eval
+                .rolling_factor_x10
+                .saturating_sub(old_eval.rolling_factor_x10) as u32)
+                * 80;
+            let leap_score = dp
+                .saturating_add(dg)
+                .saturating_add(de)
+                .saturating_add(dr)
+                .saturating_add(200);
+            insert_evolutionary_candidate(
+                &mut by_code,
+                existing_codes,
+                EvolutionaryCandidate {
+                    couplers: mutated,
+                    eval: new_eval,
+                    extra_mastery,
+                    tier: 2,
+                    leap_score,
+                },
+            );
         }
     }
 
-    // 6. River without Copper -> Watermill
-    if has_river && has(MaterialKind::Wood) {
-        out.push(vec![Coupler::PressureToTorque {
-            fluid: "water".to_string(),
-            chamber_mat: MaterialKind::Wood,
-        }]);
+    // --- TIER 3: Compound Multi-Coupler Synthesis (up to 4 couplers total) ---
+    for (bp, old_eval, _) in &known_evals {
+        if bp.couplers.len() >= 4 {
+            continue;
+        }
+        if blueprint_uses_water_torque(&bp.couplers) && !has_river {
+            continue;
+        }
+        let slot_ids: BTreeSet<u8> = bp.couplers.iter().map(coupler_slot_id).collect();
+        let has_prime = slot_ids.contains(&3);
+        let has_dynamo = slot_ids.contains(&4);
+        let has_motor = slot_ids.contains(&5);
+        let has_torque_src = has_prime || slot_ids.contains(&0);
+
+        let mut additions: Vec<Coupler> = Vec::new();
+
+        // Pressurized conduit addition
+        if !slot_ids.contains(&7) {
+            if let Some(pm) = best_stocked(
+                mats,
+                &[
+                    MaterialKind::SalvageAlloy,
+                    MaterialKind::Iron,
+                    MaterialKind::Copper,
+                    MaterialKind::SilicaGlass,
+                    MaterialKind::Leather,
+                    MaterialKind::Stone,
+                    MaterialKind::Clay,
+                ],
+            ) {
+                additions.push(Coupler::PipeConduit { mat: pm });
+            }
+        }
+
+        // Edge tool / rotary bore addition
+        if !slot_ids.contains(&1) {
+            if let Some(em) = best_stocked(
+                mats,
+                &[
+                    MaterialKind::SalvageAlloy,
+                    MaterialKind::Iron,
+                    MaterialKind::Stone,
+                    MaterialKind::SilicaGlass,
+                    MaterialKind::Copper,
+                ],
+            ) {
+                additions.push(Coupler::EdgeTool { mat: em });
+            }
+        }
+
+        // Rolling contact / mobile rail addition
+        if !slot_ids.contains(&0) {
+            if let Some(rm) = best_stocked(
+                mats,
+                &[
+                    MaterialKind::SalvageAlloy,
+                    MaterialKind::Iron,
+                    MaterialKind::Copper,
+                    MaterialKind::Stone,
+                    MaterialKind::Wood,
+                ],
+            ) {
+                additions.push(Coupler::RollingContact { mat: rm });
+            }
+        }
+
+        // Electrification via Motor (when regional grid exists and no prime mover / dynamo yet)
+        if has_grid && !has_motor && !has_dynamo && !has_prime {
+            if let Some(coil) = best_stocked(
+                mats,
+                &[
+                    MaterialKind::Copper,
+                    MaterialKind::SalvageAlloy,
+                    MaterialKind::Iron,
+                ],
+            ) {
+                additions.push(Coupler::CurrentToTorque { coil_mat: coil });
+            }
+        }
+
+        // Dynamo electrification on existing mechanical torque source
+        if has_torque_src && !has_dynamo && !has_motor {
+            if let (Some(coil), Some(core)) = (
+                best_stocked(mats, &[MaterialKind::Copper, MaterialKind::SalvageAlloy]),
+                best_stocked(mats, &[MaterialKind::SalvageAlloy, MaterialKind::Iron]),
+            ) {
+                additions.push(Coupler::TorqueToCurrent {
+                    coil_mat: coil,
+                    core_mat: core,
+                });
+            }
+        }
+
+        // Forced-draft / co-gen kiln addition
+        if !slot_ids.contains(&6) && (has_prime || has_motor || slot_ids.contains(&7)) {
+            if let (Some(fuel), Some(ore)) = (
+                best_stocked(mats, &[MaterialKind::Coal, MaterialKind::CrudeOil, MaterialKind::Wood]),
+                best_stocked(mats, &[MaterialKind::Iron, MaterialKind::SalvageAlloy, MaterialKind::Copper]),
+            ) {
+                additions.push(Coupler::KilnSmelt { fuel, ore });
+            }
+        }
+
+        // Curing retort preservation addition
+        if !slot_ids.contains(&9)
+            && (slot_ids.contains(&2)
+                || slot_ids.contains(&7)
+                || slot_ids.contains(&8)
+                || has_motor)
+        {
+            if let Some(agent) = best_stocked(
+                mats,
+                &[
+                    MaterialKind::Salt,
+                    MaterialKind::SilicaGlass,
+                    MaterialKind::Clay,
+                ],
+            ) {
+                additions.push(Coupler::Preservation { agent });
+            }
+        }
+
+        for extra in additions {
+            let mut compound = bp.couplers.clone();
+            compound.push(extra);
+            let code = blueprint_code(&compound);
+            if existing_codes.contains(&code) {
+                continue;
+            }
+            let new_eval = evaluate_blueprint(&compound);
+            if !new_eval.viable || new_eval.emergent_name == bp.name {
+                continue;
+            }
+            let strictly_better = new_eval.power_watts >= old_eval.power_watts.saturating_add(200)
+                || new_eval.grid_watts >= old_eval.grid_watts.saturating_add(200)
+                || new_eval.efficiency_pct >= old_eval.efficiency_pct.saturating_add(6);
+            if !strictly_better {
+                continue;
+            }
+            let extra_mastery = match compound.len() {
+                4 => 15,
+                3 => 8,
+                _ => 0,
+            };
+            let dp = new_eval.power_watts.saturating_sub(old_eval.power_watts);
+            let dg = new_eval.grid_watts.saturating_sub(old_eval.grid_watts);
+            let de = (new_eval.efficiency_pct.saturating_sub(old_eval.efficiency_pct) as u32) * 70;
+            let leap_score = dp
+                .saturating_add(dg)
+                .saturating_add(de)
+                .saturating_add(250);
+            insert_evolutionary_candidate(
+                &mut by_code,
+                existing_codes,
+                EvolutionaryCandidate {
+                    couplers: compound,
+                    eval: new_eval,
+                    extra_mastery,
+                    tier: 3,
+                    leap_score,
+                },
+            );
+        }
     }
 
-    // 7. Coal/Wood + Iron -> Blast Furnace
-    if (has(MaterialKind::Coal) || has(MaterialKind::Wood)) && has(MaterialKind::Iron) {
-        let fuel = if has(MaterialKind::Coal) {
-            MaterialKind::Coal
-        } else {
-            MaterialKind::Wood
-        };
-        out.push(vec![Coupler::KilnSmelt {
-            fuel,
-            ore: MaterialKind::Iron,
-        }]);
-    }
+    let mut ranked: Vec<(String, EvolutionaryCandidate)> = by_code.into_iter().collect();
+    ranked.sort_by(|(code_a, a), (code_b, b)| {
+        b.leap_score
+            .cmp(&a.leap_score)
+            .then_with(|| a.tier.cmp(&b.tier))
+            .then_with(|| code_a.cmp(code_b))
+    });
+    ranked.into_iter().map(|(_, c)| c).collect()
+}
 
-    // 8. Pipe Conduit, Edge Tools, Oil Refinery, Preservation fallbacks
-    if has(MaterialKind::Iron) {
-        out.push(vec![Coupler::PipeConduit {
-            mat: MaterialKind::Iron,
-        }]);
-        out.push(vec![Coupler::EdgeTool {
-            mat: MaterialKind::Iron,
-        }]);
-    } else if has(MaterialKind::Clay) {
-        out.push(vec![Coupler::PipeConduit {
-            mat: MaterialKind::Clay,
-        }]);
+fn organic_invention_cooldown_ticks(total_blueprints: usize) -> u64 {
+    if total_blueprints < 15 {
+        120
+    } else if total_blueprints < 30 {
+        180
+    } else {
+        270
     }
-    if has(MaterialKind::CrudeOil) && (has(MaterialKind::Coal) || has(MaterialKind::Wood)) {
-        let fuel = if has(MaterialKind::Coal) {
-            MaterialKind::Coal
-        } else {
-            MaterialKind::Wood
-        };
-        out.push(vec![Coupler::DistillRefine {
-            fuel,
-            input: MaterialKind::CrudeOil,
-        }]);
-    }
-    if has(MaterialKind::Salt) {
-        out.push(vec![Coupler::Preservation {
-            agent: MaterialKind::Salt,
-        }]);
-    } else if has(MaterialKind::Stone) {
-        out.push(vec![Coupler::EdgeTool {
-            mat: MaterialKind::Stone,
-        }]);
-    }
-
-    out
 }
 
 /// Composable 6-Domain Physical Tech Substrate module:
@@ -1819,12 +2553,13 @@ impl SimModule for TechV2Module {
             }
         }
 
-        // 2. Every 90 ticks (starting at tick 90): paced bottom-up citizen tinkering
-        //    At most 1 organic invention globally per 180 ticks and at most 3 per settlement,
-        //    subject to the exact same local/traded material access & real craft mastery gates.
-        if tick >= 90 && tick % 90 == 0 {
+        // 2. Every 30 ticks (starting at tick 90): era-paced bottom-up evolutionary tinkering
+        //    Cooldown scales smoothly by global blueprint count (<15 -> 120t, <30 -> 180t, >=30 -> 270t)
+        //    with NO per-city cap, subject to real material stock, craft mastery, & monopoly friction.
+        if tick >= 90 && tick % 30 == 0 {
+            let cooldown_ticks = organic_invention_cooldown_ticks(ctx.world.tech_blueprints.len());
             let cooldown_clear = self.last_organic_invention_tick == 0
-                || tick.saturating_sub(self.last_organic_invention_tick) >= 180;
+                || tick.saturating_sub(self.last_organic_invention_tick) >= cooldown_ticks;
             if !cooldown_clear {
                 return;
             }
@@ -1841,25 +2576,14 @@ impl SimModule for TechV2Module {
                 .map(|b| b.code.clone())
                 .collect();
 
-            let mut origin_counts: BTreeMap<RegionId, usize> = BTreeMap::new();
-            for bp in &ctx.world.tech_blueprints {
-                *origin_counts.entry(bp.origin_region_id).or_insert(0) += 1;
-            }
-
-            let start = ((tick / 90) as usize) % region_ids.len();
+            let start = ((tick / 30) as usize) % region_ids.len();
             for offset in 0..region_ids.len() {
                 let rid = region_ids[(start + offset) % region_ids.len()];
-                if origin_counts.get(&rid).copied().unwrap_or(0) >= 3 {
-                    continue;
-                }
                 let (inv_pid, inv_name) = pick_lead_artisan(ctx.world, rid);
                 if inv_pid.is_none() {
                     continue;
                 }
 
-                let mats = local_available_materials(ctx.world, rid);
-                let river = has_river_access(ctx.world, rid);
-                let candidates = propose_local_candidate_graphs(ctx.world, rid, &mats, river);
                 let actor_id = ctx
                     .world
                     .graph
@@ -1867,17 +2591,22 @@ impl SimModule for TechV2Module {
                     .get(&rid)
                     .copied()
                     .flatten();
+                let mats = local_available_materials(ctx.world, rid);
+                let river = has_river_access(ctx.world, rid);
+                let candidates = propose_local_candidate_graphs(
+                    ctx.world,
+                    rid,
+                    actor_id,
+                    &mats,
+                    river,
+                    &existing_codes,
+                );
 
                 let mut chosen: Option<(Vec<Coupler>, TechPhysicsEval)> = None;
-                for couplers in candidates {
-                    let code = blueprint_code(&couplers);
-                    if existing_codes.contains(&code) {
-                        continue;
-                    }
-                    let eval = evaluate_blueprint(&couplers);
-                    let monopoly_penalty: u8 = if is_high_tier_domain(eval.domain)
+                for cand in candidates {
+                    let monopoly_penalty: u8 = if is_high_tier_domain(cand.eval.domain)
                         && ctx.world.tech_blueprints.iter().any(|bp| {
-                            (bp.domain == eval.domain || bp.name == eval.emergent_name)
+                            (bp.domain == cand.eval.domain || bp.name == cand.eval.emergent_name)
                                 && match (bp.origin_actor_id, actor_id) {
                                     (Some(other), Some(me)) => other != me,
                                     (Some(_), None) => true,
@@ -1888,16 +2617,17 @@ impl SimModule for TechV2Module {
                     } else {
                         0
                     };
-                    if eval.viable
+                    let total_extra = cand.extra_mastery.saturating_add(monopoly_penalty);
+                    if cand.eval.viable
                         && check_mastery_prerequisites_with_bonus(
                             ctx.world,
                             rid,
-                            &eval,
-                            monopoly_penalty,
+                            &cand.eval,
+                            total_extra,
                         )
                         .is_ok()
                     {
-                        chosen = Some((couplers, eval));
+                        chosen = Some((cand.couplers, cand.eval));
                         break;
                     }
                 }
@@ -2432,5 +3162,225 @@ impl SimModule for TechV2Module {
         }
         *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn era_scaled_organic_cooldown_paces_without_freezing() {
+        assert_eq!(organic_invention_cooldown_ticks(0), 120);
+        assert_eq!(organic_invention_cooldown_ticks(14), 120);
+        assert_eq!(organic_invention_cooldown_ticks(15), 180);
+        assert_eq!(organic_invention_cooldown_ticks(29), 180);
+        assert_eq!(organic_invention_cooldown_ticks(30), 270);
+        assert_eq!(organic_invention_cooldown_ticks(100), 270);
+    }
+
+    #[test]
+    fn single_city_breaks_past_three_blueprints_via_evolution_and_compounds() {
+        let cfg = LegendsConfig::default();
+        let (mut w, b) = LegendsGenerator::generate("v26_evolutionary_tech", 92603, &cfg);
+        let target_rid = w
+            .people
+            .iter()
+            .find(|p| p.alive)
+            .map(|p| p.region_id)
+            .expect("expected at least one alive citizen");
+
+        // Isolate organic tinkering to a single well-supplied city to prove the 3-per-city cap is lifted
+        for p in &mut w.people {
+            if p.region_id != target_rid {
+                p.alive = false;
+            }
+        }
+        w.region_inventories.clear();
+        let inv = w.region_inventories.entry(target_rid).or_default();
+        for (c, qty) in [
+            (CommodityKind::Timber, 300),
+            (CommodityKind::Stone, 300),
+            (CommodityKind::Clay, 300),
+            (CommodityKind::Salt, 300),
+            (CommodityKind::CopperOre, 300),
+            (CommodityKind::CopperWire, 300),
+            (CommodityKind::IronOre, 300),
+            (CommodityKind::IronIngot, 300),
+            (CommodityKind::Coal, 300),
+            (CommodityKind::CrudeOil, 300),
+            (CommodityKind::RefinedFuel, 300),
+            (CommodityKind::SalvageAlloy, 300),
+        ] {
+            inv.add(c, qty);
+        }
+
+        // Grant high craft mastery across base & industrial skills in target_rid
+        let skills = [
+            "wood_carpentry",
+            "stone_quarrying",
+            "grain_farming",
+            "metal_smelting",
+            "kiln_firing",
+            "millwrighting",
+            "boiler_fitting",
+            "oil_extraction",
+            "fractional_refining",
+        ];
+        for code in skills {
+            let sid = w.skill_registry.register_or_get(
+                code,
+                code,
+                "Artisan",
+                APT_WIT,
+                SkillOrigin::BaseCraft,
+                0,
+            );
+            if let Some(p) = w
+                .people
+                .iter_mut()
+                .find(|p| p.alive && p.region_id == target_rid)
+            {
+                p.set_skill_level(sid, 88);
+            }
+        }
+
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TechV2Module::new())]);
+        engine.step_n(900);
+
+        let city_bps: Vec<&TechBlueprint> = engine
+            .world
+            .tech_blueprints
+            .iter()
+            .filter(|bp| bp.origin_region_id == target_rid)
+            .collect();
+
+        assert!(
+            city_bps.len() >= 5,
+            "expected a single well-supplied city to evolve >= 5 blueprints past the old cap of 3, got {}",
+            city_bps.len()
+        );
+        assert!(
+            city_bps.iter().any(|bp| bp.couplers.len() >= 3),
+            "expected at least one organic 3- or 4-coupler compound blueprint"
+        );
+        let unique_names: BTreeSet<&str> = city_bps.iter().map(|bp| bp.name.as_str()).collect();
+        assert_eq!(
+            unique_names.len(),
+            city_bps.len(),
+            "expected every evolved blueprint in the city to have a distinct emergent name"
+        );
+    }
+
+    #[test]
+    fn upgrade_region_workplaces_replaces_weakest_existing_tech_first() {
+        let cfg = LegendsConfig::default();
+        let (mut w, mut b) = LegendsGenerator::generate("v26_wp_upgrade_order", 92604, &cfg);
+        let rid = *w
+            .graph
+            .regions
+            .keys()
+            .next()
+            .expect("expected at least one region");
+
+        // Install a weaker (1230W) and stronger (4184W) blueprint into world.tech_blueprints
+        let weak_couplers = parse_prototype_preset("watermill").unwrap();
+        let weak_eval = evaluate_blueprint(&weak_couplers);
+        let weak_bp = install_blueprint_in_region(
+            &mut w,
+            &mut b,
+            10,
+            &weak_eval,
+            &weak_couplers,
+            rid,
+            None,
+            None,
+            "Artisan A",
+        );
+
+        let strong_couplers = parse_prototype_preset("steam_piston").unwrap();
+        let strong_eval = evaluate_blueprint(&strong_couplers);
+        let strong_bp = install_blueprint_in_region(
+            &mut w,
+            &mut b,
+            20,
+            &strong_eval,
+            &strong_couplers,
+            rid,
+            None,
+            None,
+            "Artisan B",
+        );
+
+        // Replace region workplaces with exactly two matching workplaces: stronger first, weaker second
+        w.workplaces.retain(|wp| wp.region_id != rid);
+        w.workplaces.push(Workplace {
+            id: 9001,
+            name: "High-Output Foundry".to_string(),
+            kind: WorkplaceKind::Foundry,
+            region_id: rid,
+            x: 10,
+            y: 10,
+            owner_actor: None,
+            primary_skill_id: 1,
+            max_workers: 4,
+            worker_ids: Vec::new(),
+            wage_offer: 10,
+            input_item: None,
+            input_stock: 0,
+            output_item: "iron_ingot".to_string(),
+            output_stock: 0,
+            output_per_shift: 2,
+            total_produced: 0,
+            active_tech_name: Some(strong_bp.name.clone()),
+            recent_log: Vec::new(),
+            striking_until_tick: 0,
+        });
+        w.workplaces.push(Workplace {
+            id: 9002,
+            name: "Old Water Sawmill".to_string(),
+            kind: WorkplaceKind::Sawmill,
+            region_id: rid,
+            x: 12,
+            y: 12,
+            owner_actor: None,
+            primary_skill_id: 1,
+            max_workers: 4,
+            worker_ids: Vec::new(),
+            wage_offer: 10,
+            input_item: None,
+            input_stock: 0,
+            output_item: "timber".to_string(),
+            output_stock: 0,
+            output_per_shift: 2,
+            total_produced: 0,
+            active_tech_name: Some(weak_bp.name.clone()),
+            recent_log: Vec::new(),
+            striking_until_tick: 0,
+        });
+
+        let (cnt, _) = upgrade_region_workplaces(
+            &mut w,
+            30,
+            rid,
+            "Crude Oil-Fired Salvage Alloy Steam Bore Drill",
+            6574,
+            &[WorkplaceKind::Foundry, WorkplaceKind::Sawmill],
+            1,
+        );
+        assert_eq!(cnt, 1);
+
+        let foundry = w.workplaces.iter().find(|wp| wp.id == 9001).unwrap();
+        let sawmill = w.workplaces.iter().find(|wp| wp.id == 9002).unwrap();
+        assert_eq!(
+            foundry.active_tech_name.as_deref(),
+            Some(strong_bp.name.as_str()),
+            "stronger 4184W workplace should NOT be overwritten before weaker 1230W workplace"
+        );
+        assert_eq!(
+            sawmill.active_tech_name.as_deref(),
+            Some("Crude Oil-Fired Salvage Alloy Steam Bore Drill"),
+            "weaker 1230W workplace should be upgraded first to evolved 6574W machinery"
+        );
     }
 }

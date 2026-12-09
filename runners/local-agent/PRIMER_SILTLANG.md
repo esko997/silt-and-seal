@@ -38,12 +38,16 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
     - `! claim_seam(seam_id)` claims a scouted central wilderness seam to extract ore for your realm — guard it, because rival levies marching onto a claimed seam can seize it!
   - **Territorial Claims, Land Tenure & Frontier Founding (v2.4)**:
     - `! claim_land(x, y, radius?, "Name")` stakes a territorial claim on the `256×256` map (overlapping claims open Border Disputes; levies can seize rival claims!).
+    - `! renounce_claim(claim_id)` formally relinquishes one of your own territorial claims to defuse an active border dispute and stop ongoing border unrest/harassment.
     - `! land_rights(e1, commons|freehold|guild_charter|crown_lease)` sets a region's land tenure law (`tenure` on `@r` / `@river`).
     - `! found_city(x, y, "Name", from?)` / `! found_fob(x, y, "Name", from?)` dispatches a real `@pioneer` convoy of settlers + Timber/Stone/Tools/Bread to found a new city or Forward Operating Base!
 - **PHYSICAL TECH R&D (`! prototype` / `! adopt_blueprint`)** — zero hardcoded tech tree; physics enforces material `melt_temp`, `pressure_seal`, `conductivity`, and `energy_density`:
   - Presets: `! prototype(e1, freight_cart)` | `watermill` | `hydro_dynamo` (river+copper electricity with ZERO coal!) | `steam_piston` | `steam_dynamo` | `combustion_engine` (oil+iron) | `electric_motor` | `blast_furnace` | `oil_refinery` | `pressure_pipe`.
-  - Custom coupler chains: `! prototype(e1, heat_vessel:coal:iron, pressure_to_torque:steam:iron)` or `pressure_to_torque:water:wood, torque_to_current:copper:iron`.
-  - Mastery & materials gate: complex prototypes require real local craft mastery (`Metal Smelting`, `Kiln Firing`, `Millwrighting`, `Fractional Refining`) AND local or traded access to the required materials (iron, copper, coal, oil) — scout and trade for materials your corner lacks!
+  - Custom & compound coupler chains (2–4 couplers unlock real physical synergies & alloy tiers):
+    - Pressurized alloy steam / dynamo: `! prototype(e1, heat_vessel:coal:salvage_alloy, pressure_to_torque:steam:salvage_alloy, pipe_conduit:copper)`
+    - Electrified machinery: `! prototype(e1, current_to_torque:copper, edge_tool:iron)` (Electric Rotary Drill) | `current_to_torque:copper, rolling_contact:iron` (Electric Rail Cart) | `current_to_torque:copper, pipe_conduit:iron` (Electric High-Head Pump)
+    - Forced-draft smelting & retorts: `kiln_smelt:coal:iron, pressure_to_torque:water:wood` (Forced-Draft Blast Furnace) | `preservation:salt, pipe_conduit:iron` (Pressurized Curing Retort)
+  - Mastery & materials gate: complex prototypes require real local craft mastery (`Metal Smelting`, `Kiln Firing`, `Millwrighting`, `Fractional Refining`) AND local or traded access to the required materials (iron, copper, coal, oil, salvage_alloy) — scout and trade for materials your corner lacks!
   - Viable prototypes automatically mint a new skill in `SkillRegistry`, upgrade workplaces, build `I²R` power poles/grids, and etch a stealable Blueprint Codex-Chip!
   - Diffusion & Licensing: `! adopt_blueprint(bp_id, eN)` adopts a known/stolen blueprint into another town; `! license_blueprint(bp_id, to_actor, price)` licenses a tech blueprint to another realm for coin.
 - **CLOSED PHYSICAL ECONOMY, METAL MINTING, TRADE & FUTURES (v2.3)**:

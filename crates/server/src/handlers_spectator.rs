@@ -2922,6 +2922,185 @@ fn compute_crises_and_digest(
         }
     }
 
+    // 9. Active border disputes (escalating tension, unrest drain & convoy harassment)
+    let mut border_dispute_alerts: Vec<String> = Vec::new();
+    if !w.border_disputes.is_empty() {
+        let mut sorted_disputes: Vec<&BorderDispute> = w.border_disputes.iter().collect();
+        sorted_disputes.sort_by(|a, b| {
+            b.tension_bonus
+                .cmp(&a.tension_bonus)
+                .then_with(|| a.opened_tick.cmp(&b.opened_tick))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        for bd in sorted_disputes {
+            let name_a = resolve_actor_name(w, bd.actor_a);
+            let name_b = resolve_actor_name(w, bd.actor_b);
+            let age = w.tick.saturating_sub(bd.opened_tick);
+            let reg_id = w
+                .graph
+                .actor_capital_region(bd.actor_a)
+                .or_else(|| w.graph.actor_regions(bd.actor_a).into_iter().next())
+                .unwrap_or(fallback_rid);
+            let (sev, rank) = if age >= 96 {
+                ("critical", 0)
+            } else {
+                ("high", 1)
+            };
+            let detail = format!(
+                "Border dispute between {name_a} & {name_b} at ({},{}) — unrest & convoy harassment rising; resolve via ! raise_levy or ! renounce_claim",
+                bd.x, bd.y
+            );
+            border_dispute_alerts.push(detail.clone());
+            entries.push(CrisisEntry {
+                sev_rank: rank,
+                region_id: reg_id,
+                json: serde_json::json!({
+                    "kind": "border_dispute",
+                    "severity": sev,
+                    "label": format!("Border dispute: {name_a} vs {name_b}"),
+                    "region_id": reg_id,
+                    "dispute_id": bd.id,
+                    "x": bd.x,
+                    "y": bd.y,
+                    "age_ticks": age,
+                    "tension_bonus": bd.tension_bonus,
+                    "detail": detail,
+                }),
+            });
+        }
+    }
+
+    // 10. Resource seam depletion (>= 30% or multiple seams exhausted)
+    let mut seam_depletion_alert: Option<String> = None;
+    let total_seams = w.worldmap.seams.len();
+    if total_seams > 0 {
+        let mut depleted_seams: Vec<&ResourceSeam> = w
+            .worldmap
+            .seams
+            .iter()
+            .filter(|s| s.richness_total == 0)
+            .collect();
+        depleted_seams.sort_by_key(|s| s.id);
+        let depleted_count = depleted_seams.len();
+        if depleted_count >= 2 || (depleted_count > 0 && depleted_count * 10 >= total_seams * 3) {
+            let sample_rid = depleted_seams
+                .iter()
+                .find_map(|s| s.claimed_region.or(s.nearest_region))
+                .unwrap_or(fallback_rid);
+            let (sev, rank) = if depleted_count * 10 >= total_seams * 3 {
+                ("high", 1)
+            } else {
+                ("medium", 2)
+            };
+            let detail = format!(
+                "Resource depletion: {depleted_count}/{total_seams} seams exhausted — sink deep shafts with ! prospect({sample_rid}) or expand to active seams"
+            );
+            seam_depletion_alert = Some(detail.clone());
+            entries.push(CrisisEntry {
+                sev_rank: rank,
+                region_id: sample_rid,
+                json: serde_json::json!({
+                    "kind": "resource_depletion",
+                    "severity": sev,
+                    "label": format!("{depleted_count}/{total_seams} seams exhausted"),
+                    "region_id": sample_rid,
+                    "depleted_seams": depleted_count,
+                    "total_seams": total_seams,
+                    "detail": detail,
+                }),
+            });
+        }
+    }
+
+    // 11. Liquidity gap: sovereign holding > 3000 coin while a contacted partner has < 200 coin
+    let mut liquidity_gap_alerts: Vec<(f64, f64, ActorId, ActorId, String)> = Vec::new();
+    {
+        let mut contacted: std::collections::BTreeMap<ActorId, std::collections::BTreeSet<ActorId>> =
+            std::collections::BTreeMap::new();
+        for fc in &w.first_contacts {
+            if fc.actor_a != fc.actor_b {
+                contacted.entry(fc.actor_a).or_default().insert(fc.actor_b);
+                contacted.entry(fc.actor_b).or_default().insert(fc.actor_a);
+            }
+        }
+        for (&aid, known) in &w.known_actors_by_actor {
+            for &other in known {
+                if other != aid {
+                    contacted.entry(aid).or_default().insert(other);
+                }
+            }
+        }
+        for actor in w.graph.actors.values() {
+            if !actor.active || actor.actor_kind != ActorKind::Sovereign {
+                continue;
+            }
+            let rich_coin = w
+                .currencies
+                .get(&actor.id)
+                .map(|c| c.treasury_coin)
+                .unwrap_or(0.0);
+            if rich_coin <= 3000.0 {
+                continue;
+            }
+            let Some(partners) = contacted.get(&actor.id) else {
+                continue;
+            };
+            for &partner_id in partners {
+                let Some(partner) = w.graph.actors.get(&partner_id) else {
+                    continue;
+                };
+                if !partner.active || partner.actor_kind != ActorKind::Sovereign {
+                    continue;
+                }
+                let poor_coin = w
+                    .currencies
+                    .get(&partner_id)
+                    .map(|c| c.treasury_coin)
+                    .unwrap_or(0.0);
+                if poor_coin < 200.0 {
+                    let detail = format!(
+                        "Liquidity gap: {} holds {:.0} coin while {} is cash-tight ({:.0} coin) — extend credit via ! extend_credit",
+                        actor.name, rich_coin, partner.name, poor_coin
+                    );
+                    liquidity_gap_alerts.push((
+                        rich_coin,
+                        poor_coin,
+                        actor.id,
+                        partner_id,
+                        detail.clone(),
+                    ));
+                    let cap_rid = w
+                        .graph
+                        .actor_capital_region(actor.id)
+                        .or_else(|| w.graph.actor_regions(actor.id).into_iter().next())
+                        .unwrap_or(fallback_rid);
+                    entries.push(CrisisEntry {
+                        sev_rank: 1,
+                        region_id: cap_rid,
+                        json: serde_json::json!({
+                            "kind": "liquidity_gap",
+                            "severity": "medium",
+                            "label": format!("Liquidity gap: {} → {}", actor.name, partner.name),
+                            "region_id": cap_rid,
+                            "creditor_actor_id": actor.id,
+                            "debtor_actor_id": partner_id,
+                            "creditor_coin": rich_coin,
+                            "debtor_coin": poor_coin,
+                            "detail": detail,
+                        }),
+                    });
+                }
+            }
+        }
+        liquidity_gap_alerts.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+    }
+
     entries.sort_by_key(|e| (e.sev_rank, e.region_id.0));
     let crises: Vec<serde_json::Value> = entries.into_iter().map(|e| e.json).collect();
 
@@ -2978,6 +3157,22 @@ fn compute_crises_and_digest(
             )
         };
         digest.push(line);
+    }
+
+    // Bullet B2: Urgent border disputes, seam depletion, and sovereign liquidity gaps
+    if let Some(bd_msg) = border_dispute_alerts.first() {
+        let extra = if border_dispute_alerts.len() > 1 {
+            format!(" ({} active disputes)", border_dispute_alerts.len())
+        } else {
+            String::new()
+        };
+        digest.push(format!("{bd_msg}{extra}."));
+    }
+    if let Some(seam_msg) = seam_depletion_alert {
+        digest.push(format!("{seam_msg}."));
+    }
+    if let Some((_, _, _, _, liq_msg)) = liquidity_gap_alerts.first() {
+        digest.push(format!("{liq_msg}."));
     }
 
     // Bullet C: Active coup plot / recent army mutiny / exiled or fallen realms / offline agents

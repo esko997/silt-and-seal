@@ -5596,6 +5596,75 @@ fn build_order_from_action(
             }
             Ok(("claim_land".into(), params))
         }
+        "renounce_claim" | "cede_claim" => {
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+            let extract_claim_id = |v: &ValueLit| -> Option<i64> {
+                match v {
+                    ValueLit::Int(n) if *n > 0 => Some(*n),
+                    ValueLit::Float(f) if *f >= 1.0 => Some(f.round() as i64),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => {
+                        let trimmed = s.trim();
+                        let stripped = trimmed
+                            .strip_prefix("claim:")
+                            .or_else(|| trimmed.strip_prefix("CLAIM:"))
+                            .or_else(|| trimmed.strip_prefix("claim"))
+                            .or_else(|| trimmed.strip_prefix("CLAIM"))
+                            .or_else(|| trimmed.strip_prefix('c'))
+                            .or_else(|| trimmed.strip_prefix('C'))
+                            .or_else(|| trimmed.strip_prefix('e'))
+                            .or_else(|| trimmed.strip_prefix('E'))
+                            .unwrap_or(trimmed);
+                        stripped.parse::<i64>().ok().filter(|&n| n > 0)
+                    }
+                    _ => None,
+                }
+            };
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            let mut claim_id = named_arg(&["claim_id", "id", "claim"]).and_then(extract_claim_id);
+            let mut name = named_arg(&["name", "label", "title"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if claim_id.is_none() && name.is_none() {
+                if let Some(a) = pos.first() {
+                    if let Some(cid) = extract_claim_id(&a.value) {
+                        claim_id = Some(cid);
+                    } else if let Some(s) = a.value.as_str() {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            name = Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+
+            if claim_id.is_none() && name.is_none() {
+                return Err(
+                    "renounce_claim requires a claim_id or claim name, e.g. `! renounce_claim(8)` or `! renounce_claim(\"Midland Fork\")`"
+                        .to_string(),
+                );
+            }
+            if let Some(cid) = claim_id {
+                params.insert("claim_id".into(), FieldValue::Int(cid));
+            }
+            if let Some(n) = name {
+                params.insert("name".into(), FieldValue::Text(n));
+            }
+            Ok(("renounce_claim".into(), params))
+        }
         "land_rights" => {
             let extract_explicit_entity = |v: &ValueLit| -> Option<EntityId> {
                 match v {
@@ -6110,7 +6179,7 @@ fn build_order_from_action(
             Ok(("license_blueprint".into(), params))
         }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner))"
         )),
     }
 }
