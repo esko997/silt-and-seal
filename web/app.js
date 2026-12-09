@@ -1540,6 +1540,95 @@ function renderEconomyTab() {
     { emptyText: "No bilateral credit lines or sovereign debts." }
   );
 
+  // 4b. Phase 4: Chartered Houses of Exchange (graceful when absent on pre-Phase-4 servers)
+  const rawExchanges = Array.isArray(w?.exchange_houses)
+    ? w.exchange_houses
+    : Array.isArray(econ?.exchange_houses)
+    ? econ.exchange_houses
+    : [];
+  const exchangeRows = rawExchanges
+    .filter(Boolean)
+    .map((h) => {
+      const rid = parseNumId(h.region_id);
+      const deposits = num(h.deposits_coin ?? h.deposits ?? h.total_deposits, 0);
+      const loans = num(h.loans_outstanding ?? h.loans ?? h.total_loans, 0);
+      const reserves = num(h.reserve_coin ?? h.reserves ?? h.coin_reserves ?? h.vault_reserves, 0);
+      let reserveRatio = 100;
+      if (h.reserve_ratio_pct != null) {
+        reserveRatio = num(h.reserve_ratio_pct, 0);
+      } else if (h.reserve_ratio != null) {
+        const rr = num(h.reserve_ratio, 0);
+        reserveRatio = rr <= 2 ? rr * 100 : rr;
+      } else if (deposits > 0) {
+        reserveRatio = (reserves / deposits) * 100;
+      }
+      const rawIr = num(h.interest_rate ?? h.interest_rate_per_season ?? h.loan_rate, 0);
+      const interestRate = Math.abs(rawIr) <= 1.5 ? rawIr * 100 : rawIr;
+      const runActive = Boolean(
+        h.run_active === true || h.bank_run === true || String(h.status || "").toLowerCase().includes("run")
+      );
+      const ownerId = parseNumId(h.owner_actor ?? h.owner_actor_id ?? h.actor_id);
+      return {
+        region_id: rid,
+        region: h.region_name || resolveRegionName(h.region_id),
+        owner_id: ownerId,
+        owner: h.owner_name || h.actor_name || resolveActorName(ownerId),
+        deposits,
+        loans,
+        reserves,
+        reserve_ratio: reserveRatio,
+        interest_rate: interestRate,
+        run_active: runActive,
+      };
+    });
+  const exMetaEl = $("econ-exchanges-meta");
+  if (exMetaEl) {
+    const runCnt = exchangeRows.filter((r) => r.run_active).length;
+    exMetaEl.textContent = exchangeRows.length
+      ? `${exchangeRows.length} houses${runCnt ? ` · ⚠ ${runCnt} BANK RUN` : " · all solvent"}`
+      : "no chartered houses";
+  }
+  renderDataTable(
+    "tbl-econ-exchanges",
+    "econ_exchanges",
+    [
+      { key: "region", label: "Region", render: (r) => `<strong>${esc(r.region)}</strong>` },
+      {
+        key: "owner",
+        label: "Owner",
+        render: (r) => `<span style="color:${esc(actorColor(r.owner_id))};font-weight:600">${esc(r.owner)}</span>`,
+      },
+      { key: "deposits", label: "Deposits", num: true, render: (r) => fmtDec(r.deposits, 1) },
+      { key: "loans", label: "Loans", num: true, render: (r) => fmtDec(r.loans, 1) },
+      { key: "reserves", label: "Reserves", num: true, render: (r) => fmtDec(r.reserves, 1) },
+      {
+        key: "reserve_ratio",
+        label: "Reserve Ratio %",
+        num: true,
+        render: (r) => {
+          const cls = r.reserve_ratio < 20 ? "c-crit" : r.reserve_ratio < 35 ? "c-warn" : "c-ok";
+          return `<span class="${cls}">${fmtPct(r.reserve_ratio, 1)}</span>`;
+        },
+      },
+      { key: "interest_rate", label: "Interest Rate", num: true, render: (r) => fmtPct(r.interest_rate, 1) },
+      {
+        key: "run_active",
+        label: "Status",
+        sortVal: (r) => (r.run_active ? 1 : 0),
+        render: (r) =>
+          r.run_active
+            ? `<span class="badge badge-crimson badge-pulse">⚠ BANK RUN</span>`
+            : `<span class="badge badge-emerald">SOLVENT</span>`,
+      },
+    ],
+    exchangeRows,
+    {
+      defaultSort: { key: "deposits", dir: "desc" },
+      rowClass: (r) => (r.run_active ? "row-alert" : ""),
+      emptyText: "No chartered houses of exchange established yet.",
+    }
+  );
+
   // 5. Futures Tape & Escrow Pool
   const futures = Array.isArray(econ?.futures) ? econ.futures : [];
   const escrowPool = num(econ?.futures_escrow_coin ?? w?.futures_escrow_coin, 0);
@@ -2004,6 +2093,151 @@ function renderCitiesTab() {
     ],
     seamRows,
     { defaultSort: { key: "richness_total", dir: "desc" }, emptyText: "No mineral seams surveyed." }
+  );
+
+  // 4. Phase 4: Watershed Sluice Dams & Corridor Transport Tiers
+  const rawDams = Array.isArray(w?.river_dams)
+    ? w.river_dams
+    : Array.isArray(ov?.river_dams)
+    ? ov.river_dams
+    : [];
+  let damRows = rawDams.filter(Boolean).map((d, idx) => {
+    const rid = parseNumId(d.region_id);
+    const ownerId = parseNumId(d.owner_actor ?? d.owner_actor_id ?? d.actor_id);
+    const rawCut = d.downstream_cut ?? d.retention_pct ?? d.flow_retention ?? d.diversion_pct ?? d.gate_level ?? null;
+    const cutPct = rawCut != null ? (num(rawCut, 0) <= 1.01 ? num(rawCut, 0) * 100 : num(rawCut, 0)) : null;
+    const rawInteg = d.integrity != null ? num(d.integrity, 1) : null;
+    const integPct = rawInteg != null ? (rawInteg <= 1.01 ? rawInteg * 100 : rawInteg) : null;
+    const rawUp = d.upstream_bonus != null ? num(d.upstream_bonus, 0) : null;
+    const upPct = rawUp != null ? (rawUp <= 1.01 ? rawUp * 100 : rawUp) : null;
+    const hydroW = d.hydro_watts ?? d.power_watts ?? d.generated_watts ?? null;
+    const breached = Boolean(d.breached || (integPct != null && integPct <= 5));
+    const statusStr = breached
+      ? "BREACHED"
+      : d.active === false
+      ? "OPEN"
+      : String(d.status || "HOLDING").toUpperCase();
+    return {
+      id: d.id ?? idx + 1,
+      region_id: rid,
+      region: d.region_name || resolveRegionName(d.region_id),
+      owner_id: ownerId,
+      owner: d.owner_name || d.actor_name || resolveActorName(ownerId),
+      river: d.river_name || (d.river_id != null ? `River #${d.river_id}` : "Basin River"),
+      retention: cutPct,
+      upstream_bonus: upPct,
+      integrity: integPct,
+      hydro_watts: hydroW != null ? num(hydroW, 0) : null,
+      status: statusStr,
+      breached,
+    };
+  });
+  if (state.regionFilterId != null) {
+    damRows = damRows.filter((d) => d.region_id === state.regionFilterId);
+  }
+  const damsMeta = $("cities-dams-meta");
+  if (damsMeta) damsMeta.textContent = damRows.length ? `${damRows.length} sluice dams` : "no river dams";
+  renderDataTable(
+    "tbl-cities-dams",
+    "cities_dams",
+    [
+      { key: "region", label: "Region", render: (r) => `<strong>${esc(r.region)}</strong>` },
+      {
+        key: "owner",
+        label: "Owner",
+        render: (r) => `<span style="color:${esc(actorColor(r.owner_id))}">${esc(r.owner)}</span>`,
+      },
+      { key: "river", label: "River" },
+      {
+        key: "retention",
+        label: "Downstream Cut",
+        num: true,
+        render: (r) =>
+          r.retention != null
+            ? `<span class="${r.retention >= 40 ? "c-warn" : "c-ok"}">-${fmtPct(r.retention, 0)}</span>${
+                r.upstream_bonus != null ? ` <span class="c-dim">(+${fmtPct(r.upstream_bonus, 0)} up)</span>` : ""
+              }`
+            : `<span class="c-dim">—</span>`,
+      },
+      {
+        key: "integrity",
+        label: "Integrity / W",
+        num: true,
+        render: (r) =>
+          r.integrity != null
+            ? `<span class="${r.integrity < 40 ? "c-crit" : r.integrity < 75 ? "c-warn" : "c-ok"}">${fmtPct(r.integrity, 0)}</span>`
+            : r.hydro_watts != null
+            ? `${fmtInt(r.hydro_watts)}W`
+            : `<span class="c-dim">—</span>`,
+      },
+      {
+        key: "status",
+        label: "Status",
+        render: (r) =>
+          r.breached
+            ? `<span class="badge badge-crimson badge-pulse">BREACHED</span>`
+            : r.status === "OPEN"
+            ? `<span class="badge badge-amber">OPEN</span>`
+            : `<span class="badge badge-cyan">${esc(r.status)}</span>`,
+      },
+    ],
+    damRows,
+    { emptyText: "No watershed sluice dams constructed yet." }
+  );
+
+  const TIER_LABELS = ["T0 Dirt Track", "T1 Cobble Road", "T2 Canal Barge", "T3 Steam Rail", "T4 Electric Freight"];
+  const rawCorridors = Array.isArray(ov?.corridors)
+    ? ov.corridors
+    : Array.isArray(w?.corridors)
+    ? w.corridors
+    : [];
+  let corrRows = rawCorridors.filter(Boolean).map((c, idx) => {
+    const fromRid = parseNumId(c.from_region);
+    const toRid = parseNumId(c.to_region);
+    const rawTier = c.tier ?? c.transport_tier ?? 0;
+    let tierNum = 0;
+    if (typeof rawTier === "number" && Number.isFinite(rawTier)) {
+      tierNum = Math.max(0, Math.min(4, Math.round(rawTier)));
+    } else {
+      const ts = String(rawTier || "").toLowerCase();
+      if (ts.includes("electr")) tierNum = 4;
+      else if (ts.includes("rail") || ts.includes("steam")) tierNum = 3;
+      else if (ts.includes("canal") || ts.includes("barge")) tierNum = 2;
+      else if (ts.includes("cobble") || ts.includes("stone")) tierNum = 1;
+    }
+    return {
+      id: c.id ?? idx + 1,
+      from_id: fromRid,
+      to_id: toRid,
+      route: `${c.from_region_name || resolveRegionName(fromRid)} ↔ ${c.to_region_name || resolveRegionName(toRid)}`,
+      tier: tierNum,
+      tier_label: TIER_LABELS[tierNum] || `T${tierNum}`,
+      length: num(c.length ?? c.tiles?.length ?? c.points?.length, 0),
+    };
+  });
+  if (state.regionFilterId != null) {
+    corrRows = corrRows.filter((c) => c.from_id === state.regionFilterId || c.to_id === state.regionFilterId);
+  }
+  const corrMeta = $("cities-corridors-meta");
+  if (corrMeta) {
+    const maxTier = corrRows.reduce((m, r) => Math.max(m, r.tier), 0);
+    corrMeta.textContent = corrRows.length ? `${corrRows.length} corridors · peak T${maxTier}` : "0 corridors";
+  }
+  renderDataTable(
+    "tbl-cities-corridors",
+    "cities_corridors",
+    [
+      { key: "route", label: "Corridor Link", render: (r) => `<strong>${esc(r.route)}</strong>` },
+      {
+        key: "tier",
+        label: "Transport Tier",
+        num: true,
+        render: (r) => `<span class="badge badge-tier-${r.tier}">${esc(r.tier_label)}</span>`,
+      },
+      { key: "length", label: "Tiles", num: true, render: (r) => fmtInt(r.length) },
+    ],
+    corrRows,
+    { defaultSort: { key: "tier", dir: "desc" }, emptyText: "No inter-city corridors blazed yet." }
   );
 }
 
@@ -2535,6 +2769,137 @@ function renderWarTab() {
       rowClass: (r) => (r.psi >= 65 || r.secular_phase.includes("crisis") ? "row-alert" : ""),
       emptyText: "No cliodynamics telemetry recorded yet.",
     }
+  );
+
+  // 4c. Phase 4: Mutable Civic Edicts & Semantic Drift (graceful when absent)
+  const rawEdicts = Array.isArray(w?.civic_edicts)
+    ? w.civic_edicts
+    : Array.isArray(conf?.civic_edicts)
+    ? conf.civic_edicts
+    : [];
+  let edictRows = rawEdicts.filter(Boolean).map((e, idx) => {
+    const rid = parseNumId(e.region_id);
+    const rawClarity = e.clarity_pct != null ? num(e.clarity_pct, 100) : num(e.clarity, 1);
+    const clarityPct = e.clarity_pct != null ? rawClarity : rawClarity <= 1.01 ? rawClarity * 100 : rawClarity;
+    const driftNote = String(e.drift_note || e.drifted_effect || e.drift_reason || "").trim();
+    const drifted = Boolean(e.drifted === true || e.is_drifted === true || driftNote.length > 0);
+    return {
+      id: e.id ?? idx + 1,
+      name: e.name || e.title || `Edict #${e.id ?? idx + 1}`,
+      region_id: rid,
+      region: e.region_name || resolveRegionName(e.region_id),
+      kind: String(e.kind || e.edict_kind || "civic").replace(/_/g, " "),
+      clarity: clarityPct,
+      drifted,
+      drift_note: driftNote,
+    };
+  });
+  if (state.regionFilterId != null) {
+    edictRows = edictRows.filter((e) => e.region_id === state.regionFilterId);
+  }
+  const edictsMeta = $("war-edicts-meta");
+  if (edictsMeta) {
+    const driftedCnt = edictRows.filter((r) => r.drifted).length;
+    edictsMeta.textContent = edictRows.length
+      ? `${edictRows.length} edicts${driftedCnt ? ` · ⚠ ${driftedCnt} drifted` : ""}`
+      : "no active edicts";
+  }
+  renderDataTable(
+    "tbl-war-edicts",
+    "war_edicts",
+    [
+      { key: "name", label: "Name", render: (r) => `<strong>${esc(r.name)}</strong>` },
+      { key: "region", label: "Region" },
+      { key: "kind", label: "Kind", render: (r) => `<span class="badge badge-muted">${esc(r.kind)}</span>` },
+      {
+        key: "clarity",
+        label: "Clarity %",
+        num: true,
+        render: (r) => {
+          const cls = r.clarity < 45 ? "c-crit" : r.clarity < 75 ? "c-warn" : "c-ok";
+          return `<span class="${cls}">${fmtPct(r.clarity, 0)}</span>`;
+        },
+      },
+      {
+        key: "drifted",
+        label: "Drift Status",
+        wrap: true,
+        sortVal: (r) => (r.drifted ? 1 : 0),
+        render: (r) =>
+          r.drifted
+            ? `<span class="badge badge-crimson badge-pulse">DRIFTED</span>${
+                r.drift_note ? `<span class="edict-drift-note">${esc(r.drift_note)}</span>` : ""
+              }`
+            : `<span class="badge badge-emerald">CLEAR</span>`,
+      },
+    ],
+    edictRows,
+    {
+      defaultSort: { key: "drifted", dir: "desc" },
+      rowClass: (r) => (r.drifted ? "row-alert" : ""),
+      emptyText: "No mutable civic edicts enacted yet.",
+    }
+  );
+
+  // 4d. Phase 4: Domestic Institutional Petitions (graceful when absent)
+  const rawPetitions = Array.isArray(w?.domestic_petitions)
+    ? w.domestic_petitions
+    : Array.isArray(conf?.domestic_petitions)
+    ? conf.domestic_petitions
+    : [];
+  let petRows = rawPetitions.filter(Boolean).map((p, idx) => {
+    const rid = parseNumId(p.region_id);
+    const roleRaw = String(p.faction_role || p.role || p.petitioner_role || "guildmaster")
+      .toLowerCase()
+      .replace(/[\s-]+/g, "_");
+    return {
+      id: p.id ?? idx + 1,
+      role: roleRaw,
+      role_label: roleRaw.replace(/_/g, " ").toUpperCase(),
+      author: p.author_name || p.author || p.petitioner_name || "Petitioner",
+      region_id: rid,
+      town: p.region_name || p.town_name || resolveRegionName(p.region_id),
+      title: p.title || p.subject || "Institutional Petition",
+      demand_kind: String(p.demand_kind || p.kind || "reform").replace(/_/g, " "),
+      body: p.body || p.text || p.summary || "—",
+    };
+  });
+  if (state.regionFilterId != null) {
+    petRows = petRows.filter((p) => p.region_id === state.regionFilterId);
+  }
+  const petMeta = $("war-petitions-meta");
+  if (petMeta) {
+    petMeta.textContent = petRows.length ? `${petRows.length} petitions` : "no active petitions";
+  }
+  renderDataTable(
+    "tbl-war-petitions",
+    "war_petitions",
+    [
+      {
+        key: "role",
+        label: "Role",
+        render: (r) => {
+          const roleCls =
+            r.role === "counter_elite"
+              ? "badge-role-counter_elite"
+              : r.role === "frontier_governor"
+              ? "badge-role-frontier_governor"
+              : "badge-role-guildmaster";
+          return `<span class="badge ${roleCls}">${esc(r.role_label)}</span>`;
+        },
+      },
+      { key: "author", label: "Author", render: (r) => `<strong>${esc(r.author)}</strong>` },
+      { key: "town", label: "Town" },
+      { key: "title", label: "Title", render: (r) => `<strong>${esc(r.title)}</strong>` },
+      {
+        key: "demand_kind",
+        label: "Demand Kind",
+        render: (r) => `<span class="badge badge-violet">${esc(r.demand_kind)}</span>`,
+      },
+      { key: "body", label: "Body", wrap: true },
+    ],
+    petRows,
+    { emptyText: "No domestic institutional petitions submitted yet." }
   );
 
   // 5. Skirmishes Table (fixing casualties_attacker + casualties_defender!)

@@ -408,6 +408,38 @@ function getSnowflakeTexture() {
   });
 }
 
+function getSpillwayFoamTexture() {
+  const key = "vfx:spillway_foam";
+  if (propTexCache.has(key)) return propTexCache.get(key);
+  const c = document.createElement("canvas");
+  c.width = 32;
+  c.height = 32;
+  const ctx = c.getContext("2d");
+  ctx.imageSmoothingEnabled = false;
+  const grad = ctx.createLinearGradient(0, 0, 0, 32);
+  grad.addColorStop(0, "rgba(108, 250, 255, 0.92)");
+  grad.addColorStop(0.55, "rgba(186, 246, 255, 0.95)");
+  grad.addColorStop(1, "rgba(244, 253, 255, 0.98)");
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 32, 32);
+  // Crisp streaming whitewater foam ribs
+  for (let x = 2; x < 30; x += 4) {
+    px(ctx, x, 2 + (x % 6), 2, 14, "rgba(255, 255, 255, 0.86)");
+    px(ctx, x + 1, 18 + (x % 4), 2, 10, "rgba(224, 252, 255, 0.92)");
+  }
+  px(ctx, 0, 26, 32, 6, "rgba(255, 255, 255, 0.92)");
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.magFilter = THREE.NearestFilter;
+  tex.minFilter = THREE.NearestFilter;
+  tex.generateMipmaps = false;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  propTexCache.set(key, tex);
+  return tex;
+}
+
 function getTownApronTexture() {
   return getCachedTex("ground:apron", 64, (ctx) => {
     // Radial warm sandstone plaza fading into terraced patchwork farmland
@@ -515,6 +547,7 @@ export class LivingWorldLayer {
     this.herdGroup = new THREE.Group();
     this.vfxGroup = new THREE.Group();
     this.haloGroup = new THREE.Group();
+    this.damGroup = new THREE.Group();
 
     stage.scene.add(
       this.envGroup,
@@ -522,11 +555,14 @@ export class LivingWorldLayer {
       this.citizenGroup,
       this.herdGroup,
       this.vfxGroup,
-      this.haloGroup
+      this.haloGroup,
+      this.damGroup
     );
 
     this.envBuiltSig = "";
     this.townBuiltSig = "";
+    this.damBuiltSig = "";
+    this.damSpillways = [];          // { spillway, foamApron, phase }
 
     // Animated particle & actor registries
     this.smokeEmitters = [];     // { wx, wy, wz, kind: 'smoke'|'ember'|'spore'|'effluent', rate, acc }
@@ -618,6 +654,9 @@ export class LivingWorldLayer {
     while (group.children.length > 0) {
       const child = group.children[group.children.length - 1];
       group.remove(child);
+      if (child.children && child.children.length > 0) {
+        this._clearGroup(child);
+      }
       if (child.geometry && child.geometry !== this.propGeo && child.geometry !== this.tallPropGeo && child.geometry !== this.lowPropGeo) {
         child.geometry.dispose();
       }
@@ -1072,6 +1111,179 @@ export class LivingWorldLayer {
           acc: 0,
         });
       }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // B2. Phase 4: 3D River Sluice Dams with Foamy Cyan-White Spillways
+  // -------------------------------------------------------------------------
+  rebuildRiverDams(ov, world, normIdFn) {
+    const dams = Array.isArray(world?.river_dams)
+      ? world.river_dams
+      : Array.isArray(ov?.river_dams)
+      ? ov.river_dams
+      : [];
+
+    const sig = dams
+      .map((d) => `${d?.region_id ?? ""}:${d?.x ?? ""},${d?.y ?? ""}:${d?.breached ? 1 : 0}:${d?.integrity ?? ""}:${d?.active === false ? 0 : 1}`)
+      .join("|");
+    if (sig === this.damBuiltSig) return;
+    this.damBuiltSig = sig;
+
+    this._clearGroup(this.damGroup);
+    this.damSpillways = [];
+    if (!ov || dams.length === 0) return;
+
+    const settlements = ov.settlements || [];
+    const gw = ov.grid_w || 64;
+    const gh = ov.grid_h || 64;
+    const ww = ov.width || 256;
+    const wh = ov.height || 256;
+    const biomeGrid = Array.isArray(ov.biome) ? ov.biome : [];
+
+    // Locate the nearest river edge tile to a given tile coordinate
+    const findRiverEdgeNear = (tx, ty) => {
+      if (!biomeGrid.length) return { x: tx, y: ty, rotY: 0 };
+      const sgx = clamp(Math.floor((tx / ww) * gw), 1, gw - 2);
+      const sgy = clamp(Math.floor((ty / wh) * gh), 1, gh - 2);
+      let bestGx = sgx;
+      let bestGy = sgy;
+      let bestDist2 = Infinity;
+      const searchR = 10;
+      for (let gy = Math.max(1, sgy - searchR); gy <= Math.min(gh - 2, sgy + searchR); gy++) {
+        for (let gx = Math.max(1, sgx - searchR); gx <= Math.min(gw - 2, sgx + searchR); gx++) {
+          if (biomeGrid[gy * gw + gx] !== 0) continue;
+          const d2 = (gx - sgx) * (gx - sgx) + (gy - sgy) * (gy - sgy);
+          if (d2 < bestDist2) {
+            bestDist2 = d2;
+            bestGx = gx;
+            bestGy = gy;
+          }
+        }
+      }
+      if (!Number.isFinite(bestDist2)) {
+        return { x: tx + 2.2, y: ty + 2.2, rotY: Math.PI * 0.25 };
+      }
+      // Estimate river axis from neighboring river tiles so the dam bar spans perpendicular
+      let rx = 0;
+      let ry = 0;
+      const dirs = [
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+        [1, 1],
+        [-1, -1],
+        [1, -1],
+        [-1, 1],
+      ];
+      for (const [dx, dy] of dirs) {
+        const nx = bestGx + dx;
+        const ny = bestGy + dy;
+        if (nx >= 0 && nx < gw && ny >= 0 && ny < gh && biomeGrid[ny * gw + nx] === 0) {
+          rx += Math.abs(dx);
+          ry += Math.abs(dy);
+        }
+      }
+      const rotY = rx >= ry ? Math.PI * 0.5 : 0;
+      return {
+        x: ((bestGx + 0.5) / gw) * ww,
+        y: ((bestGy + 0.5) / gh) * wh,
+        rotY,
+      };
+    };
+
+    const foamTex = getSpillwayFoamTexture();
+
+    for (let i = 0; i < dams.length; i++) {
+      const d = dams[i];
+      if (!d) continue;
+      const rid = normIdFn(d.region_id);
+      const sett = settlements.find((s) => normIdFn(s.region_id) === rid);
+      const baseTx = d.x != null ? Number(d.x) : sett ? Number(sett.x) : 128;
+      const baseTy = d.y != null ? Number(d.y) : sett ? Number(sett.y) : 128;
+      const loc = d.x != null && d.y != null
+        ? { x: baseTx, y: baseTy, rotY: hash2(Math.round(baseTx), Math.round(baseTy), 41) * Math.PI }
+        : findRiverEdgeNear(baseTx, baseTy);
+
+      const [wx, wz] = this.stage.tileToWorld(loc.x, loc.y);
+      const isBreached = Boolean(d.breached || (d.integrity != null && Number(d.integrity) <= 0.05));
+      const isOpen = d.active === false;
+
+      const damNode = new THREE.Group();
+      damNode.position.set(wx, WATER_LEVEL, wz);
+      damNode.rotation.y = loc.rotY;
+
+      // 1. Stone masonry dam wall bar
+      const stoneMat = new THREE.MeshStandardMaterial({
+        color: isBreached ? 0x625e59 : 0x878e96,
+        roughness: 0.9,
+        metalness: 0.08,
+      });
+      const wallGeo = new THREE.BoxGeometry(isBreached ? 2.4 : 3.4, 0.85, 0.72);
+      const wall = new THREE.Mesh(wallGeo, stoneMat);
+      wall.position.set(0, 0.32, 0);
+      wall.castShadow = true;
+      wall.receiveShadow = true;
+      damNode.add(wall);
+
+      // 2. Flanking masonry abutment piers
+      const pierGeo = new THREE.BoxGeometry(0.68, 1.08, 0.96);
+      const pierL = new THREE.Mesh(pierGeo, stoneMat.clone());
+      pierL.position.set(-1.55, 0.42, 0);
+      pierL.castShadow = true;
+      const pierR = new THREE.Mesh(pierGeo, stoneMat.clone());
+      pierR.position.set(1.55, 0.42, 0);
+      pierR.castShadow = true;
+      damNode.add(pierL, pierR);
+
+      // 3. Dark timber sluice gate crossbeam + central wooden winch housing
+      const timberMat = new THREE.MeshStandardMaterial({
+        color: 0x6b4423,
+        roughness: 0.88,
+        metalness: 0.05,
+      });
+      const beamGeo = new THREE.BoxGeometry(3.2, 0.22, 0.34);
+      const beam = new THREE.Mesh(beamGeo, timberMat);
+      beam.position.set(0, 0.84, 0);
+      beam.castShadow = true;
+      damNode.add(beam);
+
+      const gateGeo = new THREE.BoxGeometry(0.95, 0.62, 0.24);
+      const gate = new THREE.Mesh(gateGeo, timberMat.clone());
+      gate.position.set(0, isOpen ? 0.62 : 0.42, 0.28);
+      damNode.add(gate);
+
+      // 4. Foamy cyan-white water spillway cascade + swirling plunge foam apron
+      const spillMat = new THREE.MeshBasicMaterial({
+        map: foamTex,
+        color: isBreached ? 0xa5f3fc : 0xd8fdff,
+        transparent: true,
+        opacity: isBreached ? 0.75 : 0.92,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const spillGeo = new THREE.PlaneGeometry(1.55, 1.05);
+      const spillway = new THREE.Mesh(spillGeo, spillMat);
+      spillway.position.set(0, 0.36, 0.56);
+      spillway.rotation.x = -0.58;
+      damNode.add(spillway);
+
+      const apronMat = new THREE.MeshBasicMaterial({
+        map: foamTex,
+        color: 0xe0fbff,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+      });
+      const apronGeo = new THREE.PlaneGeometry(2.15, 1.15);
+      apronGeo.rotateX(-Math.PI / 2);
+      const foamApron = new THREE.Mesh(apronGeo, apronMat);
+      foamApron.position.set(0, 0.06, 1.18);
+      damNode.add(foamApron);
+
+      this.damGroup.add(damNode);
+      this.damSpillways.push({ spillway, foamApron, phase: i * 1.37 });
     }
   }
 
@@ -1636,6 +1848,19 @@ export class LivingWorldLayer {
     // 6. Bobbing Stall / Strike badges
     for (const b of this.stallBadges) {
       b.sprite.position.y = b.baseY + Math.sin(elapsed * 5.0 + b.phase) * 0.14;
+    }
+
+    // 6b. Phase 4: Animated foaming water spillways on 3D River Sluice Dams
+    if (this.damSpillways.length > 0) {
+      const foamTex = propTexCache.get("vfx:spillway_foam");
+      if (foamTex) {
+        foamTex.offset.y = (elapsed * 1.45) % 1;
+      }
+      for (const ds of this.damSpillways) {
+        const surge = 0.88 + Math.sin(elapsed * 5.4 + ds.phase) * 0.12;
+        ds.spillway.material.opacity = clamp(0.84 * surge, 0.55, 0.98);
+        ds.foamApron.scale.set(0.95 + Math.sin(elapsed * 3.8 + ds.phase) * 0.08, 1, 0.92 + Math.cos(elapsed * 4.2 + ds.phase) * 0.1);
+      }
     }
 
     // 7. Project & float diegetic action popups

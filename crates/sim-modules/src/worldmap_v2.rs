@@ -967,6 +967,278 @@ pub fn refresh_river_hydrology(world: &mut WorldState, tick: u64) {
     world.region_river_metrics = new_metrics;
 }
 
+fn actor_knows_tech_domain(
+    world: &WorldState,
+    aid: ActorId,
+    rid: RegionId,
+    domain: TechDomain,
+) -> bool {
+    world.tech_blueprints.iter().any(|bp| {
+        bp.domain == domain
+            && (bp.origin_actor_id == Some(aid)
+                || bp.known_by_actors.contains(&aid)
+                || bp.origin_region_id == rid)
+    })
+}
+
+/// Phase 4 (A5): Apply physical River Sluice Dam hydrology shifts (upstream boost, downstream flow cut,
+/// and foreign water-rights grievances). Runs every 6 ticks and immediately after river hydrology refreshes.
+pub fn apply_river_dam_effects(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
+    if world.river_dams.is_empty() {
+        return;
+    }
+    let dam_rids: Vec<RegionId> = world.river_dams.keys().copied().collect();
+    for dam_rid in dam_rids {
+        if let Some(new_owner) = world
+            .graph
+            .region_controller
+            .get(&dam_rid)
+            .copied()
+            .flatten()
+        {
+            if let Some(d) = world.river_dams.get_mut(&dam_rid) {
+                d.owner_actor = new_owner;
+            }
+        }
+        let Some(dam) = world.river_dams.get(&dam_rid).cloned() else {
+            continue;
+        };
+        let integrity = dam.integrity.clamp(0.1, 1.0);
+        let up_step = (dam.upstream_bonus * integrity * 0.50).clamp(0.03, 0.25);
+        let down_step = (dam.downstream_cut * integrity * 0.50).clamp(0.05, 0.28);
+
+        let dam_river_info = world
+            .region_river_metrics
+            .get(&dam_rid)
+            .map(|rm| (rm.river_id, rm.river_pos_pct));
+        if let Some(rm) = world.region_river_metrics.get_mut(&dam_rid) {
+            rm.water_flow = round2((rm.water_flow + up_step).min(1.45));
+        }
+
+        // Gather downstream regions: same river with greater river_pos_pct, plus lower-elevation river neighbors.
+        let mut downstream: BTreeSet<RegionId> = BTreeSet::new();
+        if let Some((river_id, dam_pos)) = dam_river_info {
+            for (&rid, rm) in &world.region_river_metrics {
+                if rid != dam_rid && rm.river_id == river_id && rm.river_pos_pct > dam_pos {
+                    downstream.insert(rid);
+                }
+            }
+        }
+        if world.worldmap.is_initialized() {
+            if let Some(dam_anchor) = world.worldmap.settlement_anchor(dam_rid) {
+                let dam_elev = world.worldmap.get_elevation(dam_anchor.x, dam_anchor.y);
+                for nrid in world.graph.neighbor_regions(dam_rid) {
+                    if nrid == dam_rid || !world.region_river_metrics.contains_key(&nrid) {
+                        continue;
+                    }
+                    if let Some(na) = world.worldmap.settlement_anchor(nrid) {
+                        let n_elev = world.worldmap.get_elevation(na.x, na.y);
+                        if n_elev < dam_elev {
+                            downstream.insert(nrid);
+                        }
+                    }
+                }
+            }
+        }
+
+        for down_rid in downstream {
+            let new_flow = if let Some(rm) = world.region_river_metrics.get_mut(&down_rid) {
+                rm.water_flow = round2((rm.water_flow - down_step).max(0.20));
+                rm.upstream_draw = round2((rm.upstream_draw + 0.05).min(1.0));
+                rm.water_flow
+            } else {
+                continue;
+            };
+
+            let down_owner = world
+                .graph
+                .region_controller
+                .get(&down_rid)
+                .copied()
+                .flatten();
+            if down_owner.is_some() && down_owner != Some(dam.owner_actor) {
+                if let Some(ideo) = world.region_ideologies.get_mut(&down_rid) {
+                    ideo.tension_score = ideo.tension_score.saturating_add(3).min(100);
+                    if !ideo.drift_summary.contains("water-rights") {
+                        if ideo.drift_summary.is_empty() {
+                            ideo.drift_summary = "Upstream dam water-rights grievance".to_string();
+                        } else {
+                            ideo.drift_summary
+                                .push_str("; Upstream dam water-rights grievance");
+                        }
+                    }
+                }
+                if tick.saturating_sub(dam.built_tick) <= 6 || tick % 24 == 0 {
+                    let up_name = world
+                        .graph
+                        .regions
+                        .get(&dam_rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| dam_rid.to_string());
+                    let down_name = world
+                        .graph
+                        .regions
+                        .get(&down_rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| down_rid.to_string());
+                    let mut secondary = vec![dam_rid, dam.owner_actor];
+                    if let Some(da) = down_owner {
+                        secondary.push(da);
+                    }
+                    bus.emit(
+                        tick,
+                        "worldmap_v2",
+                        EventKind::AquiferShifted,
+                        down_rid,
+                        secondary,
+                        serde_json::json!({
+                            "kind": "river_dam_dispute",
+                            "dam_region": dam_rid,
+                            "downstream_region": down_rid,
+                            "water_flow": new_flow,
+                            "summary": format!(
+                                "Upstream sluice dam at {up_name} restricted river flow to {down_name} (flow={new_flow:.2}), inflaming water-rights grievances"
+                            ),
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Phase 4 (A5): Organic corridor transport tier progression every 24 ticks once trade routes mature
+/// (`tick >= 192`) and surplus materials & tech allow; sovereigns may also invest earlier via `! upgrade_corridor`.
+fn step_organic_corridor_upgrades(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
+    if tick < 192 || world.worldmap.corridors.is_empty() {
+        return;
+    }
+    let corridor_count = world.worldmap.corridors.len();
+    for idx in 0..corridor_count {
+        let (from_rid, to_rid, cur_tier, has_bridge) = {
+            let c = &world.worldmap.corridors[idx];
+            let bridge = c
+                .tiles
+                .iter()
+                .any(|&(x, y)| world.worldmap.get_structure(x, y) == STRUCT_BRIDGE);
+            (c.from_region, c.to_region, c.tier, bridge)
+        };
+        if cur_tier >= 4 {
+            continue;
+        }
+        let from_owner = world
+            .graph
+            .region_controller
+            .get(&from_rid)
+            .copied()
+            .flatten();
+        let to_owner = world
+            .graph
+            .region_controller
+            .get(&to_rid)
+            .copied()
+            .flatten();
+        let active_trade = world.trade_convoys.iter().any(|cv| {
+            !cv.intercepted
+                && ((cv.origin_region_id == from_rid && cv.dest_region_id == to_rid)
+                    || (cv.origin_region_id == to_rid && cv.dest_region_id == from_rid))
+        });
+        let eligible_endpoints = (from_owner.is_some() && to_owner.is_some())
+            || ((from_owner.is_some() || to_owner.is_some()) && active_trade);
+        if !eligible_endpoints {
+            continue;
+        }
+        let Some((pay_rid, pay_actor)) = from_owner
+            .map(|a| (from_rid, a))
+            .or_else(|| to_owner.map(|a| (to_rid, a)))
+        else {
+            continue;
+        };
+
+        let next_tier = cur_tier + 1;
+        let (mat, qty, prereq_ok) = match next_tier {
+            1 => (CommodityKind::Stone, 14u32, true),
+            2 => {
+                let on_river = has_bridge
+                    || world.region_river_metrics.contains_key(&from_rid)
+                    || world.region_river_metrics.contains_key(&to_rid);
+                (CommodityKind::Timber, 12u32, on_river)
+            }
+            3 => (
+                CommodityKind::IronIngot,
+                8u32,
+                actor_knows_tech_domain(world, pay_actor, pay_rid, TechDomain::SteamPower),
+            ),
+            4 => (
+                CommodityKind::CopperWire,
+                5u32,
+                actor_knows_tech_domain(world, pay_actor, pay_rid, TechDomain::ElectricalGrid),
+            ),
+            _ => continue,
+        };
+        if !prereq_ok {
+            continue;
+        }
+        let took = world
+            .region_inventories
+            .get_mut(&pay_rid)
+            .map(|inv| {
+                if inv.try_take(mat, qty) {
+                    inv.consumed_total = inv.consumed_total.saturating_add(qty as u64);
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !took {
+            continue;
+        }
+
+        world.global_conservation.sunk_consumed = world
+            .global_conservation
+            .sunk_consumed
+            .saturating_add(qty as u64);
+        world.worldmap.corridors[idx].tier = next_tier;
+
+        let from_name = world
+            .graph
+            .regions
+            .get(&from_rid)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| from_rid.to_string());
+        let to_name = world
+            .graph
+            .regions
+            .get(&to_rid)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| to_rid.to_string());
+        let tier_name = corridor_tier_name(next_tier);
+        bus.emit(
+            tick,
+            "worldmap_v2",
+            EventKind::CitizenMilestone,
+            from_rid,
+            vec![pay_actor, to_rid],
+            serde_json::json!({
+                "kind": "corridor_upgraded",
+                "from_region": from_rid,
+                "to_region": to_rid,
+                "tier": next_tier,
+                "tier_name": tier_name,
+                "speed_mult": corridor_tier_speed_mult(next_tier),
+                "summary": format!(
+                    "Corridor {from_name}–{to_name} upgraded organically to tier {next_tier} ({tier_name}) using {qty} {}",
+                    mat.label()
+                ),
+            }),
+            ChronicleTier::Minor,
+        );
+        break;
+    }
+}
+
 #[inline]
 fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
@@ -1072,6 +1344,18 @@ impl SimModule for WorldmapV2Module {
                 OrderVerbSpec {
                     verb: "found_fob".into(),
                     summary: "Dispatch a pioneer convoy to build a fortified forward operating base (x, y, name?, from?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "build_dam".into(),
+                    summary: "Construct a River Sluice Dam on an owned region using 8 Stone and 6 Timber (region?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "breach_dam".into(),
+                    summary: "Breach and remove an existing River Sluice Dam in an owned or contested region (region?)".into(),
+                },
+                OrderVerbSpec {
+                    verb: "upgrade_corridor".into(),
+                    summary: "Upgrade an existing road corridor's transport tier using physical materials (from, to)".into(),
                 },
             ],
             policy_predicates: vec![],
@@ -2442,6 +2726,16 @@ impl SimModule for WorldmapV2Module {
         // 9. Connected Continental River Hydrology (tick 1 seed + every 24 ticks)
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
             refresh_river_hydrology(ctx.world, tick);
+        }
+
+        // 9b. Physical River Sluice Dam flow shifts (every 6 ticks, after river hydrology refresh)
+        if tick > 0 && tick % 6 == 0 && !ctx.world.river_dams.is_empty() {
+            apply_river_dam_effects(ctx.world, ctx.bus, tick);
+        }
+
+        // 9c. Organic corridor transport tier upgrades (every 24 ticks)
+        if tick > 0 && tick % 24 == 0 && !ctx.world.worldmap.corridors.is_empty() {
+            step_organic_corridor_upgrades(ctx.world, ctx.bus, tick);
         }
 
         // 10. Escalate active border dispute tension_bonus with dispute age (every 24 ticks)
@@ -4084,6 +4378,373 @@ impl SimModule for WorldmapV2Module {
                     ),
                 })
             }
+            "build_dam" => {
+                let Some(rid) = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "build_dam requires a valid owned 'region'".into(),
+                    });
+                };
+                if !ctx.world.graph.regions.contains_key(&rid) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown region {rid} for build_dam"),
+                    });
+                }
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor must own target region to build a river sluice dam".into(),
+                    });
+                }
+                if ctx.world.river_dams.contains_key(&rid) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("region {rid} already has a river sluice dam"),
+                    });
+                }
+
+                let has_materials = ctx
+                    .world
+                    .region_inventories
+                    .get(&rid)
+                    .map(|inv| {
+                        inv.get(CommodityKind::Stone) >= 8 && inv.get(CommodityKind::Timber) >= 6
+                    })
+                    .unwrap_or(false);
+                if !has_materials {
+                    let (have_s, have_t) = ctx
+                        .world
+                        .region_inventories
+                        .get(&rid)
+                        .map(|inv| (inv.get(CommodityKind::Stone), inv.get(CommodityKind::Timber)))
+                        .unwrap_or((0, 0));
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "build_dam requires 8 Stone and 6 Timber in {rid} (have {have_s} Stone, {have_t} Timber)"
+                        ),
+                    });
+                }
+                if let Some(inv) = ctx.world.region_inventories.get_mut(&rid) {
+                    inv.try_take(CommodityKind::Stone, 8);
+                    inv.try_take(CommodityKind::Timber, 6);
+                    inv.consumed_total = inv.consumed_total.saturating_add(14);
+                }
+                ctx.world.global_conservation.sunk_consumed = ctx
+                    .world
+                    .global_conservation
+                    .sunk_consumed
+                    .saturating_add(14);
+
+                ctx.world.river_dams.insert(
+                    rid,
+                    RiverDam {
+                        region_id: rid,
+                        owner_actor: order.actor_id,
+                        built_tick: ctx.tick,
+                        integrity: 1.0,
+                        upstream_bonus: 0.22,
+                        downstream_cut: 0.28,
+                    },
+                );
+                let rname = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                let summary = format!(
+                    "Constructed River Sluice Dam at {rname} ({rid}) using 8 Stone and 6 Timber"
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::AquiferShifted,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "river_dam_built",
+                        "region_id": rid,
+                        "owner_actor": order.actor_id,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "breach_dam" => {
+                let Some(rid) = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "breach_dam requires a valid 'region'".into(),
+                    });
+                };
+                let Some(existing_dam) = ctx.world.river_dams.get(&rid).cloned() else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("no river sluice dam exists in region {rid}"),
+                    });
+                };
+                let owner = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten();
+                let is_owner = owner == Some(order.actor_id);
+                let is_sieging = ctx
+                    .world
+                    .active_sieges
+                    .iter()
+                    .any(|s| s.region_id == rid && s.attacker_actor_id == order.actor_id);
+                let is_border_disputed = ctx.world.border_disputes.iter().any(|d| {
+                    (d.actor_a == order.actor_id && owner == Some(d.actor_b))
+                        || (d.actor_b == order.actor_id && owner == Some(d.actor_a))
+                });
+                let has_nearby_levy = ctx
+                    .world
+                    .worldmap
+                    .settlement_anchor(rid)
+                    .map(|sa| {
+                        ctx.world.levies.iter().any(|lv| {
+                            lv.actor_id == order.actor_id
+                                && lv.status != LevyStatus::Demobilized
+                                && !lv.member_person_ids.is_empty()
+                                && {
+                                    let dx = lv.x - (sa.x as f32);
+                                    let dy = lv.y - (sa.y as f32);
+                                    dx * dx + dy * dy <= 16.0 * 16.0
+                                }
+                        })
+                    })
+                    .unwrap_or(false);
+                if !is_owner && !is_sieging && !is_border_disputed && !has_nearby_levy {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "breach_dam requires controlling or contesting the target region"
+                            .into(),
+                    });
+                }
+
+                ctx.world.river_dams.remove(&rid);
+                // Immediate partial downstream flow restoration before next hydrology refresh
+                if let Some((river_id, dam_pos)) = ctx
+                    .world
+                    .region_river_metrics
+                    .get(&rid)
+                    .map(|rm| (rm.river_id, rm.river_pos_pct))
+                {
+                    if let Some(rm) = ctx.world.region_river_metrics.get_mut(&rid) {
+                        rm.water_flow = round2(rm.water_flow.min(1.0));
+                    }
+                    for (&other_rid, rm) in ctx.world.region_river_metrics.iter_mut() {
+                        if other_rid != rid && rm.river_id == river_id && rm.river_pos_pct > dam_pos
+                        {
+                            rm.water_flow = round2((rm.water_flow + 0.12).min(1.0));
+                        }
+                    }
+                }
+
+                let rname = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                let summary = format!("River Sluice Dam at {rname} ({rid}) was breached and dismantled");
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::AquiferShifted,
+                    rid,
+                    vec![order.actor_id, existing_dam.owner_actor],
+                    serde_json::json!({
+                        "kind": "river_dam_breached",
+                        "region_id": rid,
+                        "actor_id": order.actor_id,
+                        "former_owner": existing_dam.owner_actor,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+            "upgrade_corridor" => {
+                let from_rid = order
+                    .params
+                    .get("from")
+                    .or_else(|| order.params.get("from_region"))
+                    .and_then(|v| v.as_entity())
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id));
+                let to_rid = order
+                    .params
+                    .get("to")
+                    .or_else(|| order.params.get("to_region"))
+                    .and_then(|v| v.as_entity());
+                let (Some(from_rid), Some(to_rid)) = (from_rid, to_rid) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "upgrade_corridor requires valid 'from' and 'to' region ids".into(),
+                    });
+                };
+                if from_rid == to_rid {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "upgrade_corridor requires two distinct regions".into(),
+                    });
+                }
+
+                let Some(corr_idx) = ctx.world.worldmap.corridors.iter().position(|c| {
+                    (c.from_region == from_rid && c.to_region == to_rid)
+                        || (c.from_region == to_rid && c.to_region == from_rid)
+                }) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "no built corridor exists between {from_rid} and {to_rid} — run '! build_corridor' first"
+                        ),
+                    });
+                };
+                let cur_tier = ctx.world.worldmap.corridors[corr_idx].tier;
+                if cur_tier >= 4 {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "corridor is already at maximum tier 4 (electric_rail)".into(),
+                    });
+                }
+
+                let from_owned = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&from_rid)
+                    .copied()
+                    .flatten()
+                    == Some(order.actor_id);
+                let to_owned = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&to_rid)
+                    .copied()
+                    .flatten()
+                    == Some(order.actor_id);
+                if !from_owned && !to_owned {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor must control either endpoint to upgrade a corridor".into(),
+                    });
+                }
+
+                let next_tier = cur_tier + 1;
+                let (mat, qty, tech_req): (CommodityKind, u32, Option<TechDomain>) = match next_tier {
+                    1 => (CommodityKind::Stone, 6, None),
+                    2 => (CommodityKind::Timber, 6, None),
+                    3 => (CommodityKind::IronIngot, 4, Some(TechDomain::SteamPower)),
+                    4 => (CommodityKind::CopperWire, 3, Some(TechDomain::ElectricalGrid)),
+                    _ => unreachable!(),
+                };
+
+                let mut owned_endpoints = Vec::new();
+                if from_owned {
+                    owned_endpoints.push(from_rid);
+                }
+                if to_owned {
+                    owned_endpoints.push(to_rid);
+                }
+                if let Some(domain) = tech_req {
+                    let has_tech = owned_endpoints
+                        .iter()
+                        .any(|&erid| actor_knows_tech_domain(ctx.world, order.actor_id, erid, domain));
+                    if !has_tech {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "upgrade to tier {next_tier} ({}) requires {} technology",
+                                corridor_tier_name(next_tier),
+                                domain.code()
+                            ),
+                        });
+                    }
+                }
+
+                let pay_rid = owned_endpoints
+                    .iter()
+                    .copied()
+                    .find(|erid| {
+                        ctx.world
+                            .region_inventories
+                            .get(erid)
+                            .map(|inv| inv.get(mat) >= qty)
+                            .unwrap_or(false)
+                    });
+                let Some(pay_rid) = pay_rid else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "insufficient {} for corridor tier {next_tier} upgrade (need {qty} in an owned endpoint)",
+                            mat.label()
+                        ),
+                    });
+                };
+
+                if let Some(inv) = ctx.world.region_inventories.get_mut(&pay_rid) {
+                    inv.try_take(mat, qty);
+                    inv.consumed_total = inv.consumed_total.saturating_add(qty as u64);
+                }
+                ctx.world.global_conservation.sunk_consumed = ctx
+                    .world
+                    .global_conservation
+                    .sunk_consumed
+                    .saturating_add(qty as u64);
+                ctx.world.worldmap.corridors[corr_idx].tier = next_tier;
+
+                let from_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&from_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| from_rid.to_string());
+                let to_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&to_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| to_rid.to_string());
+                let tier_name = corridor_tier_name(next_tier);
+                let speed_mult = corridor_tier_speed_mult(next_tier);
+                let summary = format!(
+                    "Upgraded corridor {from_name}–{to_name} to tier {next_tier} ({tier_name}, {speed_mult:.2}x speed) using {qty} {}",
+                    mat.label()
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "worldmap_v2",
+                    EventKind::CitizenMilestone,
+                    from_rid,
+                    vec![order.actor_id, to_rid],
+                    serde_json::json!({
+                        "kind": "corridor_upgraded",
+                        "from_region": from_rid,
+                        "to_region": to_rid,
+                        "tier": next_tier,
+                        "tier_name": tier_name,
+                        "speed_mult": speed_mult,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
             _ => None,
         }
     }
@@ -4418,6 +5079,96 @@ mod pass3a_tests {
                     && e.payload["kind"] == "settlement_abandoned"
             }),
             "expected Historic settlement_abandoned milestone"
+        );
+    }
+
+    #[test]
+    fn v40_river_dam_boosts_upstream_cuts_downstream_and_breach_removes_it() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v40_river_dam_test", 94002, &cfg);
+        let mut engine = SimEngine::new(w, b, vec![Box::new(WorldmapV2Module)]);
+
+        // Tick 1 seeds continental river hydrology
+        engine.step_n(1);
+
+        let (up_rid, down_rid, up_owner) = engine
+            .world
+            .river_hydrology
+            .iter()
+            .find_map(|rh| {
+                for i in 0..rh.affected_regions.len().saturating_sub(1) {
+                    let up = rh.affected_regions[i];
+                    let down = rh.affected_regions[i + 1];
+                    let pos_ok = engine
+                        .world
+                        .region_river_metrics
+                        .get(&up)
+                        .zip(engine.world.region_river_metrics.get(&down))
+                        .map(|(u, d)| d.river_pos_pct > u.river_pos_pct)
+                        .unwrap_or(false);
+                    if !pos_ok {
+                        continue;
+                    }
+                    if let Some(owner) = engine
+                        .world
+                        .graph
+                        .region_controller
+                        .get(&up)
+                        .copied()
+                        .flatten()
+                    {
+                        return Some((up, down, owner));
+                    }
+                }
+                None
+            })
+            .expect("expected at least one river with an owned upstream settlement and downstream neighbor");
+
+        // Supply physical materials (8 Stone + 6 Timber) for dam construction
+        {
+            let inv = engine.world.region_inventories.entry(up_rid).or_default();
+            inv.add(CommodityKind::Stone, 12);
+            inv.add(CommodityKind::Timber, 10);
+        }
+        let up_flow_before = engine.world.region_river_metrics[&up_rid].water_flow;
+        let down_flow_before = engine.world.region_river_metrics[&down_rid].water_flow;
+
+        let mut build_params = BTreeMap::new();
+        build_params.insert("region".into(), FieldValue::Entity(up_rid));
+        engine.submit_order(up_owner, "build_dam", build_params);
+        engine.step_n(6); // executes build_dam at tick 2 and runs dam hydrology effect at tick 6
+
+        assert!(
+            engine.world.river_dams.contains_key(&up_rid),
+            "expected RiverDam recorded on {up_rid}"
+        );
+        let up_flow_after = engine.world.region_river_metrics[&up_rid].water_flow;
+        let down_flow_after = engine.world.region_river_metrics[&down_rid].water_flow;
+        assert!(
+            up_flow_after > up_flow_before,
+            "expected dam to boost upstream water_flow ({up_flow_before:.2} -> {up_flow_after:.2})"
+        );
+        assert!(
+            down_flow_after < down_flow_before,
+            "expected dam to cut downstream water_flow ({down_flow_before:.2} -> {down_flow_after:.2})"
+        );
+
+        // Breach the dam and confirm removal
+        let mut breach_params = BTreeMap::new();
+        breach_params.insert("region".into(), FieldValue::Entity(up_rid));
+        engine.submit_order(up_owner, "breach_dam", breach_params);
+        engine.step_n(1);
+        assert!(
+            !engine.world.river_dams.contains_key(&up_rid),
+            "expected breach_dam to remove RiverDam from {up_rid}"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::AquiferShifted
+                    && e.primary_entity == up_rid
+                    && e.payload["kind"] == "river_dam_breached"
+            }),
+            "expected Notable river_dam_breached event"
         );
     }
 }

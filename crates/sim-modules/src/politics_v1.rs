@@ -1783,7 +1783,8 @@ mod tests {
         let total_coin = |w: &WorldState| -> f64 {
             let t: f64 = w.currencies.values().map(|c| c.treasury_coin).sum();
             let p: f64 = w.people.iter().map(|p| p.coin_savings).sum();
-            t + p
+            let b: f64 = w.exchange_houses.values().map(|h| h.reserve_coin).sum();
+            t + p + b
         };
         let coin_before = total_coin(&world);
         let treasury_before = world.currencies[&owner_id].treasury_coin;

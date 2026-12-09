@@ -1261,6 +1261,10 @@ enum RowRef {
     Mastery { region_id: RegionId, skill_id: u32 },
     Dossier { key: String, rival_actor: ActorId },
     Clio(ActorId),
+    Bank(RegionId),
+    Edict(usize),
+    Dam(RegionId),
+    Petition(usize),
 }
 
 fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
@@ -1337,6 +1341,10 @@ impl RowRef {
             RowRef::Mastery { region_id, .. } => *region_id,
             RowRef::Dossier { rival_actor, .. } => *rival_actor,
             RowRef::Clio(actor_id) => *actor_id,
+            RowRef::Bank(rid) => *rid,
+            RowRef::Edict(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Dam(rid) => *rid,
+            RowRef::Petition(idx) => EntityId((*idx as u64) + 1),
         }
     }
 
@@ -1437,6 +1445,18 @@ impl RowRef {
             RowRef::Mastery { region_id, .. } => *region_id,
             RowRef::Dossier { rival_actor, .. } => *rival_actor,
             RowRef::Clio(actor_id) => *actor_id,
+            RowRef::Bank(rid) => *rid,
+            RowRef::Edict(idx) => w
+                .civic_edicts
+                .get(*idx)
+                .map(|e| e.region_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Dam(rid) => *rid,
+            RowRef::Petition(idx) => w
+                .domestic_petitions
+                .get(*idx)
+                .map(|p| p.region_id)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
         }
     }
 }
@@ -1884,6 +1904,34 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .filter(|&actor_id| actor_id == aid || w.actor_knows_actor(aid, actor_id))
             .map(RowRef::Clio)
             .collect(),
+        Collection::Banks => w
+            .exchange_houses
+            .keys()
+            .copied()
+            .filter(|&rid| w.actor_knows_region(aid, rid))
+            .map(RowRef::Bank)
+            .collect(),
+        Collection::Edicts => {
+            let mut out = Vec::new();
+            for (idx, e) in w.civic_edicts.iter().enumerate() {
+                if e.actor_id == aid || w.actor_knows_region(aid, e.region_id) {
+                    out.push(RowRef::Edict(idx));
+                }
+            }
+            for &rid in w.river_dams.keys() {
+                if w.actor_knows_region(aid, rid) {
+                    out.push(RowRef::Dam(rid));
+                }
+            }
+            out
+        }
+        Collection::Petitions => w
+            .domestic_petitions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.target_actor_id == aid)
+            .map(|(idx, _)| RowRef::Petition(idx))
+            .collect(),
     }
 }
 
@@ -2009,6 +2057,18 @@ fn eval_filter(
             }
             RowRef::Dossier { rival_actor, .. } => *rival_actor == *target,
             RowRef::Clio(actor_id) => *actor_id == *target,
+            RowRef::Bank(rid) => *rid == *target,
+            RowRef::Edict(idx) => w
+                .civic_edicts
+                .get(*idx)
+                .map(|e| target.0 == e.id as u64 || e.region_id == *target)
+                .unwrap_or(false),
+            RowRef::Dam(rid) => *rid == *target,
+            RowRef::Petition(idx) => w
+                .domestic_petitions
+                .get(*idx)
+                .map(|p| target.0 == p.id as u64 || p.region_id == *target)
+                .unwrap_or(false),
             RowRef::Entity(id) => {
                 *id == *target
                     || (matches!(
@@ -2241,6 +2301,44 @@ fn eval_filter(
             Collection::Tom => true,
             Collection::Clio => match row {
                 RowRef::Clio(actor_id) => *actor_id == aid,
+                _ => false,
+            },
+            Collection::Banks => match row {
+                RowRef::Bank(rid) => {
+                    w.exchange_houses
+                        .get(rid)
+                        .map(|h| h.owner_actor == aid)
+                        .unwrap_or(false)
+                        || w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
+                }
+                _ => false,
+            },
+            Collection::Edicts => match row {
+                RowRef::Edict(idx) => w
+                    .civic_edicts
+                    .get(*idx)
+                    .map(|e| {
+                        e.actor_id == aid
+                            || w.graph.region_controller.get(&e.region_id).copied().flatten()
+                                == Some(aid)
+                    })
+                    .unwrap_or(false),
+                RowRef::Dam(rid) => w
+                    .river_dams
+                    .get(rid)
+                    .map(|d| {
+                        d.owner_actor == aid
+                            || w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Petitions => match row {
+                RowRef::Petition(idx) => w
+                    .domestic_petitions
+                    .get(*idx)
+                    .map(|p| p.target_actor_id == aid)
+                    .unwrap_or(false),
                 _ => false,
             },
         },
@@ -2643,6 +2741,39 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "counter_elites",
             "real_wage",
             "fiscal_stress",
+        ],
+        Collection::Banks => &[
+            "region",
+            "name",
+            "owner",
+            "reserve",
+            "deposits",
+            "loans",
+            "rate",
+            "run_active",
+            "founded",
+        ],
+        Collection::Edicts => &[
+            "entry_type",
+            "id",
+            "region",
+            "name",
+            "kind",
+            "owner",
+            "clarity",
+            "drifted",
+            "note",
+        ],
+        Collection::Petitions => &[
+            "id",
+            "tick",
+            "region",
+            "faction",
+            "author",
+            "demand",
+            "title",
+            "acknowledged",
+            "body",
         ],
     }
 }
@@ -4175,6 +4306,102 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Banks => {
+            let RowRef::Bank(rid) = row else {
+                return None;
+            };
+            let h = w.exchange_houses.get(rid)?;
+            match f.as_str() {
+                "region" | "region_id" | "id" => Some(FieldValue::Entity(h.region_id)),
+                "name" | "region_name" => Some(FieldValue::Text(
+                    w.graph
+                        .regions
+                        .get(&h.region_id)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| h.region_id.to_string()),
+                )),
+                "owner" | "owner_actor" | "actor" => Some(FieldValue::Entity(h.owner_actor)),
+                "reserve" | "reserve_coin" => Some(FieldValue::Float(h.reserve_coin)),
+                "deposits" | "deposits_coin" => Some(FieldValue::Float(h.deposits_coin)),
+                "loans" | "loans_outstanding" => Some(FieldValue::Float(h.loans_outstanding)),
+                "rate" | "interest_rate" => Some(FieldValue::Float(h.interest_rate)),
+                "run" | "run_active" => Some(FieldValue::Bool(h.run_active)),
+                "founded" | "founded_tick" => Some(FieldValue::Int(h.founded_tick as i64)),
+                "last_run" | "last_run_tick" => Some(FieldValue::Int(h.last_run_tick as i64)),
+                _ => None,
+            }
+        }
+        Collection::Edicts => match row {
+            RowRef::Edict(idx) => {
+                let e = w.civic_edicts.get(*idx)?;
+                match f.as_str() {
+                    "entry_type" | "type" => Some(FieldValue::Text("edict".into())),
+                    "id" => Some(FieldValue::Int(e.id as i64)),
+                    "region" | "region_id" => Some(FieldValue::Entity(e.region_id)),
+                    "name" => Some(FieldValue::Text(e.name.clone())),
+                    "kind" | "edict_kind" => Some(FieldValue::Text(e.kind.code().to_string())),
+                    "owner" | "actor" | "actor_id" => Some(FieldValue::Entity(e.actor_id)),
+                    "clarity" | "integrity" => Some(FieldValue::Float(e.clarity)),
+                    "drifted" => Some(FieldValue::Bool(e.drifted)),
+                    "note" | "drift_note" => {
+                        if e.drift_note.is_empty() {
+                            Some(FieldValue::Text("-".into()))
+                        } else {
+                            Some(FieldValue::Text(e.drift_note.clone()))
+                        }
+                    }
+                    "enacted" | "enacted_tick" => Some(FieldValue::Int(e.enacted_tick as i64)),
+                    _ => None,
+                }
+            }
+            RowRef::Dam(rid) => {
+                let d = w.river_dams.get(rid)?;
+                let rname = w
+                    .graph
+                    .regions
+                    .get(&d.region_id)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| d.region_id.to_string());
+                match f.as_str() {
+                    "entry_type" | "type" => Some(FieldValue::Text("river_dam".into())),
+                    "id" => Some(FieldValue::Int(d.region_id.0 as i64)),
+                    "region" | "region_id" => Some(FieldValue::Entity(d.region_id)),
+                    "name" => Some(FieldValue::Text(format!("{rname} Sluice Dam"))),
+                    "kind" => Some(FieldValue::Text("river_dam".into())),
+                    "owner" | "owner_actor" | "actor" => Some(FieldValue::Entity(d.owner_actor)),
+                    "clarity" | "integrity" => Some(FieldValue::Float(d.integrity)),
+                    "drifted" => Some(FieldValue::Bool(false)),
+                    "note" => Some(FieldValue::Text(format!(
+                        "up=+{:.2} down=-{:.2}",
+                        d.upstream_bonus, d.downstream_cut
+                    ))),
+                    "upstream_bonus" => Some(FieldValue::Float(d.upstream_bonus)),
+                    "downstream_cut" => Some(FieldValue::Float(d.downstream_cut)),
+                    "built" | "built_tick" => Some(FieldValue::Int(d.built_tick as i64)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        },
+        Collection::Petitions => {
+            let RowRef::Petition(idx) = row else {
+                return None;
+            };
+            let p = w.domestic_petitions.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(p.id as i64)),
+                "tick" => Some(FieldValue::Int(p.tick as i64)),
+                "region" | "region_id" => Some(FieldValue::Entity(p.region_id)),
+                "target" | "target_actor" | "actor" => Some(FieldValue::Entity(p.target_actor_id)),
+                "faction" | "faction_role" => Some(FieldValue::Text(p.faction_role.clone())),
+                "author" | "author_name" => Some(FieldValue::Text(p.author_name.clone())),
+                "demand" | "demand_kind" => Some(FieldValue::Text(p.demand_kind.clone())),
+                "title" => Some(FieldValue::Text(p.title.clone())),
+                "body" => Some(FieldValue::Text(p.body.clone())),
+                "acknowledged" | "ack" => Some(FieldValue::Bool(p.acknowledged)),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -4293,6 +4520,7 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
         Collection::Rivers => Some(eid),
         Collection::Households => Some(eid),
         Collection::Mastery => Some(eid),
+        Collection::Banks => Some(eid),
         _ => None,
     }
 }
@@ -7030,8 +7258,176 @@ fn build_order_from_action(
             }
             Ok(("reform_institutions".into(), params))
         }
+        "charter_bank" => {
+            let target_rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid));
+            if let Some(rid) = target_rid {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("charter_bank".into(), params))
+        }
+        "build_dam" => {
+            let target_rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid));
+            if let Some(rid) = target_rid {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("build_dam".into(), params))
+        }
+        "breach_dam" => {
+            let target_rid = arg_entity(&act.args, 0, &["region", "target"])
+                .or_else(|| resolve_target_region(w, col, eid));
+            if let Some(rid) = target_rid {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("breach_dam".into(), params))
+        }
+        "enact_edict" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let mut name = named_arg(&["name", "title"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let mut region = named_arg(&["region", "target"])
+                .and_then(extract_entity)
+                .or_else(|| resolve_target_region(w, col, eid));
+            let mut kind_str = named_arg(&["kind", "edict_kind", "type"])
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+
+            for a in act.args.iter().filter(|a| a.name.is_none()) {
+                if region.is_none() {
+                    if let Some(r) = extract_entity(&a.value) {
+                        region = Some(r);
+                        continue;
+                    }
+                }
+                if let Some(s) = a.value.as_str() {
+                    if kind_str.is_none() && EdictKind::parse(s).is_some() {
+                        kind_str = Some(s.to_string());
+                        continue;
+                    }
+                    if name.is_none() {
+                        name = Some(s.to_string());
+                        continue;
+                    }
+                    if kind_str.is_none() {
+                        kind_str = Some(s.to_string());
+                    }
+                }
+            }
+
+            let raw_kind = kind_str.ok_or_else(|| {
+                "enact_edict requires kind (free_port|salt_tithe|guild_patent|conscription_oath|open_archives), e.g. `! enact_edict(name=\"Port Charter\", region=e1, kind=\"free_port\")`".to_string()
+            })?;
+            let parsed_kind = EdictKind::parse(&raw_kind).ok_or_else(|| {
+                format!(
+                    "unknown edict kind '{raw_kind}' (valid: free_port, salt_tithe, guild_patent, conscription_oath, open_archives)"
+                )
+            })?;
+            params.insert("kind".into(), FieldValue::Text(parsed_kind.code().to_string()));
+            if let Some(n) = name {
+                params.insert("name".into(), FieldValue::Text(n));
+            }
+            if let Some(rid) = region {
+                params.insert("region".into(), FieldValue::Entity(rid));
+            }
+            Ok(("enact_edict".into(), params))
+        }
+        "upgrade_corridor" => {
+            let extract_entity = |v: &ValueLit| -> Option<EntityId> {
+                match v {
+                    ValueLit::Int(n) if *n >= 0 => Some(EntityId(*n as u64)),
+                    ValueLit::Ident(s) | ValueLit::Str(s) => parse_entity_str(s),
+                    _ => None,
+                }
+            };
+            let named_arg = |names: &[&str]| -> Option<&ValueLit> {
+                for n in names {
+                    if let Some(a) = act.args.iter().find(|a| {
+                        a.name
+                            .as_deref()
+                            .map(|k| k.eq_ignore_ascii_case(n))
+                            .unwrap_or(false)
+                    }) {
+                        return Some(&a.value);
+                    }
+                }
+                None
+            };
+
+            let sel_region = resolve_target_region(w, col, eid);
+            let mut from_r = named_arg(&["from", "from_region", "origin", "region"])
+                .and_then(extract_entity);
+            let mut to_r =
+                named_arg(&["to", "to_region", "dest", "target"]).and_then(extract_entity);
+
+            let pos: Vec<&Arg> = act.args.iter().filter(|a| a.name.is_none()).collect();
+            if sel_region.is_some() {
+                if from_r.is_none() && to_r.is_none() && pos.len() >= 2 {
+                    from_r = extract_entity(&pos[0].value);
+                    to_r = extract_entity(&pos[1].value);
+                } else {
+                    if from_r.is_none() {
+                        from_r = sel_region;
+                    }
+                    if to_r.is_none() {
+                        if let Some(first) = pos.first() {
+                            to_r = extract_entity(&first.value);
+                        }
+                    }
+                }
+            } else {
+                let mut pos_idx = 0usize;
+                if from_r.is_none() {
+                    if let Some(first) = pos.get(pos_idx) {
+                        from_r = extract_entity(&first.value);
+                        pos_idx += 1;
+                    }
+                }
+                if to_r.is_none() {
+                    if let Some(next) = pos.get(pos_idx) {
+                        to_r = extract_entity(&next.value);
+                    }
+                }
+            }
+
+            let from_id = from_r.ok_or_else(|| {
+                "upgrade_corridor requires origin and destination regions, e.g. `! upgrade_corridor(from=e1, to=e2)`"
+                    .to_string()
+            })?;
+            let to_id = to_r.ok_or_else(|| {
+                "upgrade_corridor requires a destination region, e.g. `! upgrade_corridor(from=e1, to=e2)`"
+                    .to_string()
+            })?;
+            if from_id == to_id {
+                return Err("upgrade_corridor requires two distinct regions".to_string());
+            }
+            params.insert("from".into(), FieldValue::Entity(from_id));
+            params.insert("to".into(), FieldValue::Entity(to_id));
+            Ok(("upgrade_corridor".into(), params))
+        }
         other => Err(format!(
-            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner), dossier(rival[,trust][,hypothesis][,needs]), promise(rival,summary[,due_ticks]), reform_institutions([eN]))"
+            "unknown SiltLang action '{other}' (valid: audit, exp(tag), spy(mode), caravan(to=eN,food=N,...), purge, march(eN), debase(rate), borrow(amt[,region]), repay(amt), default, subsidize(region,res,amt), incite_revolt(eN), petition_sanctuary(eN), abdicate([epitaph]), hire_mercs([merc,]payment[,region]), build(kind,eN[,x,y]), zone(eN,kind[,x,y]), charter(eN,organic|planned), adopt_codex(entry_id), ration([eN,]rate), plant_reeds(eN), healers(eN), quarantine(eN), festival(eN), repair(eN[,amt]), settle(eN), found_guild(code,name,eN,aptitude), prototype(eN,preset|couplers...), adopt_blueprint(bp_id,eN), license_blueprint(bp_id,to_actor[,price]), raise_levy(eN,count[,target]), march_levy(levy_id,eN), demobilize(levy_id), dispatch_supply(levy_id), scout([eN,]dir|x,y), build_corridor(eFrom,eTo), upgrade_corridor(from=eN,to=eM), mint_coin(eN,metal,amt), tariff_good(commodity,rate), embargo(actor[,commodity][,lift]), export_floor(eN,commodity,min_stock), ship_good([eFrom,]eTo,commodity,qty), future(buy|sell,eN,commodity,qty[,maturity]), prospect([eN]), claim_seam(seam_id), claim_land(x,y[,radius][,name]), renounce_claim(claim_id|name), land_rights([eN,]tenure), found_city(x,y[,name][,from]), found_fob(x,y[,name][,from]), extend_credit(debtor,limit[,rate]), call_loan(debtor), settle_clearing(partner), dossier(rival[,trust][,hypothesis][,needs]), promise(rival,summary[,due_ticks]), reform_institutions([eN]), charter_bank(region=eN), build_dam(region=eN), breach_dam(region=eN), enact_edict(name=\"...\",region=eN,kind=\"...\"))"
         )),
     }
 }

@@ -54,6 +54,9 @@ pub enum Collection {
     Mastery,    // @mastery
     Tom,        // @tom
     Clio,       // @clio
+    Banks,      // @banks
+    Edicts,     // @edicts
+    Petitions,  // @petitions
 }
 
 impl Collection {
@@ -101,6 +104,9 @@ impl Collection {
             "house" | "houses" | "household" | "households" | "wages" => Some(Self::Households),
             "tom" | "dossier" | "dossiers" | "rivals" | "mental_model" => Some(Self::Tom),
             "clio" | "cliodynamics" | "psi" | "sdt" | "secular" => Some(Self::Clio),
+            "bank" | "banks" | "exchange" | "exchanges" => Some(Self::Banks),
+            "edict" | "edicts" | "dam" | "dams" => Some(Self::Edicts),
+            "petition" | "petitions" => Some(Self::Petitions),
             _ => None,
         }
     }
@@ -147,6 +153,9 @@ impl Collection {
             Self::Mastery => "@mastery",
             Self::Tom => "@tom",
             Self::Clio => "@clio",
+            Self::Banks => "@banks",
+            Self::Edicts => "@edicts",
+            Self::Petitions => "@petitions",
         }
     }
 }
@@ -1545,6 +1554,11 @@ impl SiltParser {
                     | "promise"
                     | "reform_institutions"
                     | "reform"
+                    | "charter_bank"
+                    | "build_dam"
+                    | "breach_dam"
+                    | "enact_edict"
+                    | "upgrade_corridor"
             ) {
                 let mut actions = vec![self.parse_silt_action()?];
                 while matches!(self.peek().kind, Tok::Comma) {
@@ -2188,7 +2202,10 @@ fn compile_selector_to_policy(
         | Collection::Disputes
         | Collection::Mastery
         | Collection::Tom
-        | Collection::Clio => {
+        | Collection::Clio
+        | Collection::Banks
+        | Collection::Edicts
+        | Collection::Petitions => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -4507,6 +4524,50 @@ mod tests {
                 assert!(actions[0].args.is_empty());
             }
             other => panic!("expected bare reform_institutions Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_v40_banks_edicts_petitions_dams_and_corridor_upgrade() {
+        let script = concat!(
+            "@banks; ",
+            "@edicts; ",
+            "@petitions; ",
+            "! charter_bank(region=e1); ",
+            "! build_dam(region=e1); ",
+            "! breach_dam(region=e1); ",
+            "! enact_edict(name=\"River Charter\", region=e1, kind=\"free_port\"); ",
+            "! upgrade_corridor(from=e1, to=e2)"
+        );
+        let stmts = parse_siltlang(script)
+            .expect("v4.0 @banks/@edicts/@petitions and commands should parse");
+        assert_eq!(stmts.len(), 8);
+        match &stmts[0] {
+            SiltStmt::Query { selector, .. } => assert_eq!(selector.collection, Collection::Banks),
+            other => panic!("expected @banks Query, got {other:?}"),
+        }
+        match &stmts[1] {
+            SiltStmt::Query { selector, .. } => assert_eq!(selector.collection, Collection::Edicts),
+            other => panic!("expected @edicts Query, got {other:?}"),
+        }
+        match &stmts[2] {
+            SiltStmt::Query { selector, .. } => {
+                assert_eq!(selector.collection, Collection::Petitions)
+            }
+            other => panic!("expected @petitions Query, got {other:?}"),
+        }
+        let expected_verbs = [
+            "charter_bank",
+            "build_dam",
+            "breach_dam",
+            "enact_edict",
+            "upgrade_corridor",
+        ];
+        for (idx, verb) in expected_verbs.iter().enumerate() {
+            match &stmts[3 + idx] {
+                SiltStmt::Action { actions, .. } => assert_eq!(actions[0].name, *verb),
+                other => panic!("expected ! {verb} Action, got {other:?}"),
+            }
         }
     }
 }

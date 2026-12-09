@@ -865,6 +865,201 @@ pub async fn post_gm_chronicle_dispatch(
     Ok(Json(dispatch))
 }
 
+fn parse_json_entity_id(v: &serde_json::Value) -> Option<EntityId> {
+    if let Some(n) = v.as_u64() {
+        return Some(EntityId(n));
+    }
+    if let Some(s) = v.as_str() {
+        return parse_entity_id(s);
+    }
+    None
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GmPetitionRequest {
+    pub region_id: serde_json::Value,
+    #[serde(default)]
+    pub target_actor_id: Option<serde_json::Value>,
+    pub faction_role: String,
+    pub author_name: String,
+    pub title: String,
+    pub demand_kind: String,
+    pub body: String,
+}
+
+/// Phase 4 (A2): GM-authenticated endpoint delivering a domestic institutional petition to a sovereign.
+pub async fn post_gm_petition(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<GmPetitionRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_gm(&state, &headers).await?;
+    let Some(region_id) = parse_json_entity_id(&req.region_id) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "bad_region_id".into(),
+                message: "invalid region_id (use integer or eN)".into(),
+            }),
+        ));
+    };
+
+    let mut rt = state.inner.write().await;
+    if !rt.engine.world.graph.regions.contains_key(&region_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "unknown_region".into(),
+                message: format!("unknown region_id {region_id}"),
+            }),
+        ));
+    }
+
+    let target_actor_id = if let Some(ref raw_target) = req.target_actor_id {
+        let Some(aid) = parse_json_entity_id(raw_target) else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorBody {
+                    code: "bad_actor_id".into(),
+                    message: "invalid target_actor_id (use integer or eN)".into(),
+                }),
+            ));
+        };
+        if !rt.engine.world.graph.actors.contains_key(&aid) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorBody {
+                    code: "unknown_actor".into(),
+                    message: format!("unknown target_actor_id {aid}"),
+                }),
+            ));
+        }
+        aid
+    } else {
+        let Some(owner) = rt
+            .engine
+            .world
+            .graph
+            .region_controller
+            .get(&region_id)
+            .copied()
+            .flatten()
+        else {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(ApiErrorBody {
+                    code: "unowned_region".into(),
+                    message: format!(
+                        "region {region_id} has no owner; supply target_actor_id explicitly"
+                    ),
+                }),
+            ));
+        };
+        owner
+    };
+
+    let title: String = req.title.trim().chars().take(96).collect();
+    let body: String = req.body.trim().chars().take(600).collect();
+    if title.is_empty() || body.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(ApiErrorBody {
+                code: "empty_petition".into(),
+                message: "petition title and body must be non-empty".into(),
+            }),
+        ));
+    }
+    let faction_role: String = {
+        let s: String = req.faction_role.trim().chars().take(48).collect();
+        if s.is_empty() {
+            "guild_council".into()
+        } else {
+            s
+        }
+    };
+    let author_name: String = {
+        let s: String = req.author_name.trim().chars().take(48).collect();
+        if s.is_empty() {
+            "Petitioner".into()
+        } else {
+            s
+        }
+    };
+    let demand_kind: String = {
+        let s: String = req.demand_kind.trim().chars().take(48).collect();
+        if s.is_empty() {
+            "grievance".into()
+        } else {
+            s
+        }
+    };
+
+    let tick = rt.engine.world.tick;
+    let id = rt
+        .engine
+        .world
+        .domestic_petitions
+        .iter()
+        .map(|p| p.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let petition = DomesticPetition {
+        id,
+        tick,
+        region_id,
+        target_actor_id,
+        faction_role: faction_role.clone(),
+        author_name: author_name.clone(),
+        title: title.clone(),
+        demand_kind: demand_kind.clone(),
+        body: body.clone(),
+        acknowledged: false,
+    };
+
+    rt.engine.world.domestic_petitions.push(petition.clone());
+    if rt.engine.world.domestic_petitions.len() > 48 {
+        let excess = rt.engine.world.domestic_petitions.len() - 48;
+        rt.engine.world.domestic_petitions.drain(0..excess);
+    }
+
+    let rname = resolve_region_name(&rt.engine.world, region_id);
+    let summary = format!(
+        "Domestic petition #{id} from {faction_role} '{author_name}' at {rname}: \"{title}\" ({demand_kind})"
+    );
+    rt.engine.bus.emit(
+        tick,
+        "gm",
+        EventKind::GmInjection,
+        region_id,
+        vec![target_actor_id],
+        serde_json::json!({
+            "kind": "domestic_petition",
+            "petition_id": id,
+            "region_id": region_id,
+            "target_actor_id": target_actor_id,
+            "faction_role": faction_role,
+            "author_name": author_name,
+            "title": title,
+            "demand_kind": demand_kind,
+            "summary": summary,
+        }),
+        ChronicleTier::Notable,
+    );
+    let _ = rt.spectator_tx.send(
+        serde_json::json!({
+            "type": "domestic_petition",
+            "petition": petition,
+        })
+        .to_string(),
+    );
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "petition": petition,
+    })))
+}
+
 #[derive(Deserialize)]
 pub struct WorldQuery {
     pub tick: Option<u64>,
@@ -4567,14 +4762,118 @@ fn compute_total_world_coin_json(w: &sim_core::WorldState) -> serde_json::Value 
         .filter(|p| p.alive)
         .map(|p| p.coin_savings)
         .sum();
+    let exchange_reserves: f64 = w.exchange_houses.values().map(|h| h.reserve_coin).sum();
     let futures_escrow = w.futures_escrow_coin;
-    let total = treasuries + citizen_savings + futures_escrow;
+    let total = treasuries + citizen_savings + exchange_reserves + futures_escrow;
     serde_json::json!({
         "treasuries": round2(treasuries),
         "citizen_savings": round2(citizen_savings),
+        "exchange_reserves": round2(exchange_reserves),
         "futures_escrow": round2(futures_escrow),
         "total": round2(total),
     })
+}
+
+fn build_exchange_houses_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    w.exchange_houses
+        .values()
+        .map(|h| {
+            serde_json::json!({
+                "region_id": h.region_id,
+                "region_name": resolve_region_name(w, h.region_id),
+                "owner_actor": h.owner_actor,
+                "owner_name": resolve_actor_name(w, h.owner_actor),
+                "founded_tick": h.founded_tick,
+                "reserve_coin": round2(h.reserve_coin),
+                "deposits_coin": round2(h.deposits_coin),
+                "loans_outstanding": round2(h.loans_outstanding),
+                "interest_rate": h.interest_rate,
+                "run_active": h.run_active,
+                "last_run_tick": h.last_run_tick,
+            })
+        })
+        .collect()
+}
+
+fn build_river_dams_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    w.river_dams
+        .values()
+        .map(|d| {
+            serde_json::json!({
+                "region_id": d.region_id,
+                "region_name": resolve_region_name(w, d.region_id),
+                "owner_actor": d.owner_actor,
+                "owner_name": resolve_actor_name(w, d.owner_actor),
+                "built_tick": d.built_tick,
+                "integrity": round2(d.integrity),
+                "upstream_bonus": round2(d.upstream_bonus),
+                "downstream_cut": round2(d.downstream_cut),
+            })
+        })
+        .collect()
+}
+
+fn build_civic_edicts_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    w.civic_edicts
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "id": e.id,
+                "name": e.name,
+                "region_id": e.region_id,
+                "region_name": resolve_region_name(w, e.region_id),
+                "actor_id": e.actor_id,
+                "actor_name": resolve_actor_name(w, e.actor_id),
+                "kind": e.kind,
+                "kind_label": e.kind.label(),
+                "enacted_tick": e.enacted_tick,
+                "clarity": round2(e.clarity),
+                "drifted": e.drifted,
+                "drift_note": e.drift_note,
+            })
+        })
+        .collect()
+}
+
+fn build_domestic_petitions_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    w.domestic_petitions
+        .iter()
+        .map(|p| {
+            serde_json::json!({
+                "id": p.id,
+                "tick": p.tick,
+                "region_id": p.region_id,
+                "region_name": resolve_region_name(w, p.region_id),
+                "target_actor_id": p.target_actor_id,
+                "target_actor_name": resolve_actor_name(w, p.target_actor_id),
+                "faction_role": p.faction_role,
+                "author_name": p.author_name,
+                "title": p.title,
+                "demand_kind": p.demand_kind,
+                "body": p.body,
+                "acknowledged": p.acknowledged,
+            })
+        })
+        .collect()
+}
+
+fn build_corridors_summary_json(w: &sim_core::WorldState) -> Vec<serde_json::Value> {
+    w.worldmap
+        .corridors
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "from_region": c.from_region,
+                "from_name": resolve_region_name(w, c.from_region),
+                "to_region": c.to_region,
+                "to_name": resolve_region_name(w, c.to_region),
+                "length": c.length,
+                "tier": c.tier,
+                "tier_name": corridor_tier_name(c.tier),
+                "speed_mult": corridor_tier_speed_mult(c.tier),
+            })
+        })
+        .collect()
 }
 
 fn workplace_stall_reason(w: &sim_core::WorldState, wp: &Workplace) -> Option<String> {
@@ -5271,6 +5570,12 @@ pub async fn get_economy_overview(
         })
         .collect();
 
+    let exchange_houses = build_exchange_houses_json(w);
+    let river_dams = build_river_dams_json(w);
+    let civic_edicts = build_civic_edicts_json(w);
+    let domestic_petitions = build_domestic_petitions_json(w);
+    let corridors = build_corridors_summary_json(w);
+
     Ok(Json(serde_json::json!({
         "tick": w.tick,
         "conservation": conservation,
@@ -5293,6 +5598,11 @@ pub async fn get_economy_overview(
         "brain_drain_total": w.brain_drain_total,
         "bilateral_credits": bilateral_credits,
         "household_economies": household_economies,
+        "exchange_houses": exchange_houses,
+        "river_dams": river_dams,
+        "civic_edicts": civic_edicts,
+        "domestic_petitions": domestic_petitions,
+        "corridors": corridors,
     })))
 }
 
@@ -6573,6 +6883,12 @@ pub async fn get_world_snapshot(
         })
         .collect();
 
+    let exchange_houses = build_exchange_houses_json(w);
+    let river_dams = build_river_dams_json(w);
+    let civic_edicts = build_civic_edicts_json(w);
+    let domestic_petitions = build_domestic_petitions_json(w);
+    let corridors = build_corridors_summary_json(w);
+
     Ok(Json(serde_json::json!({
         "access_mode": mode.as_str(),
         "world_id": w.world_id,
@@ -6616,6 +6932,11 @@ pub async fn get_world_snapshot(
         "cliodynamics": cliodynamics,
         "rival_dossiers": rival_dossiers,
         "diplomatic_promises": diplomatic_promises,
+        "exchange_houses": exchange_houses,
+        "river_dams": river_dams,
+        "civic_edicts": civic_edicts,
+        "domestic_petitions": domestic_petitions,
+        "corridors": corridors,
     })))
 }
 
@@ -7326,6 +7647,9 @@ pub async fn get_worldmap_overview(
                 "from_region": c.from_region,
                 "to_region": c.to_region,
                 "length": c.length,
+                "tier": c.tier,
+                "tier_name": corridor_tier_name(c.tier),
+                "speed_mult": corridor_tier_speed_mult(c.tier),
                 "points": points,
             })
         })
@@ -10407,6 +10731,252 @@ mod tests {
         });
 
         handle.await.unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn v40_siltlang_commands_and_gm_petition_round_trip() {
+        let (state, bundle) =
+            AppState::bootstrap("v40_round_trip_unit", 94004, None, 1000, true).unwrap();
+        state.set_public_spectator(true).await;
+
+        let actor_entry = bundle
+            .actors
+            .values()
+            .next()
+            .expect("expected sovereign actor")
+            .clone();
+        let actor_id = actor_entry.actor_id;
+        let actor_token = actor_entry.token.clone();
+        let gm_token = bundle.gm_token.clone();
+
+        let (own_rid, corr_other_rid) = {
+            let mut rt = state.inner.write().await;
+            rt.step_one_tick_locked();
+            let own_r = rt
+                .engine
+                .world
+                .graph
+                .actor_capital_region(actor_id)
+                .expect("expected capital region");
+
+            // Ensure actor has plenty of treasury & physical materials for bank, dam, and corridor upgrade
+            rt.engine
+                .world
+                .currencies
+                .entry(actor_id)
+                .or_insert_with(|| CurrencyState::new(actor_id, format!("C{}", actor_id.0)))
+                .treasury_coin = 300.0;
+            {
+                let inv = rt.engine.world.region_inventories.entry(own_r).or_default();
+                inv.add(CommodityKind::Stone, 24);
+                inv.add(CommodityKind::Timber, 24);
+            }
+
+            // Pick an existing corridor touching own_r (or stamp one to another owned region)
+            let other_r = rt
+                .engine
+                .world
+                .worldmap
+                .corridors
+                .iter()
+                .find_map(|c| {
+                    if c.from_region == own_r {
+                        Some(c.to_region)
+                    } else if c.to_region == own_r {
+                        Some(c.from_region)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| {
+                    let second = rt
+                        .engine
+                        .world
+                        .graph
+                        .actor_regions(actor_id)
+                        .into_iter()
+                        .find(|&r| r != own_r)
+                        .expect("expected second owned region");
+                    sim_core::stamp_road_corridor(
+                        &mut rt.engine.world.worldmap,
+                        94004,
+                        own_r,
+                        second,
+                        RouteKind::Road,
+                    );
+                    rt.engine.world.built_corridors.insert((own_r, second));
+                    rt.engine.world.built_corridors.insert((second, own_r));
+                    second
+                });
+            (own_r, other_r)
+        };
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let state_for_step = state.clone();
+        let base_c = base.clone();
+        let actor_tok_c = actor_token.clone();
+        let gm_tok_c = gm_token.clone();
+
+        // 1. Submit SiltLang commands (! charter_bank, ! build_dam, ! enact_edict, ! upgrade_corridor)
+        //    and POST /v1/gm/petition via HTTP.
+        let stage1 = tokio::task::spawn_blocking(move || {
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+
+            let prog = format!(
+                "! charter_bank(region={own_rid}); ! build_dam(region={own_rid}); ! enact_edict(name=\"Free Quay\", region={own_rid}, kind=\"free_port\"); ! upgrade_corridor(from={own_rid}, to={corr_other_rid})"
+            );
+            let mut exec_resp = client
+                .post(&format!("{base_c}/v1/actor/exec"))
+                .header("Authorization", &format!("Bearer {actor_tok_c}"))
+                .send_json(serde_json::json!({ "program": prog }))
+                .unwrap();
+            assert_eq!(exec_resp.status().as_u16(), 200);
+            let exec_body: SiltLangExecResponse = exec_resp.body_mut().read_json().unwrap();
+            assert_eq!(exec_body.results.len(), 4);
+            for r in &exec_body.results {
+                assert!(r.ok, "expected SiltLang command accepted: {r:?}");
+            }
+
+            // POST /v1/gm/petition (omitting target_actor_id to test region-owner inference)
+            let mut pet_resp = client
+                .post(&format!("{base_c}/v1/gm/petition"))
+                .header("Authorization", &format!("Bearer {gm_tok_c}"))
+                .send_json(serde_json::json!({
+                    "region_id": own_rid.0,
+                    "faction_role": "water_guild",
+                    "author_name": "Factor Orin",
+                    "title": "Lower Canal Tolls",
+                    "demand_kind": "tariff_relief",
+                    "body": "Barge captains request relief on northern lock dues."
+                }))
+                .unwrap();
+            assert_eq!(pet_resp.status().as_u16(), 200);
+            let pet_body: serde_json::Value = pet_resp.body_mut().read_json().unwrap();
+            assert_eq!(pet_body["ok"].as_bool(), Some(true));
+            assert_eq!(
+                pet_body["petition"]["target_actor_id"].as_u64(),
+                Some(actor_id.0)
+            );
+        });
+        stage1.await.unwrap();
+
+        // 2. Step one tick so all queued orders execute inside SimEngine
+        {
+            let mut rt = state_for_step.inner.write().await;
+            rt.step_one_tick_locked();
+        }
+
+        // 3. Query @banks, @edicts, @petitions, /v1/actor/brief, /v1/spectator/world, and /v1/spectator/economy
+        let stage2 = tokio::task::spawn_blocking(move || {
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+
+            let mut q_resp = client
+                .post(&format!("{base}/v1/actor/exec"))
+                .header("Authorization", &format!("Bearer {actor_token}"))
+                .send_json(serde_json::json!({
+                    "program": "@banks; @edicts; @petitions"
+                }))
+                .unwrap();
+            assert_eq!(q_resp.status().as_u16(), 200);
+            let q_body: SiltLangExecResponse = q_resp.body_mut().read_json().unwrap();
+            assert_eq!(q_body.results.len(), 3);
+            assert!(
+                q_body.results[0].ok && q_body.results[0].output.contains(&own_rid.to_string()),
+                "expected @banks row for {own_rid}: {:?}",
+                q_body.results[0]
+            );
+            assert!(
+                q_body.results[1].ok
+                    && q_body.results[1].output.contains("Free Quay")
+                    && q_body.results[1].output.contains("river_dam"),
+                "expected @edicts rows for civic edict & river dam: {:?}",
+                q_body.results[1]
+            );
+            assert!(
+                q_body.results[2].ok
+                    && q_body.results[2].output.contains("Lower Canal Tolls"),
+                "expected @petitions row for GM petition: {:?}",
+                q_body.results[2]
+            );
+
+            let mut brief_resp = client
+                .get(&format!("{base}/v1/actor/brief"))
+                .header("Authorization", &format!("Bearer {actor_token}"))
+                .call()
+                .unwrap();
+            assert_eq!(brief_resp.status().as_u16(), 200);
+            let brief_txt = brief_resp.body_mut().read_to_string().unwrap();
+            assert!(
+                brief_txt.contains("Civic Institutions") && brief_txt.contains("Lower Canal Tolls"),
+                "expected Phase 4 institutions and petition in actor brief"
+            );
+
+            let mut world_resp = client
+                .get(&format!("{base}/v1/spectator/world"))
+                .call()
+                .unwrap();
+            assert_eq!(world_resp.status().as_u16(), 200);
+            let world_json: serde_json::Value = world_resp.body_mut().read_json().unwrap();
+            assert!(
+                !world_json["exchange_houses"].as_array().unwrap().is_empty(),
+                "expected exchange_houses in /v1/spectator/world"
+            );
+            assert!(
+                !world_json["river_dams"].as_array().unwrap().is_empty(),
+                "expected river_dams in /v1/spectator/world"
+            );
+            assert!(
+                !world_json["civic_edicts"].as_array().unwrap().is_empty(),
+                "expected civic_edicts in /v1/spectator/world"
+            );
+            assert!(
+                !world_json["domestic_petitions"].as_array().unwrap().is_empty(),
+                "expected domestic_petitions in /v1/spectator/world"
+            );
+            assert!(
+                world_json["corridors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c["tier"].as_u64() == Some(1)),
+                "expected upgraded tier-1 corridor in /v1/spectator/world"
+            );
+
+            let mut econ_resp = client
+                .get(&format!("{base}/v1/spectator/economy"))
+                .call()
+                .unwrap();
+            assert_eq!(econ_resp.status().as_u16(), 200);
+            let econ_json: serde_json::Value = econ_resp.body_mut().read_json().unwrap();
+            assert!(
+                econ_json["total_world_coin"]["exchange_reserves"]
+                    .as_f64()
+                    .unwrap_or(0.0)
+                    >= 40.0,
+                "expected exchange_reserves in total_world_coin: {}",
+                econ_json["total_world_coin"]
+            );
+            assert!(!econ_json["exchange_houses"].as_array().unwrap().is_empty());
+            assert!(!econ_json["river_dams"].as_array().unwrap().is_empty());
+            assert!(!econ_json["civic_edicts"].as_array().unwrap().is_empty());
+            assert!(!econ_json["domestic_petitions"].as_array().unwrap().is_empty());
+        });
+        stage2.await.unwrap();
         server_task.abort();
     }
 }

@@ -68,6 +68,13 @@
     </section>
   </aside>
 
+  <!-- Instant Highlight Replay Broadcast Bug (top-center, below topbar) -->
+  <div id="replay-banner" class="hidden" role="status" aria-live="polite">
+    <span class="replay-dot"></span>
+    <span id="replay-banner-text">⏪ INSTANT REPLAY · LOADING…</span>
+    <button type="button" class="replay-live-btn" id="btn-replay-live" title="Return immediately to Live Broadcast (R / Esc)">▶ LIVE</button>
+  </div>
+
   <!-- Subtle Top-Center Director Status Pill -->
   <div id="director-caption">
     <span class="dir-mode-tag" id="dir-mode-tag">CRUISE</span>
@@ -92,6 +99,9 @@
     <button class="b-btn obs-hide" id="btn-mode" title="Cycle Broadcast Mode (M)">📐 MODE: AUTO</button>
     <button class="b-btn obs-hide" id="btn-epistemic-lens" title="Cycle 3D Epistemic Fog Lens (E): GOD-EYE → Sovereign POV">👁 GOD-EYE</button>
     <button class="b-btn active obs-hide" id="btn-post-fx" title="Toggle WebGL Tilt-Shift DOF &amp; Warm Bloom (F)">📷 FX</button>
+    <button class="b-btn btn-chip obs-hide" id="btn-replay" title="60-Tick Instant Highlight Replay (R)">⏪ REPLAY</button>
+    <button class="b-btn btn-chip obs-hide" id="btn-adopt" title="Adopt a Living Citizen to Track (C)">📌 ADOPT</button>
+    <button class="b-btn btn-chip obs-hide" id="btn-voice" title="Toggle Chronicler Play-by-Play Voice (V)">🎙 VOICE</button>
     <button class="b-btn obs-hide" id="btn-minds" title="Toggle Live Model Thinking Stream (T)">🧠 MINDS</button>
     <button class="b-btn obs-hide" id="btn-audio" title="Toggle Procedural DMCA-Safe Audio (A)">🔇 AUDIO</button>
     <button class="b-btn obs-hide" id="btn-poll" title="Toggle Viewer Poll Bar (P)">🗳 POLL</button>
@@ -160,12 +170,48 @@
         <div class="cit-name" id="cit-name">—</div>
         <div class="cit-role" id="cit-role">—</div>
       </div>
+      <button type="button" class="minds-ctrl-btn obs-hide" id="btn-cit-adopt" title="Pin this citizen to your persistent tracker">📌 Adopt</button>
     </div>
     <div class="cit-body">
       <div class="cit-quote" id="cit-quote">—</div>
       <div class="cit-stats" id="cit-stats"></div>
     </div>
   </section>
+
+  <!-- Phase 4: Persistent Adopted Citizen Tracker Card (Bottom-Left) -->
+  <aside id="adopted-citizen-card" class="hidden" aria-label="Adopted Citizen Tracker">
+    <div class="adopted-head">
+      <img class="adopted-portrait" id="adopted-portrait" alt="" />
+      <div class="adopted-id-col">
+        <div class="adopted-eyebrow">
+          <span>📌 ADOPTED CITIZEN</span>
+          <span class="adopted-town-tag" id="adopted-town-tag">e0</span>
+        </div>
+        <div class="adopted-name" id="adopted-name">—</div>
+        <div class="adopted-role" id="adopted-role">—</div>
+      </div>
+      <div class="adopted-head-btns">
+        <button type="button" class="adopted-btn visit" id="btn-adopted-visit" title="Glide 3D camera to citizen's settlement">📍 Visit</button>
+        <button type="button" class="adopted-btn unpin" id="btn-adopted-unpin" title="Unpin adopted citizen">✕</button>
+      </div>
+    </div>
+    <div class="adopted-body">
+      <div class="adopted-meta-row" id="adopted-badges"></div>
+      <div class="adopted-bars">
+        <div class="adopted-bar-row">
+          <span class="adopted-bar-lbl">MOOD</span>
+          <span class="adopted-bar-track"><span class="adopted-bar-fill" id="adopted-mood-fill" style="width:65%"></span></span>
+          <span class="adopted-bar-val" id="adopted-mood-val">—</span>
+        </div>
+        <div class="adopted-bar-row">
+          <span class="adopted-bar-lbl">HUNGER</span>
+          <span class="adopted-bar-track"><span class="adopted-bar-fill" id="adopted-hunger-fill" style="width:20%"></span></span>
+          <span class="adopted-bar-val" id="adopted-hunger-val">—</span>
+        </div>
+      </div>
+      <div class="adopted-diary" id="adopted-diary">Tracking citizen across basin ticks…</div>
+    </div>
+  </aside>
 
   <!-- Interactive Viewer / Twitch Poll Bar -->
   <section id="poll-bar" class="hidden" aria-label="Viewer Spotlight Poll">

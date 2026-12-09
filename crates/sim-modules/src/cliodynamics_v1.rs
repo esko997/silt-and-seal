@@ -1227,7 +1227,12 @@ mod tests {
     fn total_world_coin(world: &WorldState) -> f64 {
         let treasuries: f64 = world.currencies.values().map(|c| c.treasury_coin).sum();
         let savings: f64 = world.people.iter().map(|p| p.coin_savings).sum();
-        round2(treasuries + savings)
+        let exchange_reserves: f64 = world
+            .exchange_houses
+            .values()
+            .map(|h| h.reserve_coin)
+            .sum();
+        round2(treasuries + savings + exchange_reserves + world.futures_escrow_coin)
     }
 
     #[test]

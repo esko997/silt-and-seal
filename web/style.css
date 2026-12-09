@@ -1906,3 +1906,65 @@ pre {
   font-size: 9.8px;
   margin-left: 4px;
 }
+
+/* ======================== PHASE 4 (v4.0): BANKING, DAMS, EDICTS & PETITIONS ======================== */
+@keyframes deskPulse {
+  0%, 100% { opacity: 1; }
+  50%      { opacity: 0.48; }
+}
+
+.badge-pulse {
+  animation: deskPulse 1.15s ease-in-out infinite;
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.4);
+}
+
+.badge-tier-0 {
+  color: #e2c799;
+  background: rgba(180, 130, 74, 0.16);
+  border-color: rgba(180, 130, 74, 0.45);
+}
+.badge-tier-1 {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.16);
+  border-color: rgba(148, 163, 184, 0.45);
+}
+.badge-tier-2 {
+  color: #7dd3fc;
+  background: rgba(56, 152, 200, 0.18);
+  border-color: rgba(56, 152, 200, 0.52);
+}
+.badge-tier-3 {
+  color: #fed7aa;
+  background: rgba(234, 138, 68, 0.18);
+  border-color: rgba(234, 138, 68, 0.55);
+}
+.badge-tier-4 {
+  color: #a5f3fc;
+  background: rgba(108, 250, 255, 0.18);
+  border-color: rgba(108, 250, 255, 0.65);
+  box-shadow: 0 0 8px rgba(108, 250, 255, 0.2);
+}
+
+.badge-role-guildmaster {
+  color: #fde68a;
+  background: rgba(245, 158, 11, 0.18);
+  border-color: rgba(245, 158, 11, 0.52);
+}
+.badge-role-counter_elite {
+  color: #fecaca;
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.58);
+}
+.badge-role-frontier_governor {
+  color: #bae6fd;
+  background: rgba(56, 189, 248, 0.18);
+  border-color: rgba(56, 189, 248, 0.52);
+}
+
+.edict-drift-note {
+  display: block;
+  margin-top: 3px;
+  font-size: 10px;
+  color: #fca5a5;
+  line-height: 1.35;
+}

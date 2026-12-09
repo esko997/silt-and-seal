@@ -2399,6 +2399,7 @@ pub fn stamp_road_corridor_between(
         to_region,
         tiles: waypoints,
         length: total_len.min(u16::MAX as usize) as u16,
+        tier: 0,
     }
 }
 

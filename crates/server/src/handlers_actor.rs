@@ -1379,6 +1379,103 @@ pub async fn get_brief(
         if fsms_str.is_empty() { "none".into() } else { fsms_str.join(", ") }
     );
 
+    // Phase 4: Chartered Exchange Houses, River Dams, Civic Edicts & Domestic Petitions
+    let own_banks: Vec<String> = w
+        .exchange_houses
+        .values()
+        .filter(|h| h.owner_actor == aid || own_set.contains(&h.region_id))
+        .take(6)
+        .map(|h| {
+            let run_tag = if h.run_active { " [BANK RUN]" } else { "" };
+            format!(
+                "{}:{} res={:.1} dep={:.1} loans={:.1}{run_tag}",
+                h.region_id,
+                region_name_of(w, h.region_id),
+                h.reserve_coin,
+                h.deposits_coin,
+                h.loans_outstanding
+            )
+        })
+        .collect();
+    let own_dams: Vec<String> = w
+        .river_dams
+        .values()
+        .filter(|d| d.owner_actor == aid || own_set.contains(&d.region_id))
+        .take(6)
+        .map(|d| {
+            format!(
+                "{}:{} int={:.2} up=+{:.2}/down=-{:.2}",
+                d.region_id,
+                region_name_of(w, d.region_id),
+                d.integrity,
+                d.upstream_bonus,
+                d.downstream_cut
+            )
+        })
+        .collect();
+    let own_edicts: Vec<String> = w
+        .civic_edicts
+        .iter()
+        .filter(|e| e.actor_id == aid || own_set.contains(&e.region_id))
+        .take(6)
+        .map(|e| {
+            let drift_tag = if e.drifted {
+                format!(" [DRIFTED: {}]", e.drift_note.chars().take(48).collect::<String>())
+            } else {
+                String::new()
+            };
+            format!(
+                "#{} '{}' ({} @{}, clr={:.2}){drift_tag}",
+                e.id,
+                e.name,
+                e.kind.code(),
+                e.region_id,
+                e.clarity
+            )
+        })
+        .collect();
+    if !own_banks.is_empty() || !own_dams.is_empty() || !own_edicts.is_empty() {
+        let _ = writeln!(
+            out,
+            "Civic Institutions (@banks/@edicts): banks=[{}] | dams=[{}] | edicts=[{}]",
+            if own_banks.is_empty() { "none".into() } else { own_banks.join("; ") },
+            if own_dams.is_empty() { "none".into() } else { own_dams.join("; ") },
+            if own_edicts.is_empty() { "none".into() } else { own_edicts.join("; ") }
+        );
+    }
+
+    let own_petitions: Vec<&DomesticPetition> = w
+        .domestic_petitions
+        .iter()
+        .rev()
+        .filter(|p| p.target_actor_id == aid)
+        .take(5)
+        .collect();
+    if !own_petitions.is_empty() {
+        let _ = writeln!(out, "Domestic Petitions (@petitions):");
+        for p in own_petitions {
+            let snippet: String = p
+                .body
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(96)
+                .collect();
+            let ack = if p.acknowledged { " [ack]" } else { "" };
+            let _ = writeln!(
+                out,
+                "- #{} [t{}] {} '{}' @{} ({}){ack}: \"{}\" — {}",
+                p.id,
+                p.tick,
+                p.faction_role,
+                p.author_name,
+                p.region_id,
+                p.demand_kind,
+                p.title,
+                snippet
+            );
+        }
+    }
+
     Ok(out)
 }
 

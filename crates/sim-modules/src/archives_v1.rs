@@ -42,6 +42,10 @@ impl SimModule for ArchivesV1 {
                     verb: "archive_copy".into(),
                     summary: "Copy an Archive entry to a second Archive site via physical courier".into(),
                 },
+                OrderVerbSpec {
+                    verb: "enact_edict".into(),
+                    summary: "Inscribe a mutable Civic Edict on an owned region (name, region?, kind)".into(),
+                },
             ],
             policy_predicates: vec![],
             policy_actions: vec![
@@ -263,6 +267,137 @@ impl SimModule for ArchivesV1 {
                 dest_arc.entries.insert(entry.entry_id.clone(), entry);
                 Some(OrderOutcome::Accepted { note: format!("copied {entry_id} to site {to_site}") })
             }
+            "enact_edict" => {
+                let Some(rid) = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "enact_edict requires a valid owned 'region'".into(),
+                    });
+                };
+                if !ctx.world.graph.regions.contains_key(&rid) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown region {rid} for enact_edict"),
+                    });
+                }
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor must own target region to enact a civic edict".into(),
+                    });
+                }
+                let Some(kind_raw) = order.params.get("kind").and_then(|v| v.as_str()) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "enact_edict requires 'kind' (free_port|salt_tithe|guild_patent|conscription_oath|open_archives)".into(),
+                    });
+                };
+                let Some(kind) = EdictKind::parse(kind_raw) else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "unknown edict kind '{kind_raw}' (valid: free_port, salt_tithe, guild_patent, conscription_oath, open_archives)"
+                        ),
+                    });
+                };
+                let raw_name = order
+                    .params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| kind.label());
+                let name: String = raw_name.chars().take(48).collect();
+
+                // Replace any existing edict of the same kind on the same region, otherwise enforce cap of 4/region
+                let mut replaced_id: Option<u32> = None;
+                for existing in &mut ctx.world.civic_edicts {
+                    if existing.region_id == rid && existing.kind == kind {
+                        existing.name = name.clone();
+                        existing.actor_id = order.actor_id;
+                        existing.enacted_tick = ctx.tick;
+                        existing.clarity = 1.0;
+                        existing.drifted = false;
+                        existing.drift_note.clear();
+                        replaced_id = Some(existing.id);
+                        break;
+                    }
+                }
+                let edict_id = if let Some(eid) = replaced_id {
+                    eid
+                } else {
+                    let count_in_region = ctx
+                        .world
+                        .civic_edicts
+                        .iter()
+                        .filter(|e| e.region_id == rid)
+                        .count();
+                    if count_in_region >= 4 {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "region {rid} already holds maximum 4 active civic edicts"
+                            ),
+                        });
+                    }
+                    let next_id = ctx
+                        .world
+                        .civic_edicts
+                        .iter()
+                        .map(|e| e.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    ctx.world.civic_edicts.push(CivicEdict {
+                        id: next_id,
+                        name: name.clone(),
+                        region_id: rid,
+                        actor_id: order.actor_id,
+                        kind,
+                        enacted_tick: ctx.tick,
+                        clarity: 1.0,
+                        drifted: false,
+                        drift_note: String::new(),
+                    });
+                    next_id
+                };
+
+                let rname = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                let summary = format!(
+                    "Enacted civic edict #{edict_id} '{name}' ({}) in {rname} ({rid})",
+                    kind.label()
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "archives.v1",
+                    EventKind::ArchiveEntryWritten,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "civic_edict_enacted",
+                        "edict_id": edict_id,
+                        "edict_kind": kind.code(),
+                        "name": name,
+                        "region_id": rid,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
             _ => None,
         }
     }
@@ -369,6 +504,188 @@ impl SimModule for ArchivesV1 {
                     serde_json::json!({ "new_owner": new_owner, "region": rid }),
                     ChronicleTier::Historic,
                 );
+            }
+        }
+
+        // 1b. Phase 4 (A5): Mutable Civic Edicts — gentle modifiers & clarity drift every 24 ticks
+        if ctx.tick > 0 && ctx.tick % 24 == 0 && !ctx.world.civic_edicts.is_empty() {
+            let edict_count = ctx.world.civic_edicts.len();
+            for idx in 0..edict_count {
+                let (edict_id, rid, kind, name) = {
+                    let e = &ctx.world.civic_edicts[idx];
+                    (e.id, e.region_id, e.kind, e.name.clone())
+                };
+                if let Some(new_owner) = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                {
+                    ctx.world.civic_edicts[idx].actor_id = new_owner;
+                }
+                let actor_id = ctx.world.civic_edicts[idx].actor_id;
+
+                let has_stipend = self.scribal_stipend.get(&rid).copied().unwrap_or(0) > 0;
+                let loyal_scribes = ctx.world.graph.estates.values().any(|est| {
+                    est.region_id == rid
+                        && est.estate_kind == EstateKind::Scribes
+                        && est.loyalty >= 0.60
+                        && est.unrest <= 0.45
+                });
+                let strong_archive = ctx
+                    .world
+                    .region_literacy
+                    .get(&rid)
+                    .copied()
+                    .unwrap_or(0.30)
+                    >= 0.55
+                    && ctx.world.graph.archives.values().any(|a| {
+                        a.region_id == rid
+                            && !a.entries.is_empty()
+                            && (a.entries.values().map(|e| e.clarity).sum::<f64>()
+                                / a.entries.len() as f64)
+                                >= 0.65
+                    });
+                let has_upkeep = has_stipend || loyal_scribes || strong_archive;
+
+                let was_drifted = ctx.world.civic_edicts[idx].drifted;
+                if has_upkeep {
+                    if !was_drifted {
+                        let next_c = ((ctx.world.civic_edicts[idx].clarity + 0.02).min(1.0) * 100.0)
+                            .round()
+                            / 100.0;
+                        ctx.world.civic_edicts[idx].clarity = next_c;
+                    }
+                } else {
+                    let next_c = ((ctx.world.civic_edicts[idx].clarity - 0.08).max(0.10) * 100.0)
+                        .round()
+                        / 100.0;
+                    ctx.world.civic_edicts[idx].clarity = next_c;
+                }
+
+                let cur_clarity = ctx.world.civic_edicts[idx].clarity;
+                if cur_clarity < 0.55 && !ctx.world.civic_edicts[idx].drifted {
+                    let drift_note = match kind {
+                        EdictKind::FreePort => {
+                            "Harbor factors reinterpreted free-port exemptions into a closed customs cartel"
+                        }
+                        EdictKind::SaltTithe => {
+                            "Tax farmers stretched the salt tithe clauses into arbitrary hearth levies"
+                        }
+                        EdictKind::GuildPatent => {
+                            "Local scribes reinterpreted charter clauses into hereditary guild privilege"
+                        }
+                        EdictKind::ConscriptionOath => {
+                            "Garrison captains twisted the muster oath into permanent corvee service"
+                        }
+                        EdictKind::OpenArchives => {
+                            "Archivists quietly redacted public rolls into fee-gated patronage ledgers"
+                        }
+                    };
+                    ctx.world.civic_edicts[idx].drifted = true;
+                    ctx.world.civic_edicts[idx].drift_note = drift_note.to_string();
+
+                    let rname = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or_else(|| rid.to_string());
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "archives.v1",
+                        EventKind::ArchiveEntryDecayed,
+                        rid,
+                        vec![actor_id],
+                        serde_json::json!({
+                            "kind": "civic_edict_drifted",
+                            "edict_id": edict_id,
+                            "edict_kind": kind.code(),
+                            "name": name,
+                            "clarity": cur_clarity,
+                            "drift_note": drift_note,
+                            "summary": format!(
+                                "Civic edict '{name}' in {rname} drifted (clarity={cur_clarity:.2}): {drift_note}"
+                            ),
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                }
+
+                // Apply gentle, coin-conserving regional modifiers while edict remains intact
+                if !ctx.world.civic_edicts[idx].drifted {
+                    match kind {
+                        EdictKind::FreePort => {
+                            let touching_routes: BTreeSet<RouteId> = ctx
+                                .world
+                                .graph
+                                .routes
+                                .values()
+                                .filter(|r| r.from_region == rid || r.to_region == rid)
+                                .map(|r| r.id)
+                                .collect();
+                            for ((route_id, _res), tariff) in ctx.world.route_tariffs.iter_mut() {
+                                if touching_routes.contains(route_id) && *tariff > 0.0 {
+                                    *tariff = ((*tariff - 0.01).max(0.0) * 100.0).round() / 100.0;
+                                }
+                            }
+                            for est in ctx.world.graph.estates.values_mut() {
+                                if est.region_id == rid && est.estate_kind == EstateKind::WaterGuild
+                                {
+                                    est.loyalty = (est.loyalty + 0.01).min(1.0);
+                                }
+                            }
+                        }
+                        EdictKind::SaltTithe => {
+                            let tax = ctx.world.region_taxes.entry(rid).or_insert(0.15);
+                            if *tax < 0.35 {
+                                *tax = ((*tax + 0.005).min(0.35) * 1000.0).round() / 1000.0;
+                            }
+                        }
+                        EdictKind::GuildPatent => {
+                            let lit = ctx.world.region_literacy.entry(rid).or_insert(0.35);
+                            *lit = (*lit + 0.005).min(0.95);
+                            for est in ctx.world.graph.estates.values_mut() {
+                                if est.region_id == rid
+                                    && matches!(
+                                        est.estate_kind,
+                                        EstateKind::WaterGuild | EstateKind::Scribes
+                                    )
+                                {
+                                    est.loyalty = (est.loyalty + 0.01).min(1.0);
+                                }
+                            }
+                        }
+                        EdictKind::ConscriptionOath => {
+                            for est in ctx.world.graph.estates.values_mut() {
+                                if est.region_id == rid && est.estate_kind == EstateKind::IronLevy {
+                                    est.loyalty = (est.loyalty + 0.01).min(1.0);
+                                }
+                            }
+                            for lv in &mut ctx.world.levies {
+                                if lv.home_region_id == rid
+                                    && lv.status != LevyStatus::Demobilized
+                                {
+                                    lv.morale = lv.morale.saturating_add(1).min(100);
+                                }
+                            }
+                        }
+                        EdictKind::OpenArchives => {
+                            let lit = ctx.world.region_literacy.entry(rid).or_insert(0.35);
+                            *lit = (*lit + 0.01).min(0.95);
+                            for arc in ctx.world.graph.archives.values_mut() {
+                                if arc.region_id == rid {
+                                    for entry in arc.entries.values_mut() {
+                                        entry.clarity = (entry.clarity + 0.03).min(1.0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -684,6 +1001,72 @@ mod tests {
         assert_eq!(
             after_300_events, 0,
             "expected zero ArchiveEntryDecayed floor-spam events after reaching 0.10 clarity"
+        );
+    }
+
+    #[test]
+    fn v40_civic_edict_drifts_when_clarity_drops_below_threshold() {
+        let cfg = LegendsConfig::default();
+        let (mut w, b) = LegendsGenerator::generate("v40_civic_edict_drift_test", 94003, &cfg);
+
+        let aid = w
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = w
+            .graph
+            .actor_capital_region(aid)
+            .expect("expected capital region");
+
+        // Ensure scribes & archive upkeep are weak so edict clarity erodes
+        w.region_literacy.insert(rid, 0.25);
+        for est in w.graph.estates.values_mut() {
+            if est.region_id == rid && est.estate_kind == EstateKind::Scribes {
+                est.loyalty = 0.25;
+                est.unrest = 0.60;
+            }
+        }
+
+        let mut engine = SimEngine::new(w, b, vec![Box::new(ArchivesV1::default())]);
+
+        let mut params = BTreeMap::new();
+        params.insert("name".into(), FieldValue::Text("Salt Wharf Charter".into()));
+        params.insert("region".into(), FieldValue::Entity(rid));
+        params.insert("kind".into(), FieldValue::Text("guild_patent".into()));
+        engine.submit_order(aid, "enact_edict", params);
+        engine.step_n(1);
+
+        assert_eq!(engine.world.civic_edicts.len(), 1);
+        assert!(!engine.world.civic_edicts[0].drifted);
+        assert!((engine.world.civic_edicts[0].clarity - 1.0).abs() < 1e-6);
+
+        // Step across 6 x 24-tick cycles (144 ticks): clarity drops 1.0 -> 0.52 (< 0.55) and drifts
+        engine.step_n(144);
+        let edict = &engine.world.civic_edicts[0];
+        assert!(
+            edict.clarity < 0.55,
+            "expected edict clarity < 0.55 after neglected upkeep, got {}",
+            edict.clarity
+        );
+        assert!(
+            edict.drifted,
+            "expected edict to mark drifted = true below 0.55 clarity"
+        );
+        assert!(
+            !edict.drift_note.is_empty(),
+            "expected historical drift_note populated on edict drift"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ArchiveEntryDecayed
+                    && e.primary_entity == rid
+                    && e.chronicle_tier == ChronicleTier::Notable
+                    && e.payload["kind"] == "civic_edict_drifted"
+            }),
+            "expected Notable civic_edict_drifted event"
         );
     }
 }

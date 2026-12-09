@@ -1,4 +1,4 @@
-use crate::ids::ActorId;
+use crate::ids::{ActorId, RegionId};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -154,4 +154,119 @@ pub struct CliodynamicsState {
     pub secular_phase: SecularPhase,
     #[serde(default)]
     pub last_reform_tick: u64,
+}
+
+/// Phase 4 (A4): Chartered House of Exchange holding conserved citizen deposits and advancing
+/// working-capital credit to sovereign treasuries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExchangeHouse {
+    pub region_id: RegionId,
+    pub owner_actor: ActorId,
+    pub founded_tick: u64,
+    pub reserve_coin: f64,
+    pub deposits_coin: f64,
+    pub loans_outstanding: f64,
+    pub interest_rate: f64,
+    #[serde(default)]
+    pub run_active: bool,
+    #[serde(default)]
+    pub last_run_tick: u64,
+}
+
+/// Phase 4 (A5): Physical River Sluice Dam controlling upstream retention and downstream flow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiverDam {
+    pub region_id: RegionId,
+    pub owner_actor: ActorId,
+    pub built_tick: u64,
+    pub integrity: f64,
+    pub upstream_bonus: f64,
+    pub downstream_cut: f64,
+}
+
+/// Phase 4 (A5): Category of a mutable regional Civic Edict.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, Default,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EdictKind {
+    #[default]
+    FreePort,
+    SaltTithe,
+    GuildPatent,
+    ConscriptionOath,
+    OpenArchives,
+}
+
+impl EdictKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            EdictKind::FreePort => "free_port",
+            EdictKind::SaltTithe => "salt_tithe",
+            EdictKind::GuildPatent => "guild_patent",
+            EdictKind::ConscriptionOath => "conscription_oath",
+            EdictKind::OpenArchives => "open_archives",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EdictKind::FreePort => "Free Port",
+            EdictKind::SaltTithe => "Salt Tithe",
+            EdictKind::GuildPatent => "Guild Patent",
+            EdictKind::ConscriptionOath => "Conscription Oath",
+            EdictKind::OpenArchives => "Open Archives",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "free_port" | "freeport" | "port" => Some(EdictKind::FreePort),
+            "salt_tithe" | "salttithe" | "tithe" => Some(EdictKind::SaltTithe),
+            "guild_patent" | "guildpatent" | "patent" | "guild" => Some(EdictKind::GuildPatent),
+            "conscription_oath" | "conscriptionoath" | "conscription" | "oath" => {
+                Some(EdictKind::ConscriptionOath)
+            }
+            "open_archives" | "openarchives" | "archives" => Some(EdictKind::OpenArchives),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for EdictKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+/// Phase 4 (A5): Inscribed regional Civic Edict whose wording can drift when archive upkeep lapses.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CivicEdict {
+    pub id: u32,
+    pub name: String,
+    pub region_id: RegionId,
+    pub actor_id: ActorId,
+    pub kind: EdictKind,
+    pub enacted_tick: u64,
+    pub clarity: f64,
+    #[serde(default)]
+    pub drifted: bool,
+    #[serde(default)]
+    pub drift_note: String,
+}
+
+/// Phase 4 (A2): Domestic institutional petition delivered to a sovereign actor from an internal faction.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DomesticPetition {
+    pub id: u32,
+    pub tick: u64,
+    pub region_id: RegionId,
+    pub target_actor_id: ActorId,
+    pub faction_role: String,
+    pub author_name: String,
+    pub title: String,
+    pub demand_kind: String,
+    pub body: String,
+    #[serde(default)]
+    pub acknowledged: bool,
 }

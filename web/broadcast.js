@@ -276,6 +276,24 @@ const state = {
   epistemicLensData: null,
   causalModalOpen: false,
   causalChainData: null,
+
+  // Phase 4 (v4.0): Broadcast Director 2.0 (Instant Replay, Adopted Citizen, Voice)
+  replayActive: false,
+  replayLoading: false,
+  replayBuffer: [], // rolling last 20 live { tick, world, overview } frames
+  replayFrames: [],
+  replayIndex: 0,
+  replayTimer: null,
+  replayLiveBackup: null,
+
+  adoptedCitizen: null, // persisted { id, name, region_id, role, region_name }
+  adoptedLastPerson: null,
+  adoptedDiary: [],     // recent tracked life events
+  activeSpotlightCitizen: null, // { person, regionId, regionName }
+
+  voiceEnabled: false,
+  voiceQueueCount: 0,
+  seenDispatchKeys: new Set(),
 };
 
 function parseActivityMind(act) {
@@ -1346,6 +1364,7 @@ class BroadcastStage3D {
       this.splitView.rightTarget.copy(this.splitView.rightGoal);
     }
     this.splitView.active = true;
+    document.body.classList.add("split-active");
     const chrome = $("split-viewport-chrome");
     if (chrome) chrome.classList.add("active");
     const lTag = $("split-cam-left-tag");
@@ -1356,6 +1375,7 @@ class BroadcastStage3D {
 
   clearSplitView() {
     this.splitView.active = false;
+    document.body.classList.remove("split-active");
     $("split-viewport-chrome")?.classList.remove("active");
   }
 
@@ -1605,30 +1625,68 @@ class BroadcastStage3D {
     return new THREE.Mesh(geo, mat);
   }
 
-  // Build 3D Draped Roads & Bridges from overview.corridors
+  // Build 3D Draped Roads, Canals, Rails & Bridges from overview.corridors (Phase 4 Tiered Geometry 0..4)
   rebuildRoadsAndBridges(ov) {
     this._clearGroup(this.roadGroup);
     if (!ov || !Array.isArray(ov.corridors)) return;
 
-    const roadMat = new THREE.LineBasicMaterial({
-      color: 0xd4b986,
-      transparent: true,
-      opacity: 0.78,
-    });
-    const bridgeMat = new THREE.MeshStandardMaterial({
-      color: 0x9c764c,
-      roughness: 0.85,
-    });
+    const parseTier = (cor) => {
+      const raw = cor?.tier ?? cor?.transport_tier ?? 0;
+      if (typeof raw === "number" && Number.isFinite(raw)) return clamp(Math.round(raw), 0, 4);
+      const s = String(raw || "").toLowerCase();
+      if (s.includes("electr")) return 4;
+      if (s.includes("rail") || s.includes("steam")) return 3;
+      if (s.includes("canal") || s.includes("barge")) return 2;
+      if (s.includes("cobble") || s.includes("stone")) return 1;
+      return 0;
+    };
+
+    const TIER_STYLES = {
+      0: { main: 0xc99f68, opacity: 0.74, bridge: 0x8d6741, twin: false, glow: null, lift: 0.16 }, // Dirt Track: warm ochre
+      1: { main: 0xb6c1cc, opacity: 0.86, bridge: 0x7d8794, twin: false, glow: 0x8b96a3, lift: 0.18 }, // Cobble Road: crisp slate-stone
+      2: { main: 0x3b9ece, opacity: 0.90, bridge: 0x4580a3, twin: true, offset: 0.17, glow: 0x9be7ff, lift: 0.19 }, // Canal Barge: shimmering slate-blue
+      3: { main: 0xd5dee8, opacity: 0.94, bridge: 0x525d6b, twin: true, offset: 0.18, glow: 0xe68b44, lift: 0.21 }, // Steam Rail: forged iron-steel twin rail glow
+      4: { main: 0x6cfaff, opacity: 0.96, bridge: 0x38bdf8, twin: true, offset: 0.20, glow: 0xd8fdff, lift: 0.23 }, // Electric Freight: luminous electric-cyan
+    };
+
     const bridgeGeo = new THREE.BoxGeometry(0.95, 0.24, 0.95);
+    const nodeGeo = new THREE.SphereGeometry(0.16, 6, 6);
+
+    const buildParallelOffsets = (pts, offsetAmt, yBias = 0) => {
+      const leftPts = [];
+      const rightPts = [];
+      for (let i = 0; i < pts.length; i++) {
+        const cur = pts[i];
+        const prev = pts[Math.max(0, i - 1)];
+        const next = pts[Math.min(pts.length - 1, i + 1)];
+        let dx = next.x - prev.x;
+        let dz = next.z - prev.z;
+        const len = Math.hypot(dx, dz) || 1;
+        // Perpendicular in XZ plane
+        const nx = -dz / len;
+        const nz = dx / len;
+        leftPts.push(new THREE.Vector3(cur.x + nx * offsetAmt, cur.y + yBias, cur.z + nz * offsetAmt));
+        rightPts.push(new THREE.Vector3(cur.x - nx * offsetAmt, cur.y + yBias, cur.z - nz * offsetAmt));
+      }
+      return [leftPts, rightPts];
+    };
 
     for (const cor of ov.corridors) {
       const pts = cor.points;
       if (!Array.isArray(pts) || pts.length < 2) continue;
+      const tier = parseTier(cor);
+      const sty = TIER_STYLES[tier] || TIER_STYLES[0];
+      const bridgeMat = new THREE.MeshStandardMaterial({
+        color: sty.bridge,
+        roughness: tier >= 3 ? 0.42 : 0.85,
+        metalness: tier >= 3 ? 0.55 : 0.08,
+      });
+
       const linePts = [];
       for (const [tx, ty] of pts) {
         const [wx, wz] = this.tileToWorld(tx, ty);
         const isRiver = this.sampleBiome(tx, ty) === 0;
-        const wy = isRiver ? WATER_LEVEL + 0.34 : this.sampleHeight(tx, ty) + 0.18;
+        const wy = isRiver ? WATER_LEVEL + 0.34 : this.sampleHeight(tx, ty) + sty.lift;
         linePts.push(new THREE.Vector3(wx, wy, wz));
 
         if (isRiver) {
@@ -1638,9 +1696,58 @@ class BroadcastStage3D {
           this.roadGroup.add(b);
         }
       }
-      const lineGeo = new THREE.BufferGeometry().setFromPoints(linePts);
-      this.roadGroup.add(new THREE.Line(lineGeo, roadMat));
+
+      const mainMat = new THREE.LineBasicMaterial({
+        color: sty.main,
+        transparent: true,
+        opacity: sty.opacity,
+      });
+
+      if (sty.twin) {
+        const [leftPts, rightPts] = buildParallelOffsets(linePts, sty.offset || 0.18, 0.02);
+        this.roadGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(leftPts), mainMat));
+        this.roadGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(rightPts), mainMat.clone()));
+        if (sty.glow) {
+          const glowMat = new THREE.LineBasicMaterial({
+            color: sty.glow,
+            transparent: true,
+            opacity: tier === 4 ? 0.72 : 0.52,
+          });
+          this.roadGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), glowMat));
+        }
+        if (tier === 4) {
+          // Luminous electric freight pylons/beacons at intervals along line
+          const beaconMat = new THREE.MeshBasicMaterial({ color: 0x6cfaff, transparent: true, opacity: 0.88 });
+          for (let i = 2; i < linePts.length - 1; i += 4) {
+            const p = linePts[i];
+            const beacon = new THREE.Mesh(nodeGeo, beaconMat);
+            beacon.position.set(p.x, p.y + 0.22, p.z);
+            this.roadGroup.add(beacon);
+          }
+        }
+      } else {
+        this.roadGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(linePts), mainMat));
+        if (tier === 1 && sty.glow) {
+          // Subtle parallel stone curb accent for Cobble Road
+          const [leftPts] = buildParallelOffsets(linePts, 0.11, -0.01);
+          const curbMat = new THREE.LineBasicMaterial({ color: sty.glow, transparent: true, opacity: 0.45 });
+          this.roadGroup.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(leftPts), curbMat));
+        }
+      }
     }
+  }
+
+  // Synchronize entire 3D stage to a given world + overview snapshot (used by both Live and Instant Replay)
+  sync(frameWorld, frameOverview = null, conflictData = null, techData = null) {
+    const ov = frameOverview || state.overview;
+    const w = frameWorld || state.world;
+    if (!ov) return;
+    this.rebuildTerrain(ov);
+    this.rebuildRoadsAndBridges(ov);
+    this.rebuildTerritoryBorders(ov);
+    this.rebuildPowerGrids(ov, techData || state.tech);
+    this.rebuildStaticSprites(ov, conflictData || state.conflict);
+    this.syncMovingEntities(ov, w);
   }
 
   // Build crisp glowing Faction Territory Border Rings draped on the 3D terrain
@@ -2637,6 +2744,8 @@ class CameraDirector {
     if (ev.sfx === "war") audio.playWarHorn();
     else if (ev.sfx === "tech") audio.playTechGong();
     else audio.playBreakingStinger();
+
+    speakPlayByPlay(`${ev.tag || "Breaking"}: ${ev.title}`);
   }
 
   _findThinkingActor() {
@@ -2752,6 +2861,11 @@ class CameraDirector {
     });
 
     const person = ranked[Math.floor(Math.random() * Math.min(4, ranked.length))];
+    state.activeSpotlightCitizen = {
+      person,
+      regionId: normId(chosen.region_id),
+      regionName: town.region_name || chosen.name,
+    };
     renderCitizenSpotlightCard(person, chosen, town);
     $("citizen-spotlight")?.classList.add("visible");
 
@@ -3556,6 +3670,17 @@ function updateProjectedOverlays(nowMs) {
       .filter((g) => g.brownout === true || (g.generated_watts > 0 && g.consumed_watts > g.generated_watts))
       .map((g) => normId(g.region_id))
   );
+  const exchangeHouses = Array.isArray(state.world?.exchange_houses)
+    ? state.world.exchange_houses
+    : Array.isArray(state.economy?.exchange_houses)
+    ? state.economy.exchange_houses
+    : [];
+  const bankRunRegions = new Set(
+    exchangeHouses
+      .filter((h) => h && (h.run_active === true || h.bank_run === true || String(h.status || "").toLowerCase().includes("run")))
+      .map((h) => normId(h.region_id))
+      .filter(Boolean)
+  );
 
   const html = [];
   const W = window.innerWidth;
@@ -3605,6 +3730,7 @@ function updateProjectedOverlays(nowMs) {
     const isCap = !isAbandoned && Boolean(s.is_capital || (cap && normId(cap.region_id) === rid));
     const isSiege = siegeRegions.has(rid);
     const isBrown = brownoutRegions.has(rid);
+    const isBankRun = bankRunRegions.has(rid);
 
     const [wx, wz] = stage.tileToWorld(s.x, s.y);
     const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(s.x, s.y)) + (isCap ? 3.8 : 2.9);
@@ -3624,6 +3750,7 @@ function updateProjectedOverlays(nowMs) {
       isCap ? "capital" : "",
       isAbandoned ? "ruin" : "",
       isSiege ? "siege" : "",
+      isBankRun ? "bank-run" : "",
     ].filter(Boolean).join(" ");
 
     const badge = isSiege
@@ -3635,6 +3762,7 @@ function updateProjectedOverlays(nowMs) {
           : sickCnt > 0
             ? `<span class="map-city-badge brownout">☣${sickCnt}</span>`
             : `<span class="map-city-pop">${s.pop_total || 0}</span>`;
+    const bankRunPill = isBankRun ? `<span class="map-city-badge bank-run">⚠ BANK RUN</span>` : "";
 
     const vitalityBar = !isAbandoned
       ? `<span class="map-city-vitality"><span class="vfill ${moodTone}" style="width:${moodPct}%"></span></span>`
@@ -3645,7 +3773,7 @@ function updateProjectedOverlays(nowMs) {
         <div class="map-city-row">
           ${!isAbandoned ? `<img class="map-city-crest" src="${esc(her.crestDataUrl)}" alt="" />` : ""}
           <span>${esc(s.name)}</span>
-          ${badge}
+          ${badge}${bankRunPill}
         </div>
         ${vitalityBar}
       </div>
@@ -4311,8 +4439,9 @@ function updateLiveHeader() {
   const paused = Boolean(state.world.paused);
 
   const badge = $("live-badge");
-  if (badge) badge.classList.toggle("paused", paused);
-  $("live-status-text").textContent = `${paused ? "PAUSED" : "LIVE"} · T${tick} · ${seasonLabel} · ${dl.icon} ${dl.label}`;
+  if (badge) badge.classList.toggle("paused", paused && !state.replayActive);
+  const modePrefix = state.replayActive ? "REPLAY" : paused ? "PAUSED" : "LIVE";
+  $("live-status-text").textContent = `${modePrefix} · T${tick} · ${seasonLabel} · ${dl.icon} ${dl.label}`;
 
   stage.setSeason(seasonKey);
   audio.setSeason(seasonKey);
@@ -4320,6 +4449,7 @@ function updateLiveHeader() {
 
 async function refreshAll(force = false) {
   const now = performance.now();
+  if (state.replayActive) return;
   if (state.refreshInFlight) return;
   if (!force && now - state.lastFullFetchMs < 900) return;
 
@@ -4335,15 +4465,31 @@ async function refreshAll(force = false) {
       apiGet("/v1/spectator/chronicles?limit=16").catch(() => ({ dispatches: [] })),
     ]);
 
+    // Guard again in case Instant Replay was started while fetches were in flight
+    if (state.replayActive) return;
+
     state.world = world;
     state.overview = overview;
+    recordReplayBufferFrame(world, overview);
     if (economy) state.economy = economy;
     if (tech) state.tech = tech;
     if (conflict) state.conflict = conflict;
     if (Array.isArray(thoughts)) {
       state.thoughts = thoughts.slice().sort((a, b) => (b.tick || 0) - (a.tick || 0) || (b.id || 0) - (a.id || 0));
     }
-    if (chronicles && Array.isArray(chronicles.dispatches)) state.dispatches = chronicles.dispatches;
+    if (chronicles && Array.isArray(chronicles.dispatches)) {
+      const hadSeed = state.seenDispatchKeys.size > 0 || state.initializedEvents;
+      for (const d of chronicles.dispatches) {
+        const dKey = dispatchKeyOf(d);
+        if (!state.seenDispatchKeys.has(dKey)) {
+          state.seenDispatchKeys.add(dKey);
+          if (hadSeed && d?.headline) {
+            speakPlayByPlay(`Chronicler dispatch: ${d.headline}`);
+          }
+        }
+      }
+      state.dispatches = chronicles.dispatches;
+    }
 
     state.lastFullFetchMs = performance.now();
     state.lastTickFetched = world.tick ?? -1;
@@ -4352,25 +4498,26 @@ async function refreshAll(force = false) {
     updateLiveHeader();
 
     // Update 3D diorama
-    stage.rebuildTerrain(overview);
-    stage.rebuildRoadsAndBridges(overview);
-    stage.rebuildTerritoryBorders(overview);
-    stage.rebuildPowerGrids(overview, state.tech);
-    stage.rebuildStaticSprites(overview, state.conflict);
-    stage.syncMovingEntities(overview, world);
+    stage.sync(world, overview, state.conflict, state.tech);
 
-    // Prefetch town workplaces & living citizens for up to 6 active settlements (cached 15s)
+    // Prefetch town workplaces & living citizens for up to 6 active settlements + adopted citizen's town (cached 15s)
     const activeTowns = (overview.settlements || [])
       .filter((s) => !s.abandoned && (s.pop_total || 0) > 0)
       .sort((a, b) => (b.controller_actor ? 1 : 0) - (a.controller_actor ? 1 : 0) || (b.pop_total || 0) - (a.pop_total || 0))
       .slice(0, 6);
-    await Promise.all(activeTowns.map((s) => fetchTownDetail(normId(s.region_id))));
+    const townIdsToFetch = new Set(activeTowns.map((s) => normId(s.region_id)));
+    if (state.adoptedCitizen?.region_id != null) {
+      townIdsToFetch.add(normId(state.adoptedCitizen.region_id));
+    }
+    await Promise.all(Array.from(townIdsToFetch).map((rid) => fetchTownDetail(rid)));
+    if (state.replayActive) return;
+
     const townDetailMap = new Map();
     for (const [k, v] of state.townCache.entries()) {
       if (v && v.data) townDetailMap.set(k, v.data);
     }
 
-    // Update Show-Don't-Tell Living World Layer (instanced biome foliage, multi-building town sprawls, walking citizens, herds, AI halos)
+    // Update Show-Don't-Tell Living World Layer (instanced biome foliage, multi-building town sprawls, 3D river dams, walking citizens, herds, AI halos)
     livingLayer.rebuildEnvironmentProps(overview);
     livingLayer.rebuildTownSprawls(
       overview,
@@ -4380,6 +4527,7 @@ async function refreshAll(force = false) {
       (actorOrId, fallback, name) => getFactionHeraldry(state.actorMap.get(normId(actorOrId)) || actorOrId, fallback, name),
       normId
     );
+    livingLayer.rebuildRiverDams(overview, world, normId);
     livingLayer.syncLivingActors(
       overview,
       townDetailMap,
@@ -4401,6 +4549,7 @@ async function refreshAll(force = false) {
     renderLiveEventFeed();
     renderChyron();
     renderLiveBeatsBar();
+    refreshAdoptedCitizenState();
     if (state.mindsOpen) renderLiveMindsDrawer();
     if (state.inspectedEntity) renderEntityInspector(state.inspectedEntity);
     if (state.epistemicLensActorId != null) {
@@ -4642,6 +4791,48 @@ function renderEntityInspector(item) {
     const stockOf = (code) => quotes.find((q) => q.code === code)?.stock ?? "—";
     kindEl.textContent = s.abandoned ? "RUIN" : "CITY";
     titleEl.textContent = `${s.name} (${s.controller_name || "Independent"})`;
+
+    // Notable living citizens mini-list with clickable [📌 Adopt] buttons
+    const rawPeople = Array.isArray(town?.people)
+      ? town.people
+      : Array.isArray(town?.citizens)
+      ? town.citizens
+      : [];
+    const notable = pickNotableCitizens(rawPeople, 3);
+    let citizensHtml = "";
+    if (!s.abandoned) {
+      if (!town) {
+        citizensHtml = `<div class="ei-citizens-wrap"><div class="ei-citizens-head">NOTABLE CITIZENS</div><div class="ei-citizen-sub">Loading town roster…</div></div>`;
+        fetchTownDetail(item.id).then((loaded) => {
+          if (loaded && state.inspectedEntity?.kind === "settlement" && state.inspectedEntity.id === item.id) {
+            renderEntityInspector(state.inspectedEntity);
+          }
+        });
+      } else if (notable.length > 0) {
+        const adoptedId = state.adoptedCitizen ? String(state.adoptedCitizen.id) : null;
+        citizensHtml = `
+          <div class="ei-citizens-wrap">
+            <div class="ei-citizens-head">NOTABLE CITIZENS · CLICK TO TRACK</div>
+            ${notable
+              .map((p, idx) => {
+                const isPinned = adoptedId != null && String(p.id) === adoptedId;
+                const roleStr = [p.emergent_title || p.role || "Citizen", p.workplace_name].filter(Boolean).join(" · ");
+                return `
+                  <div class="ei-citizen-row">
+                    <div class="ei-citizen-info">
+                      <div class="ei-citizen-name">${esc(p.name || `Citizen #${p.id}`)}</div>
+                      <div class="ei-citizen-sub">${esc(roleStr)} · ☺${Math.round(p.mood ?? 0)}</div>
+                    </div>
+                    <button type="button" class="ei-adopt-btn ${isPinned ? "adopted" : ""}" data-adopt-idx="${idx}">${isPinned ? "✓ Adopted" : "📌 Adopt"}</button>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `;
+      }
+    }
+
     bodyEl.innerHTML = `
       <div class="ei-kv-grid">
         <div class="ei-kv">Pop: <strong>${s.pop_total || 0}</strong></div>
@@ -4651,7 +4842,17 @@ function renderEntityInspector(item) {
         <div class="ei-kv">Bread/Grain: <strong>${stockOf("bread")} / ${stockOf("grain")}</strong></div>
         <div class="ei-kv">Iron/Tools: <strong>${stockOf("iron_ingot")} / ${stockOf("tools")}</strong></div>
       </div>
+      ${citizensHtml}
     `;
+    bodyEl.querySelectorAll(".ei-adopt-btn[data-adopt-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = notable[Number(btn.dataset.adoptIdx)];
+        if (p) {
+          adoptCitizen(p, item.id, town?.region_name || s.name);
+          renderEntityInspector(item);
+        }
+      });
+    });
     actEl.innerHTML = `
       <button type="button" class="minds-ctrl-btn" id="ei-btn-lock">📍 Focus Camera</button>
       ${s.controller_actor ? `<button type="button" class="minds-ctrl-btn" id="ei-btn-mind">🧠 View Live Mind</button>` : ""}
@@ -4922,6 +5123,13 @@ function connectWebSocket() {
         }
       } else if (msg.type === "chronicle_dispatch" && msg.dispatch) {
         state.dispatches.unshift(msg.dispatch);
+        const dKey = dispatchKeyOf(msg.dispatch);
+        if (!state.seenDispatchKeys.has(dKey)) {
+          state.seenDispatchKeys.add(dKey);
+          if (msg.dispatch.headline) {
+            speakPlayByPlay(`Chronicler dispatch: ${msg.dispatch.headline}`);
+          }
+        }
         renderChyron();
       } else if (msg.type === "auto_paused" || msg.type === "auto_resumed") {
         refreshAll(true);
@@ -5527,6 +5735,596 @@ async function openCausalModal(seed) {
 }
 
 // ---------------------------------------------------------------------------
+// 9D. Phase 4 (v4.0): Broadcast Director 2.0 (Instant Replay, Adopt Citizen, Voice)
+// ---------------------------------------------------------------------------
+const ADOPTED_STORAGE_KEY = "silt_adopted_citizen";
+
+function dispatchKeyOf(d) {
+  if (!d) return "";
+  return `${d.id ?? ""}:${d.to_tick ?? d.tick_to ?? d.from_tick ?? ""}:${String(d.headline || "").slice(0, 48)}`;
+}
+
+// --- [🎙 VOICE] Optional Web Speech API Chronicler Play-by-Play ---
+function updateVoiceButton() {
+  const btn = $("btn-voice");
+  if (!btn) return;
+  btn.classList.toggle("voice-on", state.voiceEnabled);
+  btn.classList.toggle("active", state.voiceEnabled);
+  btn.textContent = state.voiceEnabled ? "🎙 VOICE: ON" : "🎙 VOICE";
+}
+
+function toggleVoice(forceVal = null) {
+  const next = forceVal != null ? Boolean(forceVal) : !state.voiceEnabled;
+  state.voiceEnabled = next;
+  if (!next) {
+    try {
+      if (typeof window !== "undefined" && window.speechSynthesis && typeof window.speechSynthesis.cancel === "function") {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // Safe no-op in headless or restricted browsers
+    }
+    state.voiceQueueCount = 0;
+  }
+  updateVoiceButton();
+  return state.voiceEnabled;
+}
+
+function speakPlayByPlay(rawText) {
+  if (!state.voiceEnabled) return false;
+  if (typeof window === "undefined" || !("speechSynthesis" in window) || typeof SpeechSynthesisUtterance === "undefined") {
+    return false;
+  }
+  const clean = String(rawText || "")
+    .replace(/[\u{1F300}-\u{1FAFF}\u2600-\u27BF]/gu, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!clean) return false;
+
+  try {
+    const synth = window.speechSynthesis;
+    if (!synth || typeof synth.speak !== "function") return false;
+    if (state.voiceQueueCount > 2) {
+      synth.cancel();
+      state.voiceQueueCount = 0;
+    }
+    const utter = new SpeechSynthesisUtterance(shortText(clean, 175));
+    utter.rate = 0.97;
+    utter.pitch = 0.95;
+    state.voiceQueueCount += 1;
+    const dec = () => {
+      state.voiceQueueCount = Math.max(0, state.voiceQueueCount - 1);
+    };
+    utter.onend = dec;
+    utter.onerror = dec;
+    synth.speak(utter);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// --- [⏪ REPLAY] 60-Tick Instant Highlight Replay ---
+function recordReplayBufferFrame(world, overview) {
+  if (!world || !overview) return;
+  const tick = Number(world.tick ?? overview.tick ?? 0);
+  const last = state.replayBuffer[state.replayBuffer.length - 1];
+  if (last && last.tick === tick) {
+    last.world = world;
+    last.overview = overview;
+    return;
+  }
+  state.replayBuffer.push({ tick, world, overview });
+  while (state.replayBuffer.length > 20) {
+    state.replayBuffer.shift();
+  }
+}
+
+function updateReplayUi(text = "") {
+  const banner = $("replay-banner");
+  const txtEl = $("replay-banner-text");
+  const btn = $("btn-replay");
+  document.body.classList.toggle("replay-active", state.replayActive);
+  if (btn) {
+    btn.classList.toggle("replay-on", state.replayActive);
+    btn.classList.toggle("active", state.replayActive);
+    btn.textContent = state.replayActive ? "⏹ REPLAY" : "⏪ REPLAY";
+  }
+  if (banner) {
+    banner.classList.toggle("hidden", !state.replayActive);
+  }
+  if (txtEl && text) {
+    txtEl.textContent = text;
+  }
+}
+
+function selectReplayTicks(allTicks, currentTick) {
+  const uniq = Array.from(
+    new Set(
+      (Array.isArray(allTicks) ? allTicks : [])
+        .map((t) => Number(t))
+        .filter((t) => Number.isFinite(t) && (currentTick == null || t <= currentTick))
+    )
+  ).sort((a, b) => a - b);
+  if (uniq.length === 0) return [];
+
+  // Prefer ticks within the last ~80 ticks; fall back to the most recent 12 available snapshots
+  const anchor = currentTick != null ? Number(currentTick) : uniq[uniq.length - 1];
+  const recentWindow = uniq.filter((t) => anchor - t <= 80);
+  const pool = recentWindow.length >= 6 ? recentWindow : uniq.slice(-12);
+
+  if (pool.length <= 10) return pool;
+  const out = [];
+  const targetCount = 10;
+  for (let i = 0; i < targetCount; i++) {
+    const idx = Math.round((i / (targetCount - 1)) * (pool.length - 1));
+    const tk = pool[idx];
+    if (!out.includes(tk)) out.push(tk);
+  }
+  return out;
+}
+
+function applyReplayFrame(frame, idx, total) {
+  if (!frame || !frame.world) return;
+  const frameWorld = frame.world;
+  const frameOverview = frame.overview || state.replayLiveBackup?.overview || state.overview;
+  state.world = frameWorld;
+  if (frameOverview) state.overview = frameOverview;
+
+  indexWorldAndOverview();
+  updateLiveHeader();
+  if (frameOverview) {
+    stage.sync(frameWorld, frameOverview, state.conflict, state.tech);
+    const townDetailMap = new Map();
+    for (const [k, v] of state.townCache.entries()) {
+      if (v && v.data) townDetailMap.set(k, v.data);
+    }
+    livingLayer.rebuildTownSprawls(
+      frameOverview,
+      townDetailMap,
+      state.economy,
+      frameWorld,
+      (actorOrId, fallback, name) => getFactionHeraldry(state.actorMap.get(normId(actorOrId)) || actorOrId, fallback, name),
+      normId
+    );
+    livingLayer.rebuildRiverDams(frameOverview, frameWorld, normId);
+    livingLayer.syncLivingActors(
+      frameOverview,
+      townDetailMap,
+      frameWorld,
+      (actorOrId, fallback, name) => getFactionHeraldry(state.actorMap.get(normId(actorOrId)) || actorOrId, fallback, name),
+      normId
+    );
+    updatePipTerrainCache(frameOverview);
+  }
+  renderLeaderboard();
+  renderWarScorebug();
+  renderLiveEventFeed();
+  renderChyron();
+
+  const tk = frameWorld.tick ?? frame.tick ?? 0;
+  updateReplayUi(`⏪ INSTANT REPLAY · T${tk} (${idx + 1}/${total})`);
+}
+
+function stopInstantReplay(triggerLiveRefresh = true) {
+  if (state.replayTimer) {
+    clearTimeout(state.replayTimer);
+    state.replayTimer = null;
+  }
+  const wasActive = state.replayActive;
+  state.replayActive = false;
+  state.replayLoading = false;
+  state.replayFrames = [];
+  state.replayIndex = 0;
+
+  if (state.replayLiveBackup) {
+    if (state.replayLiveBackup.world) state.world = state.replayLiveBackup.world;
+    if (state.replayLiveBackup.overview) state.overview = state.replayLiveBackup.overview;
+    state.replayLiveBackup = null;
+  }
+
+  updateReplayUi("");
+  if (wasActive) {
+    indexWorldAndOverview();
+    updateLiveHeader();
+    if (state.world && state.overview) {
+      stage.sync(state.world, state.overview, state.conflict, state.tech);
+      livingLayer.rebuildRiverDams(state.overview, state.world, normId);
+      updatePipTerrainCache(state.overview);
+    }
+    renderLeaderboard();
+    renderWarScorebug();
+    renderLiveEventFeed();
+    renderChyron();
+    if (triggerLiveRefresh) {
+      refreshAll(true);
+    }
+  }
+}
+
+async function startInstantReplay() {
+  if (state.replayActive) {
+    stopInstantReplay(true);
+    return;
+  }
+  state.replayActive = true;
+  state.replayLoading = true;
+  state.replayLiveBackup = {
+    world: state.world,
+    overview: state.overview,
+  };
+  director._hideAllModeCards();
+  updateReplayUi("⏪ INSTANT REPLAY · FETCHING SNAPSHOTS…");
+
+  let frames = [];
+  try {
+    const snapResp = await apiGet("/v1/spectator/snapshots").catch(() => null);
+    const chosenTicks = selectReplayTicks(snapResp?.ticks, snapResp?.current_tick ?? state.world?.tick);
+    if (chosenTicks.length >= 2) {
+      const fetched = await Promise.all(
+        chosenTicks.map(async (tk) => {
+          const [w, ov] = await Promise.all([
+            apiGet(`/v1/spectator/world?tick=${encodeURIComponent(tk)}`).catch(() => null),
+            apiGet(`/v1/spectator/worldmap/overview?tick=${encodeURIComponent(tk)}`).catch(() => null),
+          ]);
+          if (!w) return null;
+          return { tick: w.tick ?? tk, world: w, overview: ov };
+        })
+      );
+      frames = fetched.filter(Boolean);
+    }
+  } catch {
+    frames = [];
+  }
+
+  // If user cancelled while loading, bail cleanly
+  if (!state.replayActive) return;
+
+  // Gracefully fall back to rolling in-memory buffer if fewer than 2 historical snapshots loaded
+  if (frames.length < 2 && state.replayBuffer.length >= 1) {
+    frames = state.replayBuffer.slice(-12);
+  }
+  if (frames.length === 0 && state.replayLiveBackup?.world) {
+    frames = [
+      {
+        tick: state.replayLiveBackup.world.tick ?? 0,
+        world: state.replayLiveBackup.world,
+        overview: state.replayLiveBackup.overview,
+      },
+    ];
+  }
+
+  state.replayLoading = false;
+  if (frames.length === 0) {
+    stopInstantReplay(false);
+    return;
+  }
+
+  state.replayFrames = frames;
+  state.replayIndex = 0;
+
+  const stepNext = () => {
+    if (!state.replayActive) return;
+    if (state.replayIndex >= state.replayFrames.length) {
+      stopInstantReplay(true);
+      return;
+    }
+    const idx = state.replayIndex;
+    const frame = state.replayFrames[idx];
+    state.replayIndex += 1;
+    try {
+      applyReplayFrame(frame, idx, state.replayFrames.length);
+    } catch (err) {
+      console.warn("[broadcast] replay frame error:", err);
+    }
+    state.replayTimer = setTimeout(stepNext, 1000);
+  };
+
+  stepNext();
+}
+
+// --- [📌 ADOPT CITIZEN] Persistent Villager Tracker ---
+function pickNotableCitizens(peopleList, maxCount = 3) {
+  if (!Array.isArray(peopleList) || peopleList.length === 0) return [];
+  const living = peopleList.filter((p) => p && p.alive !== false);
+  const pool = living.length > 0 ? living : peopleList;
+  return pool
+    .slice()
+    .sort((a, b) => {
+      const score = (p) => {
+        let sc = (p.journal?.length || 0) * 8 + (p.skill || 0) * 1.5 + (p.skills?.length || 0) * 5;
+        const t = `${p.emergent_title || ""} ${p.role || ""}`.toLowerCase();
+        if (t.includes("master") || t.includes("inventor") || t.includes("sage") || t.includes("smith") || t.includes("guild")) sc += 28;
+        if (t.includes("healer") || t.includes("builder") || t.includes("scribe") || t.includes("alchem")) sc += 14;
+        return sc;
+      };
+      return score(b) - score(a);
+    })
+    .slice(0, maxCount);
+}
+
+function loadAdoptedCitizen() {
+  try {
+    const raw = localStorage.getItem(ADOPTED_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (parsed && parsed.id != null && parsed.region_id != null) {
+      state.adoptedCitizen = {
+        id: parsed.id,
+        name: String(parsed.name || `Citizen #${parsed.id}`),
+        region_id: normId(parsed.region_id),
+        role: String(parsed.role || "Townsfolk"),
+        region_name: parsed.region_name ? String(parsed.region_name) : "",
+      };
+    }
+  } catch {
+    state.adoptedCitizen = null;
+  }
+}
+
+function saveAdoptedCitizen() {
+  try {
+    if (!state.adoptedCitizen) {
+      localStorage.removeItem(ADOPTED_STORAGE_KEY);
+    } else {
+      const { id, name, region_id, role, region_name } = state.adoptedCitizen;
+      localStorage.setItem(ADOPTED_STORAGE_KEY, JSON.stringify({ id, name, region_id, role, region_name }));
+    }
+  } catch {
+    // Ignore storage quota / privacy errors
+  }
+}
+
+function adoptCitizen(person, regionId, regionName = "") {
+  if (!person) return null;
+  const rid = normId(regionId ?? person.region_id);
+  if (!rid) return null;
+  const sett = state.settlementMap.get(rid);
+  const resolvedTownName = regionName || sett?.name || `e${rid}`;
+  const roleStr = [person.emergent_title || person.role || "Townsfolk", person.workplace_name].filter(Boolean).join(" · ");
+
+  state.adoptedCitizen = {
+    id: person.id,
+    name: person.name || `Citizen #${person.id}`,
+    region_id: rid,
+    role: roleStr,
+    region_name: resolvedTownName,
+  };
+  state.adoptedLastPerson = null;
+  state.adoptedDiary = [];
+  saveAdoptedCitizen();
+  refreshAdoptedCitizenState(person);
+  if (sett) {
+    livingLayer.spawnActionPopup(sett.x, sett.y, "📌", `Adopted ${state.adoptedCitizen.name}`, "gold", 4200);
+  }
+  return state.adoptedCitizen;
+}
+
+function unpinAdoptedCitizen() {
+  state.adoptedCitizen = null;
+  state.adoptedLastPerson = null;
+  state.adoptedDiary = [];
+  saveAdoptedCitizen();
+  renderAdoptedCitizenCard(null);
+  if (state.inspectedEntity?.kind === "settlement") {
+    renderEntityInspector(state.inspectedEntity);
+  }
+}
+
+function visitAdoptedCitizen() {
+  if (!state.adoptedCitizen) return;
+  const rid = normId(state.adoptedCitizen.region_id);
+  const sett = state.settlementMap.get(rid);
+  if (!sett) return;
+  director.setAuto(false);
+  director._hideAllModeCards();
+  stage.focusTile(sett.x, sett.y, 23, 0.56);
+  director._setCaption("ADOPTED", "citizen", `Visiting ${state.adoptedCitizen.name} in ${sett.name}`);
+  pushMinimapPing(sett.x, sett.y, "#e09a3e");
+}
+
+function refreshAdoptedCitizenState(explicitPerson = null) {
+  if (!state.adoptedCitizen) {
+    renderAdoptedCitizenCard(null);
+    return;
+  }
+  const rid = normId(state.adoptedCitizen.region_id);
+  const town = state.townCache.get(rid)?.data;
+  const people = Array.isArray(town?.people)
+    ? town.people
+    : Array.isArray(town?.citizens)
+    ? town.citizens
+    : [];
+
+  let person = explicitPerson;
+  if (!person && people.length > 0) {
+    const targetId = String(state.adoptedCitizen.id);
+    person =
+      people.find((p) => p && String(p.id) === targetId) ||
+      people.find((p) => p && p.name && p.name === state.adoptedCitizen.name) ||
+      null;
+  }
+
+  if (person) {
+    const tick = state.world?.tick ?? state.overview?.tick ?? 0;
+    const prev = state.adoptedLastPerson;
+    const curAct = person.activity_label || "";
+    const curRole = [person.emergent_title || person.role || "Townsfolk", person.workplace_name].filter(Boolean).join(" · ");
+    state.adoptedCitizen.role = curRole || state.adoptedCitizen.role;
+    if (town?.region_name) state.adoptedCitizen.region_name = town.region_name;
+
+    if (prev) {
+      const moodDelta = Math.round((person.mood ?? 0) - (prev.mood ?? 0));
+      if (Math.abs(moodDelta) >= 6) {
+        state.adoptedDiary.unshift(`T${tick}: Mood ${moodDelta > 0 ? "lifted" : "dipped"} (${moodDelta > 0 ? "+" : ""}${moodDelta}).`);
+      }
+      if (curAct && curAct !== (prev.activity_label || "")) {
+        state.adoptedDiary.unshift(`T${tick}: Now ${curAct}${person.workplace_name ? ` at ${person.workplace_name}` : ""}.`);
+      }
+      if (person.workplace_name && person.workplace_name !== prev.workplace_name) {
+        state.adoptedDiary.unshift(`T${tick}: Started shift at ${person.workplace_name}.`);
+      }
+      if (person.sick && !prev.sick) {
+        state.adoptedDiary.unshift(`T${tick}: Fell ill in ${state.adoptedCitizen.region_name || `e${rid}`}.`);
+      } else if (!person.sick && prev.sick) {
+        state.adoptedDiary.unshift(`T${tick}: Recovered from illness.`);
+      }
+      if (state.adoptedDiary.length > 6) state.adoptedDiary.length = 6;
+    }
+    state.adoptedLastPerson = {
+      mood: person.mood ?? 0,
+      hunger: person.hunger ?? 0,
+      activity_label: curAct,
+      workplace_name: person.workplace_name || "",
+      sick: Boolean(person.sick),
+    };
+    saveAdoptedCitizen();
+  }
+
+  renderAdoptedCitizenCard(person, town);
+}
+
+function renderAdoptedCitizenCard(person, town = null) {
+  const card = $("adopted-citizen-card");
+  const topBtn = $("btn-adopt");
+  const hasAdopted = Boolean(state.adoptedCitizen);
+
+  document.body.classList.toggle("has-adopted-citizen", hasAdopted);
+  if (topBtn) {
+    topBtn.classList.toggle("adopt-on", hasAdopted);
+    topBtn.classList.toggle("active", hasAdopted);
+    topBtn.textContent = hasAdopted ? `📌 ${shortText(state.adoptedCitizen.name, 10)}` : "📌 ADOPT";
+  }
+  if (!card) return;
+  if (!hasAdopted) {
+    card.classList.add("hidden");
+    return;
+  }
+  card.classList.remove("hidden");
+
+  const ac = state.adoptedCitizen;
+  const rid = normId(ac.region_id);
+  const sett = state.settlementMap.get(rid);
+  const townName = town?.region_name || sett?.name || ac.region_name || `Region e${rid}`;
+  const actor = sett?.controller_actor != null ? state.actorMap.get(normId(sett.controller_actor)) : null;
+  const her = getFactionHeraldry(actor || sett?.controller_actor, null, sett?.controller_name);
+
+  const portraitUrl = getPortraitDataUrl({
+    id: ac.id,
+    name: ac.name,
+    role: String(ac.role || "").toLowerCase().includes("guard") ? "general" : "governor",
+    actorId: sett?.controller_actor,
+    factionColor: her.primary,
+    factionSecondary: her.secondary,
+  });
+
+  $("adopted-portrait").src = portraitUrl;
+  $("adopted-town-tag").textContent = `e${rid} · ${shortText(townName, 14)}`;
+  $("adopted-name").textContent = ac.name;
+  $("adopted-role").textContent = ac.role || "Townsfolk";
+
+  const badges = [];
+  if (person) {
+    const ageYrs = person.age_seasons != null ? Math.floor(Number(person.age_seasons) / 4) : null;
+    if (ageYrs != null) badges.push(`<span class="adopted-chip">Age ${ageYrs}y</span>`);
+    const topSk = Array.isArray(person.skills) && person.skills.length ? person.skills[0] : null;
+    if (topSk) {
+      badges.push(`<span class="adopted-chip skill">★ ${esc(topSk.name)} Lv.${topSk.level}</span>`);
+    } else if (person.skill != null) {
+      badges.push(`<span class="adopted-chip skill">★ Skill ${person.skill}</span>`);
+    }
+    if (person.coin != null) badges.push(`<span class="adopted-chip">🪙 ${Math.round(person.coin)}</span>`);
+    if (person.sick) badges.push(`<span class="adopted-chip sick">☣ SICK</span>`);
+  } else {
+    badges.push(`<span class="adopted-chip">Syncing e${esc(rid)}…</span>`);
+  }
+  $("adopted-badges").innerHTML = badges.join("");
+
+  // Mood bar (-40..+80 -> 0..100%)
+  const moodRaw = person?.mood != null ? Number(person.mood) : null;
+  const moodPct = moodRaw != null ? clamp(Math.round(((moodRaw + 40) / 120) * 100), 4, 100) : 50;
+  const moodTone = moodRaw == null ? "tone-good" : moodRaw >= 15 ? "tone-good" : moodRaw >= -10 ? "tone-warn" : "tone-bad";
+  const mFill = $("adopted-mood-fill");
+  if (mFill) {
+    mFill.style.width = `${moodPct}%`;
+    mFill.className = `adopted-bar-fill ${moodTone}`;
+  }
+  $("adopted-mood-val").textContent = moodRaw != null ? `${moodRaw >= 0 ? "+" : ""}${Math.round(moodRaw)}` : "—";
+
+  // Hunger bar (0..200 -> 0..100%; lower is healthier!)
+  const hungerRaw = person?.hunger != null ? Number(person.hunger) : null;
+  const hungerPct = hungerRaw != null ? clamp(Math.round((hungerRaw / 200) * 100), 4, 100) : 15;
+  const hungerTone = hungerRaw == null ? "tone-good" : hungerRaw <= 75 ? "tone-good" : hungerRaw <= 140 ? "tone-warn" : "tone-bad";
+  const hFill = $("adopted-hunger-fill");
+  if (hFill) {
+    hFill.style.width = `${hungerPct}%`;
+    hFill.className = `adopted-bar-fill ${hungerTone}`;
+  }
+  $("adopted-hunger-val").textContent = hungerRaw != null ? `${Math.round(hungerRaw)}` : "—";
+
+  // Live activity / recent diary line
+  let diaryLine = "";
+  if (state.adoptedDiary.length > 0) {
+    diaryLine = state.adoptedDiary[0];
+  } else if (person) {
+    diaryLine = extractCitizenQuote(person);
+  } else if (town && Array.isArray(town.people)) {
+    diaryLine = `${ac.name} is no longer listed among ${townName}'s living citizens.`;
+  } else {
+    diaryLine = `Listening for ${ac.name} in ${townName}…`;
+  }
+  $("adopted-diary").textContent = shortText(diaryLine, 128);
+}
+
+async function adoptQuickCitizenFromFocusedTown() {
+  if (state.adoptedCitizen) {
+    visitAdoptedCitizen();
+    return state.adoptedCitizen;
+  }
+  const settlements = (state.overview?.settlements || []).filter((s) => !s.abandoned && (s.pop_total || 0) > 0);
+  if (settlements.length === 0) return null;
+
+  // Prefer the settlement nearest to current 3D camera target
+  const [camTx, camTy] = stage.worldToTile(stage.cam.target.x, stage.cam.target.z);
+  const sorted = settlements.slice().sort((a, b) => {
+    const da = Math.hypot((a.x || 128) - camTx, (a.y || 128) - camTy);
+    const db = Math.hypot((b.x || 128) - camTx, (b.y || 128) - camTy);
+    return da - db;
+  });
+
+  for (const s of sorted.slice(0, 4)) {
+    const rid = normId(s.region_id);
+    const town = await fetchTownDetail(rid);
+    const people = Array.isArray(town?.people)
+      ? town.people
+      : Array.isArray(town?.citizens)
+      ? town.citizens
+      : [];
+    const notable = pickNotableCitizens(people, 3);
+    if (notable.length > 0) {
+      const picked = notable[Math.floor(Math.random() * notable.length)];
+      return adoptCitizen(picked, rid, town?.region_name || s.name);
+    }
+  }
+  return null;
+}
+
+// Public bridge hooks for automation, OBS & tests
+window.__siltBroadcast = {
+  state,
+  stage,
+  director,
+  startReplay: startInstantReplay,
+  stopReplay: stopInstantReplay,
+  adoptCitizen,
+  adoptQuickCitizen: adoptQuickCitizenFromFocusedTown,
+  unpinAdoptedCitizen,
+  visitAdoptedCitizen,
+  toggleVoice,
+  speakPlayByPlay,
+};
+
+// ---------------------------------------------------------------------------
 // 10. UI Button Wiring, Hotkeys & Main 60fps Loop
 // ---------------------------------------------------------------------------
 function updateAudioButton() {
@@ -5548,6 +6346,40 @@ function updatePostFXButton() {
 $("btn-post-fx")?.addEventListener("click", () => {
   stage.setPostFXEnabled(!stage.postFXEnabled);
   updatePostFXButton();
+});
+
+$("btn-replay")?.addEventListener("click", () => {
+  startInstantReplay();
+});
+
+$("btn-replay-live")?.addEventListener("click", () => {
+  stopInstantReplay(true);
+});
+
+$("btn-adopt")?.addEventListener("click", () => {
+  adoptQuickCitizenFromFocusedTown();
+});
+
+$("btn-cit-adopt")?.addEventListener("click", () => {
+  if (state.activeSpotlightCitizen?.person) {
+    adoptCitizen(
+      state.activeSpotlightCitizen.person,
+      state.activeSpotlightCitizen.regionId,
+      state.activeSpotlightCitizen.regionName
+    );
+  }
+});
+
+$("btn-adopted-visit")?.addEventListener("click", () => {
+  visitAdoptedCitizen();
+});
+
+$("btn-adopted-unpin")?.addEventListener("click", () => {
+  unpinAdoptedCitizen();
+});
+
+$("btn-voice")?.addEventListener("click", () => {
+  toggleVoice();
 });
 
 $("btn-director")?.addEventListener("click", () => {
@@ -5644,11 +6476,19 @@ window.addEventListener("keydown", async (e) => {
   } else if (k === "f") {
     stage.setPostFXEnabled(!stage.postFXEnabled);
     updatePostFXButton();
+  } else if (k === "r") {
+    startInstantReplay();
+  } else if (k === "c") {
+    adoptQuickCitizenFromFocusedTown();
+  } else if (k === "v") {
+    toggleVoice();
   } else if (k === "t") {
     toggleLiveMindsDrawer();
   } else if (k === "escape") {
     if (state.causalModalOpen) {
       closeCausalModal();
+    } else if (state.replayActive) {
+      stopInstantReplay(true);
     } else {
       state.inspectedEntity = null;
       $("entity-inspector")?.classList.add("hidden");
@@ -5670,7 +6510,10 @@ window.addEventListener("keydown", async (e) => {
 });
 
 // Boot sequence
+loadAdoptedCitizen();
 updatePostFXButton();
+updateVoiceButton();
+renderAdoptedCitizenCard(null);
 renderPollBar();
 if (AUTO_MINDS) {
   toggleLiveMindsDrawer(true);
@@ -5703,7 +6546,9 @@ function animate(nowMs) {
   lastFrameMs = nowMs;
   const elapsed = (nowMs - startMs) / 1000;
 
-  director.tick(nowMs, false);
+  if (!state.replayActive) {
+    director.tick(nowMs, false);
+  }
   livingLayer.update(dt, elapsed, nowMs);
   stage.update(dt, elapsed);
   updateProjectedOverlays(nowMs);

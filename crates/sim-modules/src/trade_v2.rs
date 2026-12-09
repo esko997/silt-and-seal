@@ -404,7 +404,7 @@ fn reduce_clearing_arrear(
     }
 }
 
-/// Dynamic circulating coin = sovereign treasury + alive citizens' pocket savings across owned regions.
+/// Dynamic circulating coin = sovereign treasury + alive citizens' pocket savings + exchange reserves across owned regions.
 fn actor_circulating_coin(world: &WorldState, aid: ActorId) -> f64 {
     let treasury = world
         .currencies
@@ -421,7 +421,13 @@ fn actor_circulating_coin(world: &WorldState, aid: ActorId) -> f64 {
         .filter(|p| p.alive && owned.contains(&p.region_id))
         .map(|p| p.coin_savings.max(0.0))
         .sum();
-    round2(treasury + citizen_savings)
+    let exchange_reserves: f64 = world
+        .exchange_houses
+        .iter()
+        .filter(|(rid, _)| owned.contains(rid))
+        .map(|(_, h)| h.reserve_coin.max(0.0))
+        .sum();
+    round2(treasury + citizen_savings + exchange_reserves)
 }
 
 fn compute_bop_fx_with_supply(
@@ -816,6 +822,310 @@ fn apply_conserved_wealth_tithe(world: &mut WorldState) {
         if let Some(curr) = world.currencies.get_mut(&aid) {
             let cur_t_cents = (curr.treasury_coin.max(0.0) * 100.0).round() as i64;
             curr.treasury_coin = round2(((cur_t_cents + cents) as f64) / 100.0);
+        }
+    }
+}
+
+/// Phase 4 (A4): Strictly conserved AB-SFC Chartered Houses of Exchange & Guild Working Capital.
+/// Every coin moved between sovereign treasuries, citizen `coin_savings`, and `exchange_houses.reserve_coin`
+/// is accounted in exact integer cents so `total_world_coin` is conserved cent-for-cent.
+fn step_exchange_houses(world: &mut WorldState, bus: &mut EventBus, tick: u64) {
+    // 1. Count living citizens per region for organic charter eligibility
+    let mut alive_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+    for p in &world.people {
+        if p.alive {
+            *alive_by_region.entry(p.region_id).or_insert(0) += 1;
+        }
+    }
+
+    // 2. Organic founding: owned region with >= 180 living citizens, treasury >= 120.0, no ExchangeHouse
+    const CHARTER_SEED_CENTS: i64 = 4_000; // 40.00 coin
+    let all_rids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+    for rid in all_rids {
+        if world.exchange_houses.contains_key(&rid) {
+            continue;
+        }
+        if alive_by_region.get(&rid).copied().unwrap_or(0) < 180 {
+            continue;
+        }
+        let Some(owner) = world
+            .graph
+            .region_controller
+            .get(&rid)
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        let is_active_sovereign = world
+            .graph
+            .actors
+            .get(&owner)
+            .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .unwrap_or(false);
+        if !is_active_sovereign {
+            continue;
+        }
+        let can_fund = world
+            .currencies
+            .get(&owner)
+            .map(|c| (c.treasury_coin.max(0.0) * 100.0).round() as i64 >= 12_000)
+            .unwrap_or(false);
+        if !can_fund {
+            continue;
+        }
+        if let Some(curr) = world.currencies.get_mut(&owner) {
+            let cur_t_cents = (curr.treasury_coin.max(0.0) * 100.0).round() as i64;
+            if cur_t_cents < CHARTER_SEED_CENTS {
+                continue;
+            }
+            curr.treasury_coin = round2(((cur_t_cents - CHARTER_SEED_CENTS) as f64) / 100.0);
+        }
+        world.exchange_houses.insert(
+            rid,
+            ExchangeHouse {
+                region_id: rid,
+                owner_actor: owner,
+                founded_tick: tick,
+                reserve_coin: 40.0,
+                deposits_coin: 0.0,
+                loans_outstanding: 0.0,
+                interest_rate: 0.04,
+                run_active: false,
+                last_run_tick: 0,
+            },
+        );
+        let rname = world
+            .graph
+            .regions
+            .get(&rid)
+            .map(|r| r.name.clone())
+            .unwrap_or_else(|| rid.to_string());
+        bus.emit(
+            tick,
+            "trade_v2",
+            EventKind::CitizenMilestone,
+            rid,
+            vec![owner],
+            serde_json::json!({
+                "kind": "exchange_house_chartered",
+                "region_id": rid,
+                "owner_actor": owner,
+                "seed_coin": 40.0,
+                "summary": format!("Chartered House of Exchange opened in {rname} with 40.00 conserved reserve coin"),
+            }),
+            ChronicleTier::Notable,
+        );
+    }
+
+    // 3. Sync house ownership after any regional conquest and tick each ExchangeHouse
+    let house_rids: Vec<RegionId> = world.exchange_houses.keys().copied().collect();
+    for rid in house_rids {
+        if let Some(new_owner) = world.graph.region_controller.get(&rid).copied().flatten() {
+            if let Some(h) = world.exchange_houses.get_mut(&rid) {
+                h.owner_actor = new_owner;
+            }
+        }
+        let Some(house_snap) = world.exchange_houses.get(&rid).cloned() else {
+            continue;
+        };
+        let owner = house_snap.owner_actor;
+        let purity = world
+            .currencies
+            .get(&owner)
+            .map(|c| c.purity)
+            .unwrap_or(1.0);
+        let psi = world
+            .cliodynamics
+            .get(&owner)
+            .map(|c| c.political_stress_index)
+            .unwrap_or(0.0);
+
+        let low_reserve_ratio = house_snap.deposits_coin > 40.0
+            && (house_snap.reserve_coin / house_snap.deposits_coin) < 0.28;
+        let run_triggered = purity < 0.78 || low_reserve_ratio || psi >= 75.0;
+
+        if run_triggered {
+            let was_active = house_snap.run_active;
+            let reserve_cents = (house_snap.reserve_coin.max(0.0) * 100.0).round() as i64;
+            let mut returned_cents: i64 = 0;
+
+            if reserve_cents > 0 {
+                // Collect local living citizens sorted deterministically by person ID
+                let mut locals: Vec<(u32, usize, i64)> = world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive && p.region_id == rid)
+                    .map(|(idx, p)| {
+                        let w = ((p.coin_savings.max(1.0)) * 100.0).round() as i64;
+                        (p.id, idx, w.max(1))
+                    })
+                    .collect();
+                locals.sort_by_key(|&(pid, _, _)| pid);
+
+                if !locals.is_empty() {
+                    let total_w: i128 = locals.iter().map(|&(_, _, w)| w as i128).sum();
+                    let mut allocated: i64 = 0;
+                    let mut shares: Vec<(usize, i64)> = Vec::with_capacity(locals.len());
+                    for &(_, idx, w) in &locals {
+                        let sh = ((reserve_cents as i128 * w as i128) / total_w.max(1)) as i64;
+                        shares.push((idx, sh));
+                        allocated += sh;
+                    }
+                    let mut rem = reserve_cents - allocated;
+                    for entry in &mut shares {
+                        if rem <= 0 {
+                            break;
+                        }
+                        entry.1 += 1;
+                        rem -= 1;
+                    }
+                    for (idx, sh) in shares {
+                        if sh > 0 {
+                            let cur_c = (world.people[idx].coin_savings.max(0.0) * 100.0).round()
+                                as i64;
+                            world.people[idx].coin_savings =
+                                round2(((cur_c + sh) as f64) / 100.0);
+                            returned_cents += sh;
+                        }
+                    }
+                } else if let Some(curr) = world.currencies.get_mut(&owner) {
+                    let cur_t = (curr.treasury_coin.max(0.0) * 100.0).round() as i64;
+                    curr.treasury_coin = round2(((cur_t + reserve_cents) as f64) / 100.0);
+                    returned_cents = reserve_cents;
+                }
+            }
+
+            if let Some(h) = world.exchange_houses.get_mut(&rid) {
+                h.run_active = true;
+                h.last_run_tick = tick;
+                let prev_res = (h.reserve_coin.max(0.0) * 100.0).round() as i64;
+                let prev_dep = (h.deposits_coin.max(0.0) * 100.0).round() as i64;
+                h.reserve_coin = round2(((prev_res - returned_cents).max(0) as f64) / 100.0);
+                h.deposits_coin = round2(((prev_dep - returned_cents).max(0) as f64) / 100.0);
+            }
+
+            if !was_active || returned_cents > 0 {
+                let rname = world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                let returned_coin = round2((returned_cents as f64) / 100.0);
+                bus.emit(
+                    tick,
+                    "trade_v2",
+                    EventKind::CurrencyDebased,
+                    rid,
+                    vec![owner],
+                    serde_json::json!({
+                        "kind": "bank_run",
+                        "region_id": rid,
+                        "owner_actor": owner,
+                        "purity": round2(purity),
+                        "psi": round2(psi),
+                        "returned_coin": returned_coin,
+                        "summary": format!(
+                            "Bank run struck Exchange House in {rname}! Returned {returned_coin:.2} conserved coin to depositors (purity={purity:.2}, PSI={psi:.1})"
+                        ),
+                    }),
+                    ChronicleTier::Notable,
+                );
+            }
+            continue;
+        }
+
+        // Recovery check when a prior bank run has calmed down for 48+ ticks
+        if house_snap.run_active {
+            if purity >= 0.85
+                && psi < 60.0
+                && tick.saturating_sub(house_snap.last_run_tick) >= 48
+            {
+                if let Some(h) = world.exchange_houses.get_mut(&rid) {
+                    h.run_active = false;
+                }
+            } else {
+                continue;
+            }
+        }
+
+        // 4. Conserved citizen deposits: citizens with coin_savings > 260.0 deposit 10% of surplus (cap 12.0)
+        const DEP_THRESH_CENTS: i64 = 26_000;
+        const DEP_CAP_CENTS: i64 = 1_200;
+        let mut deposited_cents: i64 = 0;
+        for p in &mut world.people {
+            if !p.alive || p.region_id != rid || p.coin_savings <= 260.0 {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            if cur_cents <= DEP_THRESH_CENTS {
+                continue;
+            }
+            let surplus = cur_cents - DEP_THRESH_CENTS;
+            let dep = ((surplus as f64 * 0.10).floor() as i64)
+                .clamp(0, DEP_CAP_CENTS)
+                .min(surplus);
+            if dep > 0 {
+                p.coin_savings = round2(((cur_cents - dep) as f64) / 100.0);
+                deposited_cents += dep;
+            }
+        }
+        if deposited_cents > 0 {
+            if let Some(h) = world.exchange_houses.get_mut(&rid) {
+                let prev_res = (h.reserve_coin.max(0.0) * 100.0).round() as i64;
+                let prev_dep = (h.deposits_coin.max(0.0) * 100.0).round() as i64;
+                h.reserve_coin = round2(((prev_res + deposited_cents) as f64) / 100.0);
+                h.deposits_coin = round2(((prev_dep + deposited_cents) as f64) / 100.0);
+            }
+        }
+
+        // 5. Conserved working-capital credit advance / repayment with sovereign treasury
+        if !world.currencies.contains_key(&owner) {
+            continue;
+        }
+        let treasury_cents = (world.currencies[&owner].treasury_coin.max(0.0) * 100.0).round() as i64;
+        let (res_cents, loans_cents, rate) = match world.exchange_houses.get(&rid) {
+            Some(h) => (
+                (h.reserve_coin.max(0.0) * 100.0).round() as i64,
+                (h.loans_outstanding.max(0.0) * 100.0).round() as i64,
+                h.interest_rate.clamp(0.0, 0.25),
+            ),
+            None => continue,
+        };
+
+        if treasury_cents >= 1_000 && treasury_cents < 4_500 && res_cents > 3_000 {
+            let excess = res_cents - 3_000;
+            let adv_cents = ((excess as f64 * 0.25).floor() as i64)
+                .clamp(0, 2_500)
+                .min(excess);
+            if adv_cents > 0 {
+                if let Some(h) = world.exchange_houses.get_mut(&rid) {
+                    h.reserve_coin = round2(((res_cents - adv_cents) as f64) / 100.0);
+                    h.loans_outstanding = round2(((loans_cents + adv_cents) as f64) / 100.0);
+                }
+                if let Some(curr) = world.currencies.get_mut(&owner) {
+                    curr.treasury_coin = round2(((treasury_cents + adv_cents) as f64) / 100.0);
+                }
+            }
+        } else if treasury_cents > 14_000 && loans_cents > 0 {
+            let principal_cents = loans_cents.min(1_500);
+            let interest_cents = ((principal_cents as f64) * rate).round() as i64;
+            let avail_above_floor = (treasury_cents - 14_000).max(0);
+            let total_pay_cents = (principal_cents + interest_cents).min(avail_above_floor);
+            let actual_principal_cents = principal_cents.min(total_pay_cents);
+            if total_pay_cents > 0 {
+                if let Some(curr) = world.currencies.get_mut(&owner) {
+                    curr.treasury_coin =
+                        round2(((treasury_cents - total_pay_cents).max(0) as f64) / 100.0);
+                }
+                if let Some(h) = world.exchange_houses.get_mut(&rid) {
+                    h.reserve_coin = round2(((res_cents + total_pay_cents) as f64) / 100.0);
+                    h.loans_outstanding =
+                        round2(((loans_cents - actual_principal_cents).max(0) as f64) / 100.0);
+                }
+            }
         }
     }
 }
@@ -1525,7 +1835,21 @@ impl TradeV2Module {
 
             let last_idx = cv.route_tiles.len().saturating_sub(1);
             let prev_idx = cv.route_idx.min(last_idx);
-            let mut step = cv.mode.tiles_per_tick().max(1);
+            let corridor_tier = world
+                .worldmap
+                .corridors
+                .iter()
+                .find(|c| {
+                    (c.from_region == cv.origin_region_id && c.to_region == cv.dest_region_id)
+                        || (c.from_region == cv.dest_region_id
+                            && c.to_region == cv.origin_region_id)
+                })
+                .map(|c| c.tier)
+                .unwrap_or(0);
+            let base_step = cv.mode.tiles_per_tick().max(1);
+            let mut step = ((base_step as f64) * corridor_tier_speed_mult(corridor_tier))
+                .round()
+                .max(1.0) as usize;
             if step > 1 && world.worldmap.is_initialized() && prev_idx < last_idx {
                 let mw = world.worldmap.width.saturating_sub(1);
                 let mh = world.worldmap.height.saturating_sub(1);
@@ -2525,6 +2849,10 @@ impl SimModule for TradeV2Module {
                     verb: "settle_clearing".into(),
                     summary: "Settle a bilateral clearing-house imbalance via physical bullion convoy or coin transfer (partner)".into(),
                 },
+                OrderVerbSpec {
+                    verb: "charter_bank".into(),
+                    summary: "Charter a House of Exchange on an owned region by transferring 40 conserved coin from treasury (region?)".into(),
+                },
             ],
             policy_predicates: vec![],
             policy_actions: vec![],
@@ -2544,10 +2872,13 @@ impl SimModule for TradeV2Module {
             refresh_commodity_markets(ctx.world);
         }
 
-        // 2. Conserved Empire Upkeep, Wealth Tithe & Balance-of-Payments FX refresh (tick 1 FX seed + every 24 ticks)
+        // 2. Conserved Empire Upkeep, Wealth Tithe, Chartered Exchange Houses & Balance-of-Payments FX refresh
         if tick > 0 && tick % 24 == 0 {
             apply_conserved_empire_upkeep(ctx.world);
             apply_conserved_wealth_tithe(ctx.world);
+        }
+        if tick > 0 && tick % 12 == 0 {
+            step_exchange_houses(ctx.world, ctx.bus, tick);
         }
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
             self.refresh_bop_fx_rates(ctx.world);
@@ -3626,6 +3957,103 @@ impl SimModule for TradeV2Module {
                 })
             }
 
+            "charter_bank" => {
+                let Some(rid) = order
+                    .params
+                    .get("region")
+                    .and_then(|v| v.as_entity())
+                    .or_else(|| ctx.world.graph.actor_capital_region(order.actor_id))
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "charter_bank requires a valid owned 'region'".into(),
+                    });
+                };
+                if !ctx.world.graph.regions.contains_key(&rid) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("unknown region {rid} for charter_bank"),
+                    });
+                }
+                if ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    != Some(order.actor_id)
+                {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor does not control target region for charter_bank".into(),
+                    });
+                }
+                if ctx.world.exchange_houses.contains_key(&rid) {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("region {rid} already has a chartered House of Exchange"),
+                    });
+                }
+
+                const CHARTER_COST_CENTS: i64 = 4_000; // 40.00 conserved coin
+                let treas_cents = ctx
+                    .world
+                    .currencies
+                    .get(&order.actor_id)
+                    .map(|c| (c.treasury_coin.max(0.0) * 100.0).round() as i64)
+                    .unwrap_or(0);
+                if treas_cents < CHARTER_COST_CENTS {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "insufficient treasury coin to charter bank (need 40.00, have {:.2})",
+                            (treas_cents as f64) / 100.0
+                        ),
+                    });
+                }
+
+                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                    curr.treasury_coin =
+                        round2(((treas_cents - CHARTER_COST_CENTS) as f64) / 100.0);
+                }
+                ctx.world.exchange_houses.insert(
+                    rid,
+                    ExchangeHouse {
+                        region_id: rid,
+                        owner_actor: order.actor_id,
+                        founded_tick: ctx.tick,
+                        reserve_coin: 40.0,
+                        deposits_coin: 0.0,
+                        loans_outstanding: 0.0,
+                        interest_rate: 0.04,
+                        run_active: false,
+                        last_run_tick: 0,
+                    },
+                );
+                let rname = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| rid.to_string());
+                let summary = format!(
+                    "Chartered House of Exchange in {rname} ({rid}) with 40.00 conserved reserve coin"
+                );
+                ctx.bus.emit(
+                    ctx.tick,
+                    "trade_v2",
+                    EventKind::CitizenMilestone,
+                    rid,
+                    vec![order.actor_id],
+                    serde_json::json!({
+                        "kind": "exchange_house_chartered",
+                        "region_id": rid,
+                        "owner_actor": order.actor_id,
+                        "seed_coin": 40.0,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+                Some(OrderOutcome::Accepted { note: summary })
+            }
+
             _ => None,
         }
     }
@@ -3676,7 +4104,12 @@ mod v26_money_tests {
     fn total_world_coin(world: &WorldState) -> f64 {
         let treasuries: f64 = world.currencies.values().map(|c| c.treasury_coin).sum();
         let savings: f64 = world.people.iter().map(|p| p.coin_savings).sum();
-        round2(treasuries + savings)
+        let exchange_reserves: f64 = world
+            .exchange_houses
+            .values()
+            .map(|h| h.reserve_coin)
+            .sum();
+        round2(treasuries + savings + exchange_reserves + world.futures_escrow_coin)
     }
 
     #[test]
@@ -4482,7 +4915,8 @@ mod v26_money_tests {
                 .filter(|p| p.alive)
                 .map(|p| p.coin_savings)
                 .sum();
-            round2(treas + sav + w.futures_escrow_coin)
+            let bank_res: f64 = w.exchange_houses.values().map(|h| h.reserve_coin).sum();
+            round2(treas + sav + bank_res + w.futures_escrow_coin)
         };
         let world_coin_before = total_world_coin(&engine.world);
         let pool_before = round2(500.0 + engine.world.futures_escrow_coin);
@@ -4521,6 +4955,121 @@ mod v26_money_tests {
         assert!(
             (world_coin_after_settle - world_coin_before).abs() < 0.05,
             "expected strict global coin conservation (treasuries + savings + escrow) at futures settlement (before={world_coin_before:.2}, after={world_coin_after_settle:.2})"
+        );
+    }
+
+    #[test]
+    fn v40_exchange_house_deposit_loan_and_bank_run_strictly_conserve_coin() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("v40_exchange_bank_test", 94001, &cfg);
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TradeV2Module::new())]);
+
+        let aid = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let rid = engine
+            .world
+            .graph
+            .actor_capital_region(aid)
+            .expect("expected capital region");
+
+        // Seed currencies on tick 1
+        engine.step_n(1);
+        ensure_currency(&mut engine.world, aid).treasury_coin = 200.0;
+        for p in &mut engine.world.people {
+            if p.alive && p.region_id == rid {
+                p.coin_savings = 380.0;
+            }
+        }
+        let coin_initial = total_world_coin(&engine.world);
+
+        // 1. Charter a House of Exchange via order
+        let mut p_charter = BTreeMap::new();
+        p_charter.insert("region".into(), FieldValue::Entity(rid));
+        engine.submit_order(aid, "charter_bank", p_charter);
+        engine.step_n(1);
+        assert!(
+            engine.world.exchange_houses.contains_key(&rid),
+            "expected ExchangeHouse chartered on {rid}"
+        );
+        assert!(
+            (engine.world.exchange_houses[&rid].reserve_coin - 40.0).abs() < 0.01,
+            "expected 40.00 seed reserve coin"
+        );
+        assert!(
+            (total_world_coin(&engine.world) - coin_initial).abs() < 0.01,
+            "charter_bank must strictly conserve total_world_coin"
+        );
+
+        // 2. Step across tick 12 so wealthy citizens deposit surplus into the ExchangeHouse
+        engine.step_n(12);
+        let house_after_dep = engine.world.exchange_houses[&rid].clone();
+        assert!(
+            house_after_dep.deposits_coin > 0.0 && house_after_dep.reserve_coin > 40.0,
+            "expected conserved citizen deposits into ExchangeHouse: {house_after_dep:?}"
+        );
+        assert!(
+            (total_world_coin(&engine.world) - coin_initial).abs() < 0.02,
+            "deposits must strictly conserve total_world_coin"
+        );
+
+        // 3. Advance past tick 24, then tighten treasury below 45.0 so tick 36 (non-tithe cycle)
+        //    triggers a conserved working-capital credit advance from the ExchangeHouse.
+        engine.step_n(11); // now at tick 25
+        let drain = (engine.world.currencies[&aid].treasury_coin - 20.0).max(0.0);
+        if drain > 0.0 {
+            engine.world.currencies.get_mut(&aid).unwrap().treasury_coin = 20.0;
+            if let Some(p) = engine
+                .world
+                .people
+                .iter_mut()
+                .find(|p| p.alive && p.region_id == rid)
+            {
+                p.coin_savings = round2(p.coin_savings + drain);
+            }
+        }
+        let coin_pre_loan = total_world_coin(&engine.world);
+        engine.step_n(12); // crosses tick 36
+        let house_after_loan = engine.world.exchange_houses[&rid].clone();
+        assert!(
+            house_after_loan.loans_outstanding > 0.0,
+            "expected working-capital credit advance when treasury < 45.0: {house_after_loan:?}"
+        );
+        assert!(
+            (total_world_coin(&engine.world) - coin_pre_loan).abs() < 0.02,
+            "working-capital advance must strictly conserve total_world_coin"
+        );
+
+        // 4. Trigger a bank run via severe currency debasement (purity < 0.78) across tick 48
+        engine.world.currencies.get_mut(&aid).unwrap().purity = 0.65;
+        let coin_pre_run = total_world_coin(&engine.world);
+        engine.step_n(12); // crosses tick 48
+        let house_after_run = engine.world.exchange_houses[&rid].clone();
+        assert!(
+            house_after_run.run_active,
+            "expected bank run triggered when currency purity < 0.78"
+        );
+        assert!(
+            house_after_run.reserve_coin < 0.01,
+            "expected available reserve_coin returned pro-rata to depositors during bank run"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CurrencyDebased
+                    && e.primary_entity == rid
+                    && e.payload["kind"] == "bank_run"
+            }),
+            "expected Notable bank_run event emitted"
+        );
+        assert!(
+            (total_world_coin(&engine.world) - coin_pre_run).abs() < 0.02,
+            "bank run pro-rata payout must strictly conserve total_world_coin (before={coin_pre_run:.2}, after={:.2})",
+            total_world_coin(&engine.world)
         );
     }
 }

@@ -70,6 +70,7 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/gm/clock", post(handlers_spectator::post_gm_clock))
         .route("/v1/gm/inject", post(handlers_spectator::post_gm_inject))
         .route("/v1/gm/chronicles", post(handlers_spectator::post_gm_chronicle_dispatch))
+        .route("/v1/gm/petition", post(handlers_spectator::post_gm_petition))
         .layer(CorsLayer::permissive())
         .with_state(state);
 

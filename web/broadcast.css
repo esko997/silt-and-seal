@@ -192,6 +192,19 @@ body.webgl-fx-on .tilt-blur-bottom {
   color: #111;
 }
 
+.map-city-badge.bank-run {
+  background: linear-gradient(135deg, #dc2626, #991b1b);
+  color: #fff;
+  border: 1px solid rgba(254, 202, 202, 0.72);
+  box-shadow: 0 0 10px rgba(239, 68, 68, 0.65);
+  animation: pulseFast 0.95s infinite;
+}
+
+.map-city-tag.bank-run {
+  border-color: rgba(239, 68, 68, 0.92);
+  box-shadow: 0 0 16px rgba(239, 68, 68, 0.5);
+}
+
 /* Crisp Pixel-Bordered Speech & Thought Bubbles */
 .speech-bubble {
   position: absolute;
@@ -2694,6 +2707,424 @@ body.obs-mode .obs-hide {
   background: rgba(239, 68, 68, 0.16);
   border-color: rgba(248, 113, 113, 0.55);
   color: #fecaca;
+}
+
+/* -------------------------------------------------------------------------
+   Phase 4 (v4.0): Broadcast Director 2.0 (Instant Replay, Adopted Citizen, Voice)
+   ------------------------------------------------------------------------- */
+#broadcast-pill {
+  max-width: calc(100vw - 356px);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.b-btn.replay-on {
+  background: linear-gradient(135deg, rgba(220, 38, 38, 0.34), rgba(153, 27, 27, 0.42));
+  border-color: rgba(248, 113, 113, 0.88);
+  color: #fee2e2;
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.34);
+}
+
+.b-btn.voice-on {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: rgba(77, 212, 155, 0.78);
+  color: #a7f3d0;
+  box-shadow: 0 0 10px rgba(77, 212, 155, 0.25);
+}
+
+.b-btn.adopt-on {
+  background: rgba(224, 154, 62, 0.24);
+  border-color: rgba(246, 213, 142, 0.8);
+  color: var(--brass-bright);
+}
+
+/* Sleek Crimson Instant Replay Broadcast Bug (top-center, below topbar) */
+#replay-banner {
+  position: fixed;
+  top: 56px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 36;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 5px 12px 5px 11px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(72, 10, 14, 0.95), rgba(34, 8, 12, 0.95));
+  border: 1.5px solid rgba(248, 113, 113, 0.92);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.72), 0 0 20px rgba(239, 68, 68, 0.36);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-family: var(--font-mono);
+  font-size: 10.8px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #fee2e2;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.replay-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 0 0 10px #ef4444;
+  animation: pulseFast 0.85s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+.replay-live-btn {
+  appearance: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(77, 212, 155, 0.22);
+  border: 1px solid rgba(77, 212, 155, 0.75);
+  color: #d1fae5;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 900;
+  letter-spacing: 0.05em;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.replay-live-btn:hover {
+  background: rgba(77, 212, 155, 0.42);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
+/* Keep top-center stack collision-free during Instant Replay */
+body.replay-active #director-caption {
+  opacity: 0;
+  pointer-events: none;
+}
+
+body.replay-active #epistemic-lens-banner {
+  top: 94px;
+}
+
+/* Persistent Adopted Citizen Tracker Card (Bottom-Left, clean gap above Chyron) */
+#adopted-citizen-card {
+  position: fixed;
+  left: 16px;
+  bottom: 68px;
+  width: 310px;
+  max-width: 310px;
+  z-index: 38;
+  background: linear-gradient(155deg, rgba(13, 22, 24, 0.94) 0%, rgba(9, 13, 19, 0.94) 100%);
+  border: 1.5px solid rgba(224, 154, 62, 0.72);
+  border-radius: 9px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.72), 0 0 22px rgba(224, 154, 62, 0.16);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  overflow: hidden;
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+/* Auto-hide when Split-Screen is open so there is ZERO overlap */
+body.split-active #adopted-citizen-card {
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(10px);
+}
+
+/* Shift sibling bottom-left overlays cleanly right when an adopted citizen card is visible */
+body.has-adopted-citizen:not(.split-active) #live-beats-bar {
+  left: 342px;
+  max-width: min(560px, calc(100vw - 590px));
+}
+
+body.has-adopted-citizen:not(.split-active) #sovereign-pov,
+body.has-adopted-citizen:not(.split-active) #citizen-spotlight,
+body.has-adopted-citizen:not(.split-active) #entity-inspector {
+  left: 342px;
+  bottom: 116px;
+}
+
+.adopted-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 9px;
+  background: rgba(224, 154, 62, 0.13);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.adopted-portrait {
+  width: 38px;
+  height: 38px;
+  image-rendering: pixelated;
+  border-radius: 5px;
+  border: 1.5px solid var(--brass);
+  background: #0b0e13;
+  flex-shrink: 0;
+}
+
+.adopted-id-col {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.adopted-eyebrow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 8.8px;
+  font-weight: 800;
+  letter-spacing: 0.07em;
+  color: var(--brass-bright);
+  text-transform: uppercase;
+}
+
+.adopted-town-tag {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(108, 250, 255, 0.15);
+  border: 1px solid rgba(108, 250, 255, 0.42);
+  color: #bae6fd;
+  font-size: 8.5px;
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.adopted-name {
+  font-size: 13px;
+  font-weight: 800;
+  color: #fff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.adopted-role {
+  font-size: 10px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.adopted-head-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.adopted-btn {
+  appearance: none;
+  padding: 3px 6px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  color: #e2e8f0;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.adopted-btn.visit {
+  background: rgba(108, 250, 255, 0.14);
+  border-color: rgba(108, 250, 255, 0.5);
+  color: #cffafe;
+}
+
+.adopted-btn.visit:hover {
+  background: rgba(108, 250, 255, 0.3);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
+.adopted-btn.unpin:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(248, 113, 113, 0.85);
+  color: #fff;
+}
+
+.adopted-body {
+  padding: 7px 9px 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.adopted-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.adopted-chip {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 700;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #dbe4ef;
+}
+
+.adopted-chip.skill {
+  color: #a7f3d0;
+  border-color: rgba(77, 212, 155, 0.4);
+  background: rgba(77, 212, 155, 0.1);
+}
+
+.adopted-chip.sick {
+  color: #fecaca;
+  border-color: rgba(239, 68, 68, 0.65);
+  background: rgba(239, 68, 68, 0.2);
+}
+
+.adopted-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.adopted-bar-row {
+  display: grid;
+  grid-template-columns: 44px 1fr 34px;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-dim);
+}
+
+.adopted-bar-lbl {
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.adopted-bar-track {
+  display: block;
+  height: 5px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.1);
+  overflow: hidden;
+}
+
+.adopted-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--emerald);
+  transition: width 0.35s ease;
+}
+
+.adopted-bar-fill.tone-good { background: var(--emerald); }
+.adopted-bar-fill.tone-warn { background: var(--amber); }
+.adopted-bar-fill.tone-bad  { background: var(--crimson); }
+
+.adopted-bar-val {
+  text-align: right;
+  font-weight: 700;
+  color: #e2e8f0;
+}
+
+.adopted-diary {
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  border-left: 2.5px solid var(--brass);
+  font-size: 10.5px;
+  line-height: 1.35;
+  color: #e2e8f0;
+  max-height: 48px;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+}
+
+/* 3D Entity Inspector Notable Citizens Mini-List */
+.ei-citizens-wrap {
+  margin-top: 4px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ei-citizens-head {
+  font-family: var(--font-mono);
+  font-size: 9.2px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: var(--brass-bright);
+  text-transform: uppercase;
+}
+
+.ei-citizen-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ei-citizen-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.ei-citizen-name {
+  font-size: 10.8px;
+  font-weight: 700;
+  color: #f8fafc;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ei-citizen-sub {
+  font-family: var(--font-mono);
+  font-size: 9px;
+  color: var(--text-dim);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ei-adopt-btn {
+  flex: 0 0 auto;
+  appearance: none;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(224, 154, 62, 0.2);
+  border: 1px solid rgba(246, 213, 142, 0.58);
+  color: #fef3c7;
+  font-family: var(--font-mono);
+  font-size: 9.2px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ei-adopt-btn:hover {
+  background: rgba(224, 154, 62, 0.4);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
+.ei-adopt-btn.adopted {
+  background: rgba(77, 212, 155, 0.22);
+  border-color: rgba(77, 212, 155, 0.72);
+  color: #a7f3d0;
 }
 
 /* Responsive adjustments for smaller viewports */

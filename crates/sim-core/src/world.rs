@@ -638,6 +638,18 @@ pub struct WorldState {
     /// Per-sovereign Turchin Cliodynamics / Structural-Demographic state.
     #[serde(default)]
     pub cliodynamics: BTreeMap<ActorId, CliodynamicsState>,
+    /// Phase 4 (A4): Chartered Houses of Exchange holding conserved citizen deposits & working capital.
+    #[serde(default)]
+    pub exchange_houses: BTreeMap<RegionId, ExchangeHouse>,
+    /// Phase 4 (A5): Physical River Sluice Dams controlling upstream retention and downstream flow.
+    #[serde(default)]
+    pub river_dams: BTreeMap<RegionId, RiverDam>,
+    /// Phase 4 (A5): Mutable regional Civic Edicts whose wording drifts if archive upkeep lapses.
+    #[serde(default)]
+    pub civic_edicts: Vec<CivicEdict>,
+    /// Phase 4 (A2): Domestic institutional petitions delivered to sovereigns from internal factions.
+    #[serde(default)]
+    pub domestic_petitions: Vec<DomesticPetition>,
 }
 
 impl WorldState {
@@ -726,7 +738,30 @@ impl WorldState {
             rival_dossiers: BTreeMap::new(),
             diplomatic_promises: Vec::new(),
             cliodynamics: BTreeMap::new(),
+            exchange_houses: BTreeMap::new(),
+            river_dams: BTreeMap::new(),
+            civic_edicts: Vec::new(),
+            domestic_petitions: Vec::new(),
         }
+    }
+
+    /// Strict closed-loop coin supply across sovereign treasuries, living citizen savings,
+    /// chartered exchange house reserves, and futures margin escrow.
+    pub fn total_world_coin(&self) -> f64 {
+        let treasuries: f64 = self.currencies.values().map(|c| c.treasury_coin).sum();
+        let citizen_savings: f64 = self
+            .people
+            .iter()
+            .filter(|p| p.alive)
+            .map(|p| p.coin_savings)
+            .sum();
+        let exchange_reserves: f64 = self
+            .exchange_houses
+            .values()
+            .map(|h| h.reserve_coin)
+            .sum();
+        let sum = treasuries + citizen_savings + exchange_reserves + self.futures_escrow_coin;
+        (sum * 100.0).round() / 100.0
     }
 
     pub fn season(&self) -> Season {
@@ -1082,6 +1117,50 @@ impl WorldState {
             hasher.update(c.counter_elites.to_le_bytes());
             hasher.update(c.secular_phase.code().as_bytes());
             hasher.update(c.last_reform_tick.to_le_bytes());
+        }
+        hasher.update((self.exchange_houses.len() as u64).to_le_bytes());
+        for (&rid, h) in &self.exchange_houses {
+            hasher.update(rid.0.to_le_bytes());
+            hasher.update(h.owner_actor.0.to_le_bytes());
+            hasher.update(h.founded_tick.to_le_bytes());
+            hasher.update(((h.reserve_coin * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((h.deposits_coin * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((h.loans_outstanding * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((h.interest_rate * 1000.0).round() as i64).to_le_bytes());
+            hasher.update([h.run_active as u8]);
+            hasher.update(h.last_run_tick.to_le_bytes());
+        }
+        hasher.update((self.river_dams.len() as u64).to_le_bytes());
+        for (&rid, d) in &self.river_dams {
+            hasher.update(rid.0.to_le_bytes());
+            hasher.update(d.owner_actor.0.to_le_bytes());
+            hasher.update(d.built_tick.to_le_bytes());
+            hasher.update(((d.integrity * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((d.upstream_bonus * 1000.0).round() as i64).to_le_bytes());
+            hasher.update(((d.downstream_cut * 1000.0).round() as i64).to_le_bytes());
+        }
+        hasher.update((self.civic_edicts.len() as u64).to_le_bytes());
+        for e in &self.civic_edicts {
+            hasher.update(e.id.to_le_bytes());
+            hasher.update(e.region_id.0.to_le_bytes());
+            hasher.update(e.actor_id.0.to_le_bytes());
+            hasher.update(e.kind.code().as_bytes());
+            hasher.update(e.enacted_tick.to_le_bytes());
+            hasher.update(((e.clarity * 1000.0).round() as i64).to_le_bytes());
+            hasher.update([e.drifted as u8]);
+            hasher.update(e.name.as_bytes());
+            hasher.update(e.drift_note.as_bytes());
+        }
+        hasher.update((self.domestic_petitions.len() as u64).to_le_bytes());
+        for p in &self.domestic_petitions {
+            hasher.update(p.id.to_le_bytes());
+            hasher.update(p.tick.to_le_bytes());
+            hasher.update(p.region_id.0.to_le_bytes());
+            hasher.update(p.target_actor_id.0.to_le_bytes());
+            hasher.update(p.faction_role.as_bytes());
+            hasher.update(p.demand_kind.as_bytes());
+            hasher.update(p.title.as_bytes());
+            hasher.update([p.acknowledged as u8]);
         }
         hex::encode(hasher.finalize())
     }

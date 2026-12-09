@@ -297,6 +297,29 @@ pub struct RoadCorridor {
     pub to_region: RegionId,
     pub tiles: Vec<(u16, u16)>,
     pub length: u16,
+    /// Transport infrastructure tier: 0=dirt_track, 1=cobble_road, 2=canal_barge, 3=steam_rail, 4=electric_rail.
+    #[serde(default)]
+    pub tier: u8,
+}
+
+pub fn corridor_tier_name(tier: u8) -> &'static str {
+    match tier {
+        0 => "dirt_track",
+        1 => "cobble_road",
+        2 => "canal_barge",
+        3 => "steam_rail",
+        _ => "electric_rail",
+    }
+}
+
+pub fn corridor_tier_speed_mult(tier: u8) -> f64 {
+    match tier {
+        0 => 1.0,
+        1 => 1.25,
+        2 => 1.5,
+        3 => 1.9,
+        _ => 2.35,
+    }
 }
 
 /// Ranging scout party exploring the contiguous 256x256 world map to uncover settlements, seams, and realms.
@@ -816,6 +839,15 @@ impl ContiguousWorldMap {
             );
         }
         h = mix_u64(h, self.corridors.len() as u64);
+        for c in &self.corridors {
+            h = mix_u64(
+                h,
+                c.from_region.0
+                    ^ c.to_region.0.rotate_left(19)
+                    ^ ((c.tier as u64) << 48)
+                    ^ ((c.length as u64) << 32),
+            );
+        }
         for ch in &self.chunks {
             if !ch.active {
                 continue;
