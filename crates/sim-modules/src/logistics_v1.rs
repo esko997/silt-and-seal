@@ -3,7 +3,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct LogisticsV1 {
@@ -289,8 +289,45 @@ impl SimModule for LogisticsV1 {
     }
 
     fn tick(&mut self, ctx: &mut TickCtx) {
-        // 0. Drain cross-module physical stock conservation deltas
+        // 0a. Lazily initialize stocks & garrisons for any newly founded frontier site/region
+        // so chartered/founded frontier towns never starve to 0 on Tick + 1.
+        let all_rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
+        for &rid in &all_rids {
+            self.region_garrisons.entry(rid).or_insert(50);
+        }
+        let all_sites: Vec<(SiteId, RegionId)> = ctx
+            .world
+            .graph
+            .sites
+            .iter()
+            .map(|(&sid, s)| (sid, s.region_id))
+            .collect();
+        for (sid, rid) in all_sites {
+            self.site_stocks.entry(sid).or_insert_with(|| {
+                let v2_food = ctx
+                    .world
+                    .region_inventories
+                    .get(&rid)
+                    .map(|inv| {
+                        (inv.get(CommodityKind::Bread) as i64)
+                            + (inv.get(CommodityKind::Grain) as i64)
+                    })
+                    .unwrap_or(0);
+                let mut m = BTreeMap::new();
+                m.insert(ResourceKind::Food, v2_food.max(80));
+                m.insert(ResourceKind::Water, 80);
+                m.insert(ResourceKind::Salvage, 30);
+                m.insert(ResourceKind::Spores, 20);
+                m
+            });
+        }
+
+        // 0b. Drain cross-module physical stock conservation deltas
+        let mut negative_food_delta_sites: BTreeSet<SiteId> = BTreeSet::new();
         for (site_id, res, delta) in ctx.world.pending_stock_deltas.drain(..) {
+            if res == ResourceKind::Food && delta < 0 {
+                negative_food_delta_sites.insert(site_id);
+            }
             self.add_stock(site_id, res, delta);
         }
 
@@ -340,14 +377,41 @@ impl SimModule for LogisticsV1 {
         }
 
         // 2. Daily consumption per region
-        let rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
-        for rid in rids {
+        for &rid in &all_rids {
             let ration = ctx.world.region_rations.get(&rid).copied().unwrap_or(1.0);
             if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
                 let food_use = (6.0 * ration).round() as i64;
                 let water_use = 5i64;
                 self.add_stock(sid, ResourceKind::Food, -food_use);
                 self.add_stock(sid, ResourceKind::Water, -water_use);
+            }
+        }
+
+        // 2b. Closed-loop v2 sync: floor v1 granary Food at real v2 warehouse Bread + Grain
+        // so cities with healthy v2 food stock never trigger fake v1 starvation (skipping sites
+        // that just suffered a direct negative stock delta like governor skim or famine drain).
+        if !ctx.world.region_inventories.is_empty() {
+            for &rid in &all_rids {
+                if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
+                    if negative_food_delta_sites.contains(&sid) {
+                        continue;
+                    }
+                    if let Some(inv) = ctx.world.region_inventories.get(&rid) {
+                        let v2_food = (inv.get(CommodityKind::Bread) as i64)
+                            + (inv.get(CommodityKind::Grain) as i64);
+                        if v2_food > 0 {
+                            let entry = self
+                                .site_stocks
+                                .entry(sid)
+                                .or_default()
+                                .entry(ResourceKind::Food)
+                                .or_insert(0);
+                            if *entry < v2_food {
+                                *entry = v2_food;
+                            }
+                        }
+                    }
+                }
             }
         }
 

@@ -318,6 +318,12 @@ pub struct WorldState {
     /// Cumulative skilled-worker brain-drain migrations across regions.
     #[serde(default)]
     pub brain_drain_total: u64,
+    /// Per-actor durably remembered discovered resource seam IDs (survives scout party pruning).
+    #[serde(default)]
+    pub known_seams_by_actor: BTreeMap<ActorId, BTreeSet<u32>>,
+    /// Consecutive ticks a non-capital settlement has been in demographic collapse.
+    #[serde(default)]
+    pub settlement_collapse_ticks: BTreeMap<RegionId, u32>,
 }
 
 impl WorldState {
@@ -399,6 +405,8 @@ impl WorldState {
             bullion_settlements_total: 0,
             strikes_total: 0,
             brain_drain_total: 0,
+            known_seams_by_actor: BTreeMap::new(),
+            settlement_collapse_ticks: BTreeMap::new(),
         }
     }
 
@@ -450,6 +458,20 @@ impl WorldState {
             .entry(aid)
             .or_default()
             .insert(rid)
+    }
+
+    pub fn record_seam_discovery(&mut self, aid: ActorId, seam_id: u32) -> bool {
+        self.known_seams_by_actor
+            .entry(aid)
+            .or_default()
+            .insert(seam_id)
+    }
+
+    pub fn actor_knows_seam(&self, aid: ActorId, seam_id: u32) -> bool {
+        self.known_seams_by_actor
+            .get(&aid)
+            .map(|s| s.contains(&seam_id))
+            .unwrap_or(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -687,6 +709,19 @@ impl WorldState {
         hasher.update(self.bullion_settlements_total.to_le_bytes());
         hasher.update(self.strikes_total.to_le_bytes());
         hasher.update(self.brain_drain_total.to_le_bytes());
+        hasher.update((self.known_seams_by_actor.len() as u64).to_le_bytes());
+        for (&aid, seams) in &self.known_seams_by_actor {
+            hasher.update(aid.0.to_le_bytes());
+            hasher.update((seams.len() as u64).to_le_bytes());
+            for &sid in seams {
+                hasher.update(sid.to_le_bytes());
+            }
+        }
+        hasher.update((self.settlement_collapse_ticks.len() as u64).to_le_bytes());
+        for (&rid, &ticks) in &self.settlement_collapse_ticks {
+            hasher.update(rid.0.to_le_bytes());
+            hasher.update(ticks.to_le_bytes());
+        }
         hex::encode(hasher.finalize())
     }
 }

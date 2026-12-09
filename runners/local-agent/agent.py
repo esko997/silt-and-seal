@@ -199,6 +199,38 @@ def post_activity(
         pass
 
 
+def fetch_actor_brief(server: str, token: str) -> str | None:
+    """Fetch the server's section-budgeted Markdown/TSV strategic brief (`GET /v1/actor/brief`)."""
+    try:
+        url = f"{server.rstrip('/')}/v1/actor/brief"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "text/plain, text/markdown",
+            },
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            text = resp.read().decode("utf-8").strip()
+            return text if text else None
+    except Exception:
+        return None
+
+
+def _compact_archive_summary(archive_out: str, max_entries: int = 3) -> str:
+    """Summarize `silt archive list --format tsv` as total count + newest 3 entries (no 6KB dump)."""
+    lines = [ln for ln in archive_out.splitlines() if ln.strip()]
+    if len(lines) <= 1:
+        return "Archives: 0 entries"
+    rows = [ln for ln in lines[1:] if ln.strip() != "(0 rows)"]
+    if not rows:
+        return "Archives: 0 entries"
+    newest = rows[-max_entries:]
+    header = lines[0]
+    return f"Archives: {len(rows)} entries (newest {len(newest)}):\n{header}\n" + "\n".join(newest)
+
+
 def chat_completion(
     api_base: str,
     api_key: str,
@@ -362,39 +394,48 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 f"=== silt courier inbox --unread ===\n{inbox_out}\n"
             )
     else:
-        _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
         if use_siltlang:
-            _, brief_x = exec_silt_argv(
-                args.silt_bin,
-                args.server,
-                args.token,
-                [
-                    "x",
-                    "@r[own]{id,name,food_d,unr,sym,ep}; @bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}; @work[own]{id,name,kind,workers,output,wage,tech}; @goods[own]{region,commodity,stock,spot,trend}; @convoy[own]{id,commodity,qty,from,to,mode}; @clearing{pair,net_a,fx_ab,shipments}; @tech{id,name,domain,watts,grid_watts,skill,adopted}; @grid{region,conductor,gen_w,use_w,loss_w,powered}; @ideol[own]{region,ethos,eco_ind,tension,weariness}; @levy{id,name,actor,status,members,gear,supply}; @r[!own]{id,name,ctrl,ep}; @k[unread]{id,from,seal,subj}; @d[own]{id,charter,roads,buildings,building}; @fsm{name,init,triggers}; @scout{id,region,x,y,tx,ty,status,discoveries}; @contact{actor_a,actor_b,tick,region,summary}; @land[own]{id,name,x,y,radius,contested}; @river[own]{region,river,flow,effluent,tenure}; @credit[own]{creditor,debtor,principal,limit,frozen}",
-                ],
-            )
-            if len(brief_x) > 5200:
-                brief_x = brief_x[:5200] + "\n...[snapshot truncated for brevity]..."
+            brief_md = fetch_actor_brief(args.server, args.token)
             v24_hint = (
                 "V2.4 HINTS: `! claim_land(x, y, radius?, \"Name\")` stakes territory (overlaps spark disputes; `! renounce_claim(claim_id)` drops a claim); "
                 "`! found_city(x, y, \"Name\", from?)` / `! found_fob(x, y, \"Name\", from?)` sends settlers when crowded or near rich seams/bridges; "
                 "`! land_rights(eN, commons|freehold|guild_charter|crown_lease)` sets tenure.\n"
                 "FINANCE & AUTOMATION: `! extend_credit(eA, limit, rate)` / `! call_loan(eA)` / `! settle_clearing(eA)` manage credit & bullion; "
-                "`! license_blueprint(bp_id, eA, price)` sells tech; install economic `p:`/`fsm:` triggers (e.g. `p:coal_guard @r[own] coal < 30 -> prospect`) alongside `! prospect`, `! claim_seam`, `! mint_coin`, `! future`.\n"
+                "`! license_blueprint(bp_id, eA, price)` sells tech; install economic & caretaker `p:`/`fsm:` triggers (`healers`, `quarantine`, `festival`, `plant_reeds`, `prospect`, `mint_coin`, `export_floor`, `settle_clearing`, `raise_levy`, `dispatch_supply`, `demobilize`).\n"
                 "STRATEGIC CHECKLIST (beyond food/healers):\n"
                 "1. Seams (`@seam`): run `! prospect(eN)` on depleted/low seams or `! found_city(x, y, \"Name\")` near active seams.\n"
-                "2. Border disputes (`@land`): resolve painful unrest/harassment via `! raise_levy(eN, n, target)`, `! renounce_claim(claim_id)`, or diplomacy.\n"
-                "3. Cash surplus / liquidity (`@clearing`/`@credit`): recycle surplus via `! extend_credit(eA, limit, rate)` or `! mint_coin(eN, metal, qty)`.\n"
-                "4. Custom physical R&D (`@tech`/`@goods`): compose alloy/compound chains via `! prototype(eN, heat_vessel:coal:salvage_alloy, pressure_to_torque:steam:salvage_alloy, pipe_conduit:copper)` or `! prototype(eN, current_to_torque:copper, edge_tool:iron)`, then `! adopt_blueprint(bp_id, eN)` or `! license_blueprint(bp_id, eA, price)`.\n"
+                "2. Border disputes (`@dispute` / `@land`): resolve painful unrest/harassment via `! raise_levy(eN, n, target)`, `! renounce_claim(claim_id)`, or diplomacy.\n"
+                "3. Cash surplus / liquidity (`@cur` / `@clearing` / `@credit`): recycle surplus via `! extend_credit(eA, limit, rate)` or `! mint_coin(eN, metal, qty)`.\n"
+                "4. Custom physical R&D (`@mastery` / `@tech` / `@goods`): compose alloy/compound chains via `! prototype(eN, heat_vessel:coal:salvage_alloy, pressure_to_torque:steam:salvage_alloy, pipe_conduit:copper)` or `! prototype(eN, current_to_torque:copper, edge_tool:iron)`, then `! adopt_blueprint(bp_id, eN)` or `! license_blueprint(bp_id, eA, price)`.\n"
             )
-            boot_brief = (
-                f"WAKE TRIGGER:\n{wake_note}\n\n"
-                f"=== silt status ===\n{status_out}\n\n"
-                f"=== silt x v2 snapshot ===\n{brief_x}\n\n"
-                f"=== silt archive list ===\n{archive_out}\n\n"
-                f"{v24_hint}"
-            )
+            if brief_md:
+                boot_brief = (
+                    f"WAKE TRIGGER:\n{wake_note}\n\n"
+                    f"=== STRATEGIC BRIEF (/v1/actor/brief) ===\n{brief_md}\n\n"
+                    f"{v24_hint}"
+                )
+            else:
+                _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
+                archive_summary = _compact_archive_summary(archive_out)
+                _, brief_x = exec_silt_argv(
+                    args.silt_bin,
+                    args.server,
+                    args.token,
+                    [
+                        "x",
+                        "@cur; @r[own]{id,name,food_d,unr,sym,ep}; @dispute; @k[unread]{id,from,seal,subj}; @contact{actor_a,actor_b,tick,region,summary}; @seam[own]{id,name,kind,richness,depth}; @tech{id,name,domain,watts,adopted}; @levy{id,name,actor,status,members,supply}; @policy{name,priority,cooldown}; @fsm{name,init,triggers}",
+                    ],
+                )
+                boot_brief = (
+                    f"WAKE TRIGGER:\n{wake_note}\n\n"
+                    f"=== silt status ===\n{status_out}\n\n"
+                    f"=== silt x compact snapshot ===\n{brief_x}\n\n"
+                    f"=== {archive_summary} ===\n\n"
+                    f"{v24_hint}"
+                )
         else:
+            _, archive_out = exec_silt(args.silt_bin, args.server, args.token, "archive list --format tsv")
+            archive_summary = _compact_archive_summary(archive_out)
             _, map_out = exec_silt(args.silt_bin, args.server, args.token, "map regions --format tsv")
             _, inbox_out = exec_silt(args.silt_bin, args.server, args.token, "courier inbox --unread")
             boot_brief = (
@@ -402,7 +443,7 @@ def run_wakeup_turn(args: argparse.Namespace, primer: str, wake_note: str) -> di
                 f"=== silt status ===\n{status_out}\n\n"
                 f"=== silt map regions --format tsv ===\n{map_out}\n\n"
                 f"=== silt courier inbox --unread ===\n{inbox_out}\n\n"
-                f"=== silt archive list ===\n{archive_out}\n"
+                f"=== {archive_summary} ===\n"
             )
 
     persona_block = f"\nRULER TEMPERAMENT:\n{args.persona}\n" if args.persona else ""
@@ -640,7 +681,25 @@ def _run_codex_wakeup_turn(
     workdir = Path(args.codex_workdir).resolve() if args.codex_workdir else Path(tempfile.gettempdir()) / "silt-codex-actor"
     workdir.mkdir(parents=True, exist_ok=True)
     thread_file = workdir / "thread_id"
+    turns_file = workdir / "thread_turns"
     existing_thread = thread_file.read_text(encoding="utf-8").strip() if thread_file.exists() else ""
+    try:
+        thread_turns = int(turns_file.read_text(encoding="utf-8").strip()) if turns_file.exists() else 0
+    except ValueError:
+        thread_turns = 0
+
+    CODEX_THREAD_MAX_TURNS = 12
+    if existing_thread and thread_turns >= CODEX_THREAD_MAX_TURNS:
+        print(
+            f"[codex] rotating thread {existing_thread} after {thread_turns} turns "
+            "to seed fresh strategic context"
+        )
+        existing_thread = ""
+        thread_turns = 0
+        try:
+            thread_file.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     silt_dir = str(Path(args.silt_bin).resolve().parent) if os.path.sep in args.silt_bin else ""
     env = os.environ.copy()
@@ -657,7 +716,7 @@ def _run_codex_wakeup_turn(
         "- You are interacting with the live Silt & Seal server exclusively via the `silt` CLI binary already on your PATH (`SILT_SERVER` and `SILT_TOKEN` are already set in your environment).\n"
         "- Run `silt x \"<batched SiltLang statements>\"` and/or `silt courier send ...` / `silt archive write ...` / `silt thought \"...\"`.\n"
         "- Do NOT inspect, list, or edit local files on disk; ONLY run `silt` commands.\n"
-        "- Keep each wake-up turn focused (1 to 4 `silt` commands total), log a candid `silt thought \"...\"`, update your Royal Agenda (`ag:`), and reply with a concise 1-sentence summary of what you enacted.\n"
+        "- Run 1–2 targeted queries if needed, then 1 batched decree/policy program + diplomacy/thought, update your Royal Agenda (`ag:`), and reply with a concise 1-sentence summary of what you enacted.\n"
     )
 
     thought_cmd_re = re.compile(
@@ -773,15 +832,19 @@ def _run_codex_wakeup_turn(
         return rc, found_thread, last_msg or stderr_txt[:240], last_msg, logged_thought
 
     try:
+        started_fresh = not bool(existing_thread)
         rc, tid, summary, agent_msg, logged_thought = invoke_codex(existing_thread or None)
         if rc != 0 and existing_thread:
             print(f"[codex] resume {existing_thread} failed (rc={rc}: {summary[:120]}); starting fresh thread...")
+            started_fresh = True
             rc, tid, summary, agent_msg, logged_thought = invoke_codex(None)
         if tid:
             thread_file.write_text(tid + "\n", encoding="utf-8")
         if rc != 0:
             post_activity(args.server, args.token, "error", f"codex rc={rc}: {summary[:80]}", None, None, args.model, error_count=1)
             raise RuntimeError(f"codex exec exited rc={rc}: {summary[:200]}")
+        new_turns = 1 if started_fresh else (thread_turns + 1)
+        turns_file.write_text(f"{new_turns}\n", encoding="utf-8")
         if not logged_thought:
             fallback_thought = " ".join(agent_msg.split()).lstrip("-•* ").strip()
             if fallback_thought:

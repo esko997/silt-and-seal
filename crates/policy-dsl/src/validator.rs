@@ -1,4 +1,5 @@
 use crate::ast::{ActionCall, BoolExpr, PolicyAst};
+use crate::fsm::CompiledFsm;
 use protocol::{ActionSpec, ModuleSchema, PredicateSpec};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -55,6 +56,13 @@ impl PolicySchemaRegistry {
             ("reinforce_garrison", 1, "Raise local defensive garrison toward min strength"),
             ("patrol_route", 0, "Increase route patrol against raids"),
             ("intercept_hostile", 0, "Commit defensive force against hostile incursion"),
+            ("subsidize", 2, "Subsidize local market resource(resource, amount)"),
+            ("commission_healers", 0, "Commission town healers against outbreaks in target region"),
+            ("quarantine", 0, "Enact public health quarantine in target region"),
+            ("sponsor_festival", 0, "Sponsor civic festival to boost morale and reduce unrest"),
+            ("plant_reeds", 0, "Plant salt-remediation reeds in target region"),
+            ("dispatch_supply", 0, "Dispatch fresh supply convoy to active citizen levy"),
+            ("demobilize", 0, "Demobilize active citizen levy back to home workplaces"),
             ("alert", 2, "Emit wake-up alert(LOW|MED|HIGH, tag)"),
         ] {
             reg.actions.insert(
@@ -126,6 +134,84 @@ impl PolicySchemaRegistry {
             valid: errors.is_empty(),
             errors,
             warnings,
+        }
+    }
+
+    pub fn validate_fsm(&self, fsm: &CompiledFsm) -> ValidationReport {
+        let mut errors = Vec::new();
+        let warnings = Vec::new();
+
+        if fsm.name.is_empty() {
+            errors.push("fsm name cannot be empty".to_string());
+        }
+        if fsm.transitions.is_empty() {
+            errors.push("fsm must specify at least one transition".to_string());
+        }
+        if fsm.transitions.len() > 32 {
+            errors.push(format!(
+                "fsm '{}' has {} transitions (max 32)",
+                fsm.name,
+                fsm.transitions.len()
+            ));
+        }
+
+        let mut states = BTreeSet::new();
+        states.insert(fsm.init_state.clone());
+        for tr in &fsm.transitions {
+            if tr.from_state != "*" {
+                states.insert(tr.from_state.clone());
+            }
+            states.insert(tr.to_state.clone());
+        }
+        if states.len() > 16 {
+            errors.push(format!(
+                "fsm '{}' has {} states (max 16)",
+                fsm.name,
+                states.len()
+            ));
+        }
+
+        for tr in &fsm.transitions {
+            self.validate_expr_strict(&tr.condition, &mut errors);
+            for act in &tr.actions {
+                self.validate_action(act, &mut errors);
+            }
+        }
+
+        ValidationReport {
+            valid: errors.is_empty(),
+            errors,
+            warnings,
+        }
+    }
+
+    fn validate_expr_strict(&self, expr: &BoolExpr, errors: &mut Vec<String>) {
+        match expr {
+            BoolExpr::Or(a, b) | BoolExpr::And(a, b) => {
+                self.validate_expr_strict(a, errors);
+                self.validate_expr_strict(b, errors);
+            }
+            BoolExpr::Not(inner) => self.validate_expr_strict(inner, errors),
+            BoolExpr::Compare { metric, .. } => {
+                if !self.readable_metrics.contains(metric) {
+                    errors.push(format!(
+                        "unknown metric '{metric}' in fsm condition (not in active schema registry)"
+                    ));
+                }
+            }
+            BoolExpr::Predicate { name, args } => {
+                if let Some(spec) = self.predicates.get(name) {
+                    if args.len() != spec.arity {
+                        errors.push(format!(
+                            "predicate '{name}' expects {} arg(s), got {}",
+                            spec.arity,
+                            args.len()
+                        ));
+                    }
+                } else {
+                    errors.push(format!("unknown predicate '{name}'"));
+                }
+            }
         }
     }
 

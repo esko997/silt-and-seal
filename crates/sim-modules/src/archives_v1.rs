@@ -2,7 +2,7 @@ use policy_dsl::PolicyAction;
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct ArchivesV1 {
@@ -212,26 +212,46 @@ impl SimModule for ArchivesV1 {
                 let Some(to_site) = order.params.get("to_site").and_then(|v| v.as_entity()) else {
                     return Some(OrderOutcome::Rejected { reason: "missing to_site".into() });
                 };
+                let controls_archive = |a: &Archive, g: &EntityGraph, actor: ActorId| -> bool {
+                    g.site_controller.get(&a.site_id).copied().flatten() == Some(actor)
+                        || g.region_controller.get(&a.region_id).copied().flatten() == Some(actor)
+                };
                 let found = ctx
                     .world
                     .graph
                     .archives
                     .values()
                     .find(|a| {
-                        ctx.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(order.actor_id)
+                        controls_archive(a, &ctx.world.graph, order.actor_id)
                             && a.entries.contains_key(entry_id)
                     })
                     .and_then(|a| a.entries.get(entry_id).cloned());
                 let Some(mut entry) = found else {
                     return Some(OrderOutcome::Rejected { reason: "entry not found in actor archives".into() });
                 };
-                let Some(dest_arc) = ctx.world.graph.archives.values_mut().find(|a| a.site_id == to_site) else {
+                let dest_meta = ctx
+                    .world
+                    .graph
+                    .archives
+                    .values()
+                    .find(|a| a.site_id == to_site || a.id == to_site)
+                    .map(|a| (a.id, controls_archive(a, &ctx.world.graph, order.actor_id)));
+                let Some((dest_aid, owns_dest)) = dest_meta else {
                     return Some(OrderOutcome::Rejected { reason: "destination site has no archive".into() });
                 };
-                if dest_arc.entries.len() >= dest_arc.capacity_slots as usize {
+                if !owns_dest {
+                    return Some(OrderOutcome::Rejected {
+                        reason: "actor does not control destination archive site".into(),
+                    });
+                }
+                let Some(dest_arc) = ctx.world.graph.archives.get_mut(&dest_aid) else {
+                    return Some(OrderOutcome::Rejected { reason: "destination site has no archive".into() });
+                };
+                if !dest_arc.entries.contains_key(entry_id)
+                    && dest_arc.entries.len() >= dest_arc.capacity_slots as usize
+                {
                     return Some(OrderOutcome::Rejected { reason: "destination archive full".into() });
                 }
-                let dest_aid = dest_arc.id;
                 entry.provenance = EntryProvenance::Copied;
                 entry.last_recopied_tick = ctx.tick;
                 entry.record_event(
@@ -281,8 +301,9 @@ impl SimModule for ArchivesV1 {
     }
 
     fn tick(&mut self, ctx: &mut TickCtx) {
-        // 1. Capture or burn archives on RegionCaptured
-        let captures: Vec<(RegionId, Option<ActorId>)> = ctx
+        // 1. Capture or burn archives on RegionCaptured (check current tick AND previous tick's
+        //    later-phase events, e.g., ConflictV2Module CitizenLevy siege conquests).
+        let mut captures: Vec<(RegionId, Option<ActorId>)> = ctx
             .bus
             .current_tick_events
             .iter()
@@ -292,6 +313,34 @@ impl SimModule for ArchivesV1 {
                 (e.primary_entity, new_owner)
             })
             .collect();
+        if ctx.tick > 0 {
+            let prev_tick = ctx.tick - 1;
+            let already_captured_prev: BTreeSet<RegionId> = ctx
+                .bus
+                .history
+                .iter()
+                .rev()
+                .take_while(|e| e.tick >= prev_tick)
+                .filter(|e| e.kind == EventKind::ArchiveCaptured)
+                .flat_map(|e| e.secondary_entities.iter().copied())
+                .collect();
+            for e in ctx
+                .bus
+                .history
+                .iter()
+                .rev()
+                .take_while(|e| e.tick >= prev_tick)
+            {
+                if e.tick == prev_tick
+                    && e.kind == EventKind::RegionCaptured
+                    && !already_captured_prev.contains(&e.primary_entity)
+                    && !captures.iter().any(|(r, _)| *r == e.primary_entity)
+                {
+                    let new_owner = e.payload["new_owner"].as_u64().map(EntityId);
+                    captures.push((e.primary_entity, new_owner));
+                }
+            }
+        }
         for (rid, new_owner) in captures {
             let aids: Vec<(ArchiveId, SiteId)> = ctx
                 .world
@@ -393,16 +442,24 @@ impl SimModule for ArchivesV1 {
                     if poor_upkeep {
                         for entry in arc.entries.values_mut() {
                             if ctx.tick.saturating_sub(entry.last_recopied_tick) >= 30 {
-                                entry.clarity = (entry.clarity - clarity_decay).max(0.10);
-                                ctx.bus.emit(
-                                    ctx.tick,
-                                    "archives.v1",
-                                    EventKind::ArchiveEntryDecayed,
-                                    aid,
-                                    vec![rid],
-                                    serde_json::json!({ "entry_id": entry.entry_id, "clarity": entry.clarity }),
-                                    ChronicleTier::Minor,
-                                );
+                                let prev = entry.clarity;
+                                let next = (prev - clarity_decay).max(0.10);
+                                entry.clarity = next;
+                                let crossed_threshold = (prev > 0.75 && next <= 0.75 + 1e-6)
+                                    || (prev > 0.50 && next <= 0.50 + 1e-6)
+                                    || (prev > 0.25 && next <= 0.25 + 1e-6)
+                                    || (prev > 0.10 + 1e-6 && next <= 0.10 + 1e-6);
+                                if next < prev - 1e-6 && crossed_threshold {
+                                    ctx.bus.emit(
+                                        ctx.tick,
+                                        "archives.v1",
+                                        EventKind::ArchiveEntryDecayed,
+                                        aid,
+                                        vec![rid],
+                                        serde_json::json!({ "entry_id": entry.entry_id, "clarity": entry.clarity }),
+                                        ChronicleTier::Minor,
+                                    );
+                                }
                             }
                         }
                     }
@@ -532,5 +589,101 @@ fn push_site_biography(
     if site.biography.len() > 12 {
         let excess = site.biography.len() - 12;
         site.biography.drain(0..excess);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn archive_decay_stops_emitting_events_at_floor_and_rejects_foreign_copy() {
+        let cfg = LegendsConfig::default();
+        let (mut w, b) = LegendsGenerator::generate("archives_decay_floor_test", 94101, &cfg);
+
+        // Keep only a single entry in the first archive and mark scribes poorly funded
+        let first_aid = *w
+            .graph
+            .archives
+            .keys()
+            .next()
+            .expect("expected at least one archive");
+        let first_rid = w.graph.archives[&first_aid].region_id;
+        let first_owner = w
+            .graph
+            .site_controller
+            .get(&w.graph.archives[&first_aid].site_id)
+            .copied()
+            .flatten()
+            .expect("expected owned archive");
+        let rival_site = w
+            .graph
+            .archives
+            .values()
+            .find(|a| {
+                w.graph.site_controller.get(&a.site_id).copied().flatten() != Some(first_owner)
+            })
+            .map(|a| a.site_id)
+            .expect("expected a rival archive site");
+
+        // Retain only the first archive and the rival archive so decay events belong solely to our test entries
+        w.graph.archives.retain(|&aid, arc| aid == first_aid || arc.site_id == rival_site);
+        if let Some(arc) = w.graph.archives.get_mut(&first_aid) {
+            let first_entry = arc.entries.values().next().cloned().expect("expected charter");
+            arc.entries.clear();
+            arc.entries.insert(first_entry.entry_id.clone(), first_entry);
+        }
+        for est in w.graph.estates.values_mut() {
+            if est.region_id == first_rid && est.estate_kind == EstateKind::Scribes {
+                est.loyalty = 0.25;
+            }
+        }
+
+        let mut engine = SimEngine::new(w, b, vec![Box::new(ArchivesV1::default())]);
+
+        // Test archive_copy rejects foreign destination
+        let entry_id = engine.world.graph.archives[&first_aid]
+            .entries
+            .keys()
+            .next()
+            .cloned()
+            .unwrap();
+        let mut copy_params = BTreeMap::new();
+        copy_params.insert("entry_id".into(), FieldValue::Text(entry_id.clone()));
+        copy_params.insert("to_site".into(), FieldValue::Entity(rival_site));
+        engine.submit_order(first_owner, "archive_copy", copy_params);
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "archive_copy"
+                    && e.primary_entity == first_owner
+            }),
+            "expected archive_copy to rival archive rejected"
+        );
+
+        // Step 600 ticks: entry decays from 1.0 -> 0.10 by tick 270, then stays at 0.10 with zero further events
+        engine.step_n(600);
+        let clarity_after = engine.world.graph.archives[&first_aid].entries[&entry_id].clarity;
+        assert!(
+            (clarity_after - 0.10).abs() < 1e-6,
+            "expected clarity floored at 0.10, got {clarity_after}"
+        );
+        let decay_events: Vec<&WorldEvent> = engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::ArchiveEntryDecayed && e.primary_entity == first_aid)
+            .collect();
+        assert!(
+            !decay_events.is_empty() && decay_events.len() <= 4,
+            "expected 1..=4 threshold-crossing ArchiveEntryDecayed events, got {}",
+            decay_events.len()
+        );
+        let after_300_events = decay_events.iter().filter(|e| e.tick > 300).count();
+        assert_eq!(
+            after_300_events, 0,
+            "expected zero ArchiveEntryDecayed floor-spam events after reaching 0.10 clarity"
+        );
     }
 }

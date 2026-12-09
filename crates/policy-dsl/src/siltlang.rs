@@ -49,6 +49,9 @@ pub enum Collection {
     Rivers,     // @river
     Credits,    // @credit
     Households, // @house
+    Policies,   // @policy / @pol
+    Disputes,   // @dispute / @disputes
+    Mastery,    // @mastery
 }
 
 impl Collection {
@@ -86,7 +89,10 @@ impl Collection {
             "clearing" | "clear" | "trade" | "clearinghouse" => Some(Self::Clearing),
             "futures" | "future" | "spec" | "contracts" => Some(Self::Futures),
             "convoy" | "convoys" | "caravan" | "caravans" => Some(Self::Convoys),
-            "land" | "claim" | "claims" | "dispute" | "disputes" => Some(Self::Land),
+            "land" | "claim" | "claims" => Some(Self::Land),
+            "dispute" | "disputes" | "border" | "borders" => Some(Self::Disputes),
+            "policy" | "policies" | "pol" => Some(Self::Policies),
+            "mastery" | "craft" | "crafts" => Some(Self::Mastery),
             "pioneer" | "pioneers" | "settler" | "settlers" => Some(Self::Pioneers),
             "river" | "rivers" | "hydro" | "hydrology" => Some(Self::Rivers),
             "credit" | "credits" | "loan" | "loans" => Some(Self::Credits),
@@ -132,6 +138,9 @@ impl Collection {
             Self::Rivers => "@river",
             Self::Credits => "@credit",
             Self::Households => "@house",
+            Self::Policies => "@policy",
+            Self::Disputes => "@dispute",
+            Self::Mastery => "@mastery",
         }
     }
 }
@@ -907,6 +916,12 @@ fn canonical_policy_action(name: &str) -> String {
         "inspect" | "inspect_couriers" => "inspect_couriers".into(),
         "repair" | "repair_infra" => "repair_infra".into(),
         "sub" | "subsidize" => "subsidize".into(),
+        "healers" | "commission_healers" => "commission_healers".into(),
+        "quarantine" => "quarantine".into(),
+        "festival" | "sponsor_festival" => "sponsor_festival".into(),
+        "plant_reeds" | "reeds" => "plant_reeds".into(),
+        "dispatch_supply" | "resupply" => "dispatch_supply".into(),
+        "demobilize" | "disband" => "demobilize".into(),
         "prospect" => "prospect".into(),
         "mint" | "mint_coin" => "mint_coin".into(),
         "export_floor" => "export_floor".into(),
@@ -2156,7 +2171,10 @@ fn compile_selector_to_policy(
         | Collection::Pioneers
         | Collection::Rivers
         | Collection::Credits
-        | Collection::Households => {
+        | Collection::Households
+        | Collection::Policies
+        | Collection::Disputes
+        | Collection::Mastery => {
             return Err(SiltParseError {
                 col: 1,
                 message: format!(
@@ -4025,7 +4043,7 @@ mod tests {
         }
         match &stmts[2] {
             SiltStmt::Query { selector, .. } => {
-                assert_eq!(selector.collection, Collection::Land);
+                assert_eq!(selector.collection, Collection::Disputes);
                 assert_eq!(
                     selector.filter,
                     Some(FilterExpr::Not(Box::new(FilterExpr::Own)))

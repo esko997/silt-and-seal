@@ -24,6 +24,9 @@ pub struct EpistemicV1 {
     pub active_coverups: BTreeMap<(ActorId, EntityId, String), ActiveCoverup>,
     /// Pending structured bureaucratic payloads carried by physical Couriers.
     pub bureau_snapshots: BTreeMap<CourierId, BureauDispatch>,
+    /// Per-spy cooldown tick for `copy_archive` operations (40-tick cooldown).
+    #[serde(default)]
+    pub last_spy_copy_tick: BTreeMap<EntityId, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -114,9 +117,51 @@ impl SimModule for EpistemicV1 {
                 else {
                     return Some(OrderOutcome::Rejected { reason: "recipient has no reachable capital".into() });
                 };
-                let Some(path) = ctx.world.graph.shortest_path(from_r, to_r) else {
-                    return Some(OrderOutcome::Rejected { reason: "no route path to recipient".into() });
-                };
+                let (init_location, path, overland, overland_ticks) =
+                    if let Some(p) = ctx.world.graph.shortest_path(from_r, to_r) {
+                        (EntityLocation::InRegion { region_id: from_r }, p, false, 0u32)
+                    } else if ctx.world.actor_knows_actor(order.actor_id, to_actor) {
+                        let dist: f64 = match (
+                            ctx.world.worldmap.settlement_anchor(from_r),
+                            ctx.world.worldmap.settlement_anchor(to_r),
+                        ) {
+                            (Some(a), Some(b)) => {
+                                let dx = (a.x as f64) - (b.x as f64);
+                                let dy = (a.y as f64) - (b.y as f64);
+                                (dx * dx + dy * dy).sqrt()
+                            }
+                            _ => match (
+                                ctx.world.graph.regions.get(&from_r),
+                                ctx.world.graph.regions.get(&to_r),
+                            ) {
+                                (Some(a), Some(b)) => {
+                                    let dx = (a.coords.0 - b.coords.0) as f64;
+                                    let dy = (a.coords.1 - b.coords.1) as f64;
+                                    (dx * dx + dy * dy).sqrt()
+                                }
+                                _ => 120.0,
+                            },
+                        };
+                        let travel_ticks = (dist / 24.0).ceil().clamp(3.0, 14.0) as u32;
+                        // LogisticsV1 advances fast_runner couriers by step=2 per tick,
+                        // so total = travel_ticks * 2 arrives in exactly `travel_ticks` ticks.
+                        (
+                            EntityLocation::OnRoute {
+                                route_id: EntityId(0),
+                                from: from_r,
+                                to: to_r,
+                                progress: 0,
+                                total: travel_ticks.saturating_mul(2),
+                            },
+                            Vec::new(),
+                            true,
+                            travel_ticks,
+                        )
+                    } else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: "no route path to recipient (first contact required for overland courier)".into(),
+                        });
+                    };
 
                 let attached_treatise = attach_id.and_then(|eid| {
                     ctx.world
@@ -124,7 +169,8 @@ impl SimModule for EpistemicV1 {
                         .archives
                         .values()
                         .find(|a| {
-                            ctx.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(order.actor_id)
+                            (ctx.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(order.actor_id)
+                                || ctx.world.graph.region_controller.get(&a.region_id).copied().flatten() == Some(order.actor_id))
                                 && a.entries.contains_key(eid)
                         })
                         .and_then(|a| a.entries.get(eid).cloned())
@@ -136,7 +182,7 @@ impl SimModule for EpistemicV1 {
                     cid,
                     Courier {
                         id: cid,
-                        location: EntityLocation::InRegion { region_id: from_r },
+                        location: init_location,
                         path,
                         stealth: 0.45,
                         payload: CourierPayload {
@@ -163,10 +209,22 @@ impl SimModule for EpistemicV1 {
                     EventKind::DispatchSent,
                     cid,
                     vec![order.actor_id, to_actor],
-                    serde_json::json!({ "from": order.actor_id, "to": to_actor, "diplomatic": true }),
+                    serde_json::json!({
+                        "from": order.actor_id,
+                        "to": to_actor,
+                        "diplomatic": true,
+                        "overland": overland,
+                        "travel_ticks": overland_ticks,
+                    }),
                     ChronicleTier::Minor,
                 );
-                Some(OrderOutcome::Accepted { note: format!("courier {cid} dispatched to {to_actor}") })
+                Some(OrderOutcome::Accepted {
+                    note: if overland {
+                        format!("overland courier {cid} dispatched to {to_actor} ({overland_ticks}t)")
+                    } else {
+                        format!("courier {cid} dispatched to {to_actor}")
+                    },
+                })
             }
             "spy" => {
                 let Some(rid) = order.params.get("region").and_then(|v| v.as_entity()) else {
@@ -473,15 +531,18 @@ impl SimModule for EpistemicV1 {
             }
             let cur_r = c.location.current_region();
 
-            // Check spy interception on diplomatic couriers
+            // Check watch_route spy interception & border route_inspections on diplomatic couriers
             if !c.is_bureaucratic {
-                for &(spy_id, spy_owner, spy_r, skill, _) in &active_spies {
-                    if spy_r == cur_r
-                        && spy_owner != c.payload.true_sender
-                        && spy_owner != c.payload.intended_recipient
-                        && ctx.rng.gen_bool((skill * (1.0 - c.stealth)).clamp(0.05, 0.70))
+                for (spy_id, spy_owner, spy_r, skill, mode) in &active_spies {
+                    if mode.as_deref() != Some("watch_route") {
+                        continue;
+                    }
+                    if *spy_r == cur_r
+                        && *spy_owner != c.payload.true_sender
+                        && *spy_owner != c.payload.intended_recipient
+                        && ctx.rng.gen_bool((*skill * (1.0 - c.stealth)).clamp(0.05, 0.70))
                     {
-                        if let Some(spy_ledger) = ctx.world.ledgers.get_mut(&spy_owner) {
+                        if let Some(spy_ledger) = ctx.world.ledgers.get_mut(spy_owner) {
                             spy_ledger.courier_inbox.push(DeliveredCourier {
                                 courier_id: cid,
                                 delivered_tick: ctx.tick,
@@ -495,21 +556,79 @@ impl SimModule for EpistemicV1 {
                             "epistemic.v1",
                             EventKind::CourierIntercepted,
                             cid,
-                            vec![spy_id, spy_owner],
-                            serde_json::json!({ "interceptor": spy_owner, "region": cur_r }),
+                            vec![*spy_id, *spy_owner],
+                            serde_json::json!({ "interceptor": *spy_owner, "region": cur_r }),
                             ChronicleTier::Notable,
                         );
                         break;
+                    }
+                }
+
+                // Wire world.route_inspections: inspected corridors check/tamper hostile couriers
+                if let EntityLocation::OnRoute { route_id, from, to, .. } = c.location {
+                    if let Some(&inspect_rate) = ctx.world.route_inspections.get(&route_id) {
+                        let insp_actor = [from, to]
+                            .into_iter()
+                            .filter_map(|r| ctx.world.graph.region_controller.get(&r).copied().flatten())
+                            .find(|&a| a != c.payload.true_sender);
+                        if let Some(insp_owner) = insp_actor {
+                            if inspect_rate > 0.0
+                                && !c.payload.tampered
+                                && ctx.rng.gen_bool((inspect_rate * (1.0 - c.stealth)).clamp(0.0, 0.85))
+                            {
+                                let updated_payload = if let Some(cm) = ctx.world.graph.couriers.get_mut(&cid) {
+                                    cm.payload.tampered = true;
+                                    cm.payload.seal_integrity = SealState::Suspicious;
+                                    if cm.payload.original_body.is_none() {
+                                        cm.payload.original_body = Some(cm.payload.body.clone());
+                                    }
+                                    Some(cm.payload.clone())
+                                } else {
+                                    None
+                                };
+                                if let Some(pl) = updated_payload {
+                                    if insp_owner != pl.intended_recipient {
+                                        if let Some(insp_ledger) = ctx.world.ledgers.get_mut(&insp_owner) {
+                                            insp_ledger.courier_inbox.push(DeliveredCourier {
+                                                courier_id: cid,
+                                                delivered_tick: ctx.tick,
+                                                intercepted_copy: true,
+                                                payload: pl,
+                                                read: false,
+                                            });
+                                        }
+                                    }
+                                }
+                                ctx.bus.emit(
+                                    ctx.tick,
+                                    "epistemic.v1",
+                                    EventKind::CourierAltered,
+                                    cid,
+                                    vec![insp_owner, route_id],
+                                    serde_json::json!({
+                                        "inspector": insp_owner,
+                                        "route": route_id,
+                                        "symptom": "sym:seal_remelted",
+                                    }),
+                                    ChronicleTier::Notable,
+                                );
+                            }
+                        }
                     }
                 }
             }
 
             // Arrived at destination?
             if c.path.is_empty() && matches!(c.location, EntityLocation::InRegion { .. } | EntityLocation::AtSite { .. }) {
-                ctx.world.graph.couriers.get_mut(&cid).unwrap().active = false;
+                let delivered_payload = if let Some(cm) = ctx.world.graph.couriers.get_mut(&cid) {
+                    cm.active = false;
+                    cm.payload.clone()
+                } else {
+                    c.payload.clone()
+                };
                 if c.is_bureaucratic {
                     if let Some(dispatch) = self.bureau_snapshots.remove(&cid) {
-                        if let Some(ledger) = ctx.world.ledgers.get_mut(&c.payload.intended_recipient) {
+                        if let Some(ledger) = ctx.world.ledgers.get_mut(&delivered_payload.intended_recipient) {
                             for (k, mut rec) in dispatch.fields {
                                 rec.received_tick = ctx.tick;
                                 ledger.upsert_field(dispatch.region_id, EntityKind::Region, k, rec);
@@ -525,22 +644,45 @@ impl SimModule for EpistemicV1 {
                         }
                     }
                 } else {
-                    let recipient = c.payload.intended_recipient;
+                    let recipient = delivered_payload.intended_recipient;
+                    let seal_compromised = delivered_payload.tampered
+                        || delivered_payload.seal_integrity != SealState::Intact;
                     if let Some(ledger) = ctx.world.ledgers.get_mut(&recipient) {
                         ledger.courier_inbox.push(DeliveredCourier {
                             courier_id: cid,
                             delivered_tick: ctx.tick,
                             intercepted_copy: false,
-                            payload: c.payload.clone(),
+                            payload: delivered_payload.clone(),
                             read: false,
                         });
+                        if seal_compromised {
+                            let mut syms = BTreeSet::new();
+                            syms.insert("sym:seal_remelted".to_string());
+                            ledger.set_symptoms(
+                                cid,
+                                EntityKind::Courier,
+                                &syms,
+                                ctx.tick,
+                                InfoSource::ForeignCourier(delivered_payload.claimed_sender),
+                            );
+                        }
                         ledger.pending_alerts.push(WakeAlert {
                             tick: ctx.tick,
                             actor_id: recipient,
                             severity: AlertSeverity::High,
                             tag: "courier_arrived".into(),
                             entity_id: Some(cid),
-                            detail: format!("from={} subj={}", c.payload.claimed_sender, c.payload.subject),
+                            detail: if seal_compromised {
+                                format!(
+                                    "from={} subj={} [sym:seal_remelted]",
+                                    delivered_payload.claimed_sender, delivered_payload.subject
+                                )
+                            } else {
+                                format!(
+                                    "from={} subj={}",
+                                    delivered_payload.claimed_sender, delivered_payload.subject
+                                )
+                            },
                         });
                     }
                     ctx.bus.emit(
@@ -548,8 +690,11 @@ impl SimModule for EpistemicV1 {
                         "epistemic.v1",
                         EventKind::CourierDelivered,
                         cid,
-                        vec![c.payload.claimed_sender, recipient],
-                        serde_json::json!({ "subject": c.payload.subject }),
+                        vec![delivered_payload.claimed_sender, recipient],
+                        serde_json::json!({
+                            "subject": delivered_payload.subject,
+                            "tampered": seal_compromised,
+                        }),
                         ChronicleTier::Minor,
                     );
                 }
@@ -718,16 +863,84 @@ impl SimModule for EpistemicV1 {
                     }
                 }
                 OperativeKind::Spy => {
-                    if op.spy_mode.as_deref() == Some("copy_archive") && ctx.tick % 20 == 0 {
-                        let target_arc = ctx
-                            .world
-                            .graph
-                            .archives
-                            .values()
-                            .find(|a| a.region_id == op.target_region_id && !a.entries.is_empty())
-                            .cloned();
-                        if let Some(arc) = target_arc {
-                            if let Some(stolen) = arc.entries.values().next().cloned() {
+                    match op.spy_mode.as_deref() {
+                        Some("copy_archive") if ctx.tick % 20 == 0 => {
+                            let last_copy = self.last_spy_copy_tick.get(&op.id).copied().unwrap_or(0);
+                            if last_copy > 0 && ctx.tick.saturating_sub(last_copy) < 40 {
+                                continue;
+                            }
+
+                            // Collect all entry IDs already held by spy's owner across owned archives
+                            let mut owned_entry_ids: BTreeSet<String> = BTreeSet::new();
+                            let mut own_arc_id: Option<ArchiveId> = None;
+                            for a in ctx.world.graph.archives.values() {
+                                let owned = ctx
+                                    .world
+                                    .graph
+                                    .site_controller
+                                    .get(&a.site_id)
+                                    .copied()
+                                    .flatten()
+                                    == Some(op.owner_actor_id)
+                                    || ctx
+                                        .world
+                                        .graph
+                                        .region_controller
+                                        .get(&a.region_id)
+                                        .copied()
+                                        .flatten()
+                                        == Some(op.owner_actor_id);
+                                if owned {
+                                    if own_arc_id.is_none() {
+                                        own_arc_id = Some(a.id);
+                                    }
+                                    for k in a.entries.keys() {
+                                        owned_entry_ids.insert(k.clone());
+                                        if let Some(base) = k.strip_prefix("stolen_") {
+                                            owned_entry_ids.insert(base.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                            let Some(dest_arc_id) = own_arc_id else {
+                                continue;
+                            };
+
+                            // Find target archive in target_region_id and prioritize un-stolen CodexChip entries
+                            let target_arcs: Vec<Archive> = ctx
+                                .world
+                                .graph
+                                .archives
+                                .values()
+                                .filter(|a| a.region_id == op.target_region_id && !a.entries.is_empty())
+                                .cloned()
+                                .collect();
+                            let mut chosen: Option<(Archive, ArchiveEntry)> = None;
+                            // Pass 1: prioritize un-stolen CodexChip
+                            for arc in &target_arcs {
+                                if let Some(entry) = arc.entries.values().find(|e| {
+                                    e.kind == EntryKind::CodexChip
+                                        && !owned_entry_ids.contains(&e.entry_id)
+                                        && !owned_entry_ids.contains(&format!("stolen_{}", e.entry_id))
+                                }) {
+                                    chosen = Some((arc.clone(), entry.clone()));
+                                    break;
+                                }
+                            }
+                            // Pass 2: any other un-stolen entry
+                            if chosen.is_none() {
+                                for arc in &target_arcs {
+                                    if let Some(entry) = arc.entries.values().find(|e| {
+                                        !owned_entry_ids.contains(&e.entry_id)
+                                            && !owned_entry_ids.contains(&format!("stolen_{}", e.entry_id))
+                                    }) {
+                                        chosen = Some((arc.clone(), entry.clone()));
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if let Some((arc, stolen)) = chosen {
                                 let target_rname = ctx
                                     .world
                                     .graph
@@ -736,21 +949,36 @@ impl SimModule for EpistemicV1 {
                                     .map(|r| r.name.clone())
                                     .unwrap_or_else(|| op.target_region_id.to_string());
                                 let mut copied = false;
-                                if let Some(own_arc) = ctx.world.graph.archives.values_mut().find(|a| {
-                                    ctx.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(op.owner_actor_id)
-                                }) {
-                                    let mut copy = stolen.clone();
-                                    copy.provenance = EntryProvenance::StolenFrom(arc.site_id);
-                                    copy.record_event(
-                                        ctx.tick,
-                                        Some(op.owner_actor_id),
-                                        "stolen",
-                                        format!("Copied covertly from {}", target_rname),
-                                    );
-                                    own_arc.entries.insert(format!("stolen_{}", copy.entry_id), copy);
-                                    copied = true;
+                                if let Some(own_arc) = ctx.world.graph.archives.get_mut(&dest_arc_id) {
+                                    let stolen_key = format!("stolen_{}", stolen.entry_id);
+                                    let has_room = if own_arc.entries.contains_key(&stolen_key)
+                                        || own_arc.entries.len() < own_arc.capacity_slots as usize
+                                    {
+                                        true
+                                    } else if stolen.kind == EntryKind::CodexChip
+                                        && own_arc.capacity_slots < 32
+                                    {
+                                        own_arc.capacity_slots =
+                                            own_arc.capacity_slots.saturating_add(1);
+                                        true
+                                    } else {
+                                        false
+                                    };
+                                    if has_room {
+                                        let mut copy = stolen.clone();
+                                        copy.provenance = EntryProvenance::StolenFrom(arc.site_id);
+                                        copy.record_event(
+                                            ctx.tick,
+                                            Some(op.owner_actor_id),
+                                            "stolen",
+                                            format!("Copied covertly from {}", target_rname),
+                                        );
+                                        own_arc.entries.insert(stolen_key, copy);
+                                        copied = true;
+                                    }
                                 }
                                 if copied {
+                                    self.last_spy_copy_tick.insert(op.id, ctx.tick);
                                     if let Some(victim_site) = ctx.world.graph.sites.get_mut(&arc.site_id) {
                                         victim_site.biography.push(ProvenanceEvent {
                                             tick: ctx.tick,
@@ -772,12 +1000,64 @@ impl SimModule for EpistemicV1 {
                                         EventKind::ArchiveStolen,
                                         arc.id,
                                         vec![op.owner_actor_id, op.id],
-                                        serde_json::json!({ "entry_id": stolen.entry_id }),
+                                        serde_json::json!({
+                                            "entry_id": stolen.entry_id,
+                                            "is_codex_chip": stolen.kind == EntryKind::CodexChip,
+                                        }),
                                         ChronicleTier::Historic,
                                     );
                                 }
                             }
                         }
+                        Some("embed") if ctx.tick % 12 == 0 => {
+                            let rid = op.target_region_id;
+                            let owner = op.owner_actor_id;
+                            sync_direct_truth_to_ledger(
+                                ctx.world,
+                                owner,
+                                rid,
+                                EntityKind::Region,
+                                ctx.tick,
+                                InfoSource::SpyReport(op.id),
+                                AuditStatus::FieldSighting,
+                            );
+
+                            // Detect ActiveCoverups on the target region
+                            if ctx.tick % 24 == 0 {
+                                let detected: Vec<String> = self
+                                    .active_coverups
+                                    .iter()
+                                    .filter(|((_, eid, _), _)| *eid == rid)
+                                    .map(|((_, _, field), cu)| format!("{field}: {}", cu.summary))
+                                    .collect();
+                                if !detected.is_empty() {
+                                    if let Some(ledger) = ctx.world.ledgers.get_mut(&owner) {
+                                        ledger.pending_alerts.push(WakeAlert {
+                                            tick: ctx.tick,
+                                            actor_id: owner,
+                                            severity: AlertSeverity::Med,
+                                            tag: "spy_coverup_detected".into(),
+                                            entity_id: Some(rid),
+                                            detail: detected.join("; "),
+                                        });
+                                    }
+                                    ctx.bus.emit(
+                                        ctx.tick,
+                                        "epistemic.v1",
+                                        EventKind::ContradictionDetected,
+                                        rid,
+                                        vec![owner, op.id],
+                                        serde_json::json!({
+                                            "via": "embedded_spy",
+                                            "spy_id": op.id,
+                                            "coverups": detected,
+                                        }),
+                                        ChronicleTier::Notable,
+                                    );
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -881,4 +1161,176 @@ fn sync_direct_truth_to_ledger(
         );
     }
     ledger.set_symptoms(entity_id, entity_kind, &tdata.symptoms, tick, source);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logistics_v1::LogisticsV1;
+
+    #[test]
+    fn overland_courier_delivers_post_first_contact_without_corridor() {
+        let cfg = LegendsConfig::default();
+        let (mut w, b) = LegendsGenerator::generate("epistemic_overland_test", 94201, &cfg);
+
+        // Sever all macro routes so shortest_path returns None between sovereign capitals
+        w.graph.routes.clear();
+        w.built_corridors.clear();
+
+        let sovereigns: Vec<ActorId> = w
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let sender = sovereigns[0];
+        let recipient = sovereigns[1];
+        let to_r = w.graph.actor_capital_region(recipient).unwrap();
+
+        // Ensure no prior contact
+        if let Some(k) = w.known_actors_by_actor.get_mut(&sender) {
+            k.remove(&recipient);
+        }
+
+        let mut engine = SimEngine::new(
+            w,
+            b,
+            vec![
+                Box::new(LogisticsV1::default()),
+                Box::new(EpistemicV1::default()),
+            ],
+        );
+
+        let mut params = BTreeMap::new();
+        params.insert("to_actor".into(), FieldValue::Entity(recipient));
+        params.insert("subject".into(), FieldValue::Text("First Envoy".into()));
+        params.insert("body".into(), FieldValue::Text("Greetings across the dunes.".into()));
+
+        // Before first contact: rejected because no route and no contact
+        engine.submit_order(sender, "send_courier", params.clone());
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "send_courier"
+                    && e.primary_entity == sender
+            }),
+            "expected pre-contact corridor-less courier to be rejected"
+        );
+
+        // Establish First Contact without building a corridor, then dispatch overland courier
+        engine.world.record_first_contact(
+            sender,
+            recipient,
+            engine.world.tick,
+            128,
+            128,
+            to_r,
+            "Overland scout contact".into(),
+        );
+        engine.submit_order(sender, "send_courier", params);
+        engine.step_n(16);
+
+        let inbox = &engine.world.ledgers[&recipient].courier_inbox;
+        assert!(
+            inbox
+                .iter()
+                .any(|m| !m.intercepted_copy && m.payload.subject == "First Envoy"),
+            "expected overland courier to be delivered post-first-contact without any route corridor"
+        );
+    }
+
+    #[test]
+    fn spy_copy_archive_prioritizes_codex_chip_and_respects_cooldown() {
+        let cfg = LegendsConfig::default();
+        let (mut w, b) = LegendsGenerator::generate("epistemic_spy_codex_test", 94202, &cfg);
+
+        let sovereigns: Vec<ActorId> = w
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        let spy_owner = sovereigns[0];
+        let victim = sovereigns[1];
+        let victim_cap = w.graph.actor_capital_region(victim).unwrap();
+
+        // Add a CodexChip to victim's archive (lexicographically AFTER charter_ so .values().next() would miss it)
+        let victim_arc_id = w
+            .graph
+            .archives
+            .values()
+            .find(|a| a.region_id == victim_cap)
+            .map(|a| a.id)
+            .expect("expected victim capital archive");
+        if let Some(arc) = w.graph.archives.get_mut(&victim_arc_id) {
+            arc.entries.insert(
+                "zz_codex_tech_steam".to_string(),
+                ArchiveEntry {
+                    entry_id: "zz_codex_tech_steam".to_string(),
+                    kind: EntryKind::CodexChip,
+                    tags: vec!["codex".into(), "tech".into()],
+                    title: "Tech Blueprint: Steam Piston".to_string(),
+                    body: "BLUEPRINT #1".to_string(),
+                    authored_tick: 0,
+                    last_recopied_tick: 0,
+                    clarity: 1.0,
+                    provenance: EntryProvenance::Authored,
+                    biography: Vec::new(),
+                },
+            );
+        }
+
+        // Place arrived copy_archive spy directly in victim_cap
+        let oid = w.graph.alloc_id();
+        w.graph.operatives.insert(
+            oid,
+            Operative {
+                id: oid,
+                owner_actor_id: spy_owner,
+                kind: OperativeKind::Spy,
+                location: EntityLocation::InRegion { region_id: victim_cap },
+                path: Vec::new(),
+                target_region_id: victim_cap,
+                skill: 0.75,
+                active: true,
+                spy_mode: Some("copy_archive".to_string()),
+            },
+        );
+
+        let mut engine = SimEngine::new(w, b, vec![Box::new(EpistemicV1::default())]);
+        // Step 20 ticks -> tick 20 triggers first copy_archive
+        engine.step_n(20);
+        let stolen_codex = engine.world.graph.archives.values().any(|a| {
+            engine.world.graph.site_controller.get(&a.site_id).copied().flatten() == Some(spy_owner)
+                && a.entries.contains_key("stolen_zz_codex_tech_steam")
+        });
+        assert!(
+            stolen_codex,
+            "expected copy_archive spy to prioritize un-stolen CodexChip over earlier charter"
+        );
+        let stolen_events_t20 = engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::ArchiveStolen)
+            .count();
+        assert_eq!(stolen_events_t20, 1);
+
+        // Step 20 more ticks (to tick 40): 40-tick cooldown must prevent second theft at tick 40
+        engine.step_n(20);
+        let stolen_events_t40 = engine
+            .bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::ArchiveStolen)
+            .count();
+        assert_eq!(
+            stolen_events_t40, 1,
+            "expected 40-tick spy cooldown to block immediate re-theft at tick 40"
+        );
+    }
 }

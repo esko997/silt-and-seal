@@ -397,6 +397,13 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             }
         }
         SiltStmt::FsmSet(fsm) => {
+            let rep = rt.engine.schema_registry.validate_fsm(&fsm);
+            if !rep.valid {
+                return Err(format!(
+                    "fsm_validation_error: {}",
+                    rep.errors.join("; ")
+                ));
+            }
             let mut states: Vec<String> = vec![fsm.init_state.clone()];
             for tr in &fsm.transitions {
                 if tr.from_state != "*" && !states.iter().any(|s| s == &tr.from_state) {
@@ -526,7 +533,12 @@ fn exec_stmt(rt: &mut ServerRuntime, aid: ActorId, stmt: SiltStmt) -> Result<Str
             }
         }
         SiltStmt::Action { selector, actions } => {
-            let targets = resolve_selector(&rt.engine.world, aid, &selector);
+            let targets = if selector.collection == Collection::Currency && selector.filter.is_none()
+            {
+                vec![RowRef::Entity(aid)]
+            } else {
+                resolve_selector(&rt.engine.world, aid, &selector)
+            };
             if targets.is_empty() {
                 return Err(format!(
                     "no matching entities in {} for action",
@@ -911,6 +923,9 @@ enum RowRef {
     River(RegionId),
     Credit(usize),
     Household(RegionId),
+    Policy { actor_id: ActorId, idx: usize },
+    Dispute(usize),
+    Mastery { region_id: RegionId, skill_id: u32 },
 }
 
 fn json_to_opt_entity<T: serde::Serialize>(v: &T) -> Option<EntityId> {
@@ -982,6 +997,9 @@ impl RowRef {
             RowRef::River(rid) => *rid,
             RowRef::Credit(idx) => EntityId((*idx as u64) + 1),
             RowRef::Household(rid) => *rid,
+            RowRef::Policy { actor_id, .. } => *actor_id,
+            RowRef::Dispute(idx) => EntityId((*idx as u64) + 1),
+            RowRef::Mastery { region_id, .. } => *region_id,
         }
     }
 
@@ -1073,6 +1091,13 @@ impl RowRef {
                 .map(|c| c.creditor_actor_id)
                 .unwrap_or(EntityId((*idx as u64) + 1)),
             RowRef::Household(rid) => *rid,
+            RowRef::Policy { actor_id, .. } => *actor_id,
+            RowRef::Dispute(idx) => w
+                .border_disputes
+                .get(*idx)
+                .map(|d| d.actor_a)
+                .unwrap_or(EntityId((*idx as u64) + 1)),
+            RowRef::Mastery { region_id, .. } => *region_id,
         }
     }
 }
@@ -1188,7 +1213,22 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
                 .map(RowRef::Entity)
                 .collect()
         }
-        Collection::Currency => vec![RowRef::Entity(aid)],
+        Collection::Currency => {
+            let mut out = vec![RowRef::Entity(aid)];
+            for &other_id in w.currencies.keys() {
+                if other_id != aid
+                    && w.graph
+                        .actors
+                        .get(&other_id)
+                        .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+                        .unwrap_or(false)
+                    && w.actor_knows_actor(aid, other_id)
+                {
+                    out.push(RowRef::Entity(other_id));
+                }
+            }
+            out
+        }
         Collection::Districts => {
             let own_regions: BTreeSet<RegionId> = w.graph.actor_regions(aid).into_iter().collect();
             w.graph
@@ -1229,6 +1269,34 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .seams
             .iter()
             .enumerate()
+            .filter(|(_, s)| {
+                if w.known_regions_by_actor.is_empty() {
+                    return true;
+                }
+                if s.claimed_by_actor == Some(aid)
+                    || s.claimed_by_actor
+                        .map(|a| w.actor_knows_actor(aid, a))
+                        .unwrap_or(false)
+                    || s.nearest_region
+                        .map(|r| w.actor_knows_region(aid, r))
+                        .unwrap_or(false)
+                {
+                    return true;
+                }
+                let sx = s.x as f32;
+                let sy = s.y as f32;
+                let scout_seen = w.scout_parties.iter().any(|sp| {
+                    sp.actor_id == aid
+                        && (((sp.x - sx).powi(2) + (sp.y - sy).powi(2) <= 32.0 * 32.0)
+                            || sp.discoveries.iter().any(|d| d.contains(&s.name)))
+                });
+                let levy_seen = w.levies.iter().any(|lv| {
+                    lv.actor_id == aid
+                        && lv.status != LevyStatus::Demobilized
+                        && (lv.x - sx).powi(2) + (lv.y - sy).powi(2) <= 32.0 * 32.0
+                });
+                scout_seen || levy_seen
+            })
             .map(|(idx, s)| RowRef::Seam { id: s.id, idx })
             .collect(),
         Collection::Herds => w
@@ -1242,6 +1310,7 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .workplaces
             .iter()
             .enumerate()
+            .filter(|(_, wp)| w.actor_knows_region(aid, wp.region_id))
             .map(|(idx, wp)| RowRef::Workplace { id: wp.id, idx })
             .collect(),
         Collection::Skills => w
@@ -1251,15 +1320,46 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             .enumerate()
             .map(|(idx, s)| RowRef::Skill { id: s.id, idx })
             .collect(),
-        Collection::Techs => (0..w.tech_blueprints.len()).map(RowRef::Tech).collect(),
-        Collection::Grids => w.power_grids.keys().copied().map(RowRef::Grid).collect(),
+        Collection::Techs => w
+            .tech_blueprints
+            .iter()
+            .enumerate()
+            .filter(|(_, bp)| {
+                bp.origin_actor_id == Some(aid)
+                    || bp.known_by_actors.contains(&aid)
+                    || w.actor_knows_region(aid, bp.origin_region_id)
+                    || bp
+                        .origin_actor_id
+                        .map(|a| w.actor_knows_actor(aid, a))
+                        .unwrap_or(false)
+            })
+            .map(|(idx, _)| RowRef::Tech(idx))
+            .collect(),
+        Collection::Grids => w
+            .power_grids
+            .keys()
+            .copied()
+            .filter(|&rid| w.actor_knows_region(aid, rid))
+            .map(RowRef::Grid)
+            .collect(),
         Collection::Ideologies => w
             .region_ideologies
             .keys()
             .copied()
+            .filter(|&rid| w.actor_knows_region(aid, rid))
             .map(RowRef::Ideology)
             .collect(),
-        Collection::Levies => (0..w.levies.len()).map(RowRef::Levy).collect(),
+        Collection::Levies => w
+            .levies
+            .iter()
+            .enumerate()
+            .filter(|(_, lv)| {
+                lv.actor_id == aid
+                    || w.actor_knows_actor(aid, lv.actor_id)
+                    || w.actor_knows_region(aid, lv.home_region_id)
+            })
+            .map(|(idx, _)| RowRef::Levy(idx))
+            .collect(),
         Collection::Supplies => (0..w.supply_trains.len()).map(RowRef::Supply).collect(),
         Collection::Scouts => w
             .scout_parties
@@ -1373,6 +1473,58 @@ fn collection_candidates(w: &WorldState, aid: ActorId, col: Collection) -> Vec<R
             })
             .map(RowRef::Household)
             .collect(),
+        Collection::Policies => w
+            .policies
+            .get(&aid)
+            .map(|list| {
+                (0..list.len())
+                    .map(|idx| RowRef::Policy { actor_id: aid, idx })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Collection::Disputes => w
+            .border_disputes
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                d.actor_a == aid
+                    || d.actor_b == aid
+                    || (w.actor_knows_actor(aid, d.actor_a)
+                        && w.actor_knows_actor(aid, d.actor_b))
+            })
+            .map(|(idx, _)| RowRef::Dispute(idx))
+            .collect(),
+        Collection::Mastery => {
+            let mut out = Vec::new();
+            for &rid in w.graph.regions.keys() {
+                if !w.actor_knows_region(aid, rid) {
+                    continue;
+                }
+                let mut by_skill: BTreeMap<u32, u8> = BTreeMap::new();
+                for p in &w.people {
+                    if p.alive && p.region_id == rid {
+                        for &(sid, lvl) in &p.skills {
+                            if lvl > 0 {
+                                let e = by_skill.entry(sid).or_insert(0);
+                                if lvl > *e {
+                                    *e = lvl;
+                                }
+                            }
+                        }
+                    }
+                }
+                let mut ranked: Vec<(u8, u32)> =
+                    by_skill.into_iter().map(|(sid, lvl)| (lvl, sid)).collect();
+                ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for (_, skill_id) in ranked {
+                    out.push(RowRef::Mastery {
+                        region_id: rid,
+                        skill_id,
+                    });
+                }
+            }
+            out
+        }
     }
 }
 
@@ -1487,6 +1639,15 @@ fn eval_filter(
             RowRef::Household(rid) => {
                 *rid == *target || w.graph.region_primary_site(*rid) == Some(*target)
             }
+            RowRef::Policy { actor_id, .. } => *actor_id == *target,
+            RowRef::Dispute(idx) => w
+                .border_disputes
+                .get(*idx)
+                .map(|d| target.0 == d.id as u64 || d.actor_a == *target || d.actor_b == *target)
+                .unwrap_or(false),
+            RowRef::Mastery { region_id, .. } => {
+                *region_id == *target || w.graph.region_primary_site(*region_id) == Some(*target)
+            }
             RowRef::Entity(id) => {
                 *id == *target
                     || (matches!(
@@ -1529,8 +1690,9 @@ fn eval_filter(
             | Collection::Officials
             | Collection::Estates
             | Collection::Archives
-            | Collection::Currency
-            | Collection::Fsms => true,
+            | Collection::Fsms
+            | Collection::Policies => true,
+            Collection::Currency => eid == aid,
             Collection::Seams => match row {
                 RowRef::Seam { idx, .. } => w
                     .worldmap
@@ -1564,7 +1726,16 @@ fn eval_filter(
                     == Some(aid),
                 _ => false,
             },
-            Collection::Skills => true,
+            Collection::Skills => match row {
+                RowRef::Skill { id, .. } => {
+                    let own_regions: BTreeSet<RegionId> =
+                        w.graph.actor_regions(aid).into_iter().collect();
+                    w.people
+                        .iter()
+                        .any(|p| p.alive && own_regions.contains(&p.region_id) && p.skill_level(*id) > 0)
+                }
+                _ => false,
+            },
             Collection::Techs => match row {
                 RowRef::Tech(idx) => w
                     .tech_blueprints
@@ -1689,6 +1860,20 @@ fn eval_filter(
             Collection::Households => match row {
                 RowRef::Household(rid) => {
                     w.graph.region_controller.get(rid).copied().flatten() == Some(aid)
+                }
+                _ => false,
+            },
+            Collection::Disputes => match row {
+                RowRef::Dispute(idx) => w
+                    .border_disputes
+                    .get(*idx)
+                    .map(|d| d.actor_a == aid || d.actor_b == aid)
+                    .unwrap_or(false),
+                _ => false,
+            },
+            Collection::Mastery => match row {
+                RowRef::Mastery { region_id, .. } => {
+                    w.graph.region_controller.get(region_id).copied().flatten() == Some(aid)
                 }
                 _ => false,
             },
@@ -1854,7 +2039,8 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
         Collection::Pops => &["region", "prof", "creed", "sz", "surv", "mil", "lit", "wealth"],
         Collection::Markets => &["id", "name", "$food", "$water", "$salvage", "$spores", "inf", "ep"],
         Collection::Currency => &[
-            "code", "treasury", "reserves", "supply", "purity", "fx", "inf", "debt", "frozen",
+            "actor", "code", "treasury", "reserves", "supply", "purity", "fx", "inf", "debt",
+            "frozen",
         ],
         Collection::Districts => &[
             "region", "name", "charter", "roads", "canals", "buildings", "building",
@@ -1871,7 +2057,18 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "sick",
             "mood",
         ],
-        Collection::Seams => &["id", "name", "kind", "x", "y", "tiles", "richness", "region"],
+        Collection::Seams => &[
+            "id",
+            "name",
+            "kind",
+            "x",
+            "y",
+            "tiles",
+            "richness",
+            "region",
+            "claimed_by",
+            "depth",
+        ],
         Collection::Herds => &["id", "species", "count", "x", "y", "owner"],
         Collection::Workplaces => &[
             "id",
@@ -1885,6 +2082,7 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "output_stock",
             "produced",
             "skill",
+            "stall_reason",
         ],
         Collection::Skills => &[
             "id",
@@ -2053,6 +2251,11 @@ fn default_fields(col: Collection) -> &'static [&'static str] {
             "drain_out",
             "drain_in",
         ],
+        Collection::Policies => &["name", "priority", "cooldown", "created", "source"],
+        Collection::Disputes => &[
+            "id", "actor_a", "actor_b", "claim_a", "claim_b", "overlap", "tension", "age", "x", "y",
+        ],
+        Collection::Mastery => &["region", "skill", "name", "practitioners", "max_lvl", "avg_lvl"],
     }
 }
 
@@ -2515,15 +2718,20 @@ fn get_field_value(
             }
         }
         Collection::Currency => {
-            let cur = w.currencies.get(&aid);
+            let cur = w.currencies.get(&eid);
             let debt_total: f64 = w
                 .debts
                 .iter()
-                .filter(|d| d.debtor_actor_id == aid && !d.defaulted)
+                .filter(|d| d.debtor_actor_id == eid && !d.defaulted)
                 .map(|d| d.principal)
                 .sum();
             match f.as_str() {
-                "id" | "actor" => Some(FieldValue::Entity(aid)),
+                "id" | "actor" | "actor_id" => Some(FieldValue::Entity(eid)),
+                "name" | "actor_name" => w
+                    .graph
+                    .actors
+                    .get(&eid)
+                    .map(|a| FieldValue::Text(a.name.clone())),
                 "code" => cur.map(|c| FieldValue::Text(c.code.clone())),
                 "treasury" | "treasury_coin" | "coin" => {
                     cur.map(|c| FieldValue::Float(c.treasury_coin))
@@ -2545,6 +2753,9 @@ fn get_field_value(
                 "frozen_until" | "credit_frozen_until" => {
                     cur.map(|c| FieldValue::Int(c.credit_frozen_until as i64))
                 }
+                "reserve" | "is_reserve" => Some(FieldValue::Bool(
+                    w.reserve_currency_actor == Some(eid),
+                )),
                 _ => None,
             }
         }
@@ -2763,6 +2974,41 @@ fn get_field_value(
                 "striking_until" | "striking_until_tick" => {
                     Some(FieldValue::Int(wp.striking_until_tick as i64))
                 }
+                "stall_reason" | "stall" => {
+                    if wp.striking_until_tick > w.tick {
+                        Some(FieldValue::Text("on_strike".into()))
+                    } else if let Some(reason) = w
+                        .region_inventories
+                        .get(&wp.region_id)
+                        .and_then(|inv| {
+                            let prefix = format!("{}: ", wp.name);
+                            inv.stalled_workplaces
+                                .iter()
+                                .find_map(|s| s.strip_prefix(&prefix).map(|r| r.to_string()))
+                        })
+                    {
+                        Some(FieldValue::Text(reason))
+                    } else if wp.worker_ids.is_empty() {
+                        Some(FieldValue::Text("no_workers".into()))
+                    } else if let Some(last) = wp.recent_log.last() {
+                        let lower = last.to_ascii_lowercase();
+                        if lower.contains("stalled")
+                            || lower.contains("strike")
+                            || lower.contains("missing")
+                            || lower.contains("starved")
+                        {
+                            let detail = last
+                                .split_once(": ")
+                                .map(|(_, rhs)| rhs)
+                                .unwrap_or(last.as_str());
+                            Some(FieldValue::Text(detail.to_string()))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
                 _ => None,
             }
         }
@@ -2781,6 +3027,30 @@ fn get_field_value(
                 )),
                 "origin" => Some(FieldValue::Text(format!("{:?}", s.origin))),
                 "practitioners" => Some(FieldValue::Int(s.practitioners as i64)),
+                "own_practitioners" => {
+                    let own_regions: BTreeSet<RegionId> =
+                        w.graph.actor_regions(aid).into_iter().collect();
+                    let cnt = w
+                        .people
+                        .iter()
+                        .filter(|p| {
+                            p.alive && own_regions.contains(&p.region_id) && p.skill_level(s.id) > 0
+                        })
+                        .count();
+                    Some(FieldValue::Int(cnt as i64))
+                }
+                "own_max" | "max_level" | "max_lvl" => {
+                    let own_regions: BTreeSet<RegionId> =
+                        w.graph.actor_regions(aid).into_iter().collect();
+                    let mx = w
+                        .people
+                        .iter()
+                        .filter(|p| p.alive && own_regions.contains(&p.region_id))
+                        .map(|p| p.skill_level(s.id))
+                        .max()
+                        .unwrap_or(0);
+                    Some(FieldValue::Int(mx as i64))
+                }
                 "tick" | "created_tick" => Some(FieldValue::Int(s.created_tick as i64)),
                 _ => None,
             }
@@ -3332,6 +3602,107 @@ fn get_field_value(
                 _ => None,
             }
         }
+        Collection::Policies => {
+            let RowRef::Policy { actor_id, idx } = row else {
+                return None;
+            };
+            let pol = w.policies.get(actor_id)?.get(*idx)?;
+            match f.as_str() {
+                "name" | "id" => Some(FieldValue::Text(pol.ast.name.clone())),
+                "priority" | "prio" => Some(FieldValue::Int(pol.ast.priority as i64)),
+                "cooldown" | "cd" => Some(FieldValue::Int(pol.ast.cooldown as i64)),
+                "created" | "created_tick" | "tick" => Some(FieldValue::Int(pol.created_tick as i64)),
+                "source" | "src" => Some(FieldValue::Text(pol.source.clone())),
+                "scope" => Some(FieldValue::Text(format!("{:?}", pol.ast.scope))),
+                "actions" => Some(FieldValue::Int(pol.ast.actions.len() as i64)),
+                _ => None,
+            }
+        }
+        Collection::Disputes => {
+            let RowRef::Dispute(idx) = row else {
+                return None;
+            };
+            let d = w.border_disputes.get(*idx)?;
+            match f.as_str() {
+                "id" => Some(FieldValue::Int(d.id as i64)),
+                "actor_a" => Some(FieldValue::Entity(d.actor_a)),
+                "actor_b" => Some(FieldValue::Entity(d.actor_b)),
+                "rival" => {
+                    let other = if d.actor_a == aid { d.actor_b } else { d.actor_a };
+                    Some(FieldValue::Entity(other))
+                }
+                "claim_a" | "claim_a_id" => Some(FieldValue::Int(d.claim_a_id as i64)),
+                "claim_b" | "claim_b_id" => Some(FieldValue::Int(d.claim_b_id as i64)),
+                "overlap" | "overlap_tiles" => Some(FieldValue::Int(d.overlap_tiles as i64)),
+                "tension" | "tension_bonus" => Some(FieldValue::Int(d.tension_bonus as i64)),
+                "age" => Some(FieldValue::Int(w.tick.saturating_sub(d.opened_tick) as i64)),
+                "tick" | "opened" | "opened_tick" => Some(FieldValue::Int(d.opened_tick as i64)),
+                "x" => Some(FieldValue::Int(d.x as i64)),
+                "y" => Some(FieldValue::Int(d.y as i64)),
+                _ => None,
+            }
+        }
+        Collection::Mastery => {
+            let RowRef::Mastery {
+                region_id,
+                skill_id,
+            } = row
+            else {
+                return None;
+            };
+            let rid = *region_id;
+            let sid = *skill_id;
+            let skill_def = w.skill_registry.get(sid);
+            match f.as_str() {
+                "region" | "region_id" | "id" => Some(FieldValue::Entity(rid)),
+                "region_name" => w
+                    .graph
+                    .regions
+                    .get(&rid)
+                    .map(|r| FieldValue::Text(r.name.clone())),
+                "skill" | "code" => Some(FieldValue::Text(
+                    skill_def
+                        .map(|s| s.code.clone())
+                        .unwrap_or_else(|| sid.to_string()),
+                )),
+                "skill_id" => Some(FieldValue::Int(sid as i64)),
+                "name" => Some(FieldValue::Text(
+                    skill_def
+                        .map(|s| s.name.clone())
+                        .unwrap_or_else(|| sid.to_string()),
+                )),
+                "practitioners" | "max_lvl" | "max" | "level" | "avg_lvl" | "avg" => {
+                    let mut cnt = 0u64;
+                    let mut sum = 0u64;
+                    let mut mx = 0u8;
+                    for p in &w.people {
+                        if p.alive && p.region_id == rid {
+                            let lvl = p.skill_level(sid);
+                            if lvl > 0 {
+                                cnt += 1;
+                                sum += lvl as u64;
+                                if lvl > mx {
+                                    mx = lvl;
+                                }
+                            }
+                        }
+                    }
+                    match f.as_str() {
+                        "practitioners" => Some(FieldValue::Int(cnt as i64)),
+                        "max_lvl" | "max" | "level" => Some(FieldValue::Int(mx as i64)),
+                        _ => {
+                            let avg = if cnt > 0 {
+                                (sum as f64) / (cnt as f64)
+                            } else {
+                                0.0
+                            };
+                            Some(FieldValue::Float(avg))
+                        }
+                    }
+                }
+                _ => None,
+            }
+        }
     }
 }
 
@@ -3350,7 +3721,7 @@ fn format_field_cell(
             | "kin" | "input" | "input_item" | "tech" | "active_tech" | "codex"
             | "codex_archive_id" | "target" | "target_region" | "target_region_id"
             | "discoveries" | "claimed_by" | "claimed_by_actor" | "claimed_region" | "rival"
-            | "contested_by" => "-".into(),
+            | "contested_by" | "stall_reason" | "stall" => "-".into(),
             _ => "?".into(),
         },
         Some(fv) => match fv {
@@ -3449,6 +3820,7 @@ fn resolve_target_region(w: &WorldState, col: Collection, eid: EntityId) -> Opti
             .map(|c| c.origin_region_id),
         Collection::Rivers => Some(eid),
         Collection::Households => Some(eid),
+        Collection::Mastery => Some(eid),
         _ => None,
     }
 }
@@ -6915,16 +7287,24 @@ mod tests {
             rt.engine.world.worldmap.herds[0].domesticated_by = Some(aid);
         }
 
-        let first_seam_id = rt.engine.world.worldmap.seams[0].id;
-        let first_seam_kind = rt.engine.world.worldmap.seams[0].kind_name().to_string();
-        let first_seam_name = rt.engine.world.worldmap.seams[0].name.clone();
+        let own_seam = rt
+            .engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .find(|s| s.nearest_region.map(|r| own_set.contains(&r)).unwrap_or(false))
+            .unwrap_or(&rt.engine.world.worldmap.seams[0]);
+        let first_seam_id = own_seam.id;
+        let first_seam_kind = own_seam.kind_name().to_string();
+        let first_seam_name = own_seam.name.clone();
 
         // 1. Default @seam query returns full TSV header and rows
         let seam_all = parse_siltlang_stmt("@seam").expect("parse @seam");
         let seam_all_out = exec_stmt(&mut rt, aid, seam_all).expect("exec @seam");
         assert_eq!(
             seam_all_out.lines().next().unwrap_or(""),
-            "id\tname\tkind\tx\ty\ttiles\trichness\tregion"
+            "id\tname\tkind\tx\ty\ttiles\trichness\tregion\tclaimed_by\tdepth"
         );
         assert!(seam_all_out.contains(&first_seam_name));
 
@@ -8871,15 +9251,26 @@ mod tests {
             is_bullion_settlement: false,
         });
 
-        // Mark one workplace striking (striking_until_tick > world.tick) and one calm
+        // Mark one workplace striking (striking_until_tick > world.tick) and one calm in a known region
+        let known_wp_indices: Vec<usize> = rt
+            .engine
+            .world
+            .workplaces
+            .iter()
+            .enumerate()
+            .filter(|(_, wp)| rt.engine.world.actor_knows_region(aid, wp.region_id))
+            .map(|(i, _)| i)
+            .collect();
         assert!(
-            rt.engine.world.workplaces.len() >= 2,
-            "bootstrap should provide at least 2 workplaces"
+            known_wp_indices.len() >= 2,
+            "bootstrap should provide at least 2 workplaces in known regions"
         );
-        let strike_wp_id = rt.engine.world.workplaces[0].id;
-        let calm_wp_id = rt.engine.world.workplaces[1].id;
-        rt.engine.world.workplaces[0].striking_until_tick = 25;
-        rt.engine.world.workplaces[1].striking_until_tick = 5;
+        let strike_wp_idx = known_wp_indices[0];
+        let calm_wp_idx = known_wp_indices[1];
+        let strike_wp_id = rt.engine.world.workplaces[strike_wp_idx].id;
+        let calm_wp_id = rt.engine.world.workplaces[calm_wp_idx].id;
+        rt.engine.world.workplaces[strike_wp_idx].striking_until_tick = 25;
+        rt.engine.world.workplaces[calm_wp_idx].striking_until_tick = 5;
 
         // 1. @credit queries + epistemic visibility + [own]/[!own]
         let credit_out =
@@ -9245,6 +9636,193 @@ mod tests {
                     && ev.payload.get("blueprint_id").and_then(|v| v.as_u64()) == Some(1)
             }),
             "expected blueprint_licensed chronicle event after stepping license_blueprint order"
+        );
+    }
+
+    #[test]
+    fn fsm_set_rejects_invalid_action_verbs_and_unknown_metrics_and_accepts_caretaker_fsm() {
+        let (state, bundle) =
+            AppState::bootstrap("fsm_validate_unit", 42, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+
+        // 1. Invalid action verb must be rejected without installing or consuming decree budget
+        let bad_verb_stmt = parse_siltlang_stmt(
+            "fsm:broken @r[own] init=CALM :: CALM: food_d<20 -> bogus_magic_verb() => ALERT",
+        )
+        .expect("parse invalid-verb fsm");
+        let err = exec_stmt(&mut rt, aid, bad_verb_stmt)
+            .expect_err("FsmSet with invalid action verb must fail validation");
+        assert!(
+            err.contains("fsm_validation_error") && err.contains("bogus_magic_verb"),
+            "unexpected error message: {err}"
+        );
+        assert!(
+            rt.engine.world.actor_fsms.get(&aid).map(|v| v.is_empty()).unwrap_or(true),
+            "invalid FSM must not be installed"
+        );
+        assert_eq!(
+            rt.wake_trackers.get(&aid).map(|t| t.decrees_used_season).unwrap_or(0),
+            0,
+            "invalid FSM must not consume decree budget"
+        );
+
+        // 2. Unknown condition metric must also be rejected
+        let bad_metric_stmt = parse_siltlang_stmt(
+            "fsm:bad_metric @r[own] init=CALM :: CALM: fake_nonexistent_metric>5 -> ration(0.8) => ALERT",
+        )
+        .expect("parse unknown-metric fsm");
+        let err_m = exec_stmt(&mut rt, aid, bad_metric_stmt)
+            .expect_err("FsmSet with unknown metric must fail validation");
+        assert!(
+            err_m.contains("fsm_validation_error") && err_m.contains("fake_nonexistent_metric"),
+            "unexpected metric error: {err_m}"
+        );
+
+        // 3. Valid caretaker FSM using healers/quarantine/festival/plant_reeds installs cleanly
+        let good_fsm = parse_siltlang_stmt(
+            "fsm:civic @r[own] init=CALM :: CALM: sick>2 -> healers(), quarantine() => CARE :: CARE: sick==0 -> festival(), plant_reeds() => CALM",
+        )
+        .expect("parse caretaker fsm");
+        let ok_msg = exec_stmt(&mut rt, aid, good_fsm).expect("valid caretaker FSM should install");
+        assert!(ok_msg.contains("fsm 'civic' installed"), "got: {ok_msg}");
+    }
+
+    #[test]
+    fn policy_dispute_currency_and_mastery_collections_return_real_rows() {
+        let (state, bundle) =
+            AppState::bootstrap("pass1_collections_unit", 42, None, 1000, true).expect("bootstrap");
+        let mut actors = bundle.actors.values();
+        let aid = actors.next().unwrap().actor_id;
+        let rival_aid = actors.next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+        let own_rid = rt.engine.world.graph.actor_regions(aid)[0];
+        let rival_rid = rt.engine.world.graph.actor_regions(rival_aid)[0];
+
+        // Install a standing policy so @policy returns a real row
+        let pol_stmt = parse_siltlang_stmt(
+            "p:civic_healers prio=20 cd=10 @r[own & sick>2] -> healers(), festival()",
+        )
+        .expect("parse caretaker policy");
+        let pol_out = exec_stmt(&mut rt, aid, pol_stmt).expect("install caretaker policy");
+        assert!(pol_out.contains("policy 'civic_healers' installed"));
+
+        let q_pol = exec_stmt(&mut rt, aid, parse_siltlang_stmt("@policy").unwrap())
+            .expect("exec @policy");
+        assert_eq!(
+            q_pol.lines().next().unwrap_or(""),
+            "name\tpriority\tcooldown\tcreated\tsource"
+        );
+        assert!(q_pol.contains("civic_healers"), "expected policy row:\n{q_pol}");
+
+        // Seed a BorderDispute and verify @dispute returns real rows
+        rt.engine.world.tick = 45;
+        rt.engine.world.border_disputes.push(BorderDispute {
+            id: 77,
+            claim_a_id: 11,
+            claim_b_id: 22,
+            actor_a: aid,
+            actor_b: rival_aid,
+            x: 120,
+            y: 124,
+            overlap_tiles: 14,
+            opened_tick: 30,
+            tension_bonus: 18,
+        });
+        let q_disp = exec_stmt(&mut rt, aid, parse_siltlang_stmt("@dispute").unwrap())
+            .expect("exec @dispute");
+        assert_eq!(
+            q_disp.lines().next().unwrap_or(""),
+            "id\tactor_a\tactor_b\tclaim_a\tclaim_b\toverlap\ttension\tage\tx\ty"
+        );
+        assert!(
+            q_disp.contains(&format!("77\t{aid}\t{rival_aid}\t11\t22\t14\t18\t15\t120\t124")),
+            "expected dispute row:\n{q_disp}"
+        );
+
+        // Contact rival and verify @cur shows contacted rival currency too
+        rt.engine.world.record_first_contact(
+            aid,
+            rival_aid,
+            45,
+            120,
+            124,
+            rival_rid,
+            "Met in central valley".into(),
+        );
+        let q_cur =
+            exec_stmt(&mut rt, aid, parse_siltlang_stmt("@cur[!own]{actor,treasury,fx}").unwrap())
+                .expect("exec @cur[!own]");
+        assert!(
+            q_cur.contains(&rival_aid.to_string()),
+            "expected contacted rival in @cur[!own]:\n{q_cur}"
+        );
+
+        // Seed citizen mastery and verify @mastery returns real rows for own_rid
+        if let Some(sk_id) = rt
+            .engine
+            .world
+            .skill_registry
+            .find_by_code("metal_smelting")
+            .map(|s| s.id)
+        {
+            if let Some(p) = rt
+                .engine
+                .world
+                .people
+                .iter_mut()
+                .find(|p| p.alive && p.region_id == own_rid)
+            {
+                p.set_skill_level(sk_id, 64);
+            }
+        }
+        let q_mast = exec_stmt(&mut rt, aid, parse_siltlang_stmt("@mastery[own]").unwrap())
+            .expect("exec @mastery[own]");
+        assert_eq!(
+            q_mast.lines().next().unwrap_or(""),
+            "region\tskill\tname\tpractitioners\tmax_lvl\tavg_lvl"
+        );
+        assert!(
+            q_mast.contains("metal_smelting") && q_mast.contains("64"),
+            "expected mastery row:\n{q_mast}"
+        );
+    }
+
+    #[test]
+    fn order_rejected_records_recent_outcome_alert_and_refunds_decree() {
+        let (state, bundle) =
+            AppState::bootstrap("order_reject_unit", 42, None, 1000, true).expect("bootstrap");
+        let aid = bundle.actors.values().next().unwrap().actor_id;
+        let mut rt = state.inner.try_write().unwrap();
+
+        let (used_before, _) = rt.consume_decree_budget(aid).expect("consume decree");
+        assert_eq!(used_before, 1);
+
+        // Submit an unknown verb order that will be rejected by kernel on the next tick
+        rt.engine.submit_order(aid, "nonexistent_test_verb", BTreeMap::new());
+        rt.step_one_tick_locked();
+
+        let ledger = rt.engine.world.ledgers.get(&aid).expect("actor ledger");
+        let rec = ledger
+            .recent_order_outcomes
+            .iter()
+            .rev()
+            .find(|r| r.verb == "nonexistent_test_verb")
+            .expect("rejected order should be recorded in recent_order_outcomes");
+        assert!(!rec.accepted);
+        assert!(rec.reason.contains("no module handles verb"));
+        assert!(
+            ledger.pending_alerts.iter().any(|a| a.tag == "order_rejected"),
+            "rejected order should emit order_rejected WakeAlert"
+        );
+        let used_after = rt
+            .wake_trackers
+            .get(&aid)
+            .map(|t| t.decrees_used_season)
+            .unwrap_or(99);
+        assert_eq!(
+            used_after, 0,
+            "rejected order should refund seasonal decree budget"
         );
     }
 }

@@ -5,8 +5,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
 use protocol::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sim_core::{OrderOutcomeRecord, WorldState};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::time::Duration;
 
 fn bearer_token(headers: &HeaderMap) -> Option<&str> {
@@ -36,10 +38,224 @@ async fn auth_actor(state: &AppState, headers: &HeaderMap) -> Result<ActorId, (S
     })
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ActorStatusExtended {
+    #[serde(flatten)]
+    pub base: ActorStatusResponse,
+    pub treasury_coin: f64,
+    pub fx_vs_salvage: f64,
+    pub recent_order_outcomes: Vec<OrderOutcomeRecord>,
+    pub advisories: Vec<String>,
+}
+
+fn actor_name_of(w: &WorldState, aid: ActorId) -> String {
+    w.graph
+        .actors
+        .get(&aid)
+        .map(|a| a.name.clone())
+        .unwrap_or_else(|| aid.to_string())
+}
+
+fn region_name_of(w: &WorldState, rid: RegionId) -> String {
+    w.graph
+        .regions
+        .get(&rid)
+        .map(|r| r.name.clone())
+        .unwrap_or_else(|| rid.to_string())
+}
+
+fn compute_actor_advisories(w: &WorldState, aid: ActorId) -> Vec<String> {
+    let mut adv: Vec<String> = Vec::new();
+    let own_regions = w.graph.actor_regions(aid);
+    let own_set: BTreeSet<RegionId> = own_regions.iter().copied().collect();
+
+    // 1. Active BorderDisputes involving this actor
+    for d in &w.border_disputes {
+        if d.actor_a != aid && d.actor_b != aid {
+            continue;
+        }
+        let (own_claim, rival_claim, rival) = if d.actor_a == aid {
+            (d.claim_a_id, d.claim_b_id, d.actor_b)
+        } else {
+            (d.claim_b_id, d.claim_a_id, d.actor_a)
+        };
+        let age = w.tick.saturating_sub(d.opened_tick);
+        let rname = actor_name_of(w, rival);
+        let esc = if age >= 12 { " [HARASSMENT/ESCALATING]" } else { "" };
+        adv.push(format!(
+            "BORDER DISPUTE #{}: own claim #{} vs {} ({}) claim #{} at ({},{}) overlap={}t tension=+{} age={}t{} — resolve via ! raise_levy, ! renounce_claim({}), or diplomacy",
+            d.id, own_claim, rname, rival, rival_claim, d.x, d.y, d.overlap_tiles, d.tension_bonus, age, esc, own_claim
+        ));
+        if adv.len() >= 3 {
+            break;
+        }
+    }
+
+    // 2. Depleted or low local seams eligible for deep prospecting
+    let mut low_seams: Vec<(u32, String, &'static str, u32, u8, Option<RegionId>)> = w
+        .worldmap
+        .seams
+        .iter()
+        .filter(|s| {
+            s.richness_total <= 400
+                && s.deep_prospects < 3
+                && (s.claimed_by_actor == Some(aid)
+                    || s.nearest_region.map(|r| own_set.contains(&r)).unwrap_or(false))
+        })
+        .map(|s| {
+            (
+                s.id,
+                s.name.clone(),
+                s.kind_name(),
+                s.richness_total,
+                s.deep_prospects,
+                s.claimed_region.or(s.nearest_region),
+            )
+        })
+        .collect();
+    low_seams.sort_by_key(|x| (x.3, x.0));
+    for (sid, sname, skind, rich, depth, rid_opt) in low_seams.into_iter().take(2) {
+        let rtag = rid_opt
+            .map(|r| format!(" in {r}"))
+            .unwrap_or_default();
+        let hint = rid_opt
+            .map(|r| format!(" — run ! prospect({r})"))
+            .unwrap_or_default();
+        adv.push(format!(
+            "LOW SEAM #{sid} ({sname}, {skind}{rtag}): richness={rich}, depth={depth}/3{hint}"
+        ));
+    }
+
+    // 3. Stalled or striking workplaces in owned regions
+    let mut stall_notes: Vec<String> = Vec::new();
+    for &rid in &own_regions {
+        let rname = region_name_of(w, rid);
+        for wp in &w.workplaces {
+            if wp.region_id == rid && wp.striking_until_tick > w.tick {
+                stall_notes.push(format!(
+                    "STRIKE in {rname} ({rid}): {} halted until t{}",
+                    wp.name, wp.striking_until_tick
+                ));
+            }
+        }
+        if let Some(inv) = w.region_inventories.get(&rid) {
+            for note in &inv.stalled_workplaces {
+                if !note.contains("ON STRIKE") {
+                    stall_notes.push(format!("STALL in {rname} ({rid}): {note}"));
+                }
+            }
+        }
+    }
+    for note in stall_notes.into_iter().take(2) {
+        adv.push(note);
+    }
+
+    // 4. Liquidity surplus vs cash-tight contacted partners OR low own cash with mintable metal
+    if let Some(own_cur) = w.currencies.get(&aid) {
+        if own_cur.treasury_coin >= 350.0 {
+            let mut tight_rivals: Vec<(f64, ActorId)> = w
+                .currencies
+                .iter()
+                .filter(|(other, oc)| {
+                    let other = **other;
+                    other != aid
+                        && oc.treasury_coin < 250.0
+                        && w.actor_knows_actor(aid, other)
+                        && w.graph
+                            .actors
+                            .get(&other)
+                            .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+                            .unwrap_or(false)
+                })
+                .map(|(&other, oc)| (oc.treasury_coin, other))
+                .collect();
+            tight_rivals.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            if let Some((rcoin, rival)) = tight_rivals.first().copied() {
+                adv.push(format!(
+                    "LIQUIDITY GAP: you hold {:.0}c while {} ({}) holds {:.0}c — consider ! extend_credit({}, 300, 0.06)",
+                    own_cur.treasury_coin,
+                    actor_name_of(w, rival),
+                    rival,
+                    rcoin,
+                    rival
+                ));
+            }
+        } else if own_cur.treasury_coin < 120.0 {
+            const MINTABLES: [CommodityKind; 4] = [
+                CommodityKind::SalvageAlloy,
+                CommodityKind::CopperWire,
+                CommodityKind::CopperOre,
+                CommodityKind::IronIngot,
+            ];
+            'mint_scan: for &rid in &own_regions {
+                if let Some(inv) = w.region_inventories.get(&rid) {
+                    for &m in &MINTABLES {
+                        let qty = inv.get(m);
+                        if qty >= 4 {
+                            adv.push(format!(
+                                "LOW TREASURY ({:.0}c): {rid} has {} {} — run ! mint_coin({rid}, {}, 4)",
+                                own_cur.treasury_coin,
+                                qty,
+                                m.code(),
+                                m.code()
+                            ));
+                            break 'mint_scan;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Unread diplomatic couriers
+    let unread = w
+        .ledgers
+        .get(&aid)
+        .map(|l| l.courier_inbox.iter().filter(|c| !c.read).count())
+        .unwrap_or(0);
+    if unread > 0 {
+        adv.push(format!(
+            "UNREAD COURIERS: {unread} diplomatic letter(s) awaiting reply (see Section 3)"
+        ));
+    }
+
+    // 6. Uncontacted realm with no active scouts
+    let contacted_rivals = w
+        .graph
+        .actors
+        .values()
+        .filter(|a| {
+            a.id != aid
+                && a.active
+                && a.actor_kind == ActorKind::Sovereign
+                && w.actor_knows_actor(aid, a.id)
+        })
+        .count();
+    let active_scouts = w
+        .scout_parties
+        .iter()
+        .filter(|s| s.actor_id == aid && s.status == "exploring")
+        .count();
+    if contacted_rivals == 0 && active_scouts == 0 {
+        if let Some(&cap) = own_regions.first() {
+            adv.push(format!(
+                "ISOLATED REALM: 0 contacted rivals and 0 active scouts — dispatch ! scout({cap}, center)"
+            ));
+        }
+    }
+
+    adv.truncate(8);
+    adv
+}
+
 pub async fn get_status(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<ActorStatusResponse>, (StatusCode, Json<ApiErrorBody>)> {
+) -> Result<Json<ActorStatusExtended>, (StatusCode, Json<ApiErrorBody>)> {
     let aid = auth_actor(&state, &headers).await?;
     let rt = state.inner.read().await;
     let w = &rt.engine.world;
@@ -77,32 +293,722 @@ pub async fn get_status(
     let recent_experiments = ledger
         .map(|l| l.experiment_log.iter().rev().take(8).cloned().collect())
         .unwrap_or_default();
+    let recent_order_outcomes = ledger
+        .map(|l| l.recent_order_outcomes.iter().rev().take(8).cloned().collect())
+        .unwrap_or_default();
 
     let tracker = rt.wake_trackers.get(&aid);
     let decree_used = tracker.map(|t| t.decrees_used_season).unwrap_or(0);
+    let decree_limit = rt.decree_limit_for_actor(aid);
+    let cur = w.currencies.get(&aid);
+    let treasury_coin = cur.map(|c| c.treasury_coin).unwrap_or(0.0);
+    let fx_vs_salvage = cur.map(|c| c.fx_vs_salvage).unwrap_or(1.0);
+    let advisories = compute_actor_advisories(w, aid);
 
-    Ok(Json(ActorStatusResponse {
-        world_id: w.world_id.clone(),
-        tick: w.tick,
-        season: w.season(),
-        paused: rt.paused,
-        actor_id: aid,
-        actor_name: actor.name.clone(),
-        actor_kind: actor.actor_kind,
-        active: actor.active,
-        controlled_regions,
-        decree_used_this_season: decree_used,
-        decree_limit_per_season: rt.wakeup_cfg.decree_bandwidth_per_season,
-        bureaucratic_load: w.policies.get(&aid).map(|v| v.len()).unwrap_or(0),
-        bureaucratic_capacity: w.bureaucratic_capacity(aid),
-        unread_couriers,
-        archive_entries_used,
-        archive_slots_total,
-        alerts,
-        contradictions,
-        recent_experiments,
-        agenda: w.actor_agendas.get(&aid).cloned(),
+    Ok(Json(ActorStatusExtended {
+        base: ActorStatusResponse {
+            world_id: w.world_id.clone(),
+            tick: w.tick,
+            season: w.season(),
+            paused: rt.paused,
+            actor_id: aid,
+            actor_name: actor.name.clone(),
+            actor_kind: actor.actor_kind,
+            active: actor.active,
+            controlled_regions,
+            decree_used_this_season: decree_used,
+            decree_limit_per_season: decree_limit,
+            bureaucratic_load: w.policies.get(&aid).map(|v| v.len()).unwrap_or(0),
+            bureaucratic_capacity: w.bureaucratic_capacity(aid),
+            unread_couriers,
+            archive_entries_used,
+            archive_slots_total,
+            alerts,
+            contradictions,
+            recent_experiments,
+            agenda: w.actor_agendas.get(&aid).cloned(),
+        },
+        treasury_coin,
+        fx_vs_salvage,
+        recent_order_outcomes,
+        advisories,
     }))
+}
+
+/// Section-budgeted Markdown/TSV strategic brief (~3,500–5,500 chars) for AI sovereigns.
+/// Guarantees Realm/Treasury, Advisories/Order Outcomes, Unread Couriers/Contacts,
+/// Regions/Ecology/Key Goods, and Frontier/Tech/War are ALWAYS visible and never truncated.
+pub async fn get_brief(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<String, (StatusCode, Json<ApiErrorBody>)> {
+    let aid = auth_actor(&state, &headers).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+    let actor = w.graph.actors.get(&aid).ok_or_else(|| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(ApiErrorBody {
+                code: "not_found".into(),
+                message: "actor not found".into(),
+            }),
+        )
+    })?;
+
+    let ledger = w.ledgers.get(&aid);
+    let own_regions = w.graph.actor_regions(aid);
+    let own_set: BTreeSet<RegionId> = own_regions.iter().copied().collect();
+    let own_sites: BTreeSet<SiteId> = w.graph.actor_sites(aid).into_iter().collect();
+    let decree_used = rt
+        .wake_trackers
+        .get(&aid)
+        .map(|t| t.decrees_used_season)
+        .unwrap_or(0);
+    let decree_limit = rt.decree_limit_for_actor(aid);
+    let pol_load = w.policies.get(&aid).map(|v| v.len()).unwrap_or(0);
+    let pol_cap = w.bureaucratic_capacity(aid);
+
+    // Archive summary (slots + newest 3 entries)
+    let mut arc_used = 0usize;
+    let mut arc_cap = 0usize;
+    let mut recent_arc: Vec<(u64, String, String)> = Vec::new();
+    for arc in w.graph.archives.values() {
+        if own_sites.contains(&arc.site_id) {
+            arc_used += arc.entries.len();
+            arc_cap += arc.capacity_slots as usize;
+            for e in arc.entries.values() {
+                recent_arc.push((e.authored_tick, e.entry_id.clone(), e.title.clone()));
+            }
+        }
+    }
+    recent_arc.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let newest_arc: Vec<String> = recent_arc
+        .into_iter()
+        .take(3)
+        .map(|(t, id, title)| format!("{id} (t{t}: {})", title.chars().take(28).collect::<String>()))
+        .collect();
+
+    let mut out = String::with_capacity(4800);
+
+    // -----------------------------------------------------------------------
+    // 1. REALM & TREASURY
+    // -----------------------------------------------------------------------
+    let reserve_str = match w.reserve_currency_actor {
+        Some(r) if r == aid => "YOU (global reserve)".to_string(),
+        Some(r) if w.actor_knows_actor(aid, r) => format!("{} ({r})", actor_name_of(w, r)),
+        Some(_) => "uncontacted realm".to_string(),
+        None => "none".to_string(),
+    };
+    let _ = writeln!(out, "## 1. REALM & TREASURY");
+    let _ = writeln!(
+        out,
+        "Actor: {} ({aid}) | Tick: {} | Season: {:?} | Decrees: {}/{} ({} left) | Policies: {}/{} | Reserve Currency: {}",
+        actor.name,
+        w.tick,
+        w.season(),
+        decree_used,
+        decree_limit,
+        decree_limit.saturating_sub(decree_used),
+        pol_load,
+        pol_cap,
+        reserve_str
+    );
+    if let Some(cur) = w.currencies.get(&aid) {
+        let debt_total: f64 = w
+            .debts
+            .iter()
+            .filter(|d| d.debtor_actor_id == aid && !d.defaulted)
+            .map(|d| d.principal)
+            .sum();
+        let frozen_note = if cur.credit_frozen_until > w.tick {
+            format!(" | CREDIT_FROZEN_UNTIL=t{}", cur.credit_frozen_until)
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "Treasury ({}): coin={:.1} fx={:.2} inf={:.1}% purity={:.0}% salvage_reserves={:.1} debt={:.1}{}",
+            cur.code,
+            cur.treasury_coin,
+            cur.fx_vs_salvage,
+            cur.inflation_rate * 100.0,
+            cur.purity * 100.0,
+            cur.salvage_reserves,
+            debt_total,
+            frozen_note
+        );
+    }
+    let _ = writeln!(
+        out,
+        "Archives: {}/{} slots | newest: {}",
+        arc_used,
+        arc_cap,
+        if newest_arc.is_empty() {
+            "none".to_string()
+        } else {
+            newest_arc.join("; ")
+        }
+    );
+    if let Some(ag) = w.actor_agendas.get(&aid) {
+        let _ = writeln!(
+            out,
+            "Agenda (t{}): doing={} | why={} | next={}",
+            ag.updated_tick, ag.doing, ag.why, ag.next
+        );
+    }
+    let contacted_sovereigns: Vec<ActorId> = w
+        .graph
+        .actors
+        .values()
+        .filter(|a| {
+            a.id != aid
+                && a.active
+                && a.actor_kind == ActorKind::Sovereign
+                && w.actor_knows_actor(aid, a.id)
+        })
+        .map(|a| a.id)
+        .collect();
+    if !contacted_sovereigns.is_empty() {
+        let mut rival_cur_parts = Vec::new();
+        for &rid_a in &contacted_sovereigns {
+            if let Some(rc) = w.currencies.get(&rid_a) {
+                let res_tag = if w.reserve_currency_actor == Some(rid_a) {
+                    " [RESERVE]"
+                } else {
+                    ""
+                };
+                rival_cur_parts.push(format!(
+                    "{} ({rid_a}): coin={:.0} fx={:.2} inf={:.1}%{}",
+                    actor_name_of(w, rid_a),
+                    rc.treasury_coin,
+                    rc.fx_vs_salvage,
+                    rc.inflation_rate * 100.0,
+                    res_tag
+                ));
+            }
+        }
+        if !rival_cur_parts.is_empty() {
+            let _ = writeln!(out, "Contacted Rivals Treasury: {}", rival_cur_parts.join(" | "));
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. URGENT ADVISORIES & RECENT ORDER OUTCOMES
+    // -----------------------------------------------------------------------
+    let _ = writeln!(out, "\n## 2. URGENT ADVISORIES & RECENT ORDER OUTCOMES");
+    let advisories = compute_actor_advisories(w, aid);
+    if advisories.is_empty() {
+        let _ = writeln!(out, "- No urgent advisories.");
+    } else {
+        for line in &advisories {
+            let _ = writeln!(out, "- {line}");
+        }
+    }
+    if let Some(l) = ledger {
+        let outcomes: Vec<&OrderOutcomeRecord> =
+            l.recent_order_outcomes.iter().rev().take(5).collect();
+        if !outcomes.is_empty() {
+            let _ = writeln!(out, "Recent Order Outcomes:");
+            for rec in outcomes {
+                let st = if rec.accepted { "OK" } else { "REJECTED" };
+                let reason_clean: String = rec
+                    .reason
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(140)
+                    .collect();
+                let _ = writeln!(out, "- t{} {} -> {}: {}", rec.tick, rec.verb, st, reason_clean);
+            }
+        }
+        let recent_alerts: Vec<&WakeAlert> = l
+            .pending_alerts
+            .iter()
+            .rev()
+            .filter(|a| w.tick.saturating_sub(a.tick) <= 20 && a.tag != "order_rejected")
+            .take(4)
+            .collect();
+        if !recent_alerts.is_empty() {
+            let _ = writeln!(out, "Recent Alerts:");
+            for a in recent_alerts {
+                let det: String = a
+                    .detail
+                    .replace(['\r', '\n'], " ")
+                    .chars()
+                    .take(120)
+                    .collect();
+                let _ = writeln!(out, "- [t{} {:?} {}] {}", a.tick, a.severity, a.tag, det);
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. UNREAD DIPLOMATIC COURIERS & CONTACTS
+    // -----------------------------------------------------------------------
+    let _ = writeln!(out, "\n## 3. UNREAD DIPLOMATIC COURIERS & CONTACTS");
+    let unread_letters: Vec<&DeliveredCourier> = ledger
+        .map(|l| {
+            l.courier_inbox
+                .iter()
+                .rev()
+                .filter(|c| !c.read)
+                .take(6)
+                .collect()
+        })
+        .unwrap_or_default();
+    if unread_letters.is_empty() {
+        let _ = writeln!(out, "Unread Couriers: none");
+    } else {
+        for c in unread_letters {
+            let sender = c.payload.claimed_sender;
+            let subj: String = c
+                .payload
+                .subject
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(64)
+                .collect();
+            let body: String = c
+                .payload
+                .body
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(200)
+                .collect();
+            let _ = writeln!(
+                out,
+                "- {} from {} ({sender}) t{} [{:?}] \"{}\" :: {}",
+                c.courier_id,
+                actor_name_of(w, sender),
+                c.delivered_tick,
+                c.payload.seal_integrity,
+                subj,
+                body
+            );
+        }
+    }
+    if contacted_sovereigns.is_empty() {
+        let _ = writeln!(
+            out,
+            "Contacts: none yet (send ! scout to discover rivals and enable diplomacy/trade)"
+        );
+    } else {
+        for &other in &contacted_sovereigns {
+            let other_known_regs: Vec<RegionId> = w
+                .graph
+                .actor_regions(other)
+                .into_iter()
+                .filter(|&r| w.actor_knows_region(aid, r))
+                .collect();
+            let has_corridor = own_regions.iter().any(|&a_r| {
+                other_known_regs.iter().any(|&b_r| {
+                    w.built_corridors.contains(&(a_r, b_r))
+                        || w.built_corridors.contains(&(b_r, a_r))
+                })
+            });
+            let reg_list: Vec<String> = other_known_regs
+                .iter()
+                .take(4)
+                .map(|&r| format!("{r}:{}", region_name_of(w, r)))
+                .collect();
+            let _ = writeln!(
+                out,
+                "- Contact {} ({other}): corridor={} | known_regions=[{}]",
+                actor_name_of(w, other),
+                if has_corridor { "BUILT" } else { "NONE (use ! build_corridor)" },
+                reg_list.join(", ")
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // 4. REGIONS, ECOLOGY & KEY GOODS
+    // -----------------------------------------------------------------------
+    let _ = writeln!(out, "\n## 4. REGIONS, ECOLOGY & KEY GOODS");
+    const KEY_GOODS: [CommodityKind; 11] = [
+        CommodityKind::Grain,
+        CommodityKind::Bread,
+        CommodityKind::Timber,
+        CommodityKind::Stone,
+        CommodityKind::IronIngot,
+        CommodityKind::CopperOre,
+        CommodityKind::Coal,
+        CommodityKind::CrudeOil,
+        CommodityKind::RefinedFuel,
+        CommodityKind::SalvageAlloy,
+        CommodityKind::Tools,
+    ];
+    for &rid in &own_regions {
+        let rname = region_name_of(w, rid);
+        let bel = ledger.and_then(|l| l.entities.get(&rid));
+        let food_d = bel
+            .and_then(|b| b.fields.get("reported_food_days"))
+            .and_then(|r| r.value.as_i64())
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| "?".into());
+        let unr = bel
+            .and_then(|b| b.fields.get("unrest"))
+            .and_then(|r| r.value.as_f64())
+            .map(|v| format!("{v:.2}"))
+            .unwrap_or_else(|| "?".into());
+        let pop = bel
+            .and_then(|b| b.fields.get("people.count"))
+            .and_then(|r| r.value.as_i64())
+            .or_else(|| w.truth.get_measured(rid, "people.count").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        let sick = bel
+            .and_then(|b| b.fields.get("people.sick"))
+            .and_then(|r| r.value.as_i64())
+            .or_else(|| w.truth.get_measured(rid, "people.sick").and_then(|v| v.as_i64()))
+            .unwrap_or(0);
+        let tenure = w.region_tenure.get(&rid).copied().unwrap_or_default().code();
+        let river = w
+            .region_river_metrics
+            .get(&rid)
+            .map(|rm| format!("flow={:.2}/eff={:.2}", rm.water_flow, rm.effluent))
+            .unwrap_or_else(|| "no_river".into());
+        let syms: Vec<String> = bel
+            .map(|b| {
+                b.symptoms
+                    .keys()
+                    .map(|s| s.strip_prefix("sym:").unwrap_or(s).to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sym_str = if syms.is_empty() {
+            String::new()
+        } else {
+            format!(" sym=[{}]", syms.join(","))
+        };
+        let mut notable_goods = Vec::new();
+        if let Some(inv) = w.region_inventories.get(&rid) {
+            for &g in &KEY_GOODS {
+                let qty = inv.get(g);
+                if qty < 10 {
+                    notable_goods.push(format!("{}:{qty}(LOW)", g.code()));
+                } else if qty >= 35 {
+                    notable_goods.push(format!("{}:{qty}(+)", g.code()));
+                }
+            }
+        }
+        let goods_str = if notable_goods.is_empty() {
+            "balanced".to_string()
+        } else {
+            notable_goods.into_iter().take(7).collect::<Vec<_>>().join(", ")
+        };
+        let _ = writeln!(
+            out,
+            "- {rid} {rname}: pop={pop} sick={sick} food_d={food_d} unr={unr} tenure={tenure} {river}{sym_str} | goods: {goods_str}"
+        );
+    }
+    let known_foreign_regs: Vec<String> = w
+        .graph
+        .regions
+        .keys()
+        .copied()
+        .filter(|rid| !own_set.contains(rid) && w.actor_knows_region(aid, *rid))
+        .take(8)
+        .map(|rid| {
+            let ctrl = w
+                .graph
+                .region_controller
+                .get(&rid)
+                .copied()
+                .flatten()
+                .map(|c| format!("{c}"))
+                .unwrap_or_else(|| "unclaimed".into());
+            format!("{rid}:{}({ctrl})", region_name_of(w, rid))
+        })
+        .collect();
+    if !known_foreign_regs.is_empty() {
+        let _ = writeln!(out, "Known Foreign/Frontier Regions: {}", known_foreign_regs.join(", "));
+    }
+
+    // -----------------------------------------------------------------------
+    // 5. FRONTIER, TECH & WAR
+    // -----------------------------------------------------------------------
+    let _ = writeln!(out, "\n## 5. FRONTIER, TECH & WAR");
+
+    // Claims & Disputes
+    let own_claims: Vec<String> = w
+        .land_claims
+        .iter()
+        .filter(|c| c.actor_id == aid)
+        .take(6)
+        .map(|c| {
+            let ct = if c.is_contested { " [CONTESTED]" } else { "" };
+            format!("#{} {} ({},{}) r={}{ct}", c.id, c.name, c.x, c.y, c.radius)
+        })
+        .collect();
+    let own_disputes: Vec<String> = w
+        .border_disputes
+        .iter()
+        .filter(|d| d.actor_a == aid || d.actor_b == aid)
+        .take(6)
+        .map(|d| {
+            let rival = if d.actor_a == aid { d.actor_b } else { d.actor_a };
+            format!(
+                "#{} claims {}/{} vs {rival} overlap={} tension=+{} age={}t",
+                d.id,
+                d.claim_a_id,
+                d.claim_b_id,
+                d.overlap_tiles,
+                d.tension_bonus,
+                w.tick.saturating_sub(d.opened_tick)
+            )
+        })
+        .collect();
+    if !own_claims.is_empty() || !own_disputes.is_empty() {
+        let _ = writeln!(
+            out,
+            "Land Claims: {} | Active Disputes: {}",
+            if own_claims.is_empty() { "none".into() } else { own_claims.join("; ") },
+            if own_disputes.is_empty() { "none".into() } else { own_disputes.join("; ") }
+        );
+    }
+
+    // Local Craft Mastery Readiness (top 4 crafts per owned region)
+    let mut mastery_parts = Vec::new();
+    for &rid in own_regions.iter().take(4) {
+        let mut by_skill: BTreeMap<u32, u8> = BTreeMap::new();
+        for p in &w.people {
+            if p.alive && p.region_id == rid {
+                for &(sid, lvl) in &p.skills {
+                    let e = by_skill.entry(sid).or_insert(0);
+                    if lvl > *e {
+                        *e = lvl;
+                    }
+                }
+            }
+        }
+        let mut ranked: Vec<(u8, u32)> = by_skill
+            .into_iter()
+            .filter(|&(_, lvl)| lvl > 0)
+            .map(|(sid, lvl)| (lvl, sid))
+            .collect();
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let top4: Vec<String> = ranked
+            .into_iter()
+            .take(4)
+            .map(|(lvl, sid)| {
+                let code = w
+                    .skill_registry
+                    .get(sid)
+                    .map(|s| s.code.as_str())
+                    .unwrap_or("?");
+                format!("{code}:{lvl}")
+            })
+            .collect();
+        if !top4.is_empty() {
+            mastery_parts.push(format!("{rid}=[{}]", top4.join(", ")));
+        }
+    }
+    if !mastery_parts.is_empty() {
+        let _ = writeln!(out, "Craft Mastery (max lvl): {}", mastery_parts.join(" | "));
+    }
+
+    // Known Blueprints & Power Grids
+    let known_bps: Vec<String> = w
+        .tech_blueprints
+        .iter()
+        .filter(|bp| {
+            bp.origin_actor_id == Some(aid)
+                || bp.known_by_actors.contains(&aid)
+                || own_set.contains(&bp.origin_region_id)
+        })
+        .take(6)
+        .map(|bp| {
+            format!(
+                "#{} {} ({}, {}W, adopted={})",
+                bp.id,
+                bp.name,
+                bp.domain.code(),
+                bp.power_watts,
+                bp.adopted_workplaces
+            )
+        })
+        .collect();
+    let own_grids: Vec<String> = own_regions
+        .iter()
+        .filter_map(|rid| w.power_grids.get(rid))
+        .map(|g| {
+            format!(
+                "{}:{} {}/{}W loss={}W pow={}",
+                g.region_id,
+                g.conductor_mat.code(),
+                g.generated_watts,
+                g.consumed_watts,
+                g.line_loss_watts,
+                g.powered_workplaces
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "Tech Blueprints: {} | Power Grids: {}",
+        if known_bps.is_empty() { "none".into() } else { known_bps.join("; ") },
+        if own_grids.is_empty() { "none".into() } else { own_grids.join("; ") }
+    );
+
+    // Convoys, Clearing, Credit
+    let own_convoys: Vec<String> = w
+        .trade_convoys
+        .iter()
+        .filter(|c| !c.intercepted && (c.seller_actor_id == aid || c.buyer_actor_id == aid))
+        .take(4)
+        .map(|c| {
+            format!(
+                "#{} {} {} {}->{}",
+                c.id,
+                c.qty,
+                c.commodity.code(),
+                c.origin_region_id,
+                c.dest_region_id
+            )
+        })
+        .collect();
+    let clearing_str: Vec<String> = w
+        .clearing_houses
+        .values()
+        .filter(|ch| ch.actor_a == aid || ch.actor_b == aid)
+        .take(4)
+        .map(|ch| {
+            let (partner, net) = if ch.actor_a == aid {
+                (ch.actor_b, ch.net_balance_a)
+            } else {
+                (ch.actor_a, -ch.net_balance_a)
+            };
+            format!("vs {partner}: net={net:+.1} fx={:.2}", ch.fx_a_per_b)
+        })
+        .collect();
+    let credit_str: Vec<String> = w
+        .bilateral_credits
+        .iter()
+        .filter(|c| c.creditor_actor_id == aid || c.debtor_actor_id == aid)
+        .take(4)
+        .map(|c| {
+            let fl = if c.defaulted {
+                " [DEFAULT]"
+            } else if c.frozen {
+                " [FROZEN]"
+            } else {
+                ""
+            };
+            format!(
+                "#{} {}->{} {:.0}/{:.0}c @{:.0}%{fl}",
+                c.id,
+                c.creditor_actor_id,
+                c.debtor_actor_id,
+                c.principal,
+                c.credit_limit,
+                c.interest_rate_per_season * 100.0
+            )
+        })
+        .collect();
+    if !own_convoys.is_empty() || !clearing_str.is_empty() || !credit_str.is_empty() {
+        let _ = writeln!(
+            out,
+            "Trade/Finance: convoys=[{}] | clearing=[{}] | credit=[{}]",
+            if own_convoys.is_empty() { "none".into() } else { own_convoys.join(", ") },
+            if clearing_str.is_empty() { "none".into() } else { clearing_str.join(", ") },
+            if credit_str.is_empty() { "none".into() } else { credit_str.join(", ") }
+        );
+    }
+
+    // Levies, Scouts, Pioneers
+    let levies_str: Vec<String> = w
+        .levies
+        .iter()
+        .filter(|lv| {
+            lv.status != LevyStatus::Demobilized
+                && (lv.actor_id == aid || w.actor_knows_actor(aid, lv.actor_id))
+        })
+        .take(5)
+        .map(|lv| {
+            format!(
+                "#{} {}({}) {} n={} sup={}",
+                lv.id,
+                lv.name,
+                lv.actor_id,
+                lv.status.code(),
+                lv.member_person_ids.len(),
+                lv.supply_rations
+            )
+        })
+        .collect();
+    let scouts_str: Vec<String> = w
+        .scout_parties
+        .iter()
+        .filter(|s| s.actor_id == aid && s.status != "completed")
+        .take(4)
+        .map(|s| {
+            format!(
+                "#{} {} ({:.0},{:.0})->({},{}) disc={}",
+                s.id,
+                s.status,
+                s.x,
+                s.y,
+                s.target_x,
+                s.target_y,
+                s.discoveries.len()
+            )
+        })
+        .collect();
+    let pioneers_str: Vec<String> = w
+        .pioneer_convoys
+        .iter()
+        .filter(|p| p.actor_id == aid && !p.intercepted)
+        .take(4)
+        .map(|p| {
+            format!(
+                "#{} {} '{}' ({:.0},{:.0})->({},{}) pop={}",
+                p.id,
+                p.kind.code(),
+                p.target_name,
+                p.x,
+                p.y,
+                p.target_x,
+                p.target_y,
+                p.settler_person_ids.len()
+            )
+        })
+        .collect();
+    let _ = writeln!(
+        out,
+        "Field Units: levies=[{}] | scouts=[{}] | pioneers=[{}]",
+        if levies_str.is_empty() { "none".into() } else { levies_str.join("; ") },
+        if scouts_str.is_empty() { "none".into() } else { scouts_str.join("; ") },
+        if pioneers_str.is_empty() { "none".into() } else { pioneers_str.join("; ") }
+    );
+
+    // Active Policies & FSMs
+    let pols_str: Vec<String> = w
+        .policies
+        .get(&aid)
+        .map(|v| {
+            v.iter()
+                .take(8)
+                .map(|p| format!("{}(p{},cd{})", p.ast.name, p.ast.priority, p.ast.cooldown))
+                .collect()
+        })
+        .unwrap_or_default();
+    let fsms_str: Vec<String> = w
+        .actor_fsms
+        .get(&aid)
+        .map(|v| {
+            v.iter()
+                .take(6)
+                .map(|f| format!("{}(init={},fires={})", f.name, f.init_state, f.trigger_count))
+                .collect()
+        })
+        .unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "Automation: policies=[{}] | fsms=[{}]",
+        if pols_str.is_empty() { "none".into() } else { pols_str.join(", ") },
+        if fsms_str.is_empty() { "none".into() } else { fsms_str.join(", ") }
+    );
+
+    Ok(out)
 }
 
 pub async fn get_map(
@@ -486,7 +1392,7 @@ pub async fn post_archive_write(
     let mut rt = state.inner.write().await;
     // Archive writes are bounded by physical archive capacity_slots, not military/economic decree cap.
     let used = rt.wake_trackers.get(&aid).map(|t| t.decrees_used_season).unwrap_or(0);
-    let limit = rt.wakeup_cfg.decree_bandwidth_per_season;
+    let limit = rt.decree_limit_for_actor(aid);
     let mut params = BTreeMap::new();
     params.insert("site".into(), FieldValue::Entity(req.site_id));
     params.insert("entry_id".into(), FieldValue::Text(req.entry_id));
@@ -759,7 +1665,7 @@ pub async fn post_courier_send(
     }
     // Diplomatic correspondence never gets blocked by the physical order decree cap.
     let used = rt.wake_trackers.get(&aid).map(|t| t.decrees_used_season).unwrap_or(0);
-    let limit = rt.wakeup_cfg.decree_bandwidth_per_season;
+    let limit = rt.decree_limit_for_actor(aid);
     let mut params = BTreeMap::new();
     params.insert("to_actor".into(), FieldValue::Entity(req.to_actor));
     params.insert("subject".into(), FieldValue::Text(req.subject));

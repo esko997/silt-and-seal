@@ -1,5 +1,5 @@
 use crate::module::{LegendsCtx, OrderCtx, PolicyCtx, SimModule, TickCtx};
-use crate::truth::{compute_epistemic_diff, EpistemicLedger};
+use crate::truth::{compute_epistemic_diff, EpistemicLedger, OrderOutcomeRecord};
 use crate::world::{EventBus, WorldState};
 use policy_dsl::{
     parse_policy, Arg, CompiledFsm, CompiledPolicy, EpistemicEvalContext, PolicyAction,
@@ -330,6 +330,17 @@ impl SimEngine {
                                 serde_json::json!({ "verb": order.verb, "note": note }),
                                 ChronicleTier::Minor,
                             );
+                            let ledger = self
+                                .world
+                                .ledgers
+                                .entry(order.actor_id)
+                                .or_insert_with(|| EpistemicLedger::new(order.actor_id));
+                            ledger.push_order_outcome(OrderOutcomeRecord {
+                                tick,
+                                verb: order.verb.clone(),
+                                accepted: true,
+                                reason: note,
+                            });
                         }
                         OrderOutcome::Rejected { reason } => {
                             self.bus.emit(
@@ -341,21 +352,65 @@ impl SimEngine {
                                 serde_json::json!({ "verb": order.verb, "reason": reason }),
                                 ChronicleTier::Silent,
                             );
+                            let target_entity = order
+                                .params
+                                .get("region")
+                                .or_else(|| order.params.get("site"))
+                                .and_then(|v| v.as_entity());
+                            let ledger = self
+                                .world
+                                .ledgers
+                                .entry(order.actor_id)
+                                .or_insert_with(|| EpistemicLedger::new(order.actor_id));
+                            ledger.push_order_outcome(OrderOutcomeRecord {
+                                tick,
+                                verb: order.verb.clone(),
+                                accepted: false,
+                                reason: reason.clone(),
+                            });
+                            ledger.push_alert_bounded(WakeAlert {
+                                tick,
+                                actor_id: order.actor_id,
+                                severity: AlertSeverity::Med,
+                                tag: "order_rejected".into(),
+                                entity_id: target_entity,
+                                detail: format!("{}: {}", order.verb, reason),
+                            });
                         }
                     }
                     break;
                 }
             }
             if !handled {
+                let reason = "no module handles verb".to_string();
                 self.bus.emit(
                     tick,
                     "kernel",
                     EventKind::OrderRejected,
                     order.actor_id,
                     vec![],
-                    serde_json::json!({ "verb": order.verb, "reason": "no module handles verb" }),
+                    serde_json::json!({ "verb": order.verb, "reason": reason }),
                     ChronicleTier::Silent,
                 );
+                let ledger = self
+                    .world
+                    .ledgers
+                    .entry(order.actor_id)
+                    .or_insert_with(|| EpistemicLedger::new(order.actor_id));
+                ledger.push_order_outcome(OrderOutcomeRecord {
+                    tick,
+                    verb: order.verb.clone(),
+                    accepted: false,
+                    reason: reason.clone(),
+                });
+                ledger.push_alert_bounded(WakeAlert {
+                    tick,
+                    actor_id: order.actor_id,
+                    severity: AlertSeverity::Med,
+                    tag: "order_rejected".into(),
+                    entity_id: None,
+                    detail: format!("{}: {}", order.verb, reason),
+                });
             }
         }
 
@@ -525,8 +580,8 @@ impl SimEngine {
         }
         if !new_traces.is_empty() {
             self.world.policy_traces.extend(new_traces);
-            if self.world.policy_traces.len() > 80 {
-                let excess = self.world.policy_traces.len() - 80;
+            if self.world.policy_traces.len() > 512 {
+                let excess = self.world.policy_traces.len() - 512;
                 self.world.policy_traces.drain(0..excess);
             }
         }
@@ -541,7 +596,7 @@ impl SimEngine {
                 };
                 let tag = action.arg_str(1, "tag").unwrap_or("policy_alert").to_string();
                 if let Some(ledger) = self.world.ledgers.get_mut(&action.actor_id) {
-                    ledger.pending_alerts.push(WakeAlert {
+                    ledger.push_alert_bounded(WakeAlert {
                         tick,
                         actor_id: action.actor_id,
                         severity: sev,
@@ -587,8 +642,166 @@ impl SimEngine {
             }
         }
 
+        // Route v2 simulation events into affected sovereign actors' bounded WakeAlert queues.
+        self.dispatch_v2_wake_alerts(tick);
+        for ledger in self.world.ledgers.values_mut() {
+            ledger.enforce_bounds();
+        }
+
         // Phase 8: CommitAndDispatch (refresh truth for spectator snapshot parity)
         self.publish_all_truth();
+    }
+
+    fn dispatch_v2_wake_alerts(&mut self, tick: u64) {
+        fn json_entity_id(val: &serde_json::Value) -> Option<EntityId> {
+            if let Some(n) = val.as_u64() {
+                return Some(EntityId(n));
+            }
+            if let Some(s) = val.as_str() {
+                let trimmed = s.trim();
+                let digits = trimmed.strip_prefix('e').unwrap_or(trimmed);
+                if let Ok(n) = digits.parse::<u64>() {
+                    return Some(EntityId(n));
+                }
+            }
+            None
+        }
+
+        fn collect_sovereign(world: &WorldState, eid: EntityId, out: &mut BTreeSet<ActorId>) {
+            if let Some(actor) = world.graph.actors.get(&eid) {
+                if actor.active && actor.actor_kind == ActorKind::Sovereign {
+                    out.insert(eid);
+                }
+            } else if let Some(Some(ctrl)) = world.graph.region_controller.get(&eid) {
+                if let Some(actor) = world.graph.actors.get(ctrl) {
+                    if actor.active && actor.actor_kind == ActorKind::Sovereign {
+                        out.insert(*ctrl);
+                    }
+                }
+            }
+        }
+
+        const PAYLOAD_ENTITY_KEYS: [&str; 18] = [
+            "actor",
+            "actor_id",
+            "actor_a",
+            "actor_b",
+            "creditor",
+            "creditor_actor_id",
+            "debtor",
+            "debtor_actor_id",
+            "owner",
+            "owner_actor",
+            "to_actor",
+            "from_actor",
+            "rival",
+            "old_controller",
+            "new_controller",
+            "region",
+            "region_id",
+            "origin_region_id",
+        ];
+
+        let mut queued: Vec<(ActorId, WakeAlert)> = Vec::new();
+
+        for ev in &self.bus.current_tick_events {
+            let kind_str = ev
+                .payload
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let alert_spec: Option<(&'static str, AlertSeverity)> =
+                if ev.kind == EventKind::RegionCaptured {
+                    Some(("city_captured", AlertSeverity::High))
+                } else {
+                    match kind_str {
+                        "first_contact" => Some(("first_contact", AlertSeverity::High)),
+                        "border_dispute_opened" => {
+                            Some(("border_dispute_opened", AlertSeverity::High))
+                        }
+                        "border_harassment" => Some(("border_harassment", AlertSeverity::Med)),
+                        "border_militia_mustered" => {
+                            Some(("border_militia_mustered", AlertSeverity::High))
+                        }
+                        "border_claim_seized" | "claim_seized" | "seam_seized" => {
+                            Some(("border_claim_seized", AlertSeverity::High))
+                        }
+                        "city_captured" => Some(("city_captured", AlertSeverity::High)),
+                        "workplace_strike" => Some(("workplace_strike", AlertSeverity::Med)),
+                        "seam_depleted" => Some(("seam_depleted", AlertSeverity::Med)),
+                        "credit_extended" => Some(("credit_extended", AlertSeverity::High)),
+                        "credit_called" => Some(("credit_called", AlertSeverity::High)),
+                        "credit_default" | "credit_defaulted" => {
+                            Some(("credit_default", AlertSeverity::High))
+                        }
+                        "pioneer_arrived" | "city_founded" | "fob_founded" => {
+                            Some(("pioneer_arrived", AlertSeverity::High))
+                        }
+                        "pioneer_intercepted" => Some(("pioneer_intercepted", AlertSeverity::High)),
+                        _ if ev.chronicle_tier == ChronicleTier::Historic
+                            && ev.payload.get("blueprint_id").is_some() =>
+                        {
+                            Some(("blueprint_invented", AlertSeverity::Med))
+                        }
+                        _ => None,
+                    }
+                };
+
+            let Some((tag, severity)) = alert_spec else {
+                continue;
+            };
+
+            let mut affected = BTreeSet::new();
+            collect_sovereign(&self.world, ev.primary_entity, &mut affected);
+            for &sec in &ev.secondary_entities {
+                collect_sovereign(&self.world, sec, &mut affected);
+            }
+            if let Some(obj) = ev.payload.as_object() {
+                for key in PAYLOAD_ENTITY_KEYS {
+                    if let Some(val) = obj.get(key) {
+                        if let Some(eid) = json_entity_id(val) {
+                            collect_sovereign(&self.world, eid, &mut affected);
+                        }
+                    }
+                }
+            }
+
+            if affected.is_empty() {
+                continue;
+            }
+
+            let detail = ev
+                .payload
+                .get("summary")
+                .or_else(|| ev.payload.get("name"))
+                .or_else(|| ev.payload.get("message"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("{tag} on {}", ev.primary_entity));
+
+            for aid in affected {
+                queued.push((
+                    aid,
+                    WakeAlert {
+                        tick,
+                        actor_id: aid,
+                        severity,
+                        tag: tag.to_string(),
+                        entity_id: Some(ev.primary_entity),
+                        detail: detail.clone(),
+                    },
+                ));
+            }
+        }
+
+        for (aid, alert) in queued {
+            let ledger = self
+                .world
+                .ledgers
+                .entry(aid)
+                .or_insert_with(|| EpistemicLedger::new(aid));
+            ledger.push_alert_bounded(alert);
+        }
     }
 
     pub fn step_n(&mut self, n: u64) {

@@ -5,21 +5,21 @@ World physics are empirical (test remedies with `exp(...)`, prototype real physi
 USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS, ORDERS, POLICIES & AGENDA IN ONE CALL (separate with `;`):
 - Collections:
   - World & Ecology: `@r` regions (incl. `tenure`), `@s` sites, `@e` routes, `@bio` living valley, `@seam` mineral/coal/oil/salvage seams, `@herd` livestock herds, `@d` living cities, `@scout` wilderness scout parties, `@contact` historic First Contacts.
-  - Frontier, Borders & Rivers (v2.4): `@land` territorial claims & border disputes, `@pioneer` settler convoys founding cities/FOBs, `@river` upstream/downstream river flow, draw & industrial effluent.
-  - Citizens, Skills & Workplaces: `@work` real workplaces (I/O, workers, wage, tech), `@skill` open-ended SkillRegistry (base crafts, tech skills, custom guilds), `@house` household wages, Bazaar spending, strikes & brain drain, `@p` POPs, `@m` markets, `@cur` currency.
+  - Frontier, Borders & Rivers (v2.4): `@land` territorial claims, `@dispute` (`@disputes`) active border disputes (`id,actor_a,actor_b,claim_a,claim_b,overlap,tension,age,x,y`), `@pioneer` settler convoys founding cities/FOBs, `@river` upstream/downstream river flow, draw & industrial effluent.
+  - Citizens, Skills & Workplaces: `@work` real workplaces (I/O, workers, wage, tech, `stall_reason`), `@skill` open-ended SkillRegistry (`@skill[own]` filters to local skills), `@mastery` per-region craft mastery levels (`region,skill,name,practitioners,max_lvl,avg_lvl`), `@house` household wages, Bazaar spending, strikes & brain drain, `@p` POPs, `@m` markets, `@cur` own + contacted rivals' currencies (`@cur[!own]`).
   - Closed Economy, Clearing, Credit & Futures (v2.4): `@goods` regional physical commodity warehouses & spot/trend quotes, `@convoy` (alias `@caravan`) active trade convoys, `@clearing` bilateral clearing houses & live FX cross-rates, `@credit` bilateral sovereign credit lines, `@futures` active & settled commodity futures contracts.
   - Physical Technology & Grids: `@tech` discovered physical TechBlueprints, `@grid` conductive I²R power grids.
-  - Ideologies, Levies & Diplomacy: `@ideol` regional 4-axis ideologies & tension, `@levy` mobilized citizen levies, `@supply` physical supply convoys, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@fsm` mini-AIs.
+  - Ideologies, Levies & Automation: `@ideol` regional 4-axis ideologies & tension, `@levy` mobilized citizen levies, `@supply` physical supply convoys, `@c` caravans, `@a` armies, `@k` couriers, `@o` officials, `@t` estates, `@arc` archives, `@policy` (`@pol`) installed standing policies, `@fsm` mini-AIs.
 - Key v2 Queries:
   - `@bio[own]{id,name,crops,reeds,mycelia,pathogens,pop,sick,mood}`
-  - `@work[own]{id,name,kind,workers,output,wage,tech}` | `@skill{id,code,name,practitioners}`
-  - `@seam{id,name,kind,x,y,richness}` | `@herd{id,species,count,x,y}`
+  - `@work[own]{id,name,kind,workers,output,wage,tech,stall_reason}` | `@mastery[own]` | `@skill[own]{id,code,name,own_max}`
+  - `@seam{id,name,kind,x,y,richness,claimed_by,depth}` | `@herd{id,species,count,x,y}`
   - `@scout{id,region,x,y,tx,ty,status,discoveries}` | `@contact{actor_a,actor_b,tick,region,summary}`
   - `@tech{id,name,domain,watts,grid_watts,eff,skill,adopted}` | `@grid{region,conductor,gen_w,use_w,loss_w,powered}`
   - `@ideol{region,ethos,eco_ind,tension,weariness}` | `@levy{id,name,actor,status,members,gear,supply}` | `@supply{id,levy,mode,rations,returning}`
-  - `@p[mil>0.5]{region,prof,creed,sz,surv,mil}` | `@m[own]{id,name,$food,$water,inf,ep}` | `@cur{code,treasury,purity,fx,inf,debt,frozen}`
+  - `@p[mil>0.5]{region,prof,creed,sz,surv,mil}` | `@m[own]{id,name,$food,$water,inf,ep}` | `@cur{actor,code,treasury,purity,fx,inf,debt,frozen}`
   - `@goods[own]{region,commodity,stock,spot,trend}` | `@convoy[own]{id,commodity,qty,from,to,mode}` | `@clearing{pair,net_a,fx_ab,shipments}` | `@futures{id,region,commodity,side,qty,strike,maturity,pnl}`
-  - `@land[own]{id,name,x,y,radius,contested}` | `@pioneer[own]{id,kind,name,x,y,settlers,timber,stone,tools,food}` | `@river[own]{region,river,flow,effluent,tenure}` | `@credit[own]{creditor,debtor,principal,limit,rate,frozen}` | `@house[own]{region,avg_wage,spending,tax,savings,strikes,drain_out,drain_in}`
+  - `@land[own]{id,name,x,y,radius,contested}` | `@dispute` | `@policy` | `@pioneer[own]{id,kind,name,x,y,settlers,timber,stone,tools,food}` | `@river[own]{region,river,flow,effluent,tenure}` | `@credit[own]{creditor,debtor,principal,limit,rate,frozen}` | `@house[own]{region,avg_wage,spending,tax,savings,strikes,drain_out,drain_in}`
 - Filters `[...]`: `own`, `id=e5`, `border:e115`, `contra`, `&`, `|`, `!` (NOT, e.g. `!own`, `!?crust`), parens `(...)`. Always put filters in square brackets BEFORE field projections, e.g. `@fsm[name=steward]{...}`.
   Metrics: `food_d<20`, `unr>.5`, `her>.5`, `age>12`, `gap>.15`, `food<100`, `water<120`, `loy<.6`, `haz>.3`.
   Symptoms: `?crust` (soil_crust_white), `?bitter` (water_bitter), `?haze` (spore_amber_haze), `?groan`, `?thin`, `?restless`, `?creed`.
@@ -32,7 +32,7 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
 - **EXPLORATION, FIRST CONTACT & CORRIDORS (`! scout` / `! build_corridor`)**:
   - Each faction starts in an isolated corner of the `256×256` Earth with NO pre-built roads to other realms and NO knowledge of other factions (`@r[!own]` starts empty) until scouts physically explore the wilderness and make First Contact!
   - Dispatch scout parties from an owned settlement toward a cardinal direction, the continent center, or explicit coordinates: `! scout(e1, center)` | `! scout(e1, se)` | `! scout(e1, 160, 140)` (directions: `nw|n|ne|w|center|e|sw|s|se`). Track active expeditions via `@scout` and discoveries via `@contact`.
-  - Once a foreign settlement or frontier region is discovered, blaze real physical roads and bridges across the wilderness with `! build_corridor(e_own, e_discovered)` to open caravan trade, couriers, and supply routes!
+  - Once a foreign settlement or frontier region is discovered (First Contact), overland diplomacy (`silt courier send --to eN ...`) unlocks immediately, and blazing real physical roads/bridges with `! build_corridor(e_own, e_discovered)` opens faster courier delivery, caravan trade, and supply routes!
   - **Deep-Shaft Prospecting & Wilderness Seam Claims (v2.3)**:
     - `! prospect(e1)` sinks a deep shaft on depleted/low local seams in `e1` using Tools + Timber + 40 coin (max 3 depths).
     - `! claim_seam(seam_id)` claims a scouted central wilderness seam to extract ore for your realm — guard it, because rival levies marching onto a claimed seam can seize it!
@@ -67,7 +67,7 @@ USE `run_silt_x(program)` (or `silt x "<program>"`) TO BATCH QUERIES, REDUCTIONS
 - **FSM MINI-AI AUTOMATA (`fsm:`) & STANDING POLICIES (`p:`)**:
   - `fsm:steward @r[own] init=CALM :: CALM: food_d<22 | ?crust -> ration(.75), !M:low => ALERT :: ALERT: unr>.55 -> audit(), !H:unrest => CRISIS :: ALERT: food_d>=28 -> ration(1.0) => CALM :: CRISIS: unr<.35 -> ration(1.0) => CALM`
   - `p:drought prio=20 cd=10 @r[own & (food_d<20 | ?crust)] -> ration(.7), !H:drought`
-  - Economic & frontier triggers (v2.4): `p:coal_guard @r[own] coal < 30 -> prospect` (metrics: `coal`, `iron`, `copper`, `oil`, `grain`, `tools`, `fx`, `clearing_net`, `disputes`, `effluent`, `strikes`; actions: `prospect`, `mint_coin`, `export_floor`, `settle_clearing`, `raise_levy`).
+  - Economic, caretaker & frontier triggers (v2.4): `p:coal_guard @r[own] coal < 30 -> prospect` | `fsm:civic @r[own] init=CALM :: CALM: sick>2 -> healers(), quarantine() => CARE :: CARE: sick==0 -> festival(), plant_reeds() => CALM` (metrics: `coal`, `iron`, `copper`, `oil`, `grain`, `tools`, `fx`, `clearing_net`, `disputes`, `effluent`, `strikes`, `sick`, `mood`, `pathogens`; actions: `healers`, `quarantine`, `festival`, `plant_reeds`, `dispatch_supply`, `demobilize`, `prospect`, `mint_coin`, `export_floor`, `settle_clearing`, `raise_levy`). Inspect installed rules via `@policy` and `@fsm`.
   - Aliases: `ration(x)` (alias for `set_ration`), `tax(x)`, `tariff(res,r)`, `treat(tag)`, `audit()`, `scribes(n)`, `estate(k,n)`, `garrison(n)`, `inspect(r)`, `repair(n)`, `!H:tag`/`!M:tag`/`!L:tag`.
   - Codex-Chip Espionage: `@r[id=eN] ! spy(copy_archive)` steals chips; `! adopt_codex(entry_id)` adopts stolen FSM/policy chips.
 - Royal Agenda (persisted across wake-ups in `status`): `ag: doing=... | why=... | next=...` (keep `ag:` text free of `;` characters since `;` splits statements).

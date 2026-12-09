@@ -16,6 +16,14 @@ pub struct PoliticsV1 {
     pub exile_action_cooldown: BTreeMap<ActorId, u64>,
     #[serde(default)]
     pub exile_backing: BTreeMap<ActorId, f64>,
+    #[serde(default)]
+    pub heresy_latched: BTreeSet<RegionId>,
+    #[serde(default)]
+    pub unrest_latched: BTreeSet<RegionId>,
+    #[serde(default)]
+    pub coup_crisis_until: BTreeMap<RegionId, (u64, CharacterId)>,
+    #[serde(default)]
+    pub coup_saved_tax: BTreeMap<RegionId, f64>,
 }
 
 impl SimModule for PoliticsV1 {
@@ -105,6 +113,21 @@ impl SimModule for PoliticsV1 {
                 let estate_id = ch.estate_id;
                 ch.alive = false;
                 ch.plotting_coup = false;
+
+                // Purging the rebellious conspirator stabilizes an active coup governance crisis early
+                if self
+                    .coup_crisis_until
+                    .get(&rid)
+                    .map(|&(_, cid)| cid == victim_id)
+                    .unwrap_or(false)
+                {
+                    self.coup_crisis_until.remove(&rid);
+                    if let Some(saved_tax) = self.coup_saved_tax.remove(&rid) {
+                        if ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.0) <= 0.01 {
+                            ctx.world.region_taxes.insert(rid, saved_tax);
+                        }
+                    }
+                }
 
                 let actor_name = ctx
                     .world
@@ -776,9 +799,30 @@ impl SimModule for PoliticsV1 {
 
         // 1. Update regional Estates & Cultural Heresy Drift
         let rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
-        let mut heresy_spread: Vec<(RegionId, f64)> = Vec::new();
 
         for &rid in &rids {
+            // Check / expire active 48-tick coup governance crisis
+            let mut in_coup_crisis = false;
+            if let Some(&(until_tick, conspirator_id)) = self.coup_crisis_until.get(&rid) {
+                let conspirator_alive = ctx
+                    .world
+                    .graph
+                    .characters
+                    .get(&conspirator_id)
+                    .map(|c| c.alive)
+                    .unwrap_or(false);
+                if ctx.tick < until_tick && conspirator_alive {
+                    in_coup_crisis = true;
+                } else {
+                    self.coup_crisis_until.remove(&rid);
+                    if let Some(saved_tax) = self.coup_saved_tax.remove(&rid) {
+                        if ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.0) <= 0.01 {
+                            ctx.world.region_taxes.insert(rid, saved_tax);
+                        }
+                    }
+                }
+            }
+
             let tax = ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.20);
             let ration = ctx.world.region_rations.get(&rid).copied().unwrap_or(1.0);
             let food_days = ctx
@@ -826,6 +870,23 @@ impl SimModule for PoliticsV1 {
             if foraged {
                 stress += 0.07;
             }
+            if in_coup_crisis {
+                stress += 0.025;
+            }
+
+            // Wire region_ideologies (war_weariness & autonomy_vs_state) into unrest pressure
+            let (war_weariness, autonomy_vs_state) = ctx
+                .world
+                .region_ideologies
+                .get(&rid)
+                .map(|st| (st.war_weariness, st.profile.autonomy_vs_state))
+                .unwrap_or((0, 0));
+            if war_weariness > 50 {
+                stress += ((war_weariness - 50) as f64 / 50.0) * 0.025;
+            }
+            if autonomy_vs_state < -30 && tax > 0.15 {
+                stress += ((-30 - autonomy_vs_state as i32) as f64 / 70.0) * 0.015;
+            }
 
             let mut max_unrest = 0.0f64;
             let mut clergy_loyalty = 0.65f64;
@@ -848,45 +909,74 @@ impl SimModule for PoliticsV1 {
                 }
             }
 
-            if max_unrest > 0.65 && ctx.tick % 10 == 0 {
-                ctx.bus.emit(
-                    ctx.tick,
-                    "politics.v1",
-                    EventKind::UnrestSpike,
-                    rid,
-                    vec![],
-                    serde_json::json!({ "unrest": max_unrest }),
-                    ChronicleTier::Notable,
-                );
+            // Hysteresis-latched UnrestSpike: fire once crossing > 0.68, re-arm below 0.45
+            if max_unrest > 0.68 {
+                if self.unrest_latched.insert(rid) {
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "politics.v1",
+                        EventKind::UnrestSpike,
+                        rid,
+                        vec![],
+                        serde_json::json!({ "unrest": max_unrest }),
+                        ChronicleTier::Notable,
+                    );
+                }
+            } else if max_unrest < 0.45 {
+                self.unrest_latched.remove(&rid);
             }
 
-            // Heresy grows when clergy loyalty drops or unrest is high, and diffuses across borders
+            // Local heresy grows when clergy loyalty drops or unrest is high, decays when calm
             let h = self.region_heresy.entry(rid).or_insert(0.10);
             if clergy_loyalty < 0.55 || max_unrest > 0.50 {
                 *h = (*h + 0.015).min(1.0);
             } else {
                 *h = (*h - 0.004).max(0.02);
             }
-            if *h > 0.55 {
-                if ctx.tick % 20 == 0 {
+        }
+
+        // Bounded neighbor heresy diffusion every 4 ticks: max 0.010 / 4 ticks (0.0025/tick) < 0.004/tick calm decay
+        if ctx.tick % 4 == 0 {
+            let heresy_snap = self.region_heresy.clone();
+            let mut heresy_spread: BTreeMap<RegionId, f64> = BTreeMap::new();
+            for &src_rid in &rids {
+                let src_h = heresy_snap.get(&src_rid).copied().unwrap_or(0.0);
+                if src_h <= 0.60 {
+                    continue;
+                }
+                for nb in ctx.world.graph.neighbor_regions(src_rid) {
+                    let dst_h = heresy_snap.get(&nb).copied().unwrap_or(0.10);
+                    if src_h > dst_h + 0.15 {
+                        let delta = ((src_h - dst_h) * 0.006).min(0.010);
+                        let entry = heresy_spread.entry(nb).or_insert(0.0);
+                        *entry = (*entry + delta).min(0.010);
+                    }
+                }
+            }
+            for (nb, d) in heresy_spread {
+                if let Some(h) = self.region_heresy.get_mut(&nb) {
+                    *h = (*h + d).min(1.0);
+                }
+            }
+        }
+
+        // Hysteresis-latched HeresyEmerged: fire once crossing > 0.62, re-arm below 0.38
+        for &rid in &rids {
+            let h = self.region_heresy.get(&rid).copied().unwrap_or(0.10);
+            if h > 0.62 {
+                if self.heresy_latched.insert(rid) {
                     ctx.bus.emit(
                         ctx.tick,
                         "politics.v1",
                         EventKind::HeresyEmerged,
                         rid,
                         vec![],
-                        serde_json::json!({ "heresy_pressure": *h }),
+                        serde_json::json!({ "heresy_pressure": h }),
                         ChronicleTier::Notable,
                     );
                 }
-                for nb in ctx.world.graph.neighbor_regions(rid) {
-                    heresy_spread.push((nb, 0.008));
-                }
-            }
-        }
-        for (nb, d) in heresy_spread {
-            if let Some(h) = self.region_heresy.get_mut(&nb) {
-                *h = (*h + d).min(1.0);
+            } else if h < 0.38 {
+                self.heresy_latched.remove(&rid);
             }
         }
 
@@ -998,15 +1088,38 @@ impl SimModule for PoliticsV1 {
                     .map(|&until| ctx.tick < until)
                     .unwrap_or(false);
 
+                let (war_weariness, autonomy_vs_state) = ctx
+                    .world
+                    .region_ideologies
+                    .get(&rid)
+                    .map(|st| (st.war_weariness, st.profile.autonomy_vs_state))
+                    .unwrap_or((0, 0));
+                let ideo_coup_pressure = (war_weariness > 50 && reg_unrest > 0.50)
+                    || (autonomy_vs_state < -30 && !is_capital && reg_unrest > 0.50);
+
                 let should_plot = !cooling_down
                     && ((ch.loyalty < 0.30 && ch.ambition > 0.62)
                         || (reg_unrest > 0.74 && ch.ambition > 0.56)
-                        || (estate_disloyal && reg_unrest > 0.70));
+                        || (estate_disloyal && reg_unrest > 0.70)
+                        || (ideo_coup_pressure && ch.ambition > 0.45));
 
                 if should_plot {
                     ctx.world.graph.characters.get_mut(&cid).unwrap().plotting_coup = true;
+                    let wear_bonus = if war_weariness > 50 {
+                        ((war_weariness - 50) as f64 / 50.0) * 0.006
+                    } else {
+                        0.0
+                    };
+                    let auto_bonus = if autonomy_vs_state < -30 {
+                        ((-30 - autonomy_vs_state as i32) as f64 / 70.0) * 0.005
+                    } else {
+                        0.0
+                    };
                     let prog = self.coup_progress.entry(cid).or_insert(0.0);
-                    *prog += 0.005 + (reg_unrest - 0.55).max(0.0) * 0.015;
+                    *prog += 0.005
+                        + (reg_unrest - 0.55).max(0.0) * 0.015
+                        + wear_bonus
+                        + auto_bonus;
 
                     // Conspirators actively conceal heresy/unrest in their province
                     if !is_capital {
@@ -1077,16 +1190,70 @@ impl SimModule for PoliticsV1 {
                 }
             }
 
-            // Reduce sovereign treasury/tax collection by 45 coin
-            if let Some(curr) = ctx.world.currencies.get_mut(&old_owner) {
-                curr.treasury_coin = (curr.treasury_coin - 45.0).max(0.0);
+            // Strictly conserved transfer of up to 45 coin from sovereign treasury into local citizens' coin_savings
+            let avail_treasury = ctx
+                .world
+                .currencies
+                .get(&old_owner)
+                .map(|c| c.treasury_coin.max(0.0))
+                .unwrap_or(0.0);
+            let want_cents = ((avail_treasury.min(45.0)) * 100.0).round() as i64;
+            let mut local_recipients: Vec<(u32, usize)> = ctx
+                .world
+                .people
+                .iter()
+                .enumerate()
+                .filter(|(_, p)| p.alive && p.region_id == rid)
+                .map(|(idx, p)| (p.id, idx))
+                .collect();
+            if local_recipients.is_empty() {
+                local_recipients = ctx
+                    .world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive && owned_regions.contains(&p.region_id))
+                    .map(|(idx, p)| (p.id, idx))
+                    .collect();
+            }
+            local_recipients.sort_by_key(|&(pid, _)| pid);
+
+            let mut transferred_cents: i64 = 0;
+            if want_cents > 0 && !local_recipients.is_empty() {
+                let n = local_recipients.len() as i64;
+                let base = want_cents / n;
+                let rem = want_cents % n;
+                for (k, &(_, pi)) in local_recipients.iter().enumerate() {
+                    let pay = base + if (k as i64) < rem { 1 } else { 0 };
+                    if pay > 0 {
+                        let p = &mut ctx.world.people[pi];
+                        let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                        p.coin_savings = ((cur_cents + pay) as f64) / 100.0;
+                        transferred_cents += pay;
+                    }
+                }
+            }
+            let transferred_coin = (transferred_cents as f64) / 100.0;
+            if transferred_cents > 0 {
+                if let Some(curr) = ctx.world.currencies.get_mut(&old_owner) {
+                    let cur_cents = (curr.treasury_coin.max(0.0) * 100.0).round() as i64;
+                    curr.treasury_coin = ((cur_cents - transferred_cents).max(0) as f64) / 100.0;
+                }
             }
 
-            // Spike region unrest (+0.22, capped at 0.95) & shake estate loyalty
+            // Impose a real 48-tick regional unrest & governance crisis: halt outgoing taxes until purged/stabilized
+            let crisis_until = ctx.tick + 48;
+            let prev_tax = ctx.world.region_taxes.get(&rid).copied().unwrap_or(0.20);
+            self.coup_saved_tax.entry(rid).or_insert(prev_tax);
+            ctx.world.region_taxes.insert(rid, 0.0);
+            self.coup_crisis_until
+                .insert(rid, (crisis_until, conspirator_id));
+
+            // Spike region unrest (+0.22, capped at 0.95) & shake estate loyalty sharply
             for est in ctx.world.graph.estates.values_mut() {
                 if est.region_id == rid {
                     est.unrest = (est.unrest + 0.22).min(0.95);
-                    est.loyalty = (est.loyalty - 0.12).max(0.10);
+                    est.loyalty = (est.loyalty - 0.18).max(0.08);
                 }
             }
 
@@ -1113,10 +1280,12 @@ impl SimModule for PoliticsV1 {
                     "kind": "palace_crisis",
                     "conspirator": cname,
                     "owner": old_owner,
-                    "treasury_loss": 45.0,
+                    "treasury_loss": transferred_coin,
+                    "seized_to_citizens": transferred_coin,
+                    "crisis_until_tick": crisis_until,
                     "stash_dispersed": stash,
                     "summary": format!(
-                        "Palace crisis in {rname}: {cname} incited a civic revolt (-45 coin, +0.22 unrest, sluice integrity -0.08)"
+                        "Palace crisis in {rname}: {cname} incited a 48-tick civic revolt ({transferred_coin:.0} coin seized into local hands, taxes halted, +0.22 unrest, sluice integrity -0.08)"
                     ),
                 }),
                 ChronicleTier::Historic,
@@ -1283,4 +1452,229 @@ fn region_avg_unrest(graph: &EntityGraph, rid: RegionId) -> f64 {
         }
     }
     if cnt == 0 { 0.0 } else { sum / cnt as f64 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn heresy_diffusion_bounded_and_hysteresis_latched() {
+        let cfg = LegendsConfig::default();
+        let (mut world, mut bus) = LegendsGenerator::generate("p3b_heresy_latch", 93001, &cfg);
+        let mut pol = PoliticsV1::default();
+        let mut rng = ChaCha8Rng::seed_from_u64(93001);
+
+        let src_rid = world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&rid| !world.graph.neighbor_regions(rid).is_empty())
+            .expect("expected a region with at least one neighbor");
+        let nb_rid = world.graph.neighbor_regions(src_rid)[0];
+
+        let all_rids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+        for &rid in &all_rids {
+            world.region_taxes.insert(rid, 0.15);
+            world.region_rations.insert(rid, 1.0);
+            world
+                .truth
+                .set_measured(rid, "reported_food_days", FieldValue::Int(30));
+            pol.region_heresy
+                .insert(rid, if rid == src_rid { 0.55 } else { 0.15 });
+        }
+
+        // Phase 1: keep src_rid stressed for 120 ticks while all other regions stay calm
+        for t in 1..=120u64 {
+            for est in world.graph.estates.values_mut() {
+                if est.region_id == src_rid {
+                    est.loyalty = 0.25;
+                    est.unrest = 0.72;
+                } else {
+                    est.loyalty = 0.85;
+                    est.unrest = 0.05;
+                }
+            }
+            bus.current_tick_events.clear();
+            let mut ctx = TickCtx {
+                tick: t,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            pol.tick(&mut ctx);
+        }
+
+        let src_heresies = bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::HeresyEmerged && e.primary_entity == src_rid)
+            .count();
+        assert_eq!(
+            src_heresies, 1,
+            "expected hysteresis latch to emit HeresyEmerged exactly once on src_rid, got {src_heresies}"
+        );
+        let nb_heresy = pol.region_heresy.get(&nb_rid).copied().unwrap_or(0.0);
+        assert!(
+            nb_heresy < 0.25,
+            "expected calm neighbor heresy to stay bounded below 0.25 despite adjacent 1.0 source, got {nb_heresy}"
+        );
+
+        // Phase 2: calm src_rid down until heresy drops below 0.38 and clears latch
+        for t in 121..=310u64 {
+            for est in world.graph.estates.values_mut() {
+                est.loyalty = 0.85;
+                est.unrest = 0.05;
+            }
+            bus.current_tick_events.clear();
+            let mut ctx = TickCtx {
+                tick: t,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            pol.tick(&mut ctx);
+        }
+        assert!(
+            !pol.heresy_latched.contains(&src_rid),
+            "expected heresy_latched to reset after heresy fell below 0.38 (now {:?})",
+            pol.region_heresy.get(&src_rid)
+        );
+
+        // Phase 3: stress src_rid again -> should fire a 2nd HeresyEmerged once crossing > 0.62
+        for t in 311..=360u64 {
+            for est in world.graph.estates.values_mut() {
+                if est.region_id == src_rid {
+                    est.loyalty = 0.25;
+                    est.unrest = 0.72;
+                } else {
+                    est.loyalty = 0.85;
+                    est.unrest = 0.05;
+                }
+            }
+            bus.current_tick_events.clear();
+            let mut ctx = TickCtx {
+                tick: t,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            pol.tick(&mut ctx);
+        }
+        let src_heresies_after = bus
+            .history
+            .iter()
+            .filter(|e| e.kind == EventKind::HeresyEmerged && e.primary_entity == src_rid)
+            .count();
+        assert_eq!(
+            src_heresies_after, 2,
+            "expected HeresyEmerged to re-arm after recovery and fire a 2nd time, got {src_heresies_after}"
+        );
+    }
+
+    #[test]
+    fn coup_conserves_coin_and_imposes_48_tick_tax_crisis() {
+        let cfg = LegendsConfig::default();
+        let (mut world, mut bus) = LegendsGenerator::generate("p3b_coup_coin", 93002, &cfg);
+        let mut pol = PoliticsV1::default();
+        let mut rng = ChaCha8Rng::seed_from_u64(93002);
+
+        let (gov_id, owner_id, rid) = world
+            .graph
+            .office_assignment
+            .iter()
+            .find_map(|(&(rid, office), &cid)| {
+                if office != OfficeKind::Governor {
+                    return None;
+                }
+                let owner = world.graph.region_controller.get(&rid).copied().flatten()?;
+                if world.graph.actor_capital_region(owner) == Some(rid) {
+                    return None;
+                }
+                let ch = world.graph.characters.get(&cid)?;
+                if ch.alive && ch.home_actor_id == owner {
+                    Some((cid, owner, rid))
+                } else {
+                    None
+                }
+            })
+            .expect("expected non-capital alive governor");
+
+        world.region_taxes.insert(rid, 0.22);
+        if let Some(curr) = world.currencies.get_mut(&owner_id) {
+            curr.treasury_coin = 200.0;
+        }
+        if let Some(ch) = world.graph.characters.get_mut(&gov_id) {
+            ch.loyalty = 0.10;
+            ch.ambition = 0.90;
+        }
+        for est in world.graph.estates.values_mut() {
+            if est.region_id == rid {
+                est.unrest = 0.85;
+                est.loyalty = 0.25;
+            }
+        }
+        pol.coup_progress.insert(gov_id, 0.995);
+
+        let total_coin = |w: &WorldState| -> f64 {
+            let t: f64 = w.currencies.values().map(|c| c.treasury_coin).sum();
+            let p: f64 = w.people.iter().map(|p| p.coin_savings).sum();
+            t + p
+        };
+        let coin_before = total_coin(&world);
+        let treasury_before = world.currencies[&owner_id].treasury_coin;
+
+        // Tick 1 launches the coup
+        {
+            let mut ctx = TickCtx {
+                tick: 1,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            pol.tick(&mut ctx);
+        }
+
+        let coin_after = total_coin(&world);
+        assert!(
+            (coin_before - coin_after).abs() < 1e-6,
+            "expected strict coin conservation on coup ({coin_before:.2} vs {coin_after:.2})"
+        );
+        assert!(
+            (world.currencies[&owner_id].treasury_coin - (treasury_before - 45.0)).abs() < 1e-6,
+            "expected 45.0 coin deducted from sovereign treasury"
+        );
+        assert_eq!(
+            world.region_taxes.get(&rid).copied(),
+            Some(0.0),
+            "expected outgoing regional taxes halted during 48-tick palace crisis"
+        );
+        assert!(
+            pol.coup_crisis_until.contains_key(&rid),
+            "expected active 48-tick governance crisis tracked on region"
+        );
+
+        // Advance past the 48-tick crisis window -> tax rate should restore cleanly
+        for t in 2..=50u64 {
+            bus.current_tick_events.clear();
+            let mut ctx = TickCtx {
+                tick: t,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            pol.tick(&mut ctx);
+        }
+        assert!(
+            !pol.coup_crisis_until.contains_key(&rid),
+            "expected palace crisis to expire after 48 ticks"
+        );
+        assert!(
+            (world.region_taxes.get(&rid).copied().unwrap_or(0.0) - 0.22).abs() < 1e-6,
+            "expected saved regional tax rate (0.22) restored after crisis"
+        );
+    }
 }

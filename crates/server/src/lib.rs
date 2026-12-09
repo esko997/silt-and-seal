@@ -21,6 +21,7 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/health", get(|| async { "ok" }))
         // Actor BYOA endpoints (per-actor Bearer token, strictly EpistemicLedger-scoped)
         .route("/v1/actor/status", get(handlers_actor::get_status))
+        .route("/v1/actor/brief", get(handlers_actor::get_brief))
         .route("/v1/actor/map", get(handlers_actor::get_map))
         .route("/v1/actor/inspect/{id}", get(handlers_actor::get_inspect))
         .route("/v1/actor/ledger", get(handlers_actor::get_ledger))

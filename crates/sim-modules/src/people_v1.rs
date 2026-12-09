@@ -2,7 +2,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PeopleV1 {
@@ -14,6 +14,8 @@ pub struct PeopleV1 {
     pub active_outbreak: BTreeMap<RegionId, bool>,
     #[serde(default)]
     pub quarantined_until: BTreeMap<RegionId, u64>,
+    #[serde(default)]
+    pub housing_capacity_cache: BTreeMap<RegionId, usize>,
 }
 
 const YOUNG_FIRST_NAMES: &[&str] = &[
@@ -45,6 +47,111 @@ fn charge_civic_coin(world: &mut WorldState, actor_id: ActorId, cost: f64) -> Re
         curr.treasury_coin = (curr.treasury_coin - cost).max(0.0);
     }
     Ok(())
+}
+
+fn round2(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn last_journal_tick(p: &Person) -> u64 {
+    p.journal
+        .last()
+        .and_then(|s| s.strip_prefix('t'))
+        .and_then(|rest| rest.split(':').next())
+        .and_then(|num| num.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+/// Compute per-region housing + workplace carrying capacity (`houses * 12 + workplaces * 8`).
+fn compute_region_housing_capacities(
+    world: &WorldState,
+    rids: &[RegionId],
+) -> BTreeMap<RegionId, usize> {
+    let mut houses_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+    let mut reg_by_u16: BTreeMap<u16, RegionId> = BTreeMap::new();
+    for &rid in rids {
+        reg_by_u16.insert(rid.0 as u16, rid);
+    }
+    if world.worldmap.is_initialized() {
+        for ch in &world.worldmap.chunks {
+            let n = ch.structure.len().min(ch.controller_region.len());
+            for li in 0..n {
+                if ch.structure[li] == STRUCT_HOUSE {
+                    let rcode = ch.controller_region[li];
+                    if rcode != 0 {
+                        if let Some(&rid) = reg_by_u16.get(&rcode) {
+                            *houses_by_region.entry(rid).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        for &rid in rids {
+            let tenements = world
+                .districts
+                .get(&rid)
+                .map(|g| {
+                    g.cells
+                        .iter()
+                        .filter(|c| c.kind == DistrictTileKind::Tenement && c.is_complete())
+                        .count()
+                })
+                .unwrap_or(0);
+            houses_by_region.insert(rid, 8 + tenements * 2);
+        }
+    }
+
+    let mut workplaces_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+    for wp in &world.workplaces {
+        *workplaces_by_region.entry(wp.region_id).or_insert(0) += 1;
+    }
+
+    let mut cap_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+    for &rid in rids {
+        let houses = houses_by_region.get(&rid).copied().unwrap_or(0);
+        let workplaces = workplaces_by_region.get(&rid).copied().unwrap_or(0);
+        let cap = (houses * 12 + workplaces * 8).max(24);
+        cap_by_region.insert(rid, cap);
+    }
+    cap_by_region
+}
+
+/// Strictly conserve coin_savings on citizen death: transfer savings to a living household member
+/// in the same region, or escheat to the region owner's treasury if none remain; also remove the
+/// deceased citizen from their former workplace roster.
+fn settle_deceased_estates(
+    world: &mut WorldState,
+    deaths: Vec<(u32, RegionId, u32, f64, Option<u32>)>,
+) {
+    for (dead_pid, rid, hh_id, estate_coin, wp_opt) in deaths {
+        if let Some(wp_id) = wp_opt {
+            if let Some(wp) = world.workplaces.iter_mut().find(|w| w.id == wp_id) {
+                wp.worker_ids.retain(|&id| id != dead_pid);
+            }
+        }
+        if estate_coin > 0.0 {
+            if let Some(heir) = world.people.iter_mut().find(|other| {
+                other.alive
+                    && other.region_id == rid
+                    && other.household_id == hh_id
+                    && other.id != dead_pid
+            }) {
+                heir.coin_savings = round2(heir.coin_savings + estate_coin);
+            } else if let Some(owner_aid) =
+                world.graph.region_controller.get(&rid).copied().flatten()
+            {
+                if let Some(curr) = world.currencies.get_mut(&owner_aid) {
+                    curr.treasury_coin = round2(curr.treasury_coin + estate_coin);
+                }
+            }
+        }
+    }
 }
 
 fn step_toward(x: &mut u8, y: &mut u8, tx: u8, ty: u8, steps: u8) {
@@ -371,9 +478,24 @@ impl SimModule for PeopleV1 {
         let rids: Vec<RegionId> = world.graph.regions.keys().copied().collect();
 
         // Precompute O(1) per-region lookups
+        if tick == 1 || tick % 12 == 0 || self.housing_capacity_cache.is_empty() {
+            self.housing_capacity_cache = compute_region_housing_capacities(world, &rids);
+        }
+        let mut alive_count_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+        for p in &world.people {
+            if p.alive {
+                *alive_count_by_region.entry(p.region_id).or_insert(0) += 1;
+            }
+        }
+        let mut has_workplaces_by_region: BTreeMap<RegionId, bool> = BTreeMap::new();
+        for wp in &world.workplaces {
+            has_workplaces_by_region.insert(wp.region_id, true);
+        }
+
         let mut primary_site_by_region: BTreeMap<RegionId, SiteId> = BTreeMap::new();
         let mut food_cost_by_region: BTreeMap<RegionId, i32> = BTreeMap::new();
         let mut food_price_by_region: BTreeMap<RegionId, f64> = BTreeMap::new();
+        let mut has_food_by_region: BTreeMap<RegionId, bool> = BTreeMap::new();
         let mut under_construction_by_region: BTreeMap<RegionId, (u8, u8)> = BTreeMap::new();
         let mut unrest_acc: BTreeMap<RegionId, (f64, usize)> = BTreeMap::new();
         for est in world.graph.estates.values() {
@@ -397,6 +519,21 @@ impl SimModule for PeopleV1 {
                 food_price_by_region.insert(rid, 1.0);
                 food_cost_by_region.insert(rid, 4);
             }
+            let inv_food: i64 = world
+                .region_inventories
+                .get(&rid)
+                .map(|inv| {
+                    inv.get(CommodityKind::Bread) as i64 + inv.get(CommodityKind::Grain) as i64
+                })
+                .unwrap_or(0);
+            let legacy_food: i64 = world
+                .truth
+                .get_measured(rid, "stocks.food")
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0);
+            let has_food = inv_food > 0 || legacy_food > 0;
+            has_food_by_region.insert(rid, has_food);
+
             if let Some(grid) = world.districts.get(&rid) {
                 if let Some(cell) = grid.cells.iter().find(|c| !c.is_complete()) {
                     under_construction_by_region.insert(rid, (cell.x, cell.y));
@@ -414,22 +551,43 @@ impl SimModule for PeopleV1 {
                 .get(&rid)
                 .map(|t| t.symptoms.contains("sym:glass_storm"))
                 .unwrap_or(false);
+            let alive_cnt = alive_count_by_region.get(&rid).copied().unwrap_or(0);
+            let capacity = self
+                .housing_capacity_cache
+                .get(&rid)
+                .copied()
+                .unwrap_or(200)
+                .max(24);
+            let region_tax = world.region_taxes.get(&rid).copied().unwrap_or(0.20);
+
             let mut base_target: i32 = 58;
-            if fprice <= 1.25 {
+            if !has_food {
+                base_target -= 26;
+            } else if inv_food > 0 && inv_food < ((alive_cnt as i64) / 4).max(8) && legacy_food < 40
+            {
+                base_target -= 10;
+            } else if fprice <= 1.25 {
                 base_target += 6;
             } else if fprice >= 2.2 {
                 base_target -= 14;
             } else if fprice >= 1.6 {
                 base_target -= 7;
             }
-            base_target -= (avg_unrest * 18.0).round() as i32;
+            if region_tax > 0.25 {
+                base_target -= ((region_tax - 0.25) * 80.0).round() as i32;
+            }
+            if alive_cnt > capacity {
+                let excess_pct = ((alive_cnt - capacity) * 100) / capacity;
+                base_target -= ((excess_pct as i32) / 3).min(24);
+            }
+            base_target -= (avg_unrest * 22.0).round() as i32;
             if active_ob {
-                base_target -= 12;
+                base_target -= 14;
             }
             if has_storm {
                 base_target -= 8;
             }
-            target_mood_by_region.insert(rid, base_target.clamp(25, 65) as i8);
+            target_mood_by_region.insert(rid, base_target.clamp(-45, 68) as i8);
         }
 
         // Snapshot symptomatic citizens per region: (person_idx, home_x, home_y)
@@ -448,6 +606,8 @@ impl SimModule for PeopleV1 {
         let mut completed_buildings: Vec<(RegionId, DistrictTileKind, u8, u8, String)> = Vec::new();
         let mut hauled_units: BTreeMap<(SiteId, ResourceKind), i64> = BTreeMap::new();
         let mut social_buckets: BTreeMap<(RegionId, u8, u8), Vec<usize>> = BTreeMap::new();
+        let mut deaths_to_settle: Vec<(u32, RegionId, u32, f64, Option<u32>)> = Vec::new();
+        let mut migrated_wp_removals: Vec<(u32, u32)> = Vec::new();
 
         let people_len = world.people.len();
         for i in 0..people_len {
@@ -467,15 +627,46 @@ impl SimModule for PeopleV1 {
                 .unwrap_or(52) as i32;
             let health_adj = if p.health > 200 {
                 4
+            } else if p.health < 80 {
+                -20
             } else if p.health < 140 {
-                -10
+                -12
             } else {
                 0
             };
-            let stress_adj = -((p.stress as i32) / 6);
+            let stress_adj = -((p.stress as i32) / 5);
+            let hunger_adj = if p.hunger >= 180 {
+                -18
+            } else if p.hunger >= 140 {
+                -6
+            } else {
+                0
+            };
+            let unemployment_adj = if has_workplaces_by_region
+                .get(&p.region_id)
+                .copied()
+                .unwrap_or(false)
+                && p.workplace_id.is_none()
+                && matches!(
+                    p.role,
+                    HumanRole::Farmer
+                        | HumanRole::Builder
+                        | HumanRole::Stonecutter
+                        | HumanRole::Baker
+                        | HumanRole::Trader
+                ) {
+                -8
+            } else {
+                0
+            };
             let trait_spread = ((p.id % 11) as i32) - 5;
-            let personal_target =
-                (eq_base + health_adj + stress_adj + trait_spread).clamp(15, 78) as i8;
+            let personal_target = (eq_base
+                + health_adj
+                + stress_adj
+                + hunger_adj
+                + unemployment_adj
+                + trait_spread)
+                .clamp(-45, 78) as i8;
 
             if p.hunger > 180 || p.thirst > 180 {
                 p.mood = p.mood.saturating_sub(3).max(-100);
@@ -543,9 +734,20 @@ impl SimModule for PeopleV1 {
                 }
             }
 
-            if p.health == 0 && p.hunger >= 245 {
+            if p.health == 0 || p.hunger >= 250 {
                 p.alive = false;
-                p.log_event(tick, "Succumbed to starvation and illness");
+                let cause = if p.hunger >= 250 && p.health == 0 {
+                    "Succumbed to starvation and illness"
+                } else if p.hunger >= 250 {
+                    "Succumbed to famine"
+                } else {
+                    "Succumbed to illness"
+                };
+                p.log_event(tick, cause);
+                let estate_coin = p.coin_savings;
+                p.coin_savings = 0.0;
+                let old_wp = p.workplace_id.take();
+                deaths_to_settle.push((p.id, p.region_id, p.household_id, estate_coin, old_wp));
                 continue;
             }
 
@@ -579,12 +781,21 @@ impl SimModule for PeopleV1 {
                     .map(|(nb, _)| nb);
 
                 if let Some(dest_rid) = best_dest {
+                    if let Some(old_wp_id) = p.workplace_id.take() {
+                        migrated_wp_removals.push((old_wp_id, p.id));
+                    }
                     p.fsm_state = HumanFsmState::Migrating;
                     p.region_id = dest_rid;
                     p.x = 14;
                     p.y = 14;
                     p.target_x = p.home_x;
                     p.target_y = p.home_y;
+                    if let Some(anc) = world.worldmap.settlement_anchor(dest_rid) {
+                        p.home_wx = anc.x;
+                        p.home_wy = anc.y;
+                        p.world_x = anc.x as f32;
+                        p.world_y = anc.y as f32;
+                    }
                     p.hunger = p.hunger.saturating_sub(30);
                     let dest_name = world
                         .graph
@@ -592,6 +803,7 @@ impl SimModule for PeopleV1 {
                         .get(&dest_rid)
                         .map(|r| r.name.clone())
                         .unwrap_or_else(|| dest_rid.to_string());
+                    p.activity_label = format!("Migrated to {dest_name}");
                     p.log_event(tick, format!("Migrated to {dest_name} seeking bread"));
                     continue;
                 }
@@ -702,7 +914,7 @@ impl SimModule for PeopleV1 {
                         p.health = p.health.saturating_add(3);
                     }
                     if in_quarantine {
-                        if p.hunger > 90 {
+                        if p.hunger > 90 && has_food_by_region.get(&rid).copied().unwrap_or(false) {
                             p.hunger = 35;
                         }
                         if p.thirst > 90 {
@@ -750,12 +962,19 @@ impl SimModule for PeopleV1 {
                 }
                 HumanFsmState::BuyingFood => {
                     if arrived {
-                        let food_cost = food_cost_by_region.get(&rid).copied().unwrap_or(4);
-                        if p.coin >= food_cost {
-                            p.coin -= food_cost;
+                        let has_food = has_food_by_region.get(&rid).copied().unwrap_or(false);
+                        if has_food {
+                            let food_cost = food_cost_by_region.get(&rid).copied().unwrap_or(4);
+                            if p.coin >= food_cost {
+                                p.coin -= food_cost;
+                            }
+                            p.hunger = 12;
+                            p.mood = p.mood.saturating_add(3).min(95);
+                        } else {
+                            // Empty granary & bazaar: no free food out of thin air!
+                            p.mood = p.mood.saturating_sub(3).max(-100);
+                            p.stress = p.stress.saturating_add(4).min(100);
                         }
-                        p.hunger = 12;
-                        p.mood = p.mood.saturating_add(3).min(95);
                     }
                     social_buckets
                         .entry((rid, p.x / 2, p.y / 2))
@@ -916,6 +1135,16 @@ impl SimModule for PeopleV1 {
                 }
                 HumanFsmState::Migrating => {}
             }
+        }
+
+        // Remove migrated citizens from their former workplaces and settle deceased estates
+        for (old_wp_id, pid) in migrated_wp_removals {
+            if let Some(wp) = world.workplaces.iter_mut().find(|w| w.id == old_wp_id) {
+                wp.worker_ids.retain(|&id| id != pid);
+            }
+        }
+        if !deaths_to_settle.is_empty() {
+            settle_deceased_estates(world, deaths_to_settle);
         }
 
         // Apply strain total case counts
@@ -1219,6 +1448,7 @@ impl SimModule for PeopleV1 {
         if tick > 0 && tick % 45 == 0 {
             let mut id_to_idx: BTreeMap<u32, usize> = BTreeMap::new();
             let mut deceased_kin: Vec<(String, Vec<u32>)> = Vec::new();
+            let mut old_age_deaths: Vec<(u32, RegionId, u32, f64, Option<u32>)> = Vec::new();
 
             for (idx, p) in world.people.iter_mut().enumerate() {
                 if !p.alive {
@@ -1244,6 +1474,10 @@ impl SimModule for PeopleV1 {
                 if pass_prob > 0.0 && (pass_prob >= 1.0 || ctx.rng.gen_bool(pass_prob)) {
                     p.alive = false;
                     p.log_event(tick, "Passed away peacefully surrounded by kin");
+                    let estate_coin = p.coin_savings;
+                    p.coin_savings = 0.0;
+                    let old_wp = p.workplace_id.take();
+                    old_age_deaths.push((p.id, p.region_id, p.household_id, estate_coin, old_wp));
                     let family_ids: Vec<u32> = p
                         .ties
                         .iter()
@@ -1254,6 +1488,10 @@ impl SimModule for PeopleV1 {
                         deceased_kin.push((p.name.clone(), family_ids));
                     }
                 }
+            }
+
+            if !old_age_deaths.is_empty() {
+                settle_deceased_estates(world, old_age_deaths);
             }
 
             for (deceased_name, family_ids) in deceased_kin {
@@ -1333,6 +1571,14 @@ impl SimModule for PeopleV1 {
                         .to_string();
                     let home_x = parent.home_x;
                     let home_y = parent.home_y;
+                    let (home_wx, home_wy, world_x, world_y) =
+                        if parent.home_wx != 0 || parent.home_wy != 0 {
+                            (parent.home_wx, parent.home_wy, parent.world_x, parent.world_y)
+                        } else if let Some(anc) = world.worldmap.settlement_anchor(rid) {
+                            (anc.x, anc.y, anc.x as f32, anc.y as f32)
+                        } else {
+                            (0, 0, 0.0, 0.0)
+                        };
                     let creed = parent.creed.clone();
                     let member_ids: Vec<u32> = members.iter().map(|&idx| world.people[idx].id).collect();
                     let existing_firsts: Vec<String> = members
@@ -1340,6 +1586,22 @@ impl SimModule for PeopleV1 {
                         .filter_map(|&idx| world.people[idx].name.split_whitespace().next())
                         .map(|s| s.to_string())
                         .collect();
+
+                    // Strictly conserve coin_savings on birth by splitting up to 12.0 from parents' household
+                    let mut endowed = 0.0f64;
+                    let target_endowment = 12.0f64;
+                    for &m_idx in &members {
+                        if endowed >= target_endowment {
+                            break;
+                        }
+                        let avail = (world.people[m_idx].coin_savings * 0.5).max(0.0);
+                        let take = round2((target_endowment - endowed).min(avail));
+                        if take > 0.0 {
+                            world.people[m_idx].coin_savings =
+                                round2((world.people[m_idx].coin_savings - take).max(0.0));
+                            endowed = round2(endowed + take);
+                        }
+                    }
 
                     if world.next_person_id == 0 {
                         world.next_person_id = (world.people.len() as u32) + 1;
@@ -1404,7 +1666,7 @@ impl SimModule for PeopleV1 {
                         sociability: ctx.rng.gen_range(40..=90),
                         skill: ctx.rng.gen_range(15..=40),
                         coin: 18,
-                        coin_savings: 12.0,
+                        coin_savings: endowed,
                         carrying: None,
                         infection_strain: 0,
                         infection_stage: InfectionStage::Healthy,
@@ -1416,10 +1678,10 @@ impl SimModule for PeopleV1 {
                         aptitudes: Aptitudes::default(),
                         skills: Vec::new(),
                         workplace_id: None,
-                        world_x: 0.0,
-                        world_y: 0.0,
-                        home_wx: 0,
-                        home_wy: 0,
+                        world_x,
+                        world_y,
+                        home_wx,
+                        home_wy,
                         emergent_title: String::new(),
                         activity_label: String::new(),
                     };
@@ -1443,6 +1705,41 @@ impl SimModule for PeopleV1 {
                     p.immune_strains.remove(0);
                 }
             }
+        }
+
+        // 7. Periodic Corpse Pruning (every 180 ticks after tick 300): prune long-dead non-notable
+        // citizens (>300 ticks dead) while preserving living citizens, governors, and tech inventors.
+        if tick > 300 && tick % 180 == 0 {
+            let mut protected_ids: BTreeSet<u32> = BTreeSet::new();
+            for ch in world.graph.characters.values() {
+                if let Some(pid) = ch.person_id {
+                    protected_ids.insert(pid);
+                }
+            }
+            for bp in &world.tech_blueprints {
+                if let Some(pid) = bp.inventor_person_id {
+                    protected_ids.insert(pid);
+                }
+            }
+            for lv in &world.levies {
+                if lv.status != LevyStatus::Demobilized {
+                    for &pid in &lv.member_person_ids {
+                        protected_ids.insert(pid);
+                    }
+                }
+            }
+            for cv in &world.pioneer_convoys {
+                if !cv.intercepted {
+                    for &pid in &cv.settler_person_ids {
+                        protected_ids.insert(pid);
+                    }
+                }
+            }
+            world.people.retain(|p| {
+                p.alive
+                    || protected_ids.contains(&p.id)
+                    || tick.saturating_sub(last_journal_tick(p)) < 300
+            });
         }
     }
 
@@ -1489,5 +1786,253 @@ impl SimModule for PeopleV1 {
     fn load_state(&mut self, value: serde_json::Value) -> Result<(), String> {
         *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pass3a_tests {
+    use super::*;
+    use crate::default_v1_modules;
+
+    #[test]
+    fn citizen_death_conserves_and_inherits_coin_savings() {
+        let cfg = LegendsConfig {
+            region_count: 4,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("pass3a_coin_inherit", 30304, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        // Find a household with at least 2 living members in the same region
+        let mut hh_members: BTreeMap<(RegionId, u32), Vec<usize>> = BTreeMap::new();
+        for (idx, p) in engine.world.people.iter().enumerate() {
+            if p.alive {
+                hh_members
+                    .entry((p.region_id, p.household_id))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+        let ((rid, _hh_id), members) = hh_members
+            .into_iter()
+            .find(|(_, v)| v.len() >= 2)
+            .expect("expected a multi-member household");
+
+        let dying_idx = members[0];
+        let heir_idx = members[1];
+        let dying_id = engine.world.people[dying_idx].id;
+        let heir_id = engine.world.people[heir_idx].id;
+
+        engine.world.people[dying_idx].coin_savings = 42.50;
+        engine.world.people[dying_idx].health = 0; // triggers immediate non-age death (p.health == 0 || p.hunger >= 250)
+        let heir_before = engine.world.people[heir_idx].coin_savings;
+
+        engine.step_n(1);
+
+        let deceased = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == dying_id)
+            .unwrap();
+        let heir = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == heir_id)
+            .unwrap();
+        assert!(!deceased.alive, "expected health == 0 citizen to die");
+        assert_eq!(
+            deceased.coin_savings, 0.0,
+            "expected deceased citizen coin_savings zeroed after inheritance"
+        );
+        assert!(
+            (heir.coin_savings - (heir_before + 42.50)).abs() < 0.01,
+            "expected living household member to inherit 42.50 coin_savings (before={heir_before:.2}, after={:.2})",
+            heir.coin_savings
+        );
+
+        // Now test treasury escheat when the LAST living member of a household dies
+        let sole_hh_id = 999_999u32;
+        let sole_pid = engine.world.next_person_id;
+        engine.world.next_person_id += 1;
+        let owner_aid = engine
+            .world
+            .graph
+            .region_controller
+            .get(&rid)
+            .copied()
+            .flatten()
+            .expect("expected controlled region");
+        let treasury_before = engine
+            .world
+            .currencies
+            .get(&owner_aid)
+            .map(|c| c.treasury_coin)
+            .unwrap_or(0.0);
+        let mut lone = engine.world.people[heir_idx].clone();
+        lone.id = sole_pid;
+        lone.household_id = sole_hh_id;
+        lone.alive = true;
+        lone.health = 200;
+        lone.hunger = 250; // triggers starvation death
+        lone.coin_savings = 30.0;
+        lone.workplace_id = None;
+        engine.world.people.push(lone);
+
+        engine.step_n(1);
+
+        let lone_after = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == sole_pid)
+            .unwrap();
+        let treasury_after = engine
+            .world
+            .currencies
+            .get(&owner_aid)
+            .map(|c| c.treasury_coin)
+            .unwrap_or(0.0);
+        assert!(!lone_after.alive, "expected hunger >= 250 citizen to die");
+        assert_eq!(lone_after.coin_savings, 0.0);
+        assert!(
+            treasury_after >= treasury_before + 29.99,
+            "expected lone deceased coin_savings to escheat to region owner treasury (before={treasury_before:.2}, after={treasury_after:.2})"
+        );
+    }
+
+    #[test]
+    fn empty_food_stock_prevents_free_buying_food_and_migration_clears_workplace() {
+        let cfg = LegendsConfig {
+            region_count: 4,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("pass3a_famine_mig", 30305, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let rid = engine
+            .world
+            .graph
+            .regions
+            .keys()
+            .copied()
+            .find(|&r| !engine.world.graph.neighbor_regions(r).is_empty())
+            .expect("expected region with neighbor");
+        let sid = engine.world.graph.region_primary_site(rid).unwrap();
+
+        // Drain all Bread/Grain & legacy food in rid (and again right before Tick 2 in case
+        // any Farmer hauled grain during Tick 1).
+        if let Some(inv) = engine.world.region_inventories.get_mut(&rid) {
+            inv.stocks.insert(CommodityKind::Bread, 0);
+            inv.stocks.insert(CommodityKind::Grain, 0);
+        }
+        engine
+            .world
+            .pending_stock_deltas
+            .push((sid, ResourceKind::Food, -100_000));
+        engine.step_n(1);
+        engine.world.pending_stock_deltas.retain(|&(s, r, _)| !(s == sid && r == ResourceKind::Food));
+        engine
+            .world
+            .pending_stock_deltas
+            .push((sid, ResourceKind::Food, -100_000));
+        if let Some(inv) = engine.world.region_inventories.get_mut(&rid) {
+            inv.stocks.insert(CommodityKind::Bread, 0);
+            inv.stocks.insert(CommodityKind::Grain, 0);
+        }
+
+        // Put one citizen right at the bazaar (16, 16) with hunger = 170 and healthy thirst
+        let test_pid = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.alive && p.region_id == rid)
+            .map(|p| p.id)
+            .unwrap();
+        if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == test_pid) {
+            p.x = 16;
+            p.y = 16;
+            p.hunger = 170;
+            p.thirst = 20;
+            p.energy = 200;
+            p.health = 220;
+        }
+        engine.step_n(1);
+
+        let after = engine
+            .world
+            .people
+            .iter()
+            .find(|p| p.id == test_pid)
+            .unwrap();
+        assert!(
+            after.hunger >= 170,
+            "expected BuyingFood with 0 town food stock NOT to reset hunger to 12 (got hunger={})",
+            after.hunger
+        );
+
+        // Now verify desperate migration removes citizen from old Workplace.worker_ids and updates home_wx/wy
+        let dest_nb = engine.world.graph.neighbor_regions(rid)[0];
+        let dest_sid = engine.world.graph.region_primary_site(dest_nb).unwrap();
+        // Advance to tick 19 so next step is tick 20 (migration check)
+        let rem = 19u64.saturating_sub(engine.world.tick);
+        if rem > 0 {
+            engine.step_n(rem);
+        }
+        if let Some(mkt) = engine.world.markets.get_mut(&sid) {
+            mkt.prices.insert(ResourceKind::Food, 3.5);
+        }
+        if let Some(mkt) = engine.world.markets.get_mut(&dest_sid) {
+            mkt.prices.insert(ResourceKind::Food, 0.75);
+        }
+        let mig_wp_id = engine
+            .world
+            .workplaces
+            .iter()
+            .find(|w| w.region_id == rid && !w.worker_ids.is_empty())
+            .map(|w| w.id);
+        if let Some(wp_id) = mig_wp_id {
+            let mig_pid = engine
+                .world
+                .workplaces
+                .iter()
+                .find(|w| w.id == wp_id)
+                .unwrap()
+                .worker_ids[0];
+            if let Some(p) = engine.world.people.iter_mut().find(|p| p.id == mig_pid) {
+                p.alive = true;
+                p.region_id = rid;
+                p.workplace_id = Some(wp_id);
+                p.hunger = 232;
+                p.health = 200;
+                p.mood = -80;
+            }
+            engine.step_n(1);
+            let migrated = engine
+                .world
+                .people
+                .iter()
+                .find(|p| p.id == mig_pid)
+                .unwrap();
+            assert_ne!(migrated.region_id, rid, "expected starving desperate citizen to migrate");
+            assert!(migrated.workplace_id.is_none(), "expected migrated citizen workplace_id cleared");
+            let old_wp = engine
+                .world
+                .workplaces
+                .iter()
+                .find(|w| w.id == wp_id)
+                .unwrap();
+            assert!(
+                !old_wp.worker_ids.contains(&mig_pid),
+                "expected migrated citizen removed from old Workplace.worker_ids"
+            );
+            if let Some(dest_anc) = engine.world.worldmap.settlement_anchor(migrated.region_id) {
+                assert_eq!(migrated.home_wx, dest_anc.x);
+                assert_eq!(migrated.home_wy, dest_anc.y);
+            }
+        }
     }
 }

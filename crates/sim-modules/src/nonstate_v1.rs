@@ -379,15 +379,32 @@ impl SimModule for NonStateV1 {
                 .map(|(&rid, &synd_id)| (rid, synd_id))
                 .collect();
             for (rid, synd_id) in seized {
-                ensure_currency(ctx.world, synd_id).treasury_coin += 18.0;
-
-                let release = ctx
+                let ctrl_opt = ctx
                     .world
                     .graph
                     .region_controller
                     .get(&rid)
                     .copied()
-                    .flatten()
+                    .flatten();
+                if let Some(ctrl_id) = ctrl_opt {
+                    let debtor_treasury = ctx
+                        .world
+                        .currencies
+                        .get(&ctrl_id)
+                        .map(|c| c.treasury_coin.max(0.0))
+                        .unwrap_or(0.0);
+                    let pay = ((18.0_f64.min(debtor_treasury)) * 100.0).round() / 100.0;
+                    if pay > 0.0 {
+                        if let Some(dc) = ctx.world.currencies.get_mut(&ctrl_id) {
+                            dc.treasury_coin =
+                                (((dc.treasury_coin - pay).max(0.0)) * 100.0).round() / 100.0;
+                        }
+                        let sc = ensure_currency(ctx.world, synd_id);
+                        sc.treasury_coin = ((sc.treasury_coin + pay) * 100.0).round() / 100.0;
+                    }
+                }
+
+                let release = ctrl_opt
                     .and_then(|ctrl_id| ctx.world.currencies.get(&ctrl_id))
                     .map(|c| c.credit_frozen_until <= ctx.tick && c.fx_vs_salvage >= 0.85)
                     .unwrap_or(false);

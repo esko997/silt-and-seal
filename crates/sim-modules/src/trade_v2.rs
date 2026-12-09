@@ -44,6 +44,30 @@ fn target_buffer_for(c: CommodityKind) -> f64 {
     }
 }
 
+/// Flow-sensitive target inventory buffer scaling with regional population and active
+/// workplace/household demand per cycle so booming cities bid up inputs before hitting 0 stock.
+fn dynamic_target_buffer(
+    c: CommodityKind,
+    pop_count: u32,
+    supply_per_cycle: u32,
+    demand_per_cycle: u32,
+) -> f64 {
+    let base_buf = target_buffer_for(c);
+    let pop_mult = (0.85 + (pop_count as f64) / 40.0).clamp(0.85, 2.50);
+    let net_flow_dem = (demand_per_cycle as f64) * 2.8 - (supply_per_cycle as f64) * 0.45;
+    let flow_buf = (base_buf * pop_mult).max(base_buf * 0.75 + net_flow_dem.max(0.0));
+    flow_buf.clamp(base_buf * 0.75, base_buf * 4.0)
+}
+
+fn convoy_qty_bounds_for_mode(mode: SupplyMode) -> (u32, u32) {
+    match mode {
+        SupplyMode::PackBearers => (4, 16),
+        SupplyMode::FreightCarts => (6, 28),
+        SupplyMode::SteamConvoy => (8, 48),
+        SupplyMode::CombustionTruck => (10, 72),
+    }
+}
+
 fn seasonal_demand_multiplier(season: Season, c: CommodityKind) -> f64 {
     match (season, c) {
         (
@@ -66,12 +90,7 @@ fn transport_cost_for_mode(mode: SupplyMode) -> f64 {
 }
 
 fn bullion_unit_value(c: CommodityKind) -> f64 {
-    match c {
-        CommodityKind::SalvageAlloy => 25.0,
-        CommodityKind::CopperWire => 12.0,
-        CommodityKind::IronIngot => 10.0,
-        _ => c.base_price(),
-    }
+    c.mint_coins_per_unit().unwrap_or_else(|| c.base_price())
 }
 
 fn find_bullion_route_pair(
@@ -334,30 +353,145 @@ fn canonical_pair_key(a: ActorId, b: ActorId) -> (ActorId, ActorId, String) {
 fn actor_net_trade_balance(world: &WorldState, aid: ActorId) -> f64 {
     let mut net = 0.0;
     for rec in world.clearing_houses.values() {
+        // Cumulative trade flow (`gross_a_to_b - gross_b_to_a`) drives BoP FX smoothly
+        // while unsettled clearing arrears (`net_balance_a`) add extra pressure until cleared.
+        let trade_flow_a = rec.gross_a_to_b - rec.gross_b_to_a;
+        let combined_a = trade_flow_a + rec.net_balance_a * 0.50;
         if rec.actor_a == aid {
-            net += rec.net_balance_a;
+            net += combined_a;
         } else if rec.actor_b == aid {
-            net -= rec.net_balance_a;
+            net -= combined_a;
         }
     }
     net
 }
 
-fn compute_bop_fx(curr: &CurrencyState, net_bal: f64) -> f64 {
-    let backing = (curr.salvage_reserves / (curr.money_supply / 20.0).max(1.0)) * curr.purity;
-    let bop_shift = ((net_bal / (1800.0 + net_bal.abs() * 0.75)) * 0.60).clamp(-0.45, 0.65);
-    let bop_factor = 1.0 + bop_shift;
-    round2((backing * bop_factor).clamp(0.15, 2.50))
+/// Reduce unsettled clearing arrear (`net_balance_a`) in the direction `debtor` owes `creditor`
+/// without flipping sign past zero, preventing double-debiting between loans and clearing house.
+fn reduce_clearing_arrear(
+    world: &mut WorldState,
+    debtor: ActorId,
+    creditor: ActorId,
+    amount: f64,
+    tick: u64,
+) {
+    if amount <= 0.0 {
+        return;
+    }
+    let (_actor_a, _actor_b, pair_key) = canonical_pair_key(debtor, creditor);
+    if let Some(rec) = world.clearing_houses.get_mut(&pair_key) {
+        if rec.actor_a == creditor && rec.net_balance_a > 0.0 {
+            rec.net_balance_a = round2((rec.net_balance_a - amount).max(0.0));
+            rec.last_settlement_tick = tick;
+        } else if rec.actor_b == creditor && rec.net_balance_a < 0.0 {
+            rec.net_balance_a = round2((rec.net_balance_a + amount).min(0.0));
+            rec.last_settlement_tick = tick;
+        }
+    }
 }
 
+/// Dynamic circulating coin = sovereign treasury + alive citizens' pocket savings across owned regions.
+fn actor_circulating_coin(world: &WorldState, aid: ActorId) -> f64 {
+    let treasury = world
+        .currencies
+        .get(&aid)
+        .map(|c| c.treasury_coin.max(0.0))
+        .unwrap_or(0.0);
+    let owned: BTreeSet<RegionId> = world.graph.actor_regions(aid).into_iter().collect();
+    if owned.is_empty() {
+        return round2(treasury);
+    }
+    let citizen_savings: f64 = world
+        .people
+        .iter()
+        .filter(|p| p.alive && owned.contains(&p.region_id))
+        .map(|p| p.coin_savings.max(0.0))
+        .sum();
+    round2(treasury + citizen_savings)
+}
+
+fn compute_bop_fx_with_supply(
+    curr: &CurrencyState,
+    circulating_opt: Option<f64>,
+    net_bal: f64,
+) -> f64 {
+    let base_supply = curr.money_supply.max(600.0);
+    let effective_supply = match circulating_opt {
+        Some(circ) => {
+            let ratio = (circ.max(0.0) / base_supply).sqrt();
+            base_supply * (0.85 + 0.15 * ratio)
+        }
+        None => base_supply,
+    };
+    let raw_ratio = curr.salvage_reserves / (effective_supply / 20.0).max(1.0);
+    // Concave marginal backing above 1.0 prevents repeated minting from saturating FX at ceiling
+    // while keeping dilution linear below parity.
+    let eff_ratio = if raw_ratio <= 1.0 {
+        raw_ratio
+    } else {
+        1.0 + (raw_ratio - 1.0).powf(0.65) * 0.65
+    };
+    let backing = eff_ratio * curr.purity;
+    let bop_shift = ((net_bal / (1800.0 + net_bal.abs() * 0.75)) * 0.60).clamp(-0.45, 0.65);
+    let bop_factor = 1.0 + bop_shift;
+    round2((backing * bop_factor).clamp(0.10, 3.50))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn compute_bop_fx(curr: &CurrencyState, net_bal: f64) -> f64 {
+    compute_bop_fx_with_supply(curr, None, net_bal)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn compute_monetary_inflation(curr: &CurrencyState) -> f64 {
     let liquidity_ratio = curr.treasury_coin.max(0.0) / curr.money_supply.max(600.0);
     round2(((liquidity_ratio - 0.50).max(0.0) * 0.35).clamp(0.0, 1.20))
 }
 
+/// Real CPI basket inflation (Bread 35%, Timber 20%, Coal 25%, Tools 20% vs base prices)
+/// blended with dynamic circulating coin overhang.
+fn compute_actor_inflation(world: &WorldState, aid: ActorId) -> f64 {
+    let Some(curr) = world.currencies.get(&aid) else {
+        return 0.0;
+    };
+    let circulating = actor_circulating_coin(world, aid);
+    let liquidity_ratio = circulating / curr.money_supply.max(600.0);
+    let monetary_inf = ((liquidity_ratio - 0.50).max(0.0) * 0.35).clamp(0.0, 1.20);
+
+    let owned = world.graph.actor_regions(aid);
+    let mut cpi_sum = 0.0;
+    let mut cpi_regions = 0u32;
+    for rid in owned {
+        if let Some(mkt) = world.commodity_markets.get(&rid) {
+            let rel = |c: CommodityKind| -> f64 {
+                mkt.get(&c)
+                    .map(|q| q.spot_price / c.base_price())
+                    .unwrap_or(1.0)
+            };
+            let basket = 0.35 * rel(CommodityKind::Bread)
+                + 0.20 * rel(CommodityKind::Timber)
+                + 0.25 * rel(CommodityKind::Coal)
+                + 0.20 * rel(CommodityKind::Tools);
+            cpi_sum += basket - 1.0;
+            cpi_regions += 1;
+        }
+    }
+
+    if cpi_regions > 0 {
+        let cpi_inf = (cpi_sum / (cpi_regions as f64)).clamp(-0.35, 1.80);
+        round2((cpi_inf * 0.55 + monetary_inf * 0.45).clamp(-0.35, 2.00))
+    } else {
+        round2(monetary_inf)
+    }
+}
+
 fn refresh_monetary_inflation(world: &mut WorldState) {
-    for curr in world.currencies.values_mut() {
-        curr.inflation_rate = compute_monetary_inflation(curr);
+    let aids: Vec<ActorId> = world.currencies.keys().copied().collect();
+    for aid in aids {
+        let inf = compute_actor_inflation(world, aid);
+        if let Some(curr) = world.currencies.get_mut(&aid) {
+            curr.inflation_rate = inf;
+        }
     }
 }
 
@@ -614,15 +748,19 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
             .cloned()
             .unwrap_or_default();
 
-        let pop_count = world
-            .people
-            .iter()
-            .filter(|p| p.alive && p.region_id == rid)
-            .count() as u32;
+        let mut pop_count = 0u32;
+        let mut local_savings = 0.0f64;
+        for p in &world.people {
+            if p.alive && p.region_id == rid {
+                pop_count += 1;
+                local_savings += p.coin_savings.max(0.0);
+            }
+        }
         let baseline_food_dem = (pop_count / 6).max(2);
 
         // Hume Price-Specie-Flow: domestic monetary price level rises smoothly with owner's
-        // liquid treasury hoard so cash-rich nations become expensive exporters & lucrative import markets.
+        // liquid treasury + local household savings so cash-rich nations become expensive
+        // exporters & lucrative import markets.
         let price_level = match world
             .graph
             .region_controller
@@ -630,16 +768,27 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
             .copied()
             .flatten()
             .and_then(|aid| world.currencies.get(&aid))
-            .map(|c| c.treasury_coin.max(0.0))
+            .map(|c| c.treasury_coin.max(0.0) + local_savings * 0.30)
         {
-            Some(owner_treasury) => (0.72 + 0.28 * (owner_treasury / 800.0).sqrt()).clamp(0.72, 2.35),
+            Some(owner_liquidity) => {
+                (0.65 + 0.35 * (owner_liquidity / 800.0).sqrt()).clamp(0.60, 3.00)
+            }
             None => 1.0,
         };
 
         let mut next_quotes: BTreeMap<CommodityKind, CommodityQuote> = BTreeMap::new();
         for &c in CommodityKind::all() {
             let stock = inv.get(c);
-            let target_buf = target_buffer_for(c);
+            let supply_per_cycle = supply_map.get(&(rid, c)).copied().unwrap_or(0);
+            let mut demand_per_cycle = demand_map.get(&(rid, c)).copied().unwrap_or(0);
+            if matches!(c, CommodityKind::Grain | CommodityKind::Bread) {
+                demand_per_cycle = demand_per_cycle.saturating_add(baseline_food_dem);
+            } else if c.is_fuel() && season == Season::StaticCold {
+                demand_per_cycle = demand_per_cycle.saturating_add(4);
+            }
+
+            let target_buf =
+                dynamic_target_buffer(c, pop_count, supply_per_cycle, demand_per_cycle);
             let seasonal = seasonal_demand_multiplier(season, c);
             let (long_qty, short_qty) = open_interest.get(&(rid, c)).copied().unwrap_or((0, 0));
             let net_oi = (long_qty - short_qty) as f64;
@@ -665,14 +814,6 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
                 0.0
             };
 
-            let supply_per_cycle = supply_map.get(&(rid, c)).copied().unwrap_or(0);
-            let mut demand_per_cycle = demand_map.get(&(rid, c)).copied().unwrap_or(0);
-            if matches!(c, CommodityKind::Grain | CommodityKind::Bread) {
-                demand_per_cycle = demand_per_cycle.saturating_add(baseline_food_dem);
-            } else if c.is_fuel() && season == Season::StaticCold {
-                demand_per_cycle = demand_per_cycle.saturating_add(4);
-            }
-
             next_quotes.insert(
                 c,
                 CommodityQuote {
@@ -692,112 +833,13 @@ pub fn refresh_commodity_markets(world: &mut WorldState) {
     }
 }
 
-fn refresh_bop_fx_rates(world: &mut WorldState) {
-    let tick = world.tick;
-    let actor_ids: Vec<ActorId> = world.graph.actors.keys().copied().collect();
-    let defaulted_debtors: BTreeSet<ActorId> = world
-        .bilateral_credits
-        .iter()
-        .filter(|cl| cl.defaulted)
-        .map(|cl| cl.debtor_actor_id)
-        .collect();
-    for aid in actor_ids {
-        let net_bal = actor_net_trade_balance(world, aid);
-        let curr = ensure_currency(world, aid);
-        let mut fx = compute_bop_fx(curr, net_bal);
-        if curr.credit_frozen_until > tick {
-            fx = round2((fx * 0.60).clamp(0.15, 2.50));
-        }
-        if defaulted_debtors.contains(&aid) {
-            fx = round2((fx * 0.80).clamp(0.15, 2.50));
-        }
-        curr.fx_vs_salvage = fx;
-        curr.inflation_rate = compute_monetary_inflation(curr);
-    }
-
-    // Reserve Currency Hegemony: detect crash/contagion on previous issuer & crown strongest reserve currency
-    let prev_reserve = world.reserve_currency_actor;
-    let mut reserve_crashed = false;
-    if let Some(prev_aid) = prev_reserve {
-        let prev_fx = world
-            .currencies
-            .get(&prev_aid)
-            .map(|c| c.fx_vs_salvage)
-            .unwrap_or(0.0);
-        let prev_active = world
-            .graph
-            .actors
-            .get(&prev_aid)
-            .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
-            .unwrap_or(false);
-        if !prev_active || prev_fx < 0.90 {
-            reserve_crashed = true;
-            let partners: Vec<ActorId> = world
-                .graph
-                .actors
-                .iter()
-                .filter(|(aid, act)| {
-                    let aid = **aid;
-                    aid != prev_aid
-                        && act.active
-                        && (world.actor_knows_actor(prev_aid, aid)
-                            || world.clearing_houses.values().any(|ch| {
-                                (ch.actor_a == prev_aid && ch.actor_b == aid)
-                                    || (ch.actor_b == prev_aid && ch.actor_a == aid)
-                            }))
-                })
-                .map(|(&aid, _)| aid)
-                .collect();
-            for paid in partners {
-                if let Some(curr) = world.currencies.get_mut(&paid) {
-                    curr.fx_vs_salvage = round2((curr.fx_vs_salvage - 0.05).max(0.15));
-                }
-            }
-            world.reserve_currency_actor = None;
-        }
-    }
-
-    let mut best_reserve: Option<(f64, ActorId)> = None;
-    for (&aid, act) in &world.graph.actors {
-        if !act.active || act.actor_kind != ActorKind::Sovereign {
-            continue;
-        }
-        if let Some(curr) = world.currencies.get(&aid) {
-            if curr.fx_vs_salvage >= 1.25 && curr.purity >= 0.90 {
-                let score =
-                    curr.fx_vs_salvage * curr.purity * (1.0 + curr.salvage_reserves / 2000.0);
-                let is_better = match best_reserve {
-                    None => true,
-                    Some((bs, ba)) => score > bs || ((score - bs).abs() < 1e-9 && aid < ba),
-                };
-                if is_better {
-                    best_reserve = Some((score, aid));
-                }
-            }
-        }
-    }
-    if let Some((_, best_aid)) = best_reserve {
-        world.reserve_currency_actor = Some(best_aid);
-    } else if reserve_crashed {
-        world.reserve_currency_actor = None;
-    }
-
-    let fx_snapshot: BTreeMap<ActorId, f64> = world
-        .currencies
-        .iter()
-        .map(|(&aid, c)| (aid, c.fx_vs_salvage.max(0.15)))
-        .collect();
-
-    for rec in world.clearing_houses.values_mut() {
-        let fx_a = fx_snapshot.get(&rec.actor_a).copied().unwrap_or(1.0);
-        let fx_b = fx_snapshot.get(&rec.actor_b).copied().unwrap_or(1.0);
-        rec.fx_a_per_b = round2((fx_a / fx_b).clamp(0.06, 16.0));
-    }
+fn default_futures_escrow() -> f64 {
+    500.0
 }
 
 /// Silt & Seal v2.2 Trade, Metal-Backed Minting, Balance-of-Payments FX,
 /// Bilateral Clearing Houses, Autonomous Merchant Convoys & Commodity Futures module.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TradeV2Module {
     #[serde(default)]
     pub next_convoy_id: u32,
@@ -805,6 +847,18 @@ pub struct TradeV2Module {
     pub next_future_id: u32,
     #[serde(default)]
     pub next_credit_id: u32,
+    /// Conserved merchant/clearing escrow pool backing sovereign commodity futures settlement.
+    #[serde(default = "default_futures_escrow")]
+    pub futures_escrow_coin: f64,
+    /// Persisted decaying FX confidence shock from reserve currency crashes (decays 20% per 24t).
+    #[serde(default)]
+    pub reserve_shock_fx: BTreeMap<ActorId, f64>,
+}
+
+impl Default for TradeV2Module {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl TradeV2Module {
@@ -813,6 +867,146 @@ impl TradeV2Module {
             next_convoy_id: 1,
             next_future_id: 1,
             next_credit_id: 1,
+            futures_escrow_coin: default_futures_escrow(),
+            reserve_shock_fx: BTreeMap::new(),
+        }
+    }
+
+    fn refresh_bop_fx_rates(&mut self, world: &mut WorldState) {
+        let tick = world.tick;
+        let actor_ids: Vec<ActorId> = world.graph.actors.keys().copied().collect();
+        let defaulted_debtors: BTreeSet<ActorId> = world
+            .bilateral_credits
+            .iter()
+            .filter(|cl| cl.defaulted)
+            .map(|cl| cl.debtor_actor_id)
+            .collect();
+        let current_reserve = world.reserve_currency_actor;
+
+        for aid in actor_ids {
+            let net_bal = actor_net_trade_balance(world, aid);
+            let circulating = actor_circulating_coin(world, aid);
+            let inflation = compute_actor_inflation(world, aid);
+            let shock = self.reserve_shock_fx.get(&aid).copied().unwrap_or(0.0);
+            let curr = ensure_currency(world, aid);
+            curr.salvage_reserves = round2(curr.salvage_reserves.clamp(5.0, 25_000.0));
+            let mut fx = compute_bop_fx_with_supply(curr, Some(circulating), net_bal);
+            if curr.credit_frozen_until > tick {
+                fx = round2((fx * 0.60).clamp(0.10, 3.50));
+            }
+            if defaulted_debtors.contains(&aid) {
+                // Reserve currency hegemony cushions default FX shock (-10% vs -20%)
+                let default_mult = if current_reserve == Some(aid) { 0.90 } else { 0.80 };
+                fx = round2((fx * default_mult).clamp(0.10, 3.50));
+            }
+            if shock < 0.0 {
+                fx = round2((fx + shock).clamp(0.10, 3.50));
+            }
+            curr.fx_vs_salvage = fx;
+            curr.inflation_rate = inflation;
+        }
+
+        // Decay existing reserve-crash confidence shocks smoothly across 24-tick cycles
+        // instead of wiping them on the next FX refresh.
+        let mut next_shocks: BTreeMap<ActorId, f64> = BTreeMap::new();
+        for (&aid, &shock) in &self.reserve_shock_fx {
+            let decayed = round2(shock * 0.80);
+            if decayed.abs() >= 0.01 {
+                next_shocks.insert(aid, decayed);
+            }
+        }
+        self.reserve_shock_fx = next_shocks;
+
+        // Reserve Currency Hegemony: detect crash/contagion on previous issuer & crown strongest reserve currency
+        let prev_reserve = world.reserve_currency_actor;
+        let mut reserve_crashed = false;
+        if let Some(prev_aid) = prev_reserve {
+            let prev_fx = world
+                .currencies
+                .get(&prev_aid)
+                .map(|c| c.fx_vs_salvage)
+                .unwrap_or(0.0);
+            let prev_active = world
+                .graph
+                .actors
+                .get(&prev_aid)
+                .map(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+                .unwrap_or(false);
+            if !prev_active || prev_fx < 0.90 {
+                reserve_crashed = true;
+                // Record decaying confidence shock on crashed issuer and its known/clearing partners
+                let issuer_shock = self.reserve_shock_fx.entry(prev_aid).or_insert(0.0);
+                *issuer_shock = round2((*issuer_shock - 0.12).clamp(-0.35, 0.0));
+                if let Some(curr) = world.currencies.get_mut(&prev_aid) {
+                    curr.fx_vs_salvage = round2((curr.fx_vs_salvage - 0.12).clamp(0.10, 3.50));
+                }
+
+                let partners: Vec<ActorId> = world
+                    .graph
+                    .actors
+                    .iter()
+                    .filter(|(aid, act)| {
+                        let aid = **aid;
+                        aid != prev_aid
+                            && act.active
+                            && (world.actor_knows_actor(prev_aid, aid)
+                                || world.clearing_houses.values().any(|ch| {
+                                    (ch.actor_a == prev_aid && ch.actor_b == aid)
+                                        || (ch.actor_b == prev_aid && ch.actor_a == aid)
+                                }))
+                    })
+                    .map(|(&aid, _)| aid)
+                    .collect();
+                for paid in partners {
+                    let partner_shock = self.reserve_shock_fx.entry(paid).or_insert(0.0);
+                    *partner_shock = round2((*partner_shock - 0.08).clamp(-0.35, 0.0));
+                    if let Some(curr) = world.currencies.get_mut(&paid) {
+                        curr.fx_vs_salvage = round2((curr.fx_vs_salvage - 0.08).clamp(0.10, 3.50));
+                    }
+                }
+                world.reserve_currency_actor = None;
+            }
+        }
+
+        let mut best_reserve: Option<(f64, ActorId)> = None;
+        for (&aid, act) in &world.graph.actors {
+            if !act.active || act.actor_kind != ActorKind::Sovereign {
+                continue;
+            }
+            if let Some(curr) = world.currencies.get(&aid) {
+                if curr.fx_vs_salvage >= 1.25 && curr.purity >= 0.90 {
+                    // Reward strong backing & penalize elevated CPI/monetary inflation
+                    let inflation_factor = 1.0 / (1.0 + curr.inflation_rate.max(0.0) * 0.80);
+                    let score = curr.fx_vs_salvage
+                        * curr.purity
+                        * (1.0 + curr.salvage_reserves / 2000.0)
+                        * inflation_factor;
+                    let is_better = match best_reserve {
+                        None => true,
+                        Some((bs, ba)) => score > bs || ((score - bs).abs() < 1e-9 && aid < ba),
+                    };
+                    if is_better {
+                        best_reserve = Some((score, aid));
+                    }
+                }
+            }
+        }
+        if let Some((_, best_aid)) = best_reserve {
+            world.reserve_currency_actor = Some(best_aid);
+        } else if reserve_crashed {
+            world.reserve_currency_actor = None;
+        }
+
+        let fx_snapshot: BTreeMap<ActorId, f64> = world
+            .currencies
+            .iter()
+            .map(|(&aid, c)| (aid, c.fx_vs_salvage.max(0.10)))
+            .collect();
+
+        for rec in world.clearing_houses.values_mut() {
+            let fx_a = fx_snapshot.get(&rec.actor_a).copied().unwrap_or(1.0);
+            let fx_b = fx_snapshot.get(&rec.actor_b).copied().unwrap_or(1.0);
+            rec.fx_a_per_b = round2((fx_a / fx_b).clamp(0.03, 35.0));
         }
     }
 
@@ -866,7 +1060,8 @@ impl TradeV2Module {
     }
 
     fn dispatch_autonomous_convoys(&mut self, world: &mut WorldState, bus: &mut EventBus) {
-        if world.trade_convoys.len() >= 18 {
+        let convoy_cap = (world.graph.regions.len() * 3).clamp(18, 48);
+        if world.trade_convoys.len() >= convoy_cap {
             return;
         }
 
@@ -884,11 +1079,18 @@ impl TradeV2Module {
                 pairs.insert((corr.to_region, corr.from_region));
             }
         }
+        if pairs.is_empty() {
+            return;
+        }
+        let pair_vec: Vec<(RegionId, RegionId)> = pairs.into_iter().collect();
+        let start_idx = ((world.tick / 12) as usize) % pair_vec.len();
+        let reserve_actor = world.reserve_currency_actor;
 
-        for (orig, dest) in pairs {
-            if world.trade_convoys.len() >= 18 {
+        for offset in 0..pair_vec.len() {
+            if world.trade_convoys.len() >= convoy_cap {
                 break;
             }
+            let (orig, dest) = pair_vec[(start_idx + offset) % pair_vec.len()];
             let Some(seller) = world.graph.region_controller.get(&orig).copied().flatten() else {
                 continue;
             };
@@ -898,13 +1100,19 @@ impl TradeV2Module {
             if seller != buyer && !world.actor_knows_actor(seller, buyer) {
                 continue;
             }
+            let reserve_bonus =
+                if reserve_actor == Some(buyer) || reserve_actor == Some(seller) {
+                    1.10
+                } else {
+                    1.0
+                };
             let (buyer_treasury, credit_room, clearing_offset_room) = if seller != buyer {
                 let (treas, reserves) = world
                     .currencies
                     .get(&buyer)
                     .map(|c| (c.treasury_coin, c.salvage_reserves))
                     .unwrap_or((0.0, 0.0));
-                let room = world
+                let raw_room = world
                     .bilateral_credits
                     .iter()
                     .filter(|cl| {
@@ -915,6 +1123,7 @@ impl TradeV2Module {
                     })
                     .map(|cl| (cl.credit_limit - cl.principal).max(0.0))
                     .fold(0.0_f64, f64::max);
+                let room = round2(raw_room * reserve_bonus);
                 let (_, _, pair_key) = canonical_pair_key(seller, buyer);
                 let net_bal_vs_seller = world
                     .clearing_houses
@@ -930,7 +1139,7 @@ impl TradeV2Module {
                     })
                     .unwrap_or(0.0);
                 let clearing_room = if reserves >= 200.0 && net_bal_vs_seller > 0.0 {
-                    net_bal_vs_seller
+                    round2(net_bal_vs_seller * reserve_bonus)
                 } else {
                     0.0
                 };
@@ -943,6 +1152,7 @@ impl TradeV2Module {
             };
 
             let mode = best_supply_mode(world, orig);
+            let (min_qty, max_qty) = convoy_qty_bounds_for_mode(mode);
             let slope_surcharge = if world.worldmap.is_initialized() {
                 let mw = world.worldmap.width.saturating_sub(1);
                 let mh = world.worldmap.height.saturating_sub(1);
@@ -968,13 +1178,13 @@ impl TradeV2Module {
                 .get(&seller)
                 .map(|c| c.fx_vs_salvage)
                 .unwrap_or(1.0)
-                .max(0.15);
+                .max(0.10);
             let dest_fx = world
                 .currencies
                 .get(&buyer)
                 .map(|c| c.fx_vs_salvage)
                 .unwrap_or(1.0)
-                .max(0.15);
+                .max(0.10);
 
             let seller_pol = world
                 .trade_policies
@@ -1031,12 +1241,18 @@ impl TradeV2Module {
                     - transport_cost
                     - (dest_bid * effective_tariff);
                 if margin > 0.20 {
-                    let qty = ((orig_stock - floor) / 3).clamp(4, 24);
+                    let exportable = orig_stock.saturating_sub(floor);
+                    let mut qty = (exportable / 3).clamp(min_qty, max_qty).min(exportable);
                     if seller != buyer && buyer_treasury < 12.0 {
+                        let avail_credit = credit_room + clearing_offset_room;
                         let est_gross = round2(dest_bid * (qty as f64));
-                        if est_gross > credit_room + clearing_offset_room {
-                            continue;
+                        if est_gross > avail_credit {
+                            let max_affordable = (avail_credit / dest_bid.max(0.25)).floor() as u32;
+                            qty = qty.min(max_affordable);
                         }
+                    }
+                    if qty < 2 {
+                        continue;
                     }
                     let better = match best {
                         None => true,
@@ -1286,24 +1502,38 @@ impl TradeV2Module {
                     .in_transit
                     .saturating_sub(cv.qty as u64);
 
-                // Bullion Settlement Convoy Arrival: reduce clearing imbalance & bilateral credit principal
+                // Bullion Settlement Convoy Arrival: credit physical reserve inflow,
+                // reduce unsettled clearing arrear & bilateral credit principal.
                 if cv.is_bullion_settlement {
                     let settlement_val =
                         round2((cv.qty as f64) * bullion_unit_value(cv.commodity));
+                    let reserve_inflow = round2(settlement_val * 0.05);
+                    if reserve_inflow > 0.0 {
+                        let cred_curr = ensure_currency(world, cv.buyer_actor_id);
+                        cred_curr.salvage_reserves =
+                            round2((cred_curr.salvage_reserves + reserve_inflow).clamp(5.0, 25_000.0));
+                    }
+                    let is_reserve_pair = world.reserve_currency_actor == Some(cv.seller_actor_id)
+                        || world.reserve_currency_actor == Some(cv.buyer_actor_id);
+                    let effective_clear = if is_reserve_pair {
+                        round2(settlement_val * 1.10)
+                    } else {
+                        settlement_val
+                    };
                     let (_actor_a, _actor_b, pair_key) =
                         canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
                     if let Some(rec) = world.clearing_houses.get_mut(&pair_key) {
                         if rec.net_balance_a > 0.0 {
                             rec.net_balance_a =
-                                round2((rec.net_balance_a - settlement_val).max(0.0));
+                                round2((rec.net_balance_a - effective_clear).max(0.0));
                         } else if rec.net_balance_a < 0.0 {
                             rec.net_balance_a =
-                                round2((rec.net_balance_a + settlement_val).min(0.0));
+                                round2((rec.net_balance_a + effective_clear).min(0.0));
                         }
                         rec.total_shipments = rec.total_shipments.saturating_add(1);
                         rec.last_settlement_tick = tick;
                     }
-                    let mut rem_credit_apply = settlement_val;
+                    let mut rem_credit_apply = effective_clear;
                     for cl in &mut world.bilateral_credits {
                         if rem_credit_apply <= 0.0 {
                             break;
@@ -1433,9 +1663,9 @@ impl TradeV2Module {
                         }
                     }
 
-                    // Settle through bilateral ClearingHouseRecord (record full gross so unpaid
-                    // trade arrears visibly depress debtor FX; update net_balance_a incrementally
-                    // so prior bullion/coin clearing settlements are preserved).
+                    // Record cumulative trade flow (`gross_a_to_b` / `gross_b_to_a`) for BoP FX,
+                    // while ONLY adding genuine unpaid arrears (`unpaid = gross - actual_paid`)
+                    // to `net_balance_a` so cash-paid convoys never trigger double-charged bullion seizures.
                     let (actor_a, actor_b, pair_key) =
                         canonical_pair_key(cv.seller_actor_id, cv.buyer_actor_id);
                     let fx_a = world
@@ -1443,14 +1673,14 @@ impl TradeV2Module {
                         .get(&actor_a)
                         .map(|c| c.fx_vs_salvage)
                         .unwrap_or(1.0)
-                        .max(0.15);
+                        .max(0.10);
                     let fx_b = world
                         .currencies
                         .get(&actor_b)
                         .map(|c| c.fx_vs_salvage)
                         .unwrap_or(1.0)
-                        .max(0.15);
-                    let fx_a_per_b = round2((fx_a / fx_b).clamp(0.06, 16.0));
+                        .max(0.10);
+                    let fx_a_per_b = round2((fx_a / fx_b).clamp(0.03, 35.0));
                     let (region_a, region_b) = if cv.seller_actor_id == actor_a {
                         (cv.origin_region_id, cv.dest_region_id)
                     } else {
@@ -1476,10 +1706,14 @@ impl TradeV2Module {
                         });
                     if cv.seller_actor_id == rec.actor_a {
                         rec.gross_a_to_b = round2(rec.gross_a_to_b + gross);
-                        rec.net_balance_a = round2(rec.net_balance_a + gross);
+                        if unpaid > 0.0 {
+                            rec.net_balance_a = round2(rec.net_balance_a + unpaid);
+                        }
                     } else {
                         rec.gross_b_to_a = round2(rec.gross_b_to_a + gross);
-                        rec.net_balance_a = round2(rec.net_balance_a - gross);
+                        if unpaid > 0.0 {
+                            rec.net_balance_a = round2(rec.net_balance_a - unpaid);
+                        }
                     }
                     rec.fx_a_per_b = fx_a_per_b;
                     rec.total_shipments = rec.total_shipments.saturating_add(1);
@@ -1510,6 +1744,20 @@ impl TradeV2Module {
             return;
         }
 
+        const SPEC_COMMODITIES: [CommodityKind; 11] = [
+            CommodityKind::Grain,
+            CommodityKind::Bread,
+            CommodityKind::Timber,
+            CommodityKind::Stone,
+            CommodityKind::Coal,
+            CommodityKind::IronOre,
+            CommodityKind::IronIngot,
+            CommodityKind::CopperOre,
+            CommodityKind::CrudeOil,
+            CommodityKind::SalvageAlloy,
+            CommodityKind::Tools,
+        ];
+
         let next_season = Season::for_tick(tick + 30);
         let mut opened = 0usize;
         let max_to_open = (16 - open_count).min(2);
@@ -1524,31 +1772,71 @@ impl TradeV2Module {
                 continue;
             };
             let inv = world.region_inventories.get(&rid);
+            let mkt = world.commodity_markets.get(&rid);
+            let pop_count = world
+                .people
+                .iter()
+                .filter(|p| p.alive && p.region_id == rid)
+                .count() as u32;
 
-            let c = match next_season {
-                Season::StaticCold => {
-                    if offset % 2 == 0 {
-                        CommodityKind::Coal
-                    } else {
-                        CommodityKind::Timber
+            // Two-sided NPC speculation:
+            // 1. SHORT when regional stock > 2.0 * dynamic_target_buffer (overstocked glut).
+            // 2. LONG on regional deficits (< 0.65 * target_buffer) or approaching demand seasons.
+            let mut best_short: Option<(f64, CommodityKind)> = None;
+            let mut best_long_deficit: Option<(f64, CommodityKind)> = None;
+
+            for &cand in &SPEC_COMMODITIES {
+                let stock = inv.map(|i| i.get(cand)).unwrap_or(0);
+                let (sup, dem) = mkt
+                    .and_then(|m| m.get(&cand))
+                    .map(|q| (q.supply_per_cycle, q.demand_per_cycle))
+                    .unwrap_or((0, 0));
+                let target_buf = dynamic_target_buffer(cand, pop_count, sup, dem);
+                let ratio = (stock as f64) / target_buf.max(1.0);
+                if ratio > 2.0 {
+                    if best_short.map(|(br, _)| ratio > br).unwrap_or(true) {
+                        best_short = Some((ratio, cand));
+                    }
+                } else if ratio < 0.65 {
+                    if best_long_deficit.map(|(br, _)| ratio < br).unwrap_or(true) {
+                        best_long_deficit = Some((ratio, cand));
                     }
                 }
-                Season::Dry => CommodityKind::Grain,
-                _ => {
-                    let copper_stock = inv.map(|i| i.get(CommodityKind::CopperOre)).unwrap_or(20);
-                    let oil_stock = inv.map(|i| i.get(CommodityKind::CrudeOil)).unwrap_or(20);
-                    if copper_stock < 14 {
-                        CommodityKind::CopperOre
-                    } else if oil_stock < 14 {
-                        CommodityKind::CrudeOil
-                    } else {
-                        CommodityKind::Coal
+            }
+
+            let (c, is_long) = if let Some((_, short_c)) = best_short {
+                (short_c, false)
+            } else if let Some((_, deficit_c)) = best_long_deficit {
+                (deficit_c, true)
+            } else {
+                let seasonal_c = match next_season {
+                    Season::StaticCold => {
+                        if offset % 2 == 0 {
+                            CommodityKind::Coal
+                        } else {
+                            CommodityKind::Timber
+                        }
                     }
-                }
+                    Season::Dry => CommodityKind::Grain,
+                    Season::SporeRains => CommodityKind::HerbalTonic,
+                    _ => {
+                        let copper_stock =
+                            inv.map(|i| i.get(CommodityKind::CopperOre)).unwrap_or(20);
+                        let oil_stock = inv.map(|i| i.get(CommodityKind::CrudeOil)).unwrap_or(20);
+                        if copper_stock < 14 {
+                            CommodityKind::CopperOre
+                        } else if oil_stock < 14 {
+                            CommodityKind::CrudeOil
+                        } else {
+                            CommodityKind::Coal
+                        }
+                    }
+                };
+                (seasonal_c, true)
             };
 
             let spot = spot_price_for(world, rid, c);
-            let strike_price = round2(spot * 1.02);
+            let strike_price = round2(spot * if is_long { 1.02 } else { 0.98 });
             let id = self.alloc_future_id(world);
             let qty = (8 + (((tick / 36) + (offset as u64 * 3)) % 9)) as u32;
 
@@ -1557,7 +1845,7 @@ impl TradeV2Module {
                 actor_id,
                 region_id: rid,
                 commodity: c,
-                is_long: true,
+                is_long,
                 qty,
                 strike_price,
                 created_tick: tick,
@@ -1575,7 +1863,6 @@ impl TradeV2Module {
             return;
         }
 
-        let mut treasury_deltas: Vec<(ActorId, f64)> = Vec::new();
         let mut notable_events: Vec<(u32, ActorId, RegionId, CommodityKind, bool, u32, f64, f64, f64)> =
             Vec::new();
 
@@ -1587,16 +1874,44 @@ impl TradeV2Module {
             let spot = spot_price_for(world, fc.region_id, fc.commodity);
             let dir = if fc.is_long { 1.0 } else { -1.0 };
             let raw_pnl = (spot - fc.strike_price) * (fc.qty as f64) * dir;
-            let pnl = round2(raw_pnl.clamp(-400.0, 400.0));
+            let requested_pnl = round2(raw_pnl.clamp(-400.0, 400.0));
+            let is_npc = fc.is_speculative_npc;
+            let actor_id = fc.actor_id;
+
+            // Conserved escrow settlement for sovereign contracts: profits draw from
+            // `futures_escrow_coin` and losses replenish `futures_escrow_coin` instead of
+            // minting or burning thin-air coin.
+            let settled_pnl = if !is_npc {
+                if requested_pnl > 0.0 {
+                    let payout = round2(requested_pnl.min(self.futures_escrow_coin.max(0.0)));
+                    if payout > 0.0 {
+                        self.futures_escrow_coin =
+                            round2((self.futures_escrow_coin - payout).max(0.0));
+                        let curr = ensure_currency(world, actor_id);
+                        curr.treasury_coin = round2(curr.treasury_coin + payout);
+                    }
+                    payout
+                } else if requested_pnl < 0.0 {
+                    let avail = ensure_currency(world, actor_id).treasury_coin.max(0.0);
+                    let loss = round2((-requested_pnl).min(avail));
+                    if loss > 0.0 {
+                        let curr = ensure_currency(world, actor_id);
+                        curr.treasury_coin = round2((curr.treasury_coin - loss).max(0.0));
+                        self.futures_escrow_coin = round2(self.futures_escrow_coin + loss);
+                    }
+                    -loss
+                } else {
+                    0.0
+                }
+            } else {
+                requested_pnl
+            };
 
             let fc_mut = &mut world.futures_contracts[i];
             fc_mut.settled = true;
-            fc_mut.settlement_pnl = pnl;
+            fc_mut.settlement_pnl = settled_pnl;
 
-            if !fc_mut.is_speculative_npc {
-                treasury_deltas.push((fc_mut.actor_id, pnl));
-            }
-            if pnl.abs() >= 75.0 {
+            if settled_pnl.abs() >= 75.0 {
                 notable_events.push((
                     fc_mut.id,
                     fc_mut.actor_id,
@@ -1606,14 +1921,9 @@ impl TradeV2Module {
                     fc_mut.qty,
                     fc_mut.strike_price,
                     spot,
-                    pnl,
+                    settled_pnl,
                 ));
             }
-        }
-
-        for (aid, pnl) in treasury_deltas {
-            let curr = ensure_currency(world, aid);
-            curr.treasury_coin = round2((curr.treasury_coin + pnl).max(0.0));
         }
 
         for (id, aid, rid, c, is_long, qty, strike, spot, pnl) in notable_events {
@@ -1661,18 +1971,157 @@ impl TradeV2Module {
         }
     }
 
-    fn accrue_credit_interest_and_auto_settle(&mut self, world: &mut WorldState) {
-        // 1. Accrue seasonal interest on active bilateral credit lines
-        for cl in &mut world.bilateral_credits {
-            if cl.defaulted || cl.principal <= 0.0 {
+    fn accrue_credit_interest_and_auto_settle(
+        &mut self,
+        world: &mut WorldState,
+        bus: &mut EventBus,
+        tick: u64,
+    ) {
+        let reserve_actor = world.reserve_currency_actor;
+
+        // 1. Accrue seasonal interest (incorporating debtor CPI inflation spread & reserve discount)
+        //    and enforce maturity (`tick >= cl.due_tick && cl.principal > 0.0`).
+        let mut matured_indices: Vec<usize> = Vec::new();
+        for idx in 0..world.bilateral_credits.len() {
+            let (defaulted, principal, debtor, creditor, base_rate, credit_limit, due_tick) = {
+                let cl = &world.bilateral_credits[idx];
+                (
+                    cl.defaulted,
+                    cl.principal,
+                    cl.debtor_actor_id,
+                    cl.creditor_actor_id,
+                    cl.interest_rate_per_season,
+                    cl.credit_limit,
+                    cl.due_tick,
+                )
+            };
+            if defaulted || principal <= 0.0 {
                 continue;
             }
-            let cap = (cl.credit_limit * 2.0).max(10_000.0);
-            let interest = round2(cl.principal * cl.interest_rate_per_season);
-            cl.principal = round2((cl.principal + interest).min(cap));
+            let debtor_inf = world
+                .currencies
+                .get(&debtor)
+                .map(|c| c.inflation_rate)
+                .unwrap_or(0.0);
+            let inf_spread = (debtor_inf.max(0.0) * 0.15).clamp(0.0, 0.10);
+            let reserve_mult =
+                if reserve_actor == Some(creditor) || reserve_actor == Some(debtor) {
+                    0.90
+                } else {
+                    1.0
+                };
+            let eff_rate = ((base_rate + inf_spread) * reserve_mult).clamp(0.01, 0.35);
+            let cap = (credit_limit * 2.0).max(10_000.0);
+            let interest = round2(principal * eff_rate);
+            world.bilateral_credits[idx].principal = round2((principal + interest).min(cap));
+
+            if tick >= due_tick && world.bilateral_credits[idx].principal > 0.0 {
+                matured_indices.push(idx);
+            }
         }
 
-        // 2. Auto-dispatch up to 2 physical bullion settlement convoys for large clearing imbalances
+        // Auto-settle matured bilateral credit lines from debtor treasury or trigger default/freeze
+        for idx in matured_indices {
+            let (credit_id, creditor, debtor, principal_due, credit_limit) = {
+                let cl = &world.bilateral_credits[idx];
+                (
+                    cl.id,
+                    cl.creditor_actor_id,
+                    cl.debtor_actor_id,
+                    cl.principal,
+                    cl.credit_limit,
+                )
+            };
+            let debtor_treasury = ensure_currency(world, debtor).treasury_coin.max(0.0);
+            let paid = round2(principal_due.min(debtor_treasury));
+            if paid > 0.0 {
+                {
+                    let d_curr = ensure_currency(world, debtor);
+                    d_curr.treasury_coin = round2((d_curr.treasury_coin - paid).max(0.0));
+                }
+                {
+                    let c_curr = ensure_currency(world, creditor);
+                    c_curr.treasury_coin = round2(c_curr.treasury_coin + paid);
+                }
+                reduce_clearing_arrear(world, debtor, creditor, paid, tick);
+            }
+            let remaining = round2((principal_due - paid).max(0.0));
+            let default_threshold = if reserve_actor == Some(debtor) {
+                (credit_limit * 0.10).max(1.0)
+            } else {
+                1.0
+            };
+
+            if remaining > default_threshold {
+                world.bilateral_credits[idx].principal = remaining;
+                world.bilateral_credits[idx].defaulted = true;
+                world.bilateral_credits[idx].frozen = true;
+                let fx_mult = if reserve_actor == Some(debtor) {
+                    0.90
+                } else {
+                    0.80
+                };
+                let fx_after = {
+                    let d_curr = ensure_currency(world, debtor);
+                    d_curr.credit_frozen_until =
+                        d_curr.credit_frozen_until.max(tick.saturating_add(96));
+                    d_curr.fx_vs_salvage = round2((d_curr.fx_vs_salvage * fx_mult).max(0.10));
+                    d_curr.fx_vs_salvage
+                };
+                bus.emit(
+                    tick,
+                    "trade_v2",
+                    EventKind::CitizenMilestone,
+                    creditor,
+                    vec![debtor],
+                    serde_json::json!({
+                        "kind": "credit_defaulted",
+                        "credit_id": credit_id,
+                        "creditor": creditor,
+                        "debtor": debtor,
+                        "paid": paid,
+                        "remaining_principal": remaining,
+                        "fx_after": fx_after,
+                        "summary": format!(
+                            "Matured loan #{} defaulted by {} (paid {:.2}, unpaid {:.2}, credit frozen until t{})",
+                            credit_id,
+                            debtor,
+                            paid,
+                            remaining,
+                            tick.saturating_add(96)
+                        ),
+                    }),
+                    ChronicleTier::Notable,
+                );
+            } else {
+                world.bilateral_credits[idx].principal =
+                    if remaining <= 0.01 { 0.0 } else { remaining };
+                world.bilateral_credits[idx].due_tick = tick.saturating_add(180);
+                bus.emit(
+                    tick,
+                    "trade_v2",
+                    EventKind::CitizenMilestone,
+                    creditor,
+                    vec![debtor],
+                    serde_json::json!({
+                        "kind": "loan_repaid",
+                        "credit_id": credit_id,
+                        "creditor": creditor,
+                        "debtor": debtor,
+                        "paid": paid,
+                        "remaining_principal": world.bilateral_credits[idx].principal,
+                        "summary": format!(
+                            "Matured loan #{} auto-settled by {} ({:.2} coin transferred)",
+                            credit_id, debtor, paid
+                        ),
+                    }),
+                    ChronicleTier::Minor,
+                );
+            }
+        }
+
+        // 2. Auto-dispatch up to 2 physical bullion settlement convoys for genuine unsettled arrears
+        let bullion_convoy_cap = ((world.graph.regions.len() * 3).clamp(18, 48)) + 6;
         let candidates: Vec<(ActorId, ActorId, f64)> = world
             .clearing_houses
             .values()
@@ -1687,13 +2136,14 @@ impl TradeV2Module {
             .collect();
 
         let mut dispatched = 0usize;
-        const BULLION_METALS: [CommodityKind; 3] = [
+        const BULLION_METALS: [CommodityKind; 4] = [
             CommodityKind::SalvageAlloy,
             CommodityKind::CopperWire,
+            CommodityKind::CopperOre,
             CommodityKind::IronIngot,
         ];
         for (debtor, creditor, owed) in candidates {
-            if dispatched >= 2 || world.trade_convoys.len() >= 24 {
+            if dispatched >= 2 || world.trade_convoys.len() >= bullion_convoy_cap {
                 break;
             }
             if !world.actor_knows_actor(debtor, creditor) {
@@ -1757,6 +2207,15 @@ impl TradeV2Module {
                     .in_transit
                     .saturating_add(qty as u64);
 
+                // Physical bullion outflow draws down debtor's sovereign backing reserves (floor 5.0)
+                let unit_val = bullion_unit_value(metal);
+                let reserve_outflow = round2((qty as f64) * unit_val * 0.05);
+                if reserve_outflow > 0.0 {
+                    let d_curr = ensure_currency(world, debtor);
+                    d_curr.salvage_reserves =
+                        round2((d_curr.salvage_reserves - reserve_outflow).max(5.0));
+                }
+
                 let mode = best_supply_mode(world, from_rid);
                 let route_tiles = build_convoy_route(world, from_rid, to_rid);
                 let (sx, sy) = route_tiles
@@ -1772,7 +2231,7 @@ impl TradeV2Module {
                     buyer_actor_id: creditor,
                     commodity: metal,
                     qty,
-                    unit_price: bullion_unit_value(metal),
+                    unit_price: unit_val,
                     tariff_paid: 0.0,
                     mode,
                     x: sx as f32,
@@ -1820,7 +2279,7 @@ impl SimModule for TradeV2Module {
                 },
                 OrderVerbSpec {
                     verb: "tariff_good".into(),
-                    summary: "Set sovereign import tariff rate (0.0..=0.75) for a commodity".into(),
+                    summary: "Set sovereign import tariff rate (0.0..=1.0) for a commodity".into(),
                 },
                 OrderVerbSpec {
                     verb: "embargo".into(),
@@ -1873,7 +2332,7 @@ impl SimModule for TradeV2Module {
             apply_conserved_empire_upkeep(ctx.world);
         }
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
-            refresh_bop_fx_rates(ctx.world);
+            self.refresh_bop_fx_rates(ctx.world);
         }
 
         // 3. Autonomous Price-Driven Import/Export Convoys (dispatch every 12 ticks, move every tick)
@@ -1888,9 +2347,9 @@ impl SimModule for TradeV2Module {
         }
         self.settle_matured_futures(ctx.world, ctx.bus, tick);
 
-        // 5. Periodic Bilateral Credit Interest & Clearing-House Bullion Auto-Settlement (every 60 ticks)
+        // 5. Periodic Bilateral Credit Interest, Maturity Auto-Settlement & Bullion Clearing (every 60 ticks)
         if tick > 0 && tick % 60 == 0 {
-            self.accrue_credit_interest_and_auto_settle(ctx.world);
+            self.accrue_credit_interest_and_auto_settle(ctx.world, ctx.bus, tick);
         }
 
         // 6. Keep monetary inflation synced against treasury liquidity overhang in closed-loop worlds
@@ -1971,14 +2430,24 @@ impl SimModule for TradeV2Module {
                 }
 
                 let coins = round2((amount as f64) * rate);
+                let reserve_ratio = metal.mint_reserve_ratio().unwrap_or(0.05);
                 let net_bal = actor_net_trade_balance(ctx.world, order.actor_id);
+                let circulating_after =
+                    round2(actor_circulating_coin(ctx.world, order.actor_id) + coins);
+                let shock = self.reserve_shock_fx.get(&order.actor_id).copied().unwrap_or(0.0);
                 let (purity_after, fx_after) = {
                     let curr = ensure_currency(ctx.world, order.actor_id);
                     curr.treasury_coin = round2(curr.treasury_coin + coins);
                     curr.money_supply = round2(curr.money_supply + coins);
-                    curr.salvage_reserves = round2(curr.salvage_reserves + coins * 0.16);
+                    curr.salvage_reserves =
+                        round2((curr.salvage_reserves + coins * reserve_ratio).clamp(5.0, 25_000.0));
                     curr.purity = (curr.purity + (amount as f64 * 0.004)).clamp(0.25, 1.0);
-                    curr.fx_vs_salvage = compute_bop_fx(curr, net_bal);
+                    let mut fx =
+                        compute_bop_fx_with_supply(curr, Some(circulating_after), net_bal);
+                    if shock < 0.0 {
+                        fx = round2((fx + shock).clamp(0.10, 3.50));
+                    }
+                    curr.fx_vs_salvage = fx;
                     (curr.purity, curr.fx_vs_salvage)
                 };
 
@@ -2049,7 +2518,7 @@ impl SimModule for TradeV2Module {
                     .get("rate")
                     .and_then(|v| v.as_f64())
                     .unwrap_or(0.0)
-                    .clamp(0.0, 0.75);
+                    .clamp(0.0, 1.0);
                 let rate = round2(rate);
                 let pol = ctx.world.trade_policies.entry(order.actor_id).or_default();
                 if rate <= 0.0 {
@@ -2440,6 +2909,21 @@ impl SimModule for TradeV2Module {
                 }
                 let spot = spot_price_for(ctx.world, rid, c);
                 let strike_price = round2(spot * if is_long { 1.02 } else { 0.98 });
+                // Conserved 2% clearing fee (capped at 10 coin) feeds the merchant futures escrow pool
+                let clearing_fee = {
+                    let avail = ensure_currency(ctx.world, order.actor_id)
+                        .treasury_coin
+                        .max(0.0);
+                    let target_fee = round2((spot * (qty as f64) * 0.02).min(10.0));
+                    let paid_fee = round2(target_fee.min(avail));
+                    if paid_fee > 0.0 {
+                        let curr = ensure_currency(ctx.world, order.actor_id);
+                        curr.treasury_coin = round2((curr.treasury_coin - paid_fee).max(0.0));
+                        self.futures_escrow_coin = round2(self.futures_escrow_coin + paid_fee);
+                    }
+                    paid_fee
+                };
+                let _ = clearing_fee;
                 let id = self.alloc_future_id(ctx.world);
                 let maturity_tick = ctx.tick.saturating_add(maturity_len);
 
@@ -2506,12 +2990,29 @@ impl SimModule for TradeV2Module {
                     });
                 };
                 let limit = round2(raw_limit.clamp(50.0, 5000.0));
+                let default_rate = {
+                    let (debtor_inf, debtor_purity) = ctx
+                        .world
+                        .currencies
+                        .get(&debtor)
+                        .map(|c| (c.inflation_rate, c.purity))
+                        .unwrap_or((0.0, 1.0));
+                    let reserve_disc = if ctx.world.reserve_currency_actor == Some(order.actor_id)
+                        || ctx.world.reserve_currency_actor == Some(debtor)
+                    {
+                        0.02
+                    } else {
+                        0.0
+                    };
+                    (0.06 + debtor_inf.max(0.0) * 0.25 + (1.0 - debtor_purity) * 0.10 - reserve_disc)
+                        .clamp(0.02, 0.25)
+                };
                 let rate = round2(
                     order
                         .params
                         .get("rate")
                         .and_then(|v| v.as_f64())
-                        .unwrap_or(0.06)
+                        .unwrap_or(default_rate)
                         .clamp(0.02, 0.25),
                 );
                 let due_tick = ctx.tick.saturating_add(180);
@@ -2592,6 +3093,7 @@ impl SimModule for TradeV2Module {
 
                 let credit_id = ctx.world.bilateral_credits[cidx].id;
                 let principal_before = ctx.world.bilateral_credits[cidx].principal;
+                let credit_limit = ctx.world.bilateral_credits[cidx].credit_limit;
                 let debtor_treasury = ensure_currency(ctx.world, debtor).treasury_coin.max(0.0);
                 let paid = round2(principal_before.min(debtor_treasury));
                 if paid > 0.0 {
@@ -2603,17 +3105,27 @@ impl SimModule for TradeV2Module {
                         let c_curr = ensure_currency(ctx.world, order.actor_id);
                         c_curr.treasury_coin = round2(c_curr.treasury_coin + paid);
                     }
+                    // Keep clearing house unsettled arrear consistent so debtor is never double-debited
+                    reduce_clearing_arrear(ctx.world, debtor, order.actor_id, paid, ctx.tick);
                 }
                 let remaining_principal = round2((principal_before - paid).max(0.0));
                 ctx.world.bilateral_credits[cidx].principal = remaining_principal;
 
-                if remaining_principal > 1.0 {
+                let is_reserve_debtor = ctx.world.reserve_currency_actor == Some(debtor);
+                let default_threshold = if is_reserve_debtor {
+                    (credit_limit * 0.10).max(1.0)
+                } else {
+                    1.0
+                };
+
+                if remaining_principal > default_threshold {
                     ctx.world.bilateral_credits[cidx].defaulted = true;
                     ctx.world.bilateral_credits[cidx].frozen = true;
+                    let fx_mult = if is_reserve_debtor { 0.90 } else { 0.80 };
                     let fx_after = {
                         let d_curr = ensure_currency(ctx.world, debtor);
                         d_curr.fx_vs_salvage =
-                            round2((d_curr.fx_vs_salvage * 0.80).max(0.15));
+                            round2((d_curr.fx_vs_salvage * fx_mult).max(0.10));
                         d_curr.fx_vs_salvage
                     };
 
@@ -2740,10 +3252,11 @@ impl SimModule for TradeV2Module {
                     });
                 };
 
-                // Prefer physical bullion convoy (SalvageAlloy @ 25, CopperWire @ 12, IronIngot @ 10)
-                const BULLION_METALS: [CommodityKind; 3] = [
+                // Prefer physical bullion convoy aligned with `mint_coins_per_unit`
+                const BULLION_METALS: [CommodityKind; 4] = [
                     CommodityKind::SalvageAlloy,
                     CommodityKind::CopperWire,
+                    CommodityKind::CopperOre,
                     CommodityKind::IronIngot,
                 ];
                 let mut bullion_pick: Option<(CommodityKind, RegionId, RegionId, u32)> = None;
@@ -2780,6 +3293,14 @@ impl SimModule for TradeV2Module {
                         .in_transit
                         .saturating_add(qty as u64);
 
+                    let unit_val = bullion_unit_value(metal);
+                    let reserve_outflow = round2((qty as f64) * unit_val * 0.05);
+                    if reserve_outflow > 0.0 {
+                        let d_curr = ensure_currency(ctx.world, debtor);
+                        d_curr.salvage_reserves =
+                            round2((d_curr.salvage_reserves - reserve_outflow).max(5.0));
+                    }
+
                     let mode = best_supply_mode(ctx.world, from_rid);
                     let route_tiles = build_convoy_route(ctx.world, from_rid, to_rid);
                     let (sx, sy) = route_tiles
@@ -2787,7 +3308,6 @@ impl SimModule for TradeV2Module {
                         .copied()
                         .unwrap_or_else(|| settlement_coords(ctx.world, from_rid));
                     let id = self.alloc_convoy_id(ctx.world);
-                    let unit_val = bullion_unit_value(metal);
                     ctx.world.trade_convoys.push(TradeConvoy {
                         id,
                         origin_region_id: from_rid,
@@ -2836,13 +3356,35 @@ impl SimModule for TradeV2Module {
                     let c_curr = ensure_currency(ctx.world, creditor);
                     c_curr.treasury_coin = round2(c_curr.treasury_coin + direct_pay);
                 }
+                let is_reserve_pair = ctx.world.reserve_currency_actor == Some(debtor)
+                    || ctx.world.reserve_currency_actor == Some(creditor);
+                let clearing_reduction = if is_reserve_pair {
+                    round2(direct_pay * 1.10)
+                } else {
+                    direct_pay
+                };
                 if let Some(ch) = ctx.world.clearing_houses.get_mut(&pair_key) {
                     if ch.net_balance_a > 0.0 {
-                        ch.net_balance_a = round2((ch.net_balance_a - direct_pay).max(0.0));
+                        ch.net_balance_a = round2((ch.net_balance_a - clearing_reduction).max(0.0));
                     } else if ch.net_balance_a < 0.0 {
-                        ch.net_balance_a = round2((ch.net_balance_a + direct_pay).min(0.0));
+                        ch.net_balance_a = round2((ch.net_balance_a + clearing_reduction).min(0.0));
                     }
                     ch.last_settlement_tick = ctx.tick;
+                }
+                // Keep bilateral credit principal consistent with direct clearing settlement
+                let mut rem_credit_apply = clearing_reduction;
+                for cl in &mut ctx.world.bilateral_credits {
+                    if rem_credit_apply <= 0.0 {
+                        break;
+                    }
+                    if cl.creditor_actor_id == creditor
+                        && cl.debtor_actor_id == debtor
+                        && cl.principal > 0.0
+                    {
+                        let cut = round2(cl.principal.min(rem_credit_apply));
+                        cl.principal = round2((cl.principal - cut).max(0.0));
+                        rem_credit_apply = round2((rem_credit_apply - cut).max(0.0));
+                    }
                 }
                 Some(OrderOutcome::Accepted {
                     note: format!(
@@ -3135,8 +3677,8 @@ mod v26_money_tests {
                 && fx_pos_2000 < fx_pos_10000,
             "expected smooth monotonic BoP FX across large balances: {fx_neg_large} < {fx_neg_mid} < {fx_zero} < {fx_pos_500} < {fx_pos_2000} < {fx_pos_10000}"
         );
-        assert!((0.15..=2.50).contains(&fx_neg_large));
-        assert!((0.15..=2.50).contains(&fx_pos_10000));
+        assert!((0.10..=3.50).contains(&fx_neg_large));
+        assert!((0.10..=3.50).contains(&fx_pos_10000));
 
         curr.treasury_coin = 100.0;
         assert_eq!(compute_monetary_inflation(&curr), 0.0);
@@ -3145,6 +3687,411 @@ mod v26_money_tests {
         assert!(
             inf > 0.50 && inf <= 1.20,
             "expected elevated monetary inflation on large treasury hoard, got {inf}"
+        );
+    }
+
+    #[test]
+    fn pass2a_round_robin_frontier_fairness_and_mode_scaled_cargo() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("pass2a_rr_cargo", 92701, &cfg);
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TradeV2Module::new())]);
+
+        let regions: Vec<RegionId> = engine.world.graph.regions.keys().copied().collect();
+        assert!(regions.len() >= 2, "expected at least 2 regions");
+        let low_a = regions[0];
+        let low_b = regions[1];
+        let actor_a = engine.world.graph.region_controller[&low_a].unwrap();
+
+        // Add a high-ID frontier region owned by actor_a to verify round-robin rotation
+        let high_frontier = EntityId(99_900);
+        engine.world.graph.regions.insert(
+            high_frontier,
+            Region {
+                id: high_frontier,
+                name: "High Frontier".into(),
+                basin_id: 1,
+                biome_tag: "steppe".into(),
+                coords: (180, 180),
+                site_ids: vec![],
+                scars: vec![],
+            },
+        );
+        engine
+            .world
+            .graph
+            .region_controller
+            .insert(high_frontier, Some(actor_a));
+        engine
+            .world
+            .graph
+            .region_controller
+            .insert(low_b, Some(actor_a));
+
+        engine.world.worldmap.corridors.clear();
+        engine.world.built_corridors.clear();
+        engine.world.trade_convoys.clear();
+        engine.world.global_conservation.in_transit = 0;
+
+        // Connect low_a <-> low_b and high_frontier <-> low_a
+        engine.world.built_corridors.insert((low_a, low_b));
+        engine.world.built_corridors.insert((low_b, low_a));
+        engine.world.built_corridors.insert((high_frontier, low_a));
+        engine.world.built_corridors.insert((low_a, high_frontier));
+
+        // Give high_frontier abundant SalvageAlloy and low_a zero so high_frontier -> low_a is lucrative
+        for inv in engine.world.region_inventories.values_mut() {
+            inv.stocks.clear();
+        }
+        engine
+            .world
+            .region_inventories
+            .entry(high_frontier)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::SalvageAlloy, 240);
+        engine
+            .world
+            .region_inventories
+            .entry(low_a)
+            .or_default()
+            .stocks
+            .clear();
+        engine
+            .world
+            .region_inventories
+            .entry(low_b)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::SalvageAlloy, 240);
+
+        // Unlock InternalCombustion tech for actor_a so convoys use CombustionTruck (10..=72 cargo)
+        engine.world.tech_blueprints.push(TechBlueprint {
+            id: 9001,
+            code: "diesel_freight".into(),
+            name: "Diesel Freight Engine".into(),
+            domain: TechDomain::InternalCombustion,
+            couplers: vec![],
+            inventor_person_id: None,
+            inventor_name: "Test Engineer".into(),
+            origin_region_id: high_frontier,
+            origin_actor_id: Some(actor_a),
+            discovered_tick: 0,
+            minted_skill_id: 1,
+            minted_skill_name: "Diesel Mechanics".into(),
+            power_watts: 400,
+            grid_watts: 0,
+            efficiency_pct: 125,
+            reliability_pct: 95,
+            rolling_factor_x10: 15,
+            adopted_workplaces: 1,
+            codex_archive_id: None,
+            known_by_actors: vec![actor_a],
+        });
+        assert_eq!(
+            best_supply_mode(&engine.world, high_frontier),
+            SupplyMode::CombustionTruck
+        );
+
+        // Even with only 1 free convoy slot under the dynamic cap, round-robin rotation reaches
+        // the highest-ID pair (high_frontier -> low_a) at tick 36 (start_idx = 3 % 4 = 3).
+        let convoy_cap = (engine.world.graph.regions.len() * 3).clamp(18, 48);
+        let mut trade = TradeV2Module::new();
+        refresh_commodity_markets(&mut engine.world);
+        for d in 0..(convoy_cap.saturating_sub(1)) {
+            engine.world.trade_convoys.push(TradeConvoy {
+                id: 500 + d as u32,
+                origin_region_id: low_a,
+                dest_region_id: low_b,
+                seller_actor_id: actor_a,
+                buyer_actor_id: actor_a,
+                commodity: CommodityKind::Timber,
+                qty: 4,
+                unit_price: 1.4,
+                tariff_paid: 0.0,
+                mode: SupplyMode::PackBearers,
+                x: 10.0,
+                y: 10.0,
+                route_tiles: vec![(10, 10), (20, 20)],
+                route_idx: 0,
+                is_state_caravan: false,
+                intercepted: false,
+                is_bullion_settlement: false,
+            });
+        }
+        engine.world.tick = 36;
+        trade.dispatch_autonomous_convoys(&mut engine.world, &mut engine.bus);
+
+        let frontier_cv = engine
+            .world
+            .trade_convoys
+            .iter()
+            .find(|cv| cv.origin_region_id == high_frontier && cv.dest_region_id == low_a)
+            .expect("expected round-robin scheduler to dispatch high-ID frontier convoy under cap pressure");
+        assert!(
+            frontier_cv.qty > 24 && frontier_cv.qty <= 72,
+            "expected CombustionTruck cargo to scale above legacy 24 cap (got {})",
+            frontier_cv.qty
+        );
+    }
+
+    #[test]
+    fn pass2a_flow_demand_pricing_bids_up_inputs_before_zero_stock() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("pass2a_flow_price", 92702, &cfg);
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TradeV2Module::new())]);
+
+        let regions: Vec<RegionId> = engine.world.graph.regions.keys().copied().collect();
+        assert!(regions.len() >= 2);
+        let booming = regions[0];
+        let quiet = regions[1];
+
+        // Normalize currency liquidity so price_level is identical in both regions
+        for curr in engine.world.currencies.values_mut() {
+            curr.treasury_coin = 800.0;
+        }
+        for p in &mut engine.world.people {
+            p.coin_savings = 10.0;
+        }
+
+        // Identical non-zero IronOre stock (25 units) in both regions
+        for &rid in &[booming, quiet] {
+            let inv = engine.world.region_inventories.entry(rid).or_default();
+            inv.stocks.clear();
+            inv.stocks.insert(CommodityKind::IronOre, 25);
+        }
+
+        // Give `booming` heavy industrial IronOre demand via staffed Foundries, and `quiet` none
+        for wp in &mut engine.world.workplaces {
+            if wp.region_id == quiet {
+                wp.worker_ids.clear();
+            }
+        }
+        let dummy_worker = engine.world.people.first().map(|p| p.id).unwrap_or(1);
+        for i in 0..3u32 {
+            engine.world.workplaces.push(Workplace {
+                id: 95_000 + i,
+                name: format!("Booming Foundry {i}"),
+                kind: WorkplaceKind::Foundry,
+                region_id: booming,
+                x: 10,
+                y: 10,
+                owner_actor: None,
+                primary_skill_id: 1,
+                max_workers: 4,
+                worker_ids: vec![dummy_worker],
+                wage_offer: 20,
+                input_item: Some("iron_ore".into()),
+                input_stock: 0,
+                output_item: "iron_ingot".into(),
+                output_stock: 0,
+                output_per_shift: 8,
+                total_produced: 0,
+                active_tech_name: None,
+                recent_log: Vec::new(),
+                striking_until_tick: 0,
+            });
+        }
+
+        refresh_commodity_markets(&mut engine.world);
+        let booming_q = &engine.world.commodity_markets[&booming][&CommodityKind::IronOre];
+        let quiet_q = &engine.world.commodity_markets[&quiet][&CommodityKind::IronOre];
+        assert!(
+            booming_q.demand_per_cycle >= 24 && quiet_q.demand_per_cycle == 0,
+            "expected heavy IronOre demand in booming city vs quiet town ({} vs {})",
+            booming_q.demand_per_cycle,
+            quiet_q.demand_per_cycle
+        );
+        assert!(
+            booming_q.spot_price > quiet_q.spot_price * 1.30,
+            "expected booming city with stock=25 to bid up IronOre ahead of stockout (booming={:.2}, quiet={:.2})",
+            booming_q.spot_price,
+            quiet_q.spot_price
+        );
+    }
+
+    #[test]
+    fn pass2a_two_sided_npc_futures_and_conserved_escrow() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("pass2a_futures_escrow", 92703, &cfg);
+        let mut trade = TradeV2Module::new();
+        let mut world = w;
+        let mut bus = b;
+
+        let regions: Vec<RegionId> = world.graph.regions.keys().copied().collect();
+        assert!(regions.len() >= 2);
+        let glut_rid = regions[0];
+        let deficit_rid = regions[1];
+        let actor_a = world.graph.region_controller[&glut_rid].unwrap();
+
+        // 1. Seed a massive Timber glut (> 2.0 * target_buffer) in glut_rid -> NPC opens SHORT
+        {
+            let inv = world.region_inventories.entry(glut_rid).or_default();
+            inv.stocks.clear();
+            for &c in CommodityKind::all() {
+                inv.stocks.insert(c, 30);
+            }
+            inv.stocks.insert(CommodityKind::Timber, 250);
+        }
+        // Seed a severe shortage in deficit_rid -> NPC opens LONG
+        {
+            let inv = world.region_inventories.entry(deficit_rid).or_default();
+            inv.stocks.clear();
+            inv.stocks.insert(CommodityKind::Coal, 2);
+        }
+        refresh_commodity_markets(&mut world);
+        world.futures_contracts.clear();
+
+        // Pick a tick aligned to regions.len() so start_idx == 0 visits both glut_rid and deficit_rid
+        let spawn_tick = 36 * (regions.len() as u64);
+        trade.spawn_npc_speculators(&mut world, spawn_tick);
+        let has_short = world
+            .futures_contracts
+            .iter()
+            .any(|f| f.is_speculative_npc && !f.is_long && f.region_id == glut_rid);
+        let has_long = world
+            .futures_contracts
+            .iter()
+            .any(|f| f.is_speculative_npc && f.is_long && f.region_id == deficit_rid);
+        assert!(
+            has_short,
+            "expected NPC speculator to open SHORT contract on overstocked glut region: {:?}",
+            world.futures_contracts
+        );
+        assert!(
+            has_long,
+            "expected NPC speculator to open LONG contract on deficit/seasonal region: {:?}",
+            world.futures_contracts
+        );
+
+        // 2. Verify sovereign futures settlement strictly conserves treasury + futures_escrow_coin
+        ensure_currency(&mut world, actor_a).treasury_coin = 400.0;
+        let pool_before = round2(
+            world.currencies[&actor_a].treasury_coin + trade.futures_escrow_coin,
+        );
+        world.futures_contracts.push(FuturesContract {
+            id: 900,
+            actor_id: actor_a,
+            region_id: glut_rid,
+            commodity: CommodityKind::Timber,
+            is_long: false,
+            qty: 40,
+            strike_price: 5.0,
+            created_tick: spawn_tick,
+            maturity_tick: spawn_tick + 24,
+            settled: false,
+            settlement_pnl: 0.0,
+            is_speculative_npc: false,
+        });
+        trade.settle_matured_futures(&mut world, &mut bus, spawn_tick + 24);
+        let pool_after = round2(
+            world.currencies[&actor_a].treasury_coin + trade.futures_escrow_coin,
+        );
+        assert!(
+            (pool_after - pool_before).abs() < 0.02,
+            "expected sovereign futures settlement to conserve treasury + escrow coin (before={pool_before:.2}, after={pool_after:.2})"
+        );
+    }
+
+    #[test]
+    fn pass2a_clearing_house_no_double_charge_on_cash_and_reserve_shock_persists() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("pass2a_clearing_shock", 92704, &cfg);
+        let mut trade = TradeV2Module::new();
+        let mut world = w;
+        let mut bus = b;
+
+        let sovereigns: Vec<ActorId> = world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let seller = sovereigns[0];
+        let buyer = sovereigns[1];
+        let seller_cap = world.graph.actor_capital_region(seller).unwrap();
+        let buyer_cap = world.graph.actor_capital_region(buyer).unwrap();
+
+        world.record_first_contact(
+            seller,
+            buyer,
+            0,
+            128,
+            64,
+            buyer_cap,
+            "Clearing test contact".into(),
+        );
+        ensure_currency(&mut world, seller).treasury_coin = 500.0;
+        ensure_currency(&mut world, buyer).treasury_coin = 500.0;
+        world.clearing_houses.clear();
+        world.trade_convoys.clear();
+
+        // 1. 100% cash-paid convoy arrives: records gross trade flow, ZERO unsettled net_balance_a
+        world.trade_convoys.push(TradeConvoy {
+            id: 77,
+            origin_region_id: seller_cap,
+            dest_region_id: buyer_cap,
+            seller_actor_id: seller,
+            buyer_actor_id: buyer,
+            commodity: CommodityKind::SalvageAlloy,
+            qty: 10,
+            unit_price: 12.0,
+            tariff_paid: 0.0,
+            mode: SupplyMode::FreightCarts,
+            x: 10.0,
+            y: 10.0,
+            route_tiles: vec![(10, 10), (11, 10)],
+            route_idx: 0,
+            is_state_caravan: false,
+            intercepted: false,
+            is_bullion_settlement: false,
+        });
+        trade.step_convoys(&mut world, &mut bus, 10);
+
+        let (_, _, pair_key) = canonical_pair_key(seller, buyer);
+        let ch = &world.clearing_houses[&pair_key];
+        assert!(
+            (ch.gross_a_to_b + ch.gross_b_to_a - 120.0).abs() < 0.05,
+            "expected cumulative gross flow 120.0 recorded"
+        );
+        assert!(
+            ch.net_balance_a.abs() < 0.01,
+            "expected 100% cash-paid convoy to leave net_balance_a == 0.0 (got {:.2})",
+            ch.net_balance_a
+        );
+
+        // 2. Reserve currency crash records a decaying confidence shock that persists past 24t refresh
+        world.reserve_currency_actor = Some(seller);
+        if let Some(c) = world.currencies.get_mut(&seller) {
+            c.salvage_reserves = 20.0;
+            c.money_supply = 2400.0;
+            c.purity = 0.50;
+        }
+        if let Some(c) = world.currencies.get_mut(&buyer) {
+            c.salvage_reserves = 120.0;
+            c.money_supply = 2400.0;
+            c.purity = 1.0;
+        }
+        world.tick = 24;
+        trade.refresh_bop_fx_rates(&mut world);
+        let shock_after_crash = trade.reserve_shock_fx.get(&buyer).copied().unwrap_or(0.0);
+        assert!(
+            shock_after_crash < -0.05,
+            "expected partner to receive negative confidence shock on reserve crash (got {shock_after_crash:.2})"
+        );
+        let fx_baseline_no_shock = compute_bop_fx_with_supply(
+            &world.currencies[&buyer],
+            Some(actor_circulating_coin(&world, buyer)),
+            actor_net_trade_balance(&world, buyer),
+        );
+        world.tick = 48;
+        trade.refresh_bop_fx_rates(&mut world);
+        assert!(
+            world.currencies[&buyer].fx_vs_salvage < fx_baseline_no_shock,
+            "expected decaying reserve confidence shock to persist at tick 48 ({:.2} < {:.2})",
+            world.currencies[&buyer].fx_vs_salvage,
+            fx_baseline_no_shock
         );
     }
 }

@@ -1,7 +1,100 @@
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[inline]
+fn round2(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+/// Strictly conserved builder wage distributor into alive citizens' `coin_savings` (capped at 500.0).
+fn distribute_builder_wages(
+    people: &mut [Person],
+    recipient_indices: &[usize],
+    pool: f64,
+) -> f64 {
+    let mut remaining_cents = (pool.max(0.0) * 100.0).round() as i64;
+    if remaining_cents <= 0 || recipient_indices.is_empty() {
+        return 0.0;
+    }
+
+    const CAP_CENTS: i64 = 50_000;
+    let mut eligible_count: i64 = 0;
+    for &pi in recipient_indices {
+        if let Some(p) = people.get(pi) {
+            if p.alive {
+                let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                if cur_cents < CAP_CENTS {
+                    eligible_count += 1;
+                }
+            }
+        }
+    }
+    if eligible_count == 0 {
+        return 0.0;
+    }
+
+    let equal_share = remaining_cents / eligible_count;
+    let mut absorbed_cents: i64 = 0;
+
+    if equal_share > 0 {
+        for &pi in recipient_indices {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = equal_share.min(remaining_cents).min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    if remaining_cents > 0 {
+        for &pi in recipient_indices {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = remaining_cents.min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    round2((absorbed_cents as f64) / 100.0)
+}
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct CityV1 {}
@@ -354,13 +447,97 @@ impl SimModule for CityV1 {
                     None,
                 ));
 
-                if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
-                    curr.treasury_coin = (curr.treasury_coin - coin_cost).max(0.0);
-                }
-                if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
-                    ctx.world
-                        .pending_stock_deltas
-                        .push((sid, ResourceKind::Salvage, -12));
+                if !ctx.world.region_inventories.is_empty() {
+                    // Closed-loop v2 bridge: recycle construction coin into living citizens'
+                    // `coin_savings` as conserved builder wages and consume physical materials
+                    // (`Timber`, `Stone`, `ClayBrick`) when present in warehouse stock.
+                    let mut recipients: Vec<(u32, usize)> = ctx
+                        .world
+                        .people
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, p)| p.alive && p.region_id == rid)
+                        .map(|(pi, p)| (p.id, pi))
+                        .collect();
+                    if recipients.is_empty() {
+                        let owned: BTreeSet<RegionId> = ctx
+                            .world
+                            .graph
+                            .actor_regions(order.actor_id)
+                            .into_iter()
+                            .collect();
+                        recipients = ctx
+                            .world
+                            .people
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.alive && owned.contains(&p.region_id))
+                            .map(|(pi, p)| (p.id, pi))
+                            .collect();
+                    }
+                    recipients.sort_by_key(|&(pid, _)| pid);
+                    let recipient_indices: Vec<usize> =
+                        recipients.into_iter().map(|(_, pi)| pi).collect();
+
+                    let debit = if recipient_indices.is_empty() {
+                        coin_cost
+                    } else {
+                        distribute_builder_wages(
+                            &mut ctx.world.people,
+                            &recipient_indices,
+                            coin_cost,
+                        )
+                    };
+                    if debit > 0.0 {
+                        if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                            curr.treasury_coin = round2((curr.treasury_coin - debit).max(0.0));
+                        }
+                    }
+
+                    let mat_reqs: [(CommodityKind, u32); 3] = match kind {
+                        DistrictTileKind::Archive
+                        | DistrictTileKind::Sluice
+                        | DistrictTileKind::Vault
+                        | DistrictTileKind::Granary
+                        | DistrictTileKind::Shrine
+                        | DistrictTileKind::Quarry => [
+                            (CommodityKind::Stone, 4),
+                            (CommodityKind::ClayBrick, 3),
+                            (CommodityKind::Timber, 3),
+                        ],
+                        _ => [
+                            (CommodityKind::Timber, 4),
+                            (CommodityKind::Stone, 3),
+                            (CommodityKind::ClayBrick, 2),
+                        ],
+                    };
+                    let mut total_mat_sunk: u64 = 0;
+                    if let Some(inv) = ctx.world.region_inventories.get_mut(&rid) {
+                        for (mat, need) in mat_reqs {
+                            let taken = inv.take_up_to(mat, need);
+                            if taken > 0 {
+                                inv.consumed_total =
+                                    inv.consumed_total.saturating_add(taken as u64);
+                                total_mat_sunk = total_mat_sunk.saturating_add(taken as u64);
+                            }
+                        }
+                    }
+                    if total_mat_sunk > 0 {
+                        ctx.world.global_conservation.sunk_consumed = ctx
+                            .world
+                            .global_conservation
+                            .sunk_consumed
+                            .saturating_add(total_mat_sunk);
+                    }
+                } else {
+                    if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                        curr.treasury_coin = (curr.treasury_coin - coin_cost).max(0.0);
+                    }
+                    if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
+                        ctx.world
+                            .pending_stock_deltas
+                            .push((sid, ResourceKind::Salvage, -12));
+                    }
                 }
 
                 ctx.bus.emit(

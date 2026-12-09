@@ -623,12 +623,14 @@ pub fn evaluate_blueprint(couplers: &[Coupler]) -> TechPhysicsEval {
     for c in couplers {
         match c {
             Coupler::RollingContact { mat } => {
-                if mat.props().hardness < 180 {
+                let p = mat.props();
+                if p.hardness < 180 && p.tensile < 500 {
                     return rejected_eval(
                         format!(
-                            "Rolling contact material {} hardness ({}) too low for axle load",
+                            "Rolling contact material {} hardness ({}) and tensile ({}) too low for axle or rope-hoist load",
                             mat.label(),
-                            mat.props().hardness
+                            p.hardness,
+                            p.tensile
                         ),
                         required_materials,
                     );
@@ -820,7 +822,10 @@ pub fn evaluate_blueprint(couplers: &[Coupler]) -> TechPhysicsEval {
             Coupler::Preservation { agent } => {
                 if !matches!(
                     agent,
-                    MaterialKind::Salt | MaterialKind::SilicaGlass | MaterialKind::Clay
+                    MaterialKind::Salt
+                        | MaterialKind::SilicaGlass
+                        | MaterialKind::Clay
+                        | MaterialKind::Fiber
                 ) {
                     return rejected_eval(
                         format!("{} does not inhibit biological spoilage", agent.label()),
@@ -863,7 +868,11 @@ pub fn evaluate_blueprint(couplers: &[Coupler]) -> TechPhysicsEval {
     // 3. Compute emergent rolling factor, mechanical wattage, compound synergies, and grid wattage
     let mut rolling_factor_x10: u16 = if let Some(rm) = rolling_mat {
         let p = rm.props();
-        10u16.saturating_add((p.hardness.saturating_add(p.workability)) / 60)
+        if p.hardness < 180 && p.tensile >= 500 {
+            10u16.saturating_add((p.tensile / 2 + p.workability / 2) / 60)
+        } else {
+            10u16.saturating_add((p.hardness.saturating_add(p.workability)) / 60)
+        }
     } else {
         10
     };
@@ -900,7 +909,11 @@ pub fn evaluate_blueprint(couplers: &[Coupler]) -> TechPhysicsEval {
         1600 + (mc.props().conductivity as u32) * 2
     } else if let Some(rm) = rolling_mat {
         let p = rm.props();
-        (280 + (p.hardness as u32 + p.workability as u32) / 5).clamp(300, 620)
+        if p.hardness < 180 && p.tensile >= 500 {
+            (260 + (p.tensile as u32) / 3).clamp(300, 520)
+        } else {
+            (280 + (p.hardness as u32 + p.workability as u32) / 5).clamp(300, 620)
+        }
     } else if let Some((fuel, _)) = kiln {
         1400 + (fuel.props().energy_density as u32)
     } else if let Some((fuel, _)) = refine {
@@ -1658,10 +1671,21 @@ pub fn evaluate_blueprint(couplers: &[Coupler]) -> TechPhysicsEval {
 
     if let Some(rm) = rolling_mat {
         let p = rm.props();
+        let is_rope_hoist = p.hardness < 180 && p.tensile >= 500;
         let mut name = if let Some(em) = edge_mat {
-            format!("{} {}-Bladed Excavation Cart", rm.label(), em.label())
+            if is_rope_hoist {
+                format!("{} Rope-Hoist {} Rig", rm.label(), em.label())
+            } else {
+                format!("{} {}-Bladed Excavation Cart", rm.label(), em.label())
+            }
         } else if let Some(pm) = pipe_mat {
-            format!("{} {}-Piped Tanker Cart", rm.label(), pm.label())
+            if is_rope_hoist {
+                format!("{} Rope-Hoist {}-Piped Lift", rm.label(), pm.label())
+            } else {
+                format!("{} {}-Piped Tanker Cart", rm.label(), pm.label())
+            }
+        } else if is_rope_hoist {
+            format!("{} Rope-and-Pulley Hoist", rm.label())
         } else {
             format!("{} Freight Cart", rm.label())
         };
@@ -1872,9 +1896,13 @@ pub fn evaluate_blueprint(couplers: &[Coupler]) -> TechPhysicsEval {
                 ],
             ),
             (None, None) => (
-                format!("{} Curing Vault", agent.label()),
-                78u8,
-                88u8,
+                if agent == MaterialKind::Fiber {
+                    "Fiber Dry-Sacking Filtration Vault".to_string()
+                } else {
+                    format!("{} Curing Vault", agent.label())
+                },
+                if agent == MaterialKind::Fiber { 72u8 } else { 78u8 },
+                if agent == MaterialKind::Fiber { 84u8 } else { 88u8 },
                 vec![
                     WorkplaceKind::Bakery,
                     WorkplaceKind::Apothecary,
@@ -2327,5 +2355,27 @@ mod tests {
         assert!(retort.efficiency_pct >= base_pres.efficiency_pct + 8);
         assert!(retort.emergent_name.contains("Curing Retort"));
         assert!(retort.target_workplaces.contains(&WorkplaceKind::WellPump));
+    }
+
+    #[test]
+    fn fiber_is_physically_viable_for_preservation_and_rope_hoist() {
+        let pres = evaluate_blueprint(&[Coupler::Preservation {
+            agent: MaterialKind::Fiber,
+        }]);
+        assert!(pres.viable, "Fiber Preservation should be viable: {:?}", pres.failure_reason);
+        assert_eq!(pres.domain, TechDomain::Preservation);
+        assert!(pres.emergent_name.contains("Fiber"));
+
+        let hoist = evaluate_blueprint(&[Coupler::RollingContact {
+            mat: MaterialKind::Fiber,
+        }]);
+        assert!(hoist.viable, "Fiber RollingContact rope-and-pulley hoist should be viable: {:?}", hoist.failure_reason);
+        assert_eq!(hoist.domain, TechDomain::Hauling);
+        assert!(hoist.emergent_name.contains("Rope-and-Pulley Hoist"));
+
+        let oil_wheel = evaluate_blueprint(&[Coupler::RollingContact {
+            mat: MaterialKind::CrudeOil,
+        }]);
+        assert!(!oil_wheel.viable, "CrudeOil must remain rejected for RollingContact");
     }
 }

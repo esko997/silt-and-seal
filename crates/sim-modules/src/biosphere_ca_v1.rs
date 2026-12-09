@@ -2,7 +2,7 @@ use protocol::*;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 const MUTATION_PREFIXES: &[&str] = &["Amber", "Glass", "Brine", "Ash", "Chalk", "Wadi"];
 const MUTATION_SUFFIXES: &[&str] = &["-Cough", "-Ague", "-Fever", "-Rot"];
@@ -359,9 +359,35 @@ impl SimModule for BiosphereCaV1 {
             std::mem::swap(&mut bio.cells, &mut next_buf);
         }
 
-        // 4. Rare Strain Mutation & Endemic Re-Bloom (every 60 ticks, capped at 12 strains)
+        // 4. Rare Strain Mutation & Endemic Re-Bloom (every 60 ticks; prune extinct strains instead of freezing evolution)
         if ctx.tick > 0 && ctx.tick % 60 == 0 {
-            let active_parent = if ctx.world.pathogen_strains.len() < 12 {
+            // Prune extinct strains (0 living infected citizens & 0 active pathogen cells, after 120-tick grace period)
+            if !ctx.world.pathogen_strains.is_empty() {
+                let mut living_strains: BTreeSet<u16> = BTreeSet::new();
+                for p in &ctx.world.people {
+                    if p.alive
+                        && p.infection_strain != 0
+                        && p.infection_stage != InfectionStage::Healthy
+                    {
+                        living_strains.insert(p.infection_strain);
+                    }
+                }
+                for bio in ctx.world.biospheres.values() {
+                    for c in &bio.cells {
+                        if c.pathogen_id != 0 && c.pathogen_load > 0 {
+                            living_strains.insert(c.pathogen_id);
+                        }
+                    }
+                }
+                let tick_now = ctx.tick;
+                ctx.world.pathogen_strains.retain(|sid, strain| {
+                    living_strains.contains(sid)
+                        || tick_now.saturating_sub(strain.born_tick) < 120
+                });
+            }
+
+            const MAX_CONCURRENT_STRAINS: usize = 24;
+            let active_parent = if ctx.world.pathogen_strains.len() < MAX_CONCURRENT_STRAINS {
                 ctx.world
                     .pathogen_strains
                     .values()
@@ -420,7 +446,7 @@ impl SimModule for BiosphereCaV1 {
             };
 
             if let Some((parent_opt, origin_region)) = emergence {
-                if ctx.world.pathogen_strains.len() < 12 {
+                if ctx.world.pathogen_strains.len() < MAX_CONCURRENT_STRAINS {
                     let existing_names: Vec<String> = ctx
                         .world
                         .pathogen_strains

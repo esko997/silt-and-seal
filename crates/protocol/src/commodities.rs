@@ -205,6 +205,18 @@ impl CommodityKind {
         }
     }
 
+    /// Physical reserve backing added per minted coin, tiered by metal quality.
+    /// High-grade alloy strengthens backing while base iron minting gently dilutes it.
+    pub fn mint_reserve_ratio(self) -> Option<f64> {
+        match self {
+            CommodityKind::SalvageAlloy => Some(0.14),
+            CommodityKind::CopperWire => Some(0.050),
+            CommodityKind::CopperOre => Some(0.044),
+            CommodityKind::IronIngot => Some(0.032),
+            _ => None,
+        }
+    }
+
     pub fn from_deposit_kind(code: u8) -> Option<CommodityKind> {
         match code {
             DEPOSIT_LIMESTONE => Some(CommodityKind::Stone),
@@ -348,7 +360,7 @@ impl TradePolicyState {
     }
 
     pub fn tariff_for(&self, c: CommodityKind) -> f64 {
-        self.tariffs.get(&c).copied().unwrap_or(0.0).clamp(0.0, 2.0)
+        self.tariffs.get(&c).copied().unwrap_or(0.0).clamp(0.0, 1.0)
     }
 
     pub fn export_floor_for(&self, rid: RegionId, c: CommodityKind) -> u32 {

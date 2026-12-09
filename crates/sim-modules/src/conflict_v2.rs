@@ -83,6 +83,50 @@ fn levy_unit_label(tier: GearTier) -> &'static str {
     }
 }
 
+fn gear_lethality_pct(tier: GearTier) -> u64 {
+    match tier {
+        GearTier::Improvised => 10,
+        GearTier::IronPikes => 15,
+        GearTier::PoweredKit => 20,
+        GearTier::MotorizedEngine => 25,
+    }
+}
+
+fn gear_casualty_mult_pct(tier: GearTier) -> u32 {
+    match tier {
+        GearTier::Improvised => 100,
+        GearTier::IronPikes => 115,
+        GearTier::PoweredKit => 130,
+        GearTier::MotorizedEngine => 150,
+    }
+}
+
+fn region_has_sect_tenet(
+    world: &WorldState,
+    rid: RegionId,
+    tenet: SectTenet,
+    min_pop: i64,
+) -> bool {
+    let Some(sid) = world.graph.region_primary_site(rid) else {
+        return false;
+    };
+    let Some(cohorts) = world.pops.get(&sid) else {
+        return false;
+    };
+    let adherents: i64 = cohorts
+        .iter()
+        .filter(|c| {
+            world
+                .sects
+                .get(&c.creed)
+                .map(|s| s.tenets.contains(&tenet))
+                .unwrap_or(false)
+        })
+        .map(|c| c.size.max(0))
+        .sum();
+    adherents >= min_pop
+}
+
 /// Deterministic integer Bresenham line between two tile coordinates (inclusive).
 fn bresenham_line(start: (u16, u16), end: (u16, u16)) -> Vec<(u16, u16)> {
     let mut out = Vec::new();
@@ -879,7 +923,14 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
             } else {
                 0
             };
-        let target_cg = guild_push - food_stress_push - broad_farm_push;
+        let (tenure_cg, tenure_as) = match world.region_tenure.get(&rid).copied() {
+            Some(LandTenure::Commons) => (-18, -6),
+            Some(LandTenure::Freehold) => (-6, -18),
+            Some(LandTenure::GuildCharter) => (18, 6),
+            Some(LandTenure::CrownLease) => (6, 18),
+            None => (0, 0),
+        };
+        let target_cg = guild_push - food_stress_push - broad_farm_push + tenure_cg;
 
         // 3. open_vs_secret (- Open, + Secret)
         let basin_secret_push = if matches!(anchor_biome, BIOME_ARID_OIL_BASIN | BIOME_ANCIENT_RUIN_FIELD)
@@ -915,7 +966,7 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
                 0
             }
             + if !is_capital { 12 } else { 0 };
-        let target_as = state_push - autonomy_push;
+        let target_as = state_push - autonomy_push + tenure_as;
 
         let cur_prof = existing.as_ref().map(|e| e.profile).unwrap_or_default();
         let next_profile = IdeologyProfile {
@@ -1021,10 +1072,73 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
         }
     }
 
+    // Water-rights grievance from upstream rival actors sharing a river_id
+    let mut water_grievance_map: BTreeMap<RegionId, (u32, bool)> = BTreeMap::new();
+    let mut upstream_friction_map: BTreeMap<RegionId, u32> = BTreeMap::new();
+    for (&down_rid, down_rm) in &world.region_river_metrics {
+        let Some(down_owner) = world
+            .graph
+            .region_controller
+            .get(&down_rid)
+            .copied()
+            .flatten()
+        else {
+            continue;
+        };
+        if down_rm.effluent < 0.30 && down_rm.water_flow >= 0.72 {
+            continue;
+        }
+        let upstream_rivals: Vec<RegionId> = world
+            .region_river_metrics
+            .iter()
+            .filter(|&(&up_rid, up_rm)| {
+                up_rid != down_rid
+                    && up_rm.river_id == down_rm.river_id
+                    && up_rm.river_pos_pct < down_rm.river_pos_pct
+                    && world
+                        .graph
+                        .region_controller
+                        .get(&up_rid)
+                        .copied()
+                        .flatten()
+                        .map(|uo| uo != down_owner)
+                        .unwrap_or(false)
+            })
+            .map(|(&up_rid, _)| up_rid)
+            .collect();
+        if upstream_rivals.is_empty() {
+            continue;
+        }
+        let severe = down_rm.effluent >= 0.45 || down_rm.water_flow < 0.60;
+        let mut term: u32 = 10;
+        if down_rm.effluent >= 0.45 {
+            term += 8;
+        } else if down_rm.effluent >= 0.30 {
+            term += 4;
+        }
+        if down_rm.water_flow < 0.60 {
+            term += 8;
+        } else if down_rm.water_flow < 0.72 {
+            term += 4;
+        }
+        term = term.clamp(10, 24);
+        water_grievance_map.insert(down_rid, (term, severe));
+        if severe {
+            for up_rid in upstream_rivals {
+                let entry = upstream_friction_map.entry(up_rid).or_insert(0);
+                *entry = (*entry).max(8);
+            }
+        }
+    }
+
     for &rid in &region_ids {
         let my_owner = world.graph.region_controller.get(&rid).copied().flatten();
         let my_prof = profiles_snap.get(&rid).copied().unwrap_or_default();
         let (ax, ay) = settlement_coords(world, rid);
+        let (water_grievance_term, water_grievance_severe) =
+            water_grievance_map.get(&rid).copied().unwrap_or((0, false));
+        let water_upstream_term = upstream_friction_map.get(&rid).copied().unwrap_or(0);
+        let water_term = water_grievance_term + water_upstream_term;
 
         // Local unrest for border/civic pressure
         let mut unrest_sum = 0.0f64;
@@ -1073,14 +1187,23 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
             .unwrap_or(0);
 
         if contacted_rivals.is_empty() {
-            // Pre-contact calm isolation (5..=18), escalated if border disputes are active
+            // Pre-contact calm isolation (5..=18), escalated if border disputes or water-rights grievances are active
             if let Some(st) = world.region_ideologies.get_mut(&rid) {
                 let unrest_bump = (avg_unrest * 10.0).round() as u32;
                 let wear_bump = (st.war_weariness as u32) / 12;
-                if dispute_term == 0 {
+                if dispute_term == 0 && water_term == 0 {
                     st.tension_score = (6 + unrest_bump + wear_bump).clamp(5, 18) as u8;
                 } else {
-                    st.tension_score = (6 + unrest_bump + wear_bump + dispute_term).min(100) as u8;
+                    st.tension_score =
+                        (6 + unrest_bump + wear_bump + dispute_term + water_term).min(100) as u8;
+                }
+                if water_grievance_severe && !st.drift_summary.contains("water-rights") {
+                    if st.drift_summary == "Steady civic balance" {
+                        st.drift_summary = "Upstream water-rights grievance".to_string();
+                    } else {
+                        st.drift_summary
+                            .push_str("; Upstream water-rights grievance");
+                    }
                 }
             }
             continue;
@@ -1156,8 +1279,17 @@ pub fn update_ideologies(world: &mut WorldState, tick: u64) {
                 + unrest_term
                 + skirmish_term
                 + weariness_term
-                + dispute_term;
+                + dispute_term
+                + water_term;
             st.tension_score = raw.min(100) as u8;
+            if water_grievance_severe && !st.drift_summary.contains("water-rights") {
+                if st.drift_summary == "Steady civic balance" {
+                    st.drift_summary = "Upstream water-rights grievance".to_string();
+                } else {
+                    st.drift_summary
+                        .push_str("; Upstream water-rights grievance");
+                }
+            }
         }
     }
 }
@@ -1269,17 +1401,35 @@ fn apply_skirmish_casualties(
     levy_i: usize,
     count: usize,
     note: &str,
+    opp_gear: GearTier,
 ) -> u32 {
+    let levy_actor = world.levies[levy_i].actor_id;
+    let base_fatal_pct = gear_lethality_pct(opp_gear);
     let mut applied = 0u32;
     for _ in 0..count {
         if let Some(pid) = world.levies[levy_i].member_person_ids.pop() {
+            let mut fallen_legacy: Option<(f64, u32, RegionId)> = None;
             if let Some(p) = world.people.iter_mut().find(|p| p.id == pid && p.alive) {
-                let fatal = p.health <= 35 && (tick ^ (pid as u64)) % 5 == 0;
+                let fatal_pct = if p.health <= 35 {
+                    (base_fatal_pct + 10).min(50)
+                } else {
+                    base_fatal_pct
+                };
+                let roll = (tick.wrapping_mul(31)
+                    ^ (pid as u64).wrapping_mul(17)
+                    ^ (applied as u64).wrapping_mul(13))
+                    % 100;
+                let fatal = roll < fatal_pct;
                 if fatal {
                     p.alive = false;
                     p.health = 0;
+                    p.workplace_id = None;
                     p.activity_label = "Fallen in battle".to_string();
                     p.log_event(tick, format!("Fell at {note} skirmish"));
+                    if p.coin_savings > 0.0 {
+                        fallen_legacy = Some((p.coin_savings, p.household_id, p.region_id));
+                        p.coin_savings = 0.0;
+                    }
                 } else {
                     p.health = p.health.saturating_sub(25).max(20);
                     p.world_x = p.home_wx as f32;
@@ -1292,6 +1442,35 @@ fn apply_skirmish_casualties(
                     );
                 }
                 applied += 1;
+            }
+            // Strictly conserve fallen soldier's coin_savings into household heir or treasury
+            if let Some((legacy_coin, hh_id, p_rid)) = fallen_legacy {
+                let heir_idx = world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive && p.region_id == p_rid && p.household_id == hh_id)
+                    .min_by_key(|(_, p)| p.id)
+                    .map(|(idx, _)| idx);
+                if let Some(hidx) = heir_idx {
+                    let h = &mut world.people[hidx];
+                    h.coin_savings = ((h.coin_savings + legacy_coin) * 100.0).round() / 100.0;
+                } else if let Some(curr) = world.currencies.get_mut(&levy_actor) {
+                    curr.treasury_coin =
+                        ((curr.treasury_coin + legacy_coin) * 100.0).round() / 100.0;
+                } else if let Some(fallback_idx) = world
+                    .people
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| p.alive && p.region_id == p_rid)
+                    .min_by_key(|(_, p)| p.id)
+                    .map(|(idx, _)| idx)
+                {
+                    let h = &mut world.people[fallback_idx];
+                    h.coin_savings = ((h.coin_savings + legacy_coin) * 100.0).round() / 100.0;
+                } else if let Some(p) = world.people.iter_mut().find(|p| p.id == pid) {
+                    p.coin_savings = legacy_coin;
+                }
             }
         }
     }
@@ -1683,6 +1862,8 @@ pub struct ConflictV2Module {
     pub pair_skirmish_tick: BTreeMap<(u32, u32), u64>,
     #[serde(default)]
     pub last_organic_clash_tick: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub settlement_siege_ticks: BTreeMap<u32, (RegionId, u16)>,
 }
 
 impl ConflictV2Module {
@@ -1693,6 +1874,7 @@ impl ConflictV2Module {
             next_skirmish_id: 1,
             pair_skirmish_tick: BTreeMap::new(),
             last_organic_clash_tick: BTreeMap::new(),
+            settlement_siege_ticks: BTreeMap::new(),
         }
     }
 
@@ -1947,7 +2129,16 @@ impl ConflictV2Module {
         }
         let food_drawn = wp_food + inv_food;
         let initial_rations = (55 + (food_drawn * 5).min(35)).min(95) as u16;
-        let initial_morale = 78u8;
+        let has_pacifist_sect =
+            region_has_sect_tenet(world, home_rid, SectTenet::PacifistLevy, 30);
+        if has_pacifist_sect {
+            for est in world.graph.estates.values_mut() {
+                if est.region_id == home_rid {
+                    est.unrest = (est.unrest + 0.08).min(1.0);
+                }
+            }
+        }
+        let initial_morale = if has_pacifist_sect { 66u8 } else { 78u8 };
         let strength_score = compute_levy_strength(
             world,
             &chosen_ids,
@@ -2038,30 +2229,49 @@ impl ConflictV2Module {
                 .iter()
                 .filter(|l| l.status != LevyStatus::Demobilized)
                 .count();
-            if active_levies_total >= 4 {
+            if active_levies_total >= 10 {
                 break;
             }
 
-            let cand_a = find_qualifying_militia_region(
-                world,
-                bd.actor_a,
-                bd.x,
-                bd.y,
-                72,
-                55,
-                14,
-                &busy_ids,
-            );
-            let cand_b = find_qualifying_militia_region(
-                world,
-                bd.actor_b,
-                bd.x,
-                bd.y,
-                72,
-                55,
-                14,
-                &busy_ids,
-            );
+            let active_a = world
+                .levies
+                .iter()
+                .filter(|l| l.actor_id == bd.actor_a && l.status != LevyStatus::Demobilized)
+                .count();
+            let active_b = world
+                .levies
+                .iter()
+                .filter(|l| l.actor_id == bd.actor_b && l.status != LevyStatus::Demobilized)
+                .count();
+
+            let cand_a = if active_a < 2 {
+                find_qualifying_militia_region(
+                    world,
+                    bd.actor_a,
+                    bd.x,
+                    bd.y,
+                    72,
+                    55,
+                    14,
+                    &busy_ids,
+                )
+            } else {
+                None
+            };
+            let cand_b = if active_b < 2 {
+                find_qualifying_militia_region(
+                    world,
+                    bd.actor_b,
+                    bd.x,
+                    bd.y,
+                    72,
+                    55,
+                    14,
+                    &busy_ids,
+                )
+            } else {
+                None
+            };
 
             let (primary_actor, rival_actor, primary_rid, primary_tension, primary_avail) =
                 match (cand_a, cand_b) {
@@ -2108,12 +2318,13 @@ impl ConflictV2Module {
                 .iter()
                 .filter(|l| l.status != LevyStatus::Demobilized)
                 .count();
-            let rival_has_active_levy = world
+            let rival_active_levies = world
                 .levies
                 .iter()
-                .any(|l| l.actor_id == rival_actor && l.status != LevyStatus::Demobilized);
+                .filter(|l| l.actor_id == rival_actor && l.status != LevyStatus::Demobilized)
+                .count();
 
-            if active_after_primary < 4 && !rival_has_active_levy {
+            if active_after_primary < 10 && rival_active_levies < 2 {
                 if let Some((rival_rid, rival_tension, rival_avail)) =
                     find_qualifying_militia_region(
                         world,
@@ -2265,6 +2476,97 @@ impl SimModule for ConflictV2Module {
         // 1. Downstream Ideological Drift (initial seed on tick 1, then every 24 ticks)
         if tick == 1 || (tick > 0 && tick % 24 == 0) {
             update_ideologies(ctx.world, tick);
+        }
+
+        // 1a. Record severe upstream rival river grievances in the chronicle (every 96 ticks)
+        if tick > 0 && tick % 96 == 0 && !ctx.world.region_river_metrics.is_empty() {
+            let mut severe_grievances: Vec<(RegionId, ActorId, ActorId, String, f64, f64)> =
+                Vec::new();
+            for (&down_rid, down_rm) in &ctx.world.region_river_metrics {
+                if down_rm.effluent < 0.45 && down_rm.water_flow >= 0.60 {
+                    continue;
+                }
+                let Some(down_owner) = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&down_rid)
+                    .copied()
+                    .flatten()
+                else {
+                    continue;
+                };
+                if let Some(up_owner) = ctx
+                    .world
+                    .region_river_metrics
+                    .iter()
+                    .filter(|&(&up_rid, up_rm)| {
+                        up_rid != down_rid
+                            && up_rm.river_id == down_rm.river_id
+                            && up_rm.river_pos_pct < down_rm.river_pos_pct
+                    })
+                    .filter_map(|(&up_rid, _)| {
+                        ctx.world
+                            .graph
+                            .region_controller
+                            .get(&up_rid)
+                            .copied()
+                            .flatten()
+                            .filter(|&uo| uo != down_owner)
+                    })
+                    .next()
+                {
+                    severe_grievances.push((
+                        down_rid,
+                        down_owner,
+                        up_owner,
+                        down_rm.river_name.clone(),
+                        down_rm.effluent,
+                        down_rm.water_flow,
+                    ));
+                }
+            }
+            for (down_rid, down_owner, up_owner, river_name, effluent, water_flow) in
+                severe_grievances
+            {
+                let down_name = ctx
+                    .world
+                    .graph
+                    .regions
+                    .get(&down_rid)
+                    .map(|r| r.name.clone())
+                    .unwrap_or_else(|| down_rid.to_string());
+                let up_actor_name = ctx
+                    .world
+                    .graph
+                    .actors
+                    .get(&up_owner)
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| up_owner.to_string());
+                let summary = format!(
+                    "Water-rights crisis along {river_name}: upstream {up_actor_name} left {down_name} with {:.0}% flow and {:.0}% effluent",
+                    water_flow * 100.0,
+                    effluent * 100.0
+                );
+                ctx.bus.emit(
+                    tick,
+                    "conflict_v2",
+                    EventKind::CitizenMilestone,
+                    down_rid,
+                    vec![down_owner, up_owner],
+                    serde_json::json!({
+                        "kind": "water_rights_grievance",
+                        "region_id": down_rid,
+                        "downstream_actor": down_owner,
+                        "upstream_actor": up_owner,
+                        "river_name": river_name,
+                        "effluent": effluent,
+                        "water_flow": water_flow,
+                        "summary": summary,
+                    }),
+                    ChronicleTier::Notable,
+                );
+            }
         }
 
         // 1b. Organic Frontier Militia Escalation when border disputes fester (every 48 ticks)
@@ -3063,17 +3365,33 @@ impl SimModule for ConflictV2Module {
 
             let lose_members_len = ctx.world.levies[lose_idx].member_person_ids.len();
             let win_members_len = ctx.world.levies[win_idx].member_person_ids.len();
+            let win_gear = ctx.world.levies[win_idx].gear_tier;
+            let lose_gear = ctx.world.levies[lose_idx].gear_tier;
 
-            let lose_cas_target: usize = if lose_members_len >= 3 && win_pow * 100 >= lose_pow * 125
-            {
-                2
-            } else if lose_members_len >= 1 {
-                1
-            } else {
+            let lose_cas_target: usize = if lose_members_len == 0 {
                 0
+            } else {
+                let ratio_pct = (win_pow.saturating_mul(100) / lose_pow.max(1)).clamp(100, 220);
+                let gear_mult = gear_casualty_mult_pct(win_gear);
+                let raw = ((lose_members_len as u32)
+                    .saturating_mul(ratio_pct)
+                    .saturating_mul(gear_mult))
+                    / 60_000;
+                let max_cap = if lose_members_len <= 1 {
+                    1
+                } else {
+                    (lose_members_len / 2).max(1).min(lose_members_len - 1)
+                };
+                (raw as usize).max(1).min(max_cap)
             };
-            let win_cas_target: usize = if win_members_len >= 3 && lose_pow * 100 >= win_pow * 70 {
-                1
+            let win_cas_target: usize = if win_members_len >= 3 && lose_pow * 100 >= win_pow * 55 {
+                let ratio_pct = (lose_pow.saturating_mul(100) / win_pow.max(1)).clamp(55, 100);
+                let gear_mult = gear_casualty_mult_pct(lose_gear);
+                let raw = ((win_members_len as u32)
+                    .saturating_mul(ratio_pct)
+                    .saturating_mul(gear_mult))
+                    / 90_000;
+                (raw as usize).max(1).min((win_members_len / 3).max(1))
             } else {
                 0
             };
@@ -3098,6 +3416,7 @@ impl SimModule for ConflictV2Module {
                 lose_idx,
                 lose_cas_target,
                 terrain_note,
+                win_gear,
             );
             let win_cas = apply_skirmish_casualties(
                 ctx.world,
@@ -3105,6 +3424,7 @@ impl SimModule for ConflictV2Module {
                 win_idx,
                 win_cas_target,
                 terrain_note,
+                lose_gear,
             );
             let (cas_att, cas_def) = if att_wins {
                 (win_cas, lose_cas)
@@ -3227,6 +3547,387 @@ impl SimModule for ConflictV2Module {
             );
         }
 
+        // 5b. Real Settlement Siege & City Capture:
+        //     An active, non-returning CitizenLevy (>= 4 members, rations > 0) holding within 10 tiles
+        //     of a hostile SettlementAnchor with no defending levy within 18 tiles besieges and captures it.
+        {
+            let mut active_siege_levies: BTreeSet<u32> = BTreeSet::new();
+            let mut any_city_captured = false;
+            let levy_total = ctx.world.levies.len();
+
+            for li in 0..levy_total {
+                let (levy_id, attacker_id, lx, ly, levy_name, members_len, rations, status) = {
+                    let lv = &ctx.world.levies[li];
+                    (
+                        lv.id,
+                        lv.actor_id,
+                        lv.x,
+                        lv.y,
+                        lv.name.clone(),
+                        lv.member_person_ids.len(),
+                        lv.supply_rations,
+                        lv.status,
+                    )
+                };
+                if matches!(status, LevyStatus::Demobilized | LevyStatus::Returning)
+                    || members_len < 4
+                    || rations == 0
+                {
+                    continue;
+                }
+
+                // Find nearest hostile SettlementAnchor within 10 tiles
+                let target_anchor: Option<(RegionId, ActorId, u16, u16, u8, String)> = ctx
+                    .world
+                    .worldmap
+                    .settlements
+                    .iter()
+                    .filter_map(|sa| {
+                        let owner = ctx
+                            .world
+                            .graph
+                            .region_controller
+                            .get(&sa.region_id)
+                            .copied()
+                            .flatten()
+                            .or(sa.controller_actor)?;
+                        if owner == attacker_id {
+                            return None;
+                        }
+                        let d2 = dist_sq(lx, ly, sa.x as f32, sa.y as f32);
+                        if d2 <= 10.0 * 10.0 {
+                            Some((
+                                (d2 * 16.0).round() as i64,
+                                sa.region_id,
+                                owner,
+                                sa.x,
+                                sa.y,
+                                sa.radius,
+                                sa.name.clone(),
+                            ))
+                        } else {
+                            None
+                        }
+                    })
+                    .min_by_key(|&(d2q, rid, ..)| (d2q, rid))
+                    .map(|(_, rid, owner, ax, ay, radius, name)| {
+                        (rid, owner, ax, ay, radius, name)
+                    });
+
+                let Some((rid, defender_id, anchor_x, anchor_y, anchor_radius, anchor_name)) =
+                    target_anchor
+                else {
+                    continue;
+                };
+
+                // Check for any defending CitizenLevy of defender_id within 18 tiles
+                let has_defender = ctx.world.levies.iter().any(|dl| {
+                    dl.actor_id == defender_id
+                        && !matches!(dl.status, LevyStatus::Demobilized | LevyStatus::Returning)
+                        && !dl.member_person_ids.is_empty()
+                        && dist_sq(dl.x, dl.y, anchor_x as f32, anchor_y as f32) <= 18.0 * 18.0
+                });
+                if has_defender {
+                    continue;
+                }
+
+                // Advance siege counter & deduct 1 ration per siege tick
+                let prev_ticks = self
+                    .settlement_siege_ticks
+                    .get(&levy_id)
+                    .filter(|&&(prev_rid, _)| prev_rid == rid)
+                    .map(|&(_, t)| t)
+                    .unwrap_or(0);
+                let new_ticks = prev_ticks.saturating_add(1);
+                ctx.world.levies[li].supply_rations =
+                    ctx.world.levies[li].supply_rations.saturating_sub(1);
+
+                let is_capital = ctx.world.graph.actor_capital_region(defender_id) == Some(rid);
+                let base_ticks: u16 = if is_capital { 10 } else { 6 };
+                let elev_bonus: u16 = if ctx.world.worldmap.is_initialized() {
+                    let mw = ctx.world.worldmap.width.saturating_sub(1);
+                    let mh = ctx.world.worldmap.height.saturating_sub(1);
+                    let elev = ctx
+                        .world
+                        .worldmap
+                        .get_elevation(anchor_x.min(mw), anchor_y.min(mh));
+                    if elev >= 170 {
+                        3
+                    } else if elev >= 135 {
+                        2
+                    } else if elev >= 105 {
+                        1
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                let required_ticks = base_ticks + elev_bonus;
+
+                if new_ticks >= required_ticks {
+                    // CONQUER THE CITY!
+                    any_city_captured = true;
+                    self.settlement_siege_ticks.remove(&levy_id);
+
+                    ctx.world
+                        .graph
+                        .region_controller
+                        .insert(rid, Some(attacker_id));
+                    if let Some(reg) = ctx.world.graph.regions.get(&rid) {
+                        let site_ids = reg.site_ids.clone();
+                        for sid in site_ids {
+                            ctx.world
+                                .graph
+                                .site_controller
+                                .insert(sid, Some(attacker_id));
+                        }
+                    }
+                    if let Some(sa) = ctx
+                        .world
+                        .worldmap
+                        .settlements
+                        .iter_mut()
+                        .find(|s| s.region_id == rid)
+                    {
+                        sa.controller_actor = Some(attacker_id);
+                    }
+
+                    // Update tile ownership around the hall & across region tiles
+                    if ctx.world.worldmap.is_initialized() {
+                        let reg_u16 = rid.0 as u16;
+                        let new_u16 = attacker_id.0 as u16;
+                        let prev_u16 = defender_id.0 as u16;
+                        for ch in &mut ctx.world.worldmap.chunks {
+                            let mut touched = false;
+                            for idx in 0..ch.controller_region.len().min(CHUNK_TILE_COUNT) {
+                                if ch.controller_region[idx] == reg_u16
+                                    && ch.owner_actor[idx] != new_u16
+                                {
+                                    ch.owner_actor[idx] = new_u16;
+                                    touched = true;
+                                }
+                            }
+                            if touched {
+                                ch.dirty = true;
+                            }
+                        }
+                        let map_w = ctx.world.worldmap.width as i32;
+                        let map_h = ctx.world.worldmap.height as i32;
+                        let rad = (anchor_radius as i32).max(12);
+                        let r2 = rad * rad;
+                        for dy in -rad..=rad {
+                            let ty = anchor_y as i32 + dy;
+                            if ty < 0 || ty >= map_h {
+                                continue;
+                            }
+                            for dx in -rad..=rad {
+                                if dx * dx + dy * dy > r2 {
+                                    continue;
+                                }
+                                let tx = anchor_x as i32 + dx;
+                                if tx < 0 || tx >= map_w {
+                                    continue;
+                                }
+                                let ux = tx as u16;
+                                let uy = ty as u16;
+                                let cur_owner = ctx.world.worldmap.get_owner_actor(ux, uy);
+                                if cur_owner == prev_u16 || cur_owner == 0 {
+                                    ctx.world.worldmap.set_owner_actor(ux, uy, new_u16);
+                                    if ctx.world.worldmap.get_controller_region(ux, uy) == 0 {
+                                        ctx.world
+                                            .worldmap
+                                            .set_controller_region(ux, uy, reg_u16);
+                                    }
+                                }
+                            }
+                        }
+                        let chunks_x = ctx.world.worldmap.chunks_x;
+                        let chunks = &ctx.world.worldmap.chunks;
+                        for herd in &mut ctx.world.worldmap.herds {
+                            let (ci, lo) =
+                                ContiguousWorldMap::tile_index(herd.home_x, herd.home_y, chunks_x);
+                            if let Some(ch) = chunks.get(ci) {
+                                if lo < ch.controller_region.len()
+                                    && ch.controller_region[lo] == reg_u16
+                                {
+                                    herd.domesticated_by = Some(attacker_id);
+                                }
+                            }
+                        }
+                    }
+
+                    for wp in &mut ctx.world.workplaces {
+                        if wp.region_id == rid && wp.owner_actor == Some(defender_id) {
+                            wp.owner_actor = Some(attacker_id);
+                        }
+                    }
+
+                    // Transfer overlapping defender LandClaims in settlement radius (protecting other held capitals)
+                    let claim_rad = (anchor_radius as i32).max(12);
+                    for cl in &mut ctx.world.land_claims {
+                        if cl.actor_id != defender_id {
+                            continue;
+                        }
+                        let dx = cl.x as i32 - anchor_x as i32;
+                        let dy = cl.y as i32 - anchor_y as i32;
+                        let reach = cl.radius as i32 + claim_rad;
+                        if dx * dx + dy * dy <= reach * reach {
+                            let guards_other_capital = cl.claimed_tick == 0
+                                && ctx.world.worldmap.settlements.iter().any(|s| {
+                                    s.region_id != rid
+                                        && s.controller_actor == Some(defender_id)
+                                        && ((s.x as i32 - cl.x as i32).pow(2)
+                                            + (s.y as i32 - cl.y as i32).pow(2)
+                                            <= 10 * 10)
+                                });
+                            if !guards_other_capital {
+                                cl.actor_id = attacker_id;
+                                cl.is_contested = false;
+                                cl.contested_by = None;
+                            }
+                        }
+                    }
+
+                    // Playable Exile transition if defender now owns 0 regions
+                    let remaining_def_regions = ctx.world.graph.actor_regions(defender_id);
+                    let defender_exiled = remaining_def_regions.is_empty();
+                    if defender_exiled {
+                        if let Some(act) = ctx.world.graph.actors.get_mut(&defender_id) {
+                            act.actor_kind = ActorKind::Exile;
+                            act.active = true;
+                            act.capital_site_id = None;
+                        }
+                        ctx.bus.emit(
+                            tick,
+                            "conflict_v2",
+                            EventKind::SovereignExiled,
+                            defender_id,
+                            vec![rid, attacker_id],
+                            serde_json::json!({
+                                "lost_region": rid,
+                                "conqueror": attacker_id,
+                                "exile_since_tick": tick,
+                            }),
+                            ChronicleTier::Historic,
+                        );
+                    } else if is_capital {
+                        let next_cap = ctx
+                            .world
+                            .graph
+                            .region_primary_site(remaining_def_regions[0]);
+                        if let Some(act) = ctx.world.graph.actors.get_mut(&defender_id) {
+                            act.capital_site_id = next_cap;
+                        }
+                    }
+
+                    // If attacker was an Exile reclaiming land, restore Sovereign status
+                    let new_cap_site = ctx.world.graph.region_primary_site(rid);
+                    if let Some(att_act) = ctx.world.graph.actors.get_mut(&attacker_id) {
+                        if att_act.capital_site_id.is_none() {
+                            att_act.actor_kind = ActorKind::Sovereign;
+                            att_act.capital_site_id = new_cap_site;
+                        }
+                    }
+                    ctx.world.record_region_discovery(attacker_id, rid);
+
+                    let region_name = ctx
+                        .world
+                        .graph
+                        .regions
+                        .get(&rid)
+                        .map(|r| r.name.clone())
+                        .unwrap_or(anchor_name);
+                    let attacker_name = ctx
+                        .world
+                        .graph
+                        .actors
+                        .get(&attacker_id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| attacker_id.to_string());
+                    let defender_name = ctx
+                        .world
+                        .graph
+                        .actors
+                        .get(&defender_id)
+                        .map(|a| a.name.clone())
+                        .unwrap_or_else(|| defender_id.to_string());
+                    let exile_note = if defender_exiled {
+                        format!("; {defender_name} fled into playable exile")
+                    } else {
+                        String::new()
+                    };
+                    let summary = format!(
+                        "{levy_name} ({attacker_name}) captured {region_name} from {defender_name} after a {new_ticks}-tick siege{exile_note}"
+                    );
+
+                    // Emit RegionCaptured (triggers ArchiveCaptured in archives_v1!)
+                    ctx.bus.emit(
+                        tick,
+                        "conflict_v2",
+                        EventKind::RegionCaptured,
+                        rid,
+                        vec![attacker_id, defender_id],
+                        serde_json::json!({
+                            "new_owner": attacker_id,
+                            "prev_owner": defender_id,
+                            "levy_id": levy_id,
+                            "levy_name": levy_name,
+                            "siege_ticks": new_ticks,
+                        }),
+                        ChronicleTier::Historic,
+                    );
+                    ctx.bus.emit(
+                        tick,
+                        "conflict_v2",
+                        EventKind::CitizenMilestone,
+                        rid,
+                        vec![attacker_id, defender_id],
+                        serde_json::json!({
+                            "kind": "city_captured",
+                            "region_id": rid,
+                            "region_name": region_name,
+                            "attacker_actor": attacker_id,
+                            "defender_actor": defender_id,
+                            "levy_id": levy_id,
+                            "levy_name": levy_name,
+                            "siege_ticks": new_ticks,
+                            "defender_exiled": defender_exiled,
+                            "x": anchor_x,
+                            "y": anchor_y,
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Historic,
+                    );
+
+                    demobilize_levy(ctx.world, ctx.bus, tick, li);
+                } else {
+                    self.settlement_siege_ticks.insert(levy_id, (rid, new_ticks));
+                    active_siege_levies.insert(levy_id);
+                    let members = ctx.world.levies[li].member_person_ids.clone();
+                    let label = format!(
+                        "Besieging {anchor_name} ({new_ticks}/{required_ticks}) with {levy_name}"
+                    );
+                    for pid in members {
+                        if let Some(p) = ctx
+                            .world
+                            .people
+                            .iter_mut()
+                            .find(|p| p.id == pid && p.alive)
+                        {
+                            p.activity_label = label.clone();
+                        }
+                    }
+                }
+            }
+
+            self.settlement_siege_ticks
+                .retain(|lid, _| active_siege_levies.contains(lid));
+            if any_city_captured {
+                crate::worldmap_v2::refresh_border_disputes(ctx.world, ctx.bus, tick);
+            }
+        }
+
         // 6. Military Resolution of a Disputed Border Claim:
         //    When an active levy holds a BorderDispute within 10 tiles (at or near march end)
         //    with no rival levy within 22 tiles, seize the rival's non-capital frontier claim
@@ -3256,6 +3957,7 @@ impl SimModule for ConflictV2Module {
                         (lv.actor_id == bd.actor_a || lv.actor_id == bd.actor_b)
                             && !matches!(lv.status, LevyStatus::Demobilized | LevyStatus::Returning)
                             && !lv.member_person_ids.is_empty()
+                            && !self.settlement_siege_ticks.contains_key(&lv.id)
                             && dist_sq(lv.x, lv.y, bd.x as f32, bd.y as f32) <= 10.0 * 10.0
                             && (lv.status == LevyStatus::HoldingChokepoint
                                 || lv.route_tiles.is_empty()
@@ -3515,7 +4217,7 @@ impl SimModule for ConflictV2Module {
                     .params
                     .get("count")
                     .and_then(|v| v.as_i64())
-                    .map(|c| c.clamp(4, 24) as usize)
+                    .map(|c| c.clamp(4, 36) as usize)
                     .unwrap_or(8);
 
                 let target_rid = order
@@ -3677,7 +4379,16 @@ impl SimModule for ConflictV2Module {
                 let food_drawn =
                     draw_local_rations(ctx.world, home_rid, 10, ctx.tick, &levy_name);
                 let initial_rations = (60 + (food_drawn * 4).min(40)).min(100) as u16;
-                let initial_morale = 80u8;
+                let has_pacifist_sect =
+                    region_has_sect_tenet(ctx.world, home_rid, SectTenet::PacifistLevy, 30);
+                if has_pacifist_sect {
+                    for est in ctx.world.graph.estates.values_mut() {
+                        if est.region_id == home_rid {
+                            est.unrest = (est.unrest + 0.08).min(1.0);
+                        }
+                    }
+                }
+                let initial_morale = if has_pacifist_sect { 68u8 } else { 80u8 };
                 let strength_score = compute_levy_strength(
                     ctx.world,
                     &chosen_ids,
@@ -3874,6 +4585,7 @@ impl SimModule for ConflictV2Module {
                 };
 
                 let levy_name = ctx.world.levies[li].name.clone();
+                self.settlement_siege_ticks.remove(&levy_id);
                 let restored = demobilize_levy(ctx.world, ctx.bus, ctx.tick, li);
                 Some(OrderOutcome::Accepted {
                     note: format!(
@@ -4400,6 +5112,246 @@ mod tests {
                     && e.payload["kind"] == "claim_renounced"
             }),
             "expected Notable claim_renounced milestone"
+        );
+    }
+
+    #[test]
+    fn citizen_levy_siege_captures_city_and_transitions_last_city_sovereign_to_exile() {
+        let cfg = LegendsConfig::default();
+        let (w, b) = LegendsGenerator::generate("p3b_city_capture", 93010, &cfg);
+        let mut engine = SimEngine::new(w, b, crate::default_v1_modules());
+
+        let sovereigns: Vec<ActorId> = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2, "expected at least 2 active sovereigns");
+        let attacker_id = sovereigns[0];
+        let defender_id = sovereigns[1];
+        let att_cap = engine.world.graph.actor_capital_region(attacker_id).unwrap();
+        let def_cap = engine.world.graph.actor_capital_region(defender_id).unwrap();
+
+        // Strip defender down to a single last city (def_cap) so conquering it triggers Playable Exile
+        for rid in engine.world.graph.actor_regions(defender_id) {
+            if rid != def_cap {
+                engine.world.graph.region_controller.insert(rid, None);
+                if let Some(reg) = engine.world.graph.regions.get(&rid) {
+                    for sid in reg.site_ids.clone() {
+                        engine.world.graph.site_controller.insert(sid, None);
+                    }
+                }
+                if let Some(sa) = engine
+                    .world
+                    .worldmap
+                    .settlements
+                    .iter_mut()
+                    .find(|s| s.region_id == rid)
+                {
+                    sa.controller_actor = None;
+                }
+            }
+        }
+        assert_eq!(
+            engine.world.graph.actor_regions(defender_id),
+            vec![def_cap],
+            "defender should hold exactly one last city before siege"
+        );
+
+        let def_anchor = engine
+            .world
+            .worldmap
+            .settlement_anchor(def_cap)
+            .cloned()
+            .expect("expected settlement anchor for defender capital");
+
+        // Raise an attacking CitizenLevy from attacker's capital
+        let mut raise_p = BTreeMap::new();
+        raise_p.insert("region".into(), FieldValue::Entity(att_cap));
+        raise_p.insert("target".into(), FieldValue::Entity(def_cap));
+        raise_p.insert("count".into(), FieldValue::Int(8));
+        engine.submit_order(attacker_id, "raise_levy", raise_p);
+        engine.step_n(1);
+
+        let levy_idx = engine
+            .world
+            .levies
+            .iter()
+            .position(|l| l.actor_id == attacker_id && l.status != LevyStatus::Demobilized)
+            .expect("expected attacking levy to be raised");
+
+        // Place attacking levy in siege position within 10 tiles of defender's settlement anchor
+        {
+            let lv = &mut engine.world.levies[levy_idx];
+            lv.x = def_anchor.x as f32;
+            lv.y = def_anchor.y as f32;
+            lv.route_tiles = vec![(def_anchor.x, def_anchor.y)];
+            lv.route_idx = 0;
+            lv.status = LevyStatus::HoldingChokepoint;
+            lv.supply_rations = 90;
+        }
+
+        // Step 15 ticks (10 capital siege ticks + up to 3 high-ground elevation ticks)
+        engine.step_n(15);
+
+        assert_eq!(
+            engine
+                .world
+                .graph
+                .region_controller
+                .get(&def_cap)
+                .copied()
+                .flatten(),
+            Some(attacker_id),
+            "expected CitizenLevy siege to flip region_controller to attacker"
+        );
+        assert_eq!(
+            engine
+                .world
+                .worldmap
+                .settlement_anchor(def_cap)
+                .and_then(|s| s.controller_actor),
+            Some(attacker_id),
+            "expected worldmap settlement controller_actor updated to attacker"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::RegionCaptured
+                    && e.primary_entity == def_cap
+                    && e.payload["new_owner"].as_u64() == Some(attacker_id.0)
+            }),
+            "expected Historic RegionCaptured event on city conquest"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::ArchiveCaptured
+                    && e.secondary_entities.contains(&def_cap)
+            }),
+            "expected archives_v1 to emit ArchiveCaptured upon RegionCaptured"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "city_captured"
+                    && e.primary_entity == def_cap
+            }),
+            "expected Historic city_captured CitizenMilestone"
+        );
+
+        let def_actor = &engine.world.graph.actors[&defender_id];
+        assert_eq!(
+            def_actor.actor_kind,
+            ActorKind::Exile,
+            "expected defeated last-city sovereign to transition to ActorKind::Exile"
+        );
+        assert!(
+            def_actor.active,
+            "expected defeated last-city sovereign to remain active as a Playable Exile"
+        );
+        assert!(
+            def_actor.capital_site_id.is_none(),
+            "expected exiled actor capital_site_id cleared"
+        );
+        assert!(
+            engine.world.graph.actor_regions(defender_id).is_empty(),
+            "expected exiled actor to own 0 regions"
+        );
+        assert_eq!(
+            engine.world.levies[levy_idx].status,
+            LevyStatus::Demobilized,
+            "expected victorious siege levy to demobilize cleanly after conquest"
+        );
+    }
+
+    #[test]
+    fn upstream_rival_river_effluent_raises_downstream_tension_and_tenure_persists() {
+        let cfg = LegendsConfig::default();
+        let (mut world, _bus) = LegendsGenerator::generate("p4b_water_tenure", 93011, &cfg);
+
+        let sovereigns: Vec<ActorId> = world
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let actor_a = sovereigns[0];
+        let actor_b = sovereigns[1];
+        let up_rid = world.graph.actor_capital_region(actor_a).unwrap();
+        let down_rid = world.graph.actor_capital_region(actor_b).unwrap();
+
+        world.first_contacts.clear();
+        world.border_disputes.clear();
+        world.region_river_metrics.clear();
+        world.region_river_metrics.insert(
+            up_rid,
+            RegionRiverMetrics {
+                region_id: up_rid,
+                river_id: 1,
+                river_name: "Silt Reach".into(),
+                river_pos_pct: 20,
+                water_flow: 1.0,
+                effluent: 0.05,
+                upstream_draw: 0.0,
+                pathogen_inflow: 0.0,
+            },
+        );
+        world.region_river_metrics.insert(
+            down_rid,
+            RegionRiverMetrics {
+                region_id: down_rid,
+                river_id: 1,
+                river_name: "Silt Reach".into(),
+                river_pos_pct: 80,
+                water_flow: 1.0,
+                effluent: 0.05,
+                upstream_draw: 0.0,
+                pathogen_inflow: 0.0,
+            },
+        );
+
+        update_ideologies(&mut world, 1);
+        let baseline_tension = world.region_ideologies[&down_rid].tension_score;
+
+        // Upstream rival actor pollutes & drains the shared river
+        if let Some(rm) = world.region_river_metrics.get_mut(&down_rid) {
+            rm.effluent = 0.50;
+            rm.water_flow = 0.55;
+        }
+        update_ideologies(&mut world, 24);
+        let polluted_tension = world.region_ideologies[&down_rid].tension_score;
+        assert!(
+            polluted_tension >= baseline_tension + 14,
+            "expected severe upstream rival river effluent/drain to raise downstream tension sharply ({baseline_tension} -> {polluted_tension})"
+        );
+        assert!(
+            world.region_ideologies[&down_rid]
+                .drift_summary
+                .contains("water-rights"),
+            "expected severe river grievance recorded in downstream drift_summary, got '{}'",
+            world.region_ideologies[&down_rid].drift_summary
+        );
+
+        // Verify region_tenure persists across 24-tick ideological drift cycles
+        world.region_tenure.insert(up_rid, LandTenure::GuildCharter);
+        for t in [48u64, 72, 96, 120] {
+            update_ideologies(&mut world, t);
+        }
+        let cg_guild = world.region_ideologies[&up_rid].profile.commons_vs_guild;
+
+        world.region_tenure.insert(up_rid, LandTenure::Commons);
+        for t in [144u64, 168, 192, 216] {
+            update_ideologies(&mut world, t);
+        }
+        let cg_commons = world.region_ideologies[&up_rid].profile.commons_vs_guild;
+        assert!(
+            cg_guild > cg_commons + 10,
+            "expected region_tenure to persist across 24-tick drift cycles (GuildCharter={cg_guild} vs Commons={cg_commons})"
         );
     }
 }

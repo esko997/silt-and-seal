@@ -2,14 +2,18 @@ use policy_dsl::{EconomicPolicyAction, PolicyAction};
 use protocol::*;
 use serde::{Deserialize, Serialize};
 use sim_core::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Wave C Economic & Frontier Policy / FSM bridge module.
 /// Publishes measured economic, currency, clearing, frontier, hydrology, and household strike
 /// metrics into `TruthRegistry` and region controllers' `EpistemicLedger`s, and executes
-/// economic/frontier `PolicyAction`s emitted by standing `p:` policies and `fsm:` mini-AIs.
+/// economic/frontier & caretaker `PolicyAction`s emitted by standing `p:` policies and `fsm:` mini-AIs.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct PolicyV1 {}
+pub struct PolicyV1 {
+    /// Per-(actor, action_name, target_entity) last-enqueued tick for safe caretaker cooldowns.
+    #[serde(default, with = "protocol::vec_map")]
+    pub caretaker_cooldowns: BTreeMap<(ActorId, String, EntityId), u64>,
+}
 
 fn compute_region_metrics(world: &WorldState, rid: RegionId) -> [(&'static str, FieldValue); 11] {
     let inv = world.region_inventories.get(&rid);
@@ -176,8 +180,37 @@ impl SimModule for PolicyV1 {
                 ActionSpec {
                     name: "raise_levy".into(),
                     arity: 0,
-                    summary: "Raise citizen levy in target region if actor has fewer than 2 active levies"
-                        .into(),
+                    summary: "Raise citizen levy in target region (cap scales with workforce)".into(),
+                },
+                ActionSpec {
+                    name: "commission_healers".into(),
+                    arity: 0,
+                    summary: "Commission town healers against outbreaks in target region".into(),
+                },
+                ActionSpec {
+                    name: "quarantine".into(),
+                    arity: 0,
+                    summary: "Enact public health quarantine in target region".into(),
+                },
+                ActionSpec {
+                    name: "sponsor_festival".into(),
+                    arity: 0,
+                    summary: "Sponsor civic festival to boost morale and reduce unrest".into(),
+                },
+                ActionSpec {
+                    name: "plant_reeds".into(),
+                    arity: 0,
+                    summary: "Plant salt-remediation reeds in target region".into(),
+                },
+                ActionSpec {
+                    name: "dispatch_supply".into(),
+                    arity: 0,
+                    summary: "Dispatch fresh supply convoy to active citizen levy".into(),
+                },
+                ActionSpec {
+                    name: "demobilize".into(),
+                    arity: 0,
+                    summary: "Demobilize active citizen levy back to home workplaces".into(),
                 },
             ],
         }
@@ -186,7 +219,7 @@ impl SimModule for PolicyV1 {
     fn init_legends(&mut self, _ctx: &mut LegendsCtx) {}
 
     fn tick(&mut self, ctx: &mut TickCtx) {
-        if ctx.tick != 1 && ctx.tick % 12 != 0 {
+        if ctx.tick != 1 && ctx.tick % 4 != 0 {
             return;
         }
         let rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
@@ -221,10 +254,123 @@ impl SimModule for PolicyV1 {
     }
 
     fn apply_policy_action(&mut self, action: &PolicyAction, ctx: &mut PolicyCtx) -> bool {
+        let aid = action.actor_id;
+
+        // Caretaker civic & levy maintenance actions with safe cooldowns
+        match action.action_name.as_str() {
+            "commission_healers" | "quarantine" | "sponsor_festival" | "plant_reeds" => {
+                let Some(rid) = resolve_target_region(ctx.world, aid, action.target_entity) else {
+                    return false;
+                };
+                if !region_owned_by(ctx.world, aid, rid) {
+                    return false;
+                }
+                let cd_ticks: u64 = match action.action_name.as_str() {
+                    "quarantine" => 20,
+                    "sponsor_festival" => 15,
+                    _ => 12,
+                };
+                let cd_key = (aid, action.action_name.clone(), rid);
+                if let Some(&last) = self.caretaker_cooldowns.get(&cd_key) {
+                    if ctx.tick < last.saturating_add(cd_ticks) {
+                        return false;
+                    }
+                }
+                let already_queued = ctx.world.pending_orders.iter().any(|o| {
+                    o.actor_id == aid
+                        && o.verb == action.action_name
+                        && o.params.get("region").and_then(|v| v.as_entity()) == Some(rid)
+                });
+                if !already_queued {
+                    let mut params = BTreeMap::new();
+                    params.insert("region".into(), FieldValue::Entity(rid));
+                    push_order(ctx.world, ctx.tick, aid, &action.action_name, params);
+                }
+                self.caretaker_cooldowns.insert(cd_key, ctx.tick);
+                return true;
+            }
+            "dispatch_supply" => {
+                let target_rid = resolve_target_region(ctx.world, aid, action.target_entity);
+                let mut candidates: Vec<(bool, u16, u32)> = ctx
+                    .world
+                    .levies
+                    .iter()
+                    .filter(|lv| lv.actor_id == aid && lv.status != LevyStatus::Demobilized)
+                    .map(|lv| {
+                        let matches_region = target_rid
+                            .map(|rid| lv.home_region_id == rid || lv.target_region_id == rid)
+                            .unwrap_or(false);
+                        (!matches_region, lv.supply_rations, lv.id)
+                    })
+                    .collect();
+                candidates.sort();
+                let Some((_, _, levy_id)) = candidates.first().copied() else {
+                    return false;
+                };
+                let cd_key = (aid, "dispatch_supply".to_string(), EntityId(levy_id as u64));
+                if let Some(&last) = self.caretaker_cooldowns.get(&cd_key) {
+                    if ctx.tick < last.saturating_add(8) {
+                        return false;
+                    }
+                }
+                let already_queued = ctx.world.pending_orders.iter().any(|o| {
+                    o.actor_id == aid
+                        && o.verb == "dispatch_supply"
+                        && o.params.get("levy_id").and_then(|v| v.as_i64())
+                            == Some(levy_id as i64)
+                });
+                if !already_queued {
+                    let mut params = BTreeMap::new();
+                    params.insert("levy_id".into(), FieldValue::Int(levy_id as i64));
+                    push_order(ctx.world, ctx.tick, aid, "dispatch_supply", params);
+                }
+                self.caretaker_cooldowns.insert(cd_key, ctx.tick);
+                return true;
+            }
+            "demobilize" => {
+                let target_rid = resolve_target_region(ctx.world, aid, action.target_entity);
+                let mut candidates: Vec<(bool, u32)> = ctx
+                    .world
+                    .levies
+                    .iter()
+                    .filter(|lv| lv.actor_id == aid && lv.status != LevyStatus::Demobilized)
+                    .map(|lv| {
+                        let matches_region = target_rid
+                            .map(|rid| lv.home_region_id == rid || lv.target_region_id == rid)
+                            .unwrap_or(false);
+                        (!matches_region, lv.id)
+                    })
+                    .collect();
+                candidates.sort();
+                let Some((_, levy_id)) = candidates.first().copied() else {
+                    return false;
+                };
+                let cd_key = (aid, "demobilize".to_string(), EntityId(levy_id as u64));
+                if let Some(&last) = self.caretaker_cooldowns.get(&cd_key) {
+                    if ctx.tick < last.saturating_add(6) {
+                        return false;
+                    }
+                }
+                let already_queued = ctx.world.pending_orders.iter().any(|o| {
+                    o.actor_id == aid
+                        && o.verb == "demobilize"
+                        && o.params.get("levy_id").and_then(|v| v.as_i64())
+                            == Some(levy_id as i64)
+                });
+                if !already_queued {
+                    let mut params = BTreeMap::new();
+                    params.insert("levy_id".into(), FieldValue::Int(levy_id as i64));
+                    push_order(ctx.world, ctx.tick, aid, "demobilize", params);
+                }
+                self.caretaker_cooldowns.insert(cd_key, ctx.tick);
+                return true;
+            }
+            _ => {}
+        }
+
         let Some(econ_act) = action.as_economic_frontier() else {
             return false;
         };
-        let aid = action.actor_id;
 
         match econ_act {
             EconomicPolicyAction::Prospect => {
@@ -386,7 +532,17 @@ impl SimModule for PolicyV1 {
                     .iter()
                     .filter(|o| o.actor_id == aid && o.verb == "raise_levy")
                     .count();
-                if active_levies + pending_levies >= 2 {
+                let own_regions: BTreeSet<RegionId> =
+                    ctx.world.graph.actor_regions(aid).into_iter().collect();
+                let workforce: usize = ctx
+                    .world
+                    .workplaces
+                    .iter()
+                    .filter(|wp| own_regions.contains(&wp.region_id))
+                    .map(|wp| wp.worker_ids.len())
+                    .sum();
+                let levy_cap = (workforce / 12).clamp(2, 6);
+                if active_levies + pending_levies >= levy_cap {
                     return false;
                 }
                 let mut params = BTreeMap::new();
@@ -417,5 +573,109 @@ impl SimModule for PolicyV1 {
         }
         *self = serde_json::from_value(value).map_err(|e| e.to_string())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use policy_dsl::{parse_siltlang_stmt, PolicySchemaRegistry, SiltStmt};
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn caretaker_policy_actions_compile_validate_and_queue_with_cooldown() {
+        let mut reg = PolicySchemaRegistry::with_core_defaults();
+        let mut module = PolicyV1::default();
+        reg.register_module_schema(&module.schema());
+
+        let stmt = parse_siltlang_stmt(
+            "p:civic_care prio=20 cd=8 @r[own & unr>0.4] -> healers(), festival(), plant_reeds(), quarantine()",
+        )
+        .expect("parse caretaker standing policy");
+
+        let ast = match stmt {
+            SiltStmt::PolicySet { ast, .. } => ast,
+            other => panic!("expected PolicySet, got {other:?}"),
+        };
+        let report = reg.validate(&ast);
+        assert!(
+            report.valid,
+            "caretaker policy actions should validate cleanly, errors: {:?}",
+            report.errors
+        );
+
+        let names: Vec<&str> = ast.actions.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "commission_healers",
+                "sponsor_festival",
+                "plant_reeds",
+                "quarantine",
+            ]
+        );
+
+        let mut world = WorldState::new("caretaker_policy_test", 7);
+        let aid = EntityId(100);
+        let rid = EntityId(1);
+        world.graph.regions.insert(
+            rid,
+            Region {
+                id: rid,
+                name: "Test Basin".into(),
+                basin_id: 1,
+                biome_tag: "alluvial".into(),
+                coords: (0, 0),
+                site_ids: Vec::new(),
+                scars: Vec::new(),
+            },
+        );
+        world.graph.region_controller.insert(rid, Some(aid));
+        let mut bus = EventBus::default();
+        let mut rng = ChaCha8Rng::seed_from_u64(7);
+
+        for verb in ["commission_healers", "sponsor_festival", "plant_reeds", "quarantine"] {
+            let act = PolicyAction {
+                policy_name: "civic_care".into(),
+                actor_id: aid,
+                target_entity: rid,
+                action_name: verb.into(),
+                positional: vec![],
+                named: BTreeMap::new(),
+            };
+            let mut ctx = PolicyCtx {
+                tick: 10,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            assert!(
+                module.apply_policy_action(&act, &mut ctx),
+                "expected {verb} to enqueue on first trigger"
+            );
+            // Immediate re-trigger within cooldown should be suppressed
+            let mut ctx2 = PolicyCtx {
+                tick: 12,
+                rng: &mut rng,
+                world: &mut world,
+                bus: &mut bus,
+            };
+            assert!(
+                !module.apply_policy_action(&act, &mut ctx2),
+                "expected {verb} to respect cooldown on tick 12"
+            );
+        }
+
+        let queued_verbs: Vec<&str> = world.pending_orders.iter().map(|o| o.verb.as_str()).collect();
+        assert_eq!(
+            queued_verbs,
+            vec![
+                "commission_healers",
+                "sponsor_festival",
+                "plant_reeds",
+                "quarantine",
+            ]
+        );
     }
 }

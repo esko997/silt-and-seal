@@ -464,7 +464,7 @@ fn river_name_for(river_id: u8) -> &'static str {
     }
 }
 
-fn assign_settlement_river(map: &ContiguousWorldMap, ax: u16, ay: u16) -> u8 {
+fn assign_settlement_river(map: &ContiguousWorldMap, ax: u16, ay: u16) -> Option<u8> {
     let mut nearest_water: Option<(i32, u16)> = None;
     if map.is_initialized() {
         let max_x = map.width.saturating_sub(1) as i32;
@@ -497,16 +497,49 @@ fn assign_settlement_river(map: &ContiguousWorldMap, ax: u16, ay: u16) -> u8 {
         }
     }
 
-    let ref_x = nearest_water.map(|(_, rx)| rx as i32).unwrap_or(ax as i32);
+    let (_, rx) = nearest_water?;
+    let ref_x = rx as i32;
     let d1 = (ref_x - 68).abs();
     let d2 = (ref_x - 128).abs();
     let d3 = (ref_x - 188).abs();
     if d1 <= d2 && d1 <= d3 {
-        1
+        Some(1)
     } else if d2 <= d3 {
-        2
+        Some(2)
     } else {
-        3
+        Some(3)
+    }
+}
+
+/// Scale map tile `deposit_richness` around a `ResourceSeam` proportionally to `seam.richness_total`.
+fn sync_seam_tile_richness(map: &mut ContiguousWorldMap, seam: &ResourceSeam) {
+    if !map.is_initialized() {
+        return;
+    }
+    let max_x = map.width.saturating_sub(1) as i32;
+    let max_y = map.height.saturating_sub(1) as i32;
+    let x0 = (seam.x as i32 - 6).clamp(0, max_x);
+    let x1 = (seam.x as i32 + 6).clamp(0, max_x);
+    let y0 = (seam.y as i32 - 6).clamp(0, max_y);
+    let y1 = (seam.y as i32 + 6).clamp(0, max_y);
+    let baseline = (seam.tiles.max(1) as u32).saturating_mul(500).max(1200);
+    let ratio = (seam.richness_total as f64 / baseline as f64).clamp(0.0, 1.0);
+
+    for ty in y0..=y1 {
+        for tx in x0..=x1 {
+            let ux = tx as u16;
+            let uy = ty as u16;
+            if map.get_deposit_kind(ux, uy) == seam.kind {
+                let scaled = if seam.richness_total == 0 {
+                    0u8
+                } else {
+                    let dist = ((tx - seam.x as i32).abs() + (ty - seam.y as i32).abs()).min(8);
+                    let base_tile = (230 - dist * 12).clamp(100, 230) as f64;
+                    ((base_tile * ratio).round() as i32).clamp(1, 240) as u8
+                };
+                map.set_deposit_richness(ux, uy, scaled);
+            }
+        }
     }
 }
 
@@ -543,11 +576,12 @@ pub fn refresh_river_hydrology(world: &mut WorldState, tick: u64) {
         }
     }
 
-    // Group settlements by nearest river
+    // Group settlements by nearest river (only settlements within 28 tiles of actual river water)
     let mut by_river: BTreeMap<u8, Vec<(RegionId, u16, u16)>> = BTreeMap::new();
     for s in &world.worldmap.settlements {
-        let rid_num = assign_settlement_river(&world.worldmap, s.x, s.y);
-        by_river.entry(rid_num).or_default().push((s.region_id, s.x, s.y));
+        if let Some(rid_num) = assign_settlement_river(&world.worldmap, s.x, s.y) {
+            by_river.entry(rid_num).or_default().push((s.region_id, s.x, s.y));
+        }
     }
 
     // Precompute per-region active workplace counts & sick citizen counts
@@ -1329,7 +1363,9 @@ impl SimModule for WorldmapV2Module {
             let map_h = ctx.world.worldmap.height as i32;
 
             for (rid, ax, ay, radius, controller_actor, pop_total) in settlements_snapshot {
-                if pop_total < 40 {
+                if pop_total < 40
+                    || ctx.world.worldmap.get_structure(ax, ay) == STRUCT_RUIN_SITE
+                {
                     continue;
                 }
                 let reg_u16 = rid.0 as u16;
@@ -1338,12 +1374,12 @@ impl SimModule for WorldmapV2Module {
                     seed ^ tick.wrapping_mul(0x517C_C1B7) ^ rid.0.wrapping_mul(0x94D0_49BB),
                 );
 
-                // First: check for an untapped deposit or nearby forest timber within 14 tiles
-                let mut built = false;
-                let mut timber_candidate: Option<(u16, u16)> = None;
-                let scan_r = 14i32;
-
-                'extract_scan: for r in 4..=scan_r {
+                // Organic town sprawl adjacent to existing settlement structures: strictly
+                // residential, farm, and path tiles so zero-cost sprawl never stamps ghost
+                // extractor/sawmill tiles with 0 workplaces.
+                let max_r = (radius as i32).clamp(6, 16);
+                let mut frontier: Vec<(u16, u16)> = Vec::new();
+                'sprawl_scan: for r in 2..=max_r {
                     for dy in -r..=r {
                         for dx in -r..=r {
                             if dx.abs() != r && dy.abs() != r {
@@ -1356,110 +1392,45 @@ impl SimModule for WorldmapV2Module {
                             }
                             let ux = tx as u16;
                             let uy = ty as u16;
-                            let b = ctx.world.worldmap.get_biome(ux, uy);
-                            if b == BIOME_RIVER_WATER
+                            if ctx.world.worldmap.get_biome(ux, uy) == BIOME_RIVER_WATER
                                 || ctx.world.worldmap.get_structure(ux, uy) != STRUCT_NONE
                             {
                                 continue;
                             }
-                            let dk = ctx.world.worldmap.get_deposit_kind(ux, uy);
-                            let extractor = match dk {
-                                DEPOSIT_CRUDE_OIL_SEEP => Some(STRUCT_OIL_DERRICK),
-                                DEPOSIT_IRON_ORE | DEPOSIT_COPPER_ORE | DEPOSIT_COAL_SEAM => {
-                                    Some(STRUCT_MINE_SHAFT)
+                            let has_adj_struct =
+                                ctx.world.worldmap.get_structure(ux - 1, uy) != STRUCT_NONE
+                                    || ctx.world.worldmap.get_structure(ux + 1, uy) != STRUCT_NONE
+                                    || ctx.world.worldmap.get_structure(ux, uy - 1) != STRUCT_NONE
+                                    || ctx.world.worldmap.get_structure(ux, uy + 1) != STRUCT_NONE;
+                            if has_adj_struct {
+                                frontier.push((ux, uy));
+                                if frontier.len() >= 16 {
+                                    break 'sprawl_scan;
                                 }
-                                DEPOSIT_LIMESTONE | DEPOSIT_CLAY => Some(STRUCT_QUARRY_PIT),
-                                _ => None,
-                            };
-                            if let Some(st) = extractor {
-                                ctx.world.worldmap.set_structure(ux, uy, st);
-                                ctx.world.worldmap.set_controller_region(ux, uy, reg_u16);
-                                ctx.world.worldmap.set_owner_actor(ux, uy, owner_u16);
-                                built = true;
-                                break 'extract_scan;
-                            }
-                            if timber_candidate.is_none()
-                                && b == BIOME_HARDWOOD_FOREST
-                                && ctx.world.worldmap.get_vegetation(ux, uy) == VEG_HARDWOOD_TIMBER
-                            {
-                                timber_candidate = Some((ux, uy));
                             }
                         }
                     }
                 }
 
-                if !built && (h_base % 4) == 0 {
-                    if let Some((ux, uy)) = timber_candidate {
-                        ctx.world.worldmap.set_structure(ux, uy, STRUCT_SAWMILL);
-                        ctx.world.worldmap.set_controller_region(ux, uy, reg_u16);
-                        ctx.world.worldmap.set_owner_actor(ux, uy, owner_u16);
-                        built = true;
-                    }
-                }
+                if !frontier.is_empty() {
+                    let pick = (h_base as usize) % frontier.len();
+                    let (ux, uy) = frontier[pick];
+                    let fert = ctx.world.worldmap.get_fertility(ux, uy);
+                    let wat = ctx.world.worldmap.get_water(ux, uy);
 
-                // Second: organic town sprawl adjacent to existing settlement structures
-                if !built {
-                    let max_r = (radius as i32).clamp(6, 16);
-                    let mut frontier: Vec<(u16, u16)> = Vec::new();
-                    'sprawl_scan: for r in 2..=max_r {
-                        for dy in -r..=r {
-                            for dx in -r..=r {
-                                if dx.abs() != r && dy.abs() != r {
-                                    continue;
-                                }
-                                let tx = ax as i32 + dx;
-                                let ty = ay as i32 + dy;
-                                if !(3..map_w - 3).contains(&tx) || !(3..map_h - 3).contains(&ty) {
-                                    continue;
-                                }
-                                let ux = tx as u16;
-                                let uy = ty as u16;
-                                if ctx.world.worldmap.get_biome(ux, uy) == BIOME_RIVER_WATER
-                                    || ctx.world.worldmap.get_structure(ux, uy) != STRUCT_NONE
-                                {
-                                    continue;
-                                }
-                                let has_adj_struct =
-                                    ctx.world.worldmap.get_structure(ux - 1, uy) != STRUCT_NONE
-                                        || ctx.world.worldmap.get_structure(ux + 1, uy)
-                                            != STRUCT_NONE
-                                        || ctx.world.worldmap.get_structure(ux, uy - 1)
-                                            != STRUCT_NONE
-                                        || ctx.world.worldmap.get_structure(ux, uy + 1)
-                                            != STRUCT_NONE;
-                                if has_adj_struct {
-                                    frontier.push((ux, uy));
-                                    if frontier.len() >= 16 {
-                                        break 'sprawl_scan;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let (new_st, new_veg) = if fert >= 135 && wat >= 85 && (h_base % 3) == 0 {
+                        (STRUCT_FARM_PLOT, Some(VEG_GRAIN_CROP))
+                    } else if (h_base % 5) == 0 {
+                        (STRUCT_DIRT_PATH, Some(VEG_NONE))
+                    } else {
+                        (STRUCT_HOUSE, Some(VEG_NONE))
+                    };
 
-                    if !frontier.is_empty() {
-                        let pick = (h_base as usize) % frontier.len();
-                        let (ux, uy) = frontier[pick];
-                        let b = ctx.world.worldmap.get_biome(ux, uy);
-                        let fert = ctx.world.worldmap.get_fertility(ux, uy);
-                        let wat = ctx.world.worldmap.get_water(ux, uy);
-
-                        let (new_st, new_veg) = if fert >= 135 && wat >= 85 && (h_base % 3) == 0 {
-                            (STRUCT_FARM_PLOT, Some(VEG_GRAIN_CROP))
-                        } else if b == BIOME_GRASSLAND_PASTURE && (h_base % 4) == 0 {
-                            (STRUCT_PASTURE_PEN, Some(VEG_WILD_GRASS))
-                        } else if (h_base % 5) == 0 {
-                            (STRUCT_DIRT_PATH, Some(VEG_NONE))
-                        } else {
-                            (STRUCT_HOUSE, Some(VEG_NONE))
-                        };
-
-                        ctx.world.worldmap.set_structure(ux, uy, new_st);
-                        ctx.world.worldmap.set_controller_region(ux, uy, reg_u16);
-                        ctx.world.worldmap.set_owner_actor(ux, uy, owner_u16);
-                        if let Some(v) = new_veg {
-                            ctx.world.worldmap.set_vegetation(ux, uy, v);
-                        }
+                    ctx.world.worldmap.set_structure(ux, uy, new_st);
+                    ctx.world.worldmap.set_controller_region(ux, uy, reg_u16);
+                    ctx.world.worldmap.set_owner_actor(ux, uy, owner_u16);
+                    if let Some(v) = new_veg {
+                        ctx.world.worldmap.set_vegetation(ux, uy, v);
                     }
                 }
 
@@ -1613,8 +1584,8 @@ impl SimModule for WorldmapV2Module {
                     }
                 }
 
-                // Discover geological ResourceSeams within 20 tiles
-                let seen_seams: Vec<String> = ctx
+                // Discover geological ResourceSeams within 20 tiles and persist into known_seams_by_actor
+                let seen_seams: Vec<(u32, String)> = ctx
                     .world
                     .worldmap
                     .seams
@@ -1624,10 +1595,22 @@ impl SimModule for WorldmapV2Module {
                         let sdy = sm.y as f32 - new_y;
                         sdx * sdx + sdy * sdy <= 20.0 * 20.0
                     })
-                    .map(|sm| format!("Found {} ({}) at ({},{})", sm.name, sm.kind_name(), sm.x, sm.y))
+                    .map(|sm| {
+                        (
+                            sm.id,
+                            format!(
+                                "Found {} ({}) at ({},{})",
+                                sm.name,
+                                sm.kind_name(),
+                                sm.x,
+                                sm.y
+                            ),
+                        )
+                    })
                     .collect();
 
-                for note in seen_seams {
+                for (seam_id, note) in seen_seams {
+                    ctx.world.record_seam_discovery(actor_id, seam_id);
                     if !ctx.world.scout_parties[idx].discoveries.contains(&note) {
                         ctx.world.scout_parties[idx].discoveries.push(note);
                     }
@@ -1852,10 +1835,10 @@ impl SimModule for WorldmapV2Module {
             ctx.world.pioneer_convoys = remaining;
         }
 
-        // 7. Organic Frontier Boomtowns (every 180 ticks)
+        // 7. Organic Frontier Boomtowns (every 180 ticks; ceiling lifted from 16 -> 32)
         if tick > 0
             && tick % 180 == 0
-            && ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() < 16
+            && ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() < 32
         {
             let mut pop_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
             for p in &ctx.world.people {
@@ -1984,7 +1967,8 @@ impl SimModule for WorldmapV2Module {
             }
         }
 
-        // 8. Crowding Pressure (every 36 ticks): gentle mood pressure above 260 citizens (Commons grants +1 resilience)
+        // 8. Real Housing/Workplace Crowding Pressure, Renewable Alluvial/Evaporative Seams,
+        // Durable Owned-Seam Memory, & Tile Richness Sync (every 36 ticks)
         if tick > 0 && tick % 36 == 0 {
             let mut pop_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
             for p in &ctx.world.people {
@@ -1992,10 +1976,43 @@ impl SimModule for WorldmapV2Module {
                     *pop_by_region.entry(p.region_id).or_insert(0) += 1;
                 }
             }
+            let mut reg_by_u16: BTreeMap<u16, RegionId> = BTreeMap::new();
+            for &rid in ctx.world.graph.regions.keys() {
+                reg_by_u16.insert(rid.0 as u16, rid);
+            }
+            let mut houses_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+            for ch in &ctx.world.worldmap.chunks {
+                let n = ch.structure.len().min(ch.controller_region.len());
+                for li in 0..n {
+                    if ch.structure[li] == STRUCT_HOUSE {
+                        let rcode = ch.controller_region[li];
+                        if rcode != 0 {
+                            if let Some(&rid) = reg_by_u16.get(&rcode) {
+                                *houses_by_region.entry(rid).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            let mut workplaces_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+            for wp in &ctx.world.workplaces {
+                *workplaces_by_region.entry(wp.region_id).or_insert(0) += 1;
+            }
+
             let mut penalty_by_region: BTreeMap<RegionId, i8> = BTreeMap::new();
             for (rid, pop) in pop_by_region {
-                if pop > 260 {
-                    let base: i8 = if pop > 300 { 2 } else { 1 };
+                let houses = houses_by_region.get(&rid).copied().unwrap_or(0);
+                let workplaces = workplaces_by_region.get(&rid).copied().unwrap_or(0);
+                let capacity = (houses * 12 + workplaces * 8).max(24);
+                if pop > capacity {
+                    let excess_ratio = (pop - capacity) as f64 / (capacity as f64);
+                    let base: i8 = if excess_ratio > 0.35 {
+                        4
+                    } else if excess_ratio > 0.15 {
+                        2
+                    } else {
+                        1
+                    };
                     let tenure = ctx
                         .world
                         .region_tenure
@@ -2020,6 +2037,241 @@ impl SimModule for WorldmapV2Module {
                         }
                     }
                 }
+                for est in ctx.world.graph.estates.values_mut() {
+                    if let Some(&pen) = penalty_by_region.get(&est.region_id) {
+                        est.unrest = (est.unrest + (pen as f64) * 0.015).min(1.0);
+                    }
+                }
+            }
+
+            // Renewable alluvial clay (near rivers during SporeRains) & evaporative brine salt
+            // (during Dry/AlkaliWind), plus sync deposit_richness tiles & durable owned-seam memory.
+            let owned_settlements: Vec<(ActorId, u16, u16)> = ctx
+                .world
+                .worldmap
+                .settlements
+                .iter()
+                .filter_map(|s| s.controller_actor.map(|aid| (aid, s.x, s.y)))
+                .collect();
+            let seam_count = ctx.world.worldmap.seams.len();
+            let mut owned_seam_records: Vec<(ActorId, u32)> = Vec::new();
+            for s_idx in 0..seam_count {
+                let (sm_id, sm_kind, sm_x, sm_y, sm_tiles, sm_claimed) = {
+                    let sm = &ctx.world.worldmap.seams[s_idx];
+                    (sm.id, sm.kind, sm.x, sm.y, sm.tiles, sm.claimed_by_actor)
+                };
+                if let Some(aid) = sm_claimed {
+                    owned_seam_records.push((aid, sm_id));
+                }
+                for &(aid, sx, sy) in &owned_settlements {
+                    let dx = sm_x as i32 - sx as i32;
+                    let dy = sm_y as i32 - sy as i32;
+                    if dx * dx + dy * dy <= 44 * 44 {
+                        owned_seam_records.push((aid, sm_id));
+                    }
+                }
+                let baseline = (sm_tiles.max(1) as u32).saturating_mul(500).max(1200);
+                let recharge = match sm_kind {
+                    DEPOSIT_CLAY if season == Season::SporeRains => {
+                        assign_settlement_river(&ctx.world.worldmap, sm_x, sm_y).is_some()
+                    }
+                    DEPOSIT_BRINE_SALT
+                        if matches!(season, Season::Dry | Season::AlkaliWind) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if recharge {
+                    let delta = 30u32
+                        + (splitmix64(
+                            seed ^ tick.wrapping_mul(0x517C_C1B7) ^ (sm_id as u64),
+                        ) % 31) as u32;
+                    let sm = &mut ctx.world.worldmap.seams[s_idx];
+                    if sm.richness_total < baseline {
+                        sm.richness_total = sm.richness_total.saturating_add(delta).min(baseline);
+                    }
+                }
+                let seam_snap = ctx.world.worldmap.seams[s_idx].clone();
+                sync_seam_tile_richness(&mut ctx.world.worldmap, &seam_snap);
+            }
+            for (aid, sm_id) in owned_seam_records {
+                ctx.world.record_seam_discovery(aid, sm_id);
+            }
+        }
+
+        // 8b. Settlement Decline & Abandonment (every 60 ticks): track consecutive collapse ticks
+        // for non-capital, non-last settlements (alive_citizens < 4 && total_cohort_pop < 60);
+        // after 120 consecutive collapse ticks, mark hall STRUCT_RUIN_SITE, shrink/clear LandClaims,
+        // and emit Historic "settlement_abandoned" milestone.
+        if tick > 0 && tick % 60 == 0 {
+            let mut alive_by_region: BTreeMap<RegionId, usize> = BTreeMap::new();
+            for p in &ctx.world.people {
+                if p.alive {
+                    *alive_by_region.entry(p.region_id).or_insert(0) += 1;
+                }
+            }
+            let settlements_check: Vec<(RegionId, String, u16, u16, Option<ActorId>)> = ctx
+                .world
+                .worldmap
+                .settlements
+                .iter()
+                .map(|s| (s.region_id, s.name.clone(), s.x, s.y, s.controller_actor))
+                .collect();
+
+            let mut abandoned_any = false;
+            for (rid, s_name, sx, sy, s_owner_opt) in settlements_check {
+                if ctx.world.worldmap.get_structure(sx, sy) == STRUCT_RUIN_SITE {
+                    ctx.world.settlement_collapse_ticks.remove(&rid);
+                    continue;
+                }
+                let owner_opt = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten()
+                    .or(s_owner_opt);
+                let protected_capital_or_last = if let Some(aid) = owner_opt {
+                    ctx.world.graph.actor_capital_region(aid) == Some(rid)
+                        || ctx.world.graph.actor_regions(aid).len() <= 1
+                } else {
+                    false
+                };
+                if protected_capital_or_last {
+                    ctx.world.settlement_collapse_ticks.remove(&rid);
+                    continue;
+                }
+
+                let alive_cnt = alive_by_region.get(&rid).copied().unwrap_or(0);
+                let cohort_pop: i64 = ctx
+                    .world
+                    .graph
+                    .region_primary_site(rid)
+                    .and_then(|sid| ctx.world.pops.get(&sid))
+                    .map(|cohorts| cohorts.iter().map(|c| c.size.max(0)).sum())
+                    .unwrap_or(0);
+
+                if alive_cnt < 4 && cohort_pop < 60 {
+                    let next_collapse = ctx
+                        .world
+                        .settlement_collapse_ticks
+                        .get(&rid)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_add(60);
+                    ctx.world.settlement_collapse_ticks.insert(rid, next_collapse);
+                    if next_collapse >= 120 {
+                        ctx.world.settlement_collapse_ticks.remove(&rid);
+                        ctx.world.worldmap.set_structure(sx, sy, STRUCT_RUIN_SITE);
+                        ctx.world.worldmap.set_owner_actor(sx, sy, 0);
+                        if let Some(anc) = ctx
+                            .world
+                            .worldmap
+                            .settlements
+                            .iter_mut()
+                            .find(|s| s.region_id == rid)
+                        {
+                            anc.controller_actor = None;
+                        }
+                        ctx.world.graph.region_controller.insert(rid, None);
+                        if let Some(sid) = ctx.world.graph.region_primary_site(rid) {
+                            ctx.world.graph.site_controller.insert(sid, None);
+                        }
+
+                        // Remove LandClaims anchored at this abandoned settlement and clear their tiles
+                        let mut removed_claims: Vec<LandClaim> = Vec::new();
+                        ctx.world.land_claims.retain(|cl| {
+                            let dx = cl.x as i32 - sx as i32;
+                            let dy = cl.y as i32 - sy as i32;
+                            let is_local = dx * dx + dy * dy <= 8 * 8
+                                && owner_opt.map(|aid| cl.actor_id == aid).unwrap_or(true);
+                            if is_local {
+                                removed_claims.push(cl.clone());
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        if !removed_claims.is_empty() {
+                            let remaining_claims: Vec<(ActorId, i32, i32, i32)> = ctx
+                                .world
+                                .land_claims
+                                .iter()
+                                .map(|c| {
+                                    let r = c.radius as i32;
+                                    (c.actor_id, c.x as i32, c.y as i32, r * r)
+                                })
+                                .collect();
+                            let map_w = ctx.world.worldmap.width as i32;
+                            let map_h = ctx.world.worldmap.height as i32;
+                            for rc in removed_claims {
+                                let r_i32 = rc.radius as i32;
+                                let r2 = r_i32 * r_i32;
+                                let old_u16 = rc.actor_id.0 as u16;
+                                for dy in -r_i32..=r_i32 {
+                                    let ty = rc.y as i32 + dy;
+                                    if ty < 0 || ty >= map_h {
+                                        continue;
+                                    }
+                                    for dx in -r_i32..=r_i32 {
+                                        if dx * dx + dy * dy > r2 {
+                                            continue;
+                                        }
+                                        let tx = rc.x as i32 + dx;
+                                        if tx < 0 || tx >= map_w {
+                                            continue;
+                                        }
+                                        let ux = tx as u16;
+                                        let uy = ty as u16;
+                                        if ctx.world.worldmap.get_owner_actor(ux, uy) != old_u16 {
+                                            continue;
+                                        }
+                                        let covered =
+                                            remaining_claims.iter().any(|&(aid, cx, cy, cr2)| {
+                                                aid == rc.actor_id
+                                                    && (tx - cx) * (tx - cx)
+                                                        + (ty - cy) * (ty - cy)
+                                                        <= cr2
+                                            });
+                                        if !covered {
+                                            ctx.world.worldmap.set_owner_actor(ux, uy, 0);
+                                        }
+                                    }
+                                }
+                            }
+                            abandoned_any = true;
+                        }
+
+                        let summary = format!(
+                            "Settlement {s_name} ({rid}) collapsed and was abandoned into ruins at ({sx},{sy})"
+                        );
+                        ctx.bus.emit(
+                            tick,
+                            "worldmap_v2",
+                            EventKind::CitizenMilestone,
+                            rid,
+                            owner_opt.into_iter().collect(),
+                            serde_json::json!({
+                                "kind": "settlement_abandoned",
+                                "region_id": rid,
+                                "name": s_name,
+                                "x": sx,
+                                "y": sy,
+                                "alive_citizens": alive_cnt,
+                                "cohort_pop": cohort_pop,
+                                "summary": summary,
+                            }),
+                            ChronicleTier::Historic,
+                        );
+                    }
+                } else {
+                    ctx.world.settlement_collapse_ticks.remove(&rid);
+                }
+            }
+            if abandoned_any {
+                refresh_border_disputes(ctx.world, ctx.bus, tick);
             }
         }
 
@@ -2382,12 +2634,32 @@ impl SimModule for WorldmapV2Module {
                     .min_by_key(|(_, s)| (s.richness_total, s.deep_prospects, s.id))
                     .map(|(idx, _)| idx);
 
-                let Some(seam_idx) = seam_idx else {
+                let all_local_exhausted = ctx
+                    .world
+                    .worldmap
+                    .seams
+                    .iter()
+                    .filter(|s| {
+                        let dx = s.x as i32 - ax as i32;
+                        let dy = s.y as i32 - ay as i32;
+                        dx * dx + dy * dy <= 44 * 44
+                    })
+                    .all(|s| s.richness_total < 200);
+                let discovered_secondary_count = ctx
+                    .world
+                    .worldmap
+                    .seams
+                    .iter()
+                    .filter(|s| s.name.starts_with("Deep "))
+                    .count();
+
+                if seam_idx.is_none() && (!all_local_exhausted || discovered_secondary_count >= 16)
+                {
                     return Some(OrderOutcome::Rejected {
                         reason: "no prospectable seam within 44 tiles (max 3 deep shafts per seam)"
                             .into(),
                     });
-                };
+                }
 
                 let (avail_tools, avail_timber) = ctx
                     .world
@@ -2413,6 +2685,199 @@ impl SimModule for WorldmapV2Module {
                     }
                 }
 
+                // If all local seams reached depth 3 and are exhausted (<200 richness), discover
+                // a brand-new secondary seam in highland/arid/ruin terrain within 44 tiles!
+                if seam_idx.is_none() {
+                    let map_w = ctx.world.worldmap.width as i32;
+                    let map_h = ctx.world.worldmap.height as i32;
+                    let mut chosen_spot: Option<(u16, u16, u8)> = None;
+                    for pass in 0..2u8 {
+                        'survey_scan: for r in (6..=44i32).step_by(2) {
+                            for dy in (-r..=r).step_by(2) {
+                                for dx in (-r..=r).step_by(2) {
+                                    if dx.abs() != r && dy.abs() != r {
+                                        continue;
+                                    }
+                                    if dx * dx + dy * dy > 44 * 44 {
+                                        continue;
+                                    }
+                                    let tx = ax as i32 + dx;
+                                    let ty = ay as i32 + dy;
+                                    if !(6..map_w - 6).contains(&tx) || !(6..map_h - 6).contains(&ty)
+                                    {
+                                        continue;
+                                    }
+                                    let ux = tx as u16;
+                                    let uy = ty as u16;
+                                    let b = ctx.world.worldmap.get_biome(ux, uy);
+                                    if b == BIOME_RIVER_WATER
+                                        || ctx.world.worldmap.get_deposit_kind(ux, uy)
+                                            != DEPOSIT_NONE
+                                    {
+                                        continue;
+                                    }
+                                    if pass == 0
+                                        && !matches!(
+                                            b,
+                                            BIOME_HIGHLAND_STONE
+                                                | BIOME_ARID_OIL_BASIN
+                                                | BIOME_ANCIENT_RUIN_FIELD
+                                        )
+                                    {
+                                        continue;
+                                    }
+                                    let far_existing = ctx.world.worldmap.seams.iter().all(|s| {
+                                        let sdx = s.x as i32 - tx;
+                                        let sdy = s.y as i32 - ty;
+                                        sdx * sdx + sdy * sdy >= 6 * 6
+                                    });
+                                    if !far_existing {
+                                        continue;
+                                    }
+                                    let h = splitmix64(
+                                        ctx.world.seed
+                                            ^ ctx.tick.wrapping_mul(0x9E37_79B9)
+                                            ^ ((tx as u64) << 16)
+                                            ^ (ty as u64),
+                                    );
+                                    let dep_kind = match b {
+                                        BIOME_HIGHLAND_STONE => match h % 3 {
+                                            0 => DEPOSIT_IRON_ORE,
+                                            1 => DEPOSIT_COAL_SEAM,
+                                            _ => DEPOSIT_COPPER_ORE,
+                                        },
+                                        BIOME_ARID_OIL_BASIN => {
+                                            if h % 2 == 0 {
+                                                DEPOSIT_CRUDE_OIL_SEEP
+                                            } else {
+                                                DEPOSIT_BRINE_SALT
+                                            }
+                                        }
+                                        BIOME_ANCIENT_RUIN_FIELD => {
+                                            if h % 2 == 0 {
+                                                DEPOSIT_ANCIENT_SALVAGE
+                                            } else {
+                                                DEPOSIT_COAL_SEAM
+                                            }
+                                        }
+                                        _ => match h % 3 {
+                                            0 => DEPOSIT_IRON_ORE,
+                                            1 => DEPOSIT_COAL_SEAM,
+                                            _ => DEPOSIT_LIMESTONE,
+                                        },
+                                    };
+                                    chosen_spot = Some((ux, uy, dep_kind));
+                                    break 'survey_scan;
+                                }
+                            }
+                        }
+                        if chosen_spot.is_some() {
+                            break;
+                        }
+                    }
+
+                    let Some((nx, ny, dep_kind)) = chosen_spot else {
+                        return Some(OrderOutcome::Rejected {
+                            reason: "no prospectable seam within 44 tiles (max 3 deep shafts per seam)"
+                                .into(),
+                        });
+                    };
+
+                    let (tools_used, timber_used) = {
+                        let inv = ctx.world.region_inventories.entry(rid).or_default();
+                        let t = inv.take_up_to(CommodityKind::Tools, 2);
+                        let w = inv.take_up_to(CommodityKind::Timber, 4);
+                        let total = (t + w) as u64;
+                        inv.consumed_total = inv.consumed_total.saturating_add(total);
+                        ctx.world.global_conservation.sunk_consumed = ctx
+                            .world
+                            .global_conservation
+                            .sunk_consumed
+                            .saturating_add(total);
+                        (t, w)
+                    };
+                    if let Some(curr) = ctx.world.currencies.get_mut(&order.actor_id) {
+                        curr.treasury_coin =
+                            ((curr.treasury_coin - 40.0).max(0.0) * 100.0).round() / 100.0;
+                    }
+
+                    // Stamp a 6-tile secondary seam cluster onto the worldmap
+                    let mut stamped_tiles = 0u16;
+                    for &(dx, dy) in &[
+                        (0i32, 0i32),
+                        (1, 0),
+                        (-1, 0),
+                        (0, 1),
+                        (0, -1),
+                        (1, 1),
+                    ] {
+                        let ux = (nx as i32 + dx).clamp(1, map_w - 2) as u16;
+                        let uy = (ny as i32 + dy).clamp(1, map_h - 2) as u16;
+                        if ctx.world.worldmap.get_biome(ux, uy) != BIOME_RIVER_WATER
+                            && ctx.world.worldmap.get_deposit_kind(ux, uy) == DEPOSIT_NONE
+                        {
+                            ctx.world.worldmap.set_deposit_kind(ux, uy, dep_kind);
+                            ctx.world.worldmap.set_deposit_richness(ux, uy, 190);
+                            stamped_tiles = stamped_tiles.saturating_add(1);
+                        }
+                    }
+
+                    let new_seam_id = ctx
+                        .world
+                        .worldmap
+                        .seams
+                        .iter()
+                        .map(|s| s.id)
+                        .max()
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    let seam_kind_name = deposit_name(dep_kind);
+                    let seam_name = format!("Deep {} Vein #{new_seam_id}", seam_kind_name);
+                    let new_seam = ResourceSeam {
+                        id: new_seam_id,
+                        name: seam_name.clone(),
+                        kind: dep_kind,
+                        x: nx,
+                        y: ny,
+                        tiles: stamped_tiles.max(1),
+                        richness_total: 2400,
+                        nearest_region: Some(rid),
+                        claimed_by_actor: Some(order.actor_id),
+                        claimed_region: Some(rid),
+                        deep_prospects: 0,
+                    };
+                    sync_seam_tile_richness(&mut ctx.world.worldmap, &new_seam);
+                    ctx.world.worldmap.seams.push(new_seam);
+                    ctx.world.record_seam_discovery(order.actor_id, new_seam_id);
+
+                    let summary = format!(
+                        "Surveyed and discovered new secondary seam {seam_name} ({seam_kind_name}) at ({nx},{ny}) near {rid} (richness 2400)"
+                    );
+                    ctx.bus.emit(
+                        ctx.tick,
+                        "worldmap_v2",
+                        EventKind::CitizenMilestone,
+                        rid,
+                        vec![order.actor_id],
+                        serde_json::json!({
+                            "kind": "deep_seam_discovered",
+                            "seam_id": new_seam_id,
+                            "seam_name": seam_name,
+                            "seam_kind": seam_kind_name,
+                            "x": nx,
+                            "y": ny,
+                            "richness_total": 2400,
+                            "tools_used": tools_used,
+                            "timber_used": timber_used,
+                            "summary": summary,
+                        }),
+                        ChronicleTier::Notable,
+                    );
+                    return Some(OrderOutcome::Accepted { note: summary });
+                }
+
+                let seam_idx = seam_idx.unwrap();
+
                 let (tools_used, timber_used) = {
                     let inv = ctx.world.region_inventories.entry(rid).or_default();
                     let t = inv.take_up_to(CommodityKind::Tools, 2);
@@ -2431,7 +2896,7 @@ impl SimModule for WorldmapV2Module {
                         ((curr.treasury_coin - 40.0).max(0.0) * 100.0).round() / 100.0;
                 }
 
-                let (seam_id, seam_name, seam_kind, depth, added, new_richness) = {
+                let (seam_id, seam_name, seam_kind, depth, added, new_richness, seam_snap) = {
                     let seam = &mut ctx.world.worldmap.seams[seam_idx];
                     seam.deep_prospects = seam.deep_prospects.saturating_add(1);
                     let added: u32 = match seam.deep_prospects {
@@ -2447,8 +2912,11 @@ impl SimModule for WorldmapV2Module {
                         seam.deep_prospects,
                         added,
                         seam.richness_total,
+                        seam.clone(),
                     )
                 };
+                sync_seam_tile_richness(&mut ctx.world.worldmap, &seam_snap);
+                ctx.world.record_seam_discovery(order.actor_id, seam_id);
 
                 let summary = format!(
                     "Deep-prospected {seam_name} ({seam_kind}) shaft #{depth}/3 near {rid}: +{added} richness (total {new_richness})"
@@ -2590,8 +3058,12 @@ impl SimModule for WorldmapV2Module {
                 let knows_nearest = s_nearest
                     .map(|nr| ctx.world.actor_knows_region(order.actor_id, nr))
                     .unwrap_or(false);
-                let reachable =
-                    nearest_d2 <= 64 * 64 || has_levy_within(32.0) || scout_reached || knows_nearest;
+                let knows_seam = ctx.world.actor_knows_seam(order.actor_id, seam_id);
+                let reachable = nearest_d2 <= 64 * 64
+                    || has_levy_within(32.0)
+                    || scout_reached
+                    || knows_nearest
+                    || knows_seam;
                 if !reachable {
                     return Some(OrderOutcome::Rejected {
                         reason: format!(
@@ -2649,6 +3121,7 @@ impl SimModule for WorldmapV2Module {
 
                 ctx.world.worldmap.seams[seam_idx].claimed_by_actor = Some(order.actor_id);
                 ctx.world.worldmap.seams[seam_idx].claimed_region = Some(nearest_rid);
+                ctx.world.record_seam_discovery(order.actor_id, seam_id);
                 let outpost_struct = if s_kind == DEPOSIT_CRUDE_OIL_SEEP {
                     STRUCT_OIL_DERRICK
                 } else {
@@ -3179,9 +3652,9 @@ impl SimModule for WorldmapV2Module {
                 } else {
                     PioneerKind::City
                 };
-                if ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() >= 16 {
+                if ctx.world.graph.regions.len() + ctx.world.pioneer_convoys.len() >= 32 {
                     return Some(OrderOutcome::Rejected {
-                        reason: "global settlement cap (16 regions + active pioneer convoys) reached".into(),
+                        reason: "global settlement cap (32 regions + active pioneer convoys) reached".into(),
                     });
                 }
 
@@ -3514,5 +3987,251 @@ impl SimModule for WorldmapV2Module {
 
     fn load_state(&mut self, _value: serde_json::Value) -> Result<(), String> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod pass3a_tests {
+    use super::*;
+    use crate::default_v1_modules;
+
+    #[test]
+    fn durable_seam_discovery_survives_scout_pruning() {
+        let cfg = LegendsConfig {
+            region_count: 8,
+            actor_count: 4,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("pass3a_durable_seam", 30306, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+
+        // Pick a remote unclaimed seam > 70 tiles away from all owned settlements and clear nearest_region
+        let owned_anchors: Vec<(u16, u16)> = engine
+            .world
+            .worldmap
+            .settlements
+            .iter()
+            .filter(|s| s.controller_actor == Some(actor_id))
+            .map(|s| (s.x, s.y))
+            .collect();
+        let target_seam = engine
+            .world
+            .worldmap
+            .seams
+            .iter_mut()
+            .find(|sm| {
+                sm.claimed_by_actor.is_none()
+                    && sm.richness_total > 100
+                    && owned_anchors.iter().all(|&(ax, ay)| {
+                        let dx = sm.x as i32 - ax as i32;
+                        let dy = sm.y as i32 - ay as i32;
+                        dx * dx + dy * dy > 70 * 70
+                    })
+            })
+            .expect("expected remote wilderness seam > 70 tiles from actor settlements");
+        target_seam.nearest_region = None;
+        let seam_id = target_seam.id;
+        let sx = target_seam.x;
+        let sy = target_seam.y;
+
+        // Place an active scout within 5 tiles of the seam so one tick discovers it into known_seams_by_actor
+        engine.world.scout_parties.push(ScoutParty {
+            id: 1,
+            actor_id,
+            origin_region_id: cap_rid,
+            x: (sx.saturating_sub(2)) as f32,
+            y: sy as f32,
+            target_x: sx,
+            target_y: sy,
+            status: "exploring".into(),
+            ticks_active: 1,
+            discoveries: Vec::new(),
+        });
+        engine.step_n(1);
+
+        assert!(
+            engine.world.actor_knows_seam(actor_id, seam_id),
+            "expected scout passing within 20 tiles to persist seam #{seam_id} in known_seams_by_actor"
+        );
+
+        // Now mark that scout completed and flood 25 newer completed scouts so scout #1 is pruned!
+        engine.world.scout_parties[0].status = "completed".into();
+        for k in 2..=26u32 {
+            engine.world.scout_parties.push(ScoutParty {
+                id: k,
+                actor_id,
+                origin_region_id: cap_rid,
+                x: 12.0,
+                y: 12.0,
+                target_x: 12,
+                target_y: 12,
+                status: "completed".into(),
+                ticks_active: 5,
+                discoveries: Vec::new(),
+            });
+        }
+        engine.step_n(1);
+        assert!(
+            engine.world.scout_parties.len() <= 20
+                && !engine.world.scout_parties.iter().any(|s| s.id == 1),
+            "expected original scout #1 to be pruned by 20-scout retention cap"
+        );
+        assert!(
+            engine.world.actor_knows_seam(actor_id, seam_id),
+            "expected known_seams_by_actor to retain seam #{seam_id} after scout pruning"
+        );
+
+        // Claim the seam now that scout #1 is completely gone — must succeed via durable seam memory!
+        engine
+            .world
+            .region_inventories
+            .entry(cap_rid)
+            .or_default()
+            .stocks
+            .insert(CommodityKind::Timber, 20);
+        if let Some(c) = engine.world.currencies.get_mut(&actor_id) {
+            c.treasury_coin = 300.0;
+        }
+        let mut p = BTreeMap::new();
+        p.insert("seam_id".into(), FieldValue::Int(seam_id as i64));
+        engine.submit_order(actor_id, "claim_seam", p);
+        engine.step_n(1);
+
+        let claimed = engine
+            .world
+            .worldmap
+            .seams
+            .iter()
+            .find(|s| s.id == seam_id)
+            .unwrap();
+        assert_eq!(
+            claimed.claimed_by_actor,
+            Some(actor_id),
+            "expected claim_seam to succeed using durable known_seams_by_actor after scout pruning"
+        );
+    }
+
+    #[test]
+    fn settlement_decline_abandons_collapsed_noncapital_and_exhausted_prospect_finds_secondary_seam() {
+        let cfg = LegendsConfig {
+            region_count: 8,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("pass3a_abandon_seam", 30307, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+        let non_cap_rid = engine
+            .world
+            .graph
+            .actor_regions(actor_id)
+            .into_iter()
+            .find(|&r| r != cap_rid)
+            .expect("expected at least one non-capital region");
+
+        // 1. Exhaust all local seams around capital at depth 3 -> prospect discovers secondary seam
+        let (ax, ay) = engine
+            .world
+            .worldmap
+            .settlement_anchor(cap_rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+        for sm in &mut engine.world.worldmap.seams {
+            let dx = sm.x as i32 - ax as i32;
+            let dy = sm.y as i32 - ay as i32;
+            if dx * dx + dy * dy <= 44 * 44 {
+                sm.deep_prospects = 3;
+                sm.richness_total = 0;
+            }
+        }
+        {
+            let inv = engine.world.region_inventories.entry(cap_rid).or_default();
+            inv.stocks.insert(CommodityKind::Tools, 10);
+            inv.stocks.insert(CommodityKind::Timber, 20);
+        }
+        if let Some(c) = engine.world.currencies.get_mut(&actor_id) {
+            c.treasury_coin = 300.0;
+        }
+        let seams_before = engine.world.worldmap.seams.len();
+        let mut p = BTreeMap::new();
+        p.insert("region".into(), FieldValue::Entity(cap_rid));
+        engine.submit_order(actor_id, "prospect", p);
+        engine.step_n(1);
+        assert_eq!(
+            engine.world.worldmap.seams.len(),
+            seams_before + 1,
+            "expected exhausted depth-3 prospect to discover a brand-new secondary seam"
+        );
+        assert!(
+            engine
+                .world
+                .worldmap
+                .seams
+                .last()
+                .unwrap()
+                .name
+                .starts_with("Deep "),
+            "expected newly discovered secondary seam name to start with 'Deep '"
+        );
+
+        // 2. Depopulate non-capital settlement and run past two 60-tick checks (120 collapse ticks)
+        let (nx, ny) = engine
+            .world
+            .worldmap
+            .settlement_anchor(non_cap_rid)
+            .map(|a| (a.x, a.y))
+            .unwrap();
+        for p in &mut engine.world.people {
+            if p.region_id == non_cap_rid {
+                p.alive = false;
+            }
+        }
+        if let Some(nsid) = engine.world.graph.region_primary_site(non_cap_rid) {
+            if let Some(cohorts) = engine.world.pops.get_mut(&nsid) {
+                for c in cohorts.iter_mut() {
+                    c.size = 0;
+                }
+            }
+            if let Some(mkt) = engine.world.markets.get_mut(&nsid) {
+                mkt.prices.insert(ResourceKind::Food, 5.0);
+            }
+        }
+        // Step through tick 60 and tick 120
+        let target_ticks = 120u64.saturating_sub(engine.world.tick);
+        engine.step_n(target_ticks);
+
+        assert_eq!(
+            engine.world.worldmap.get_structure(nx, ny),
+            STRUCT_RUIN_SITE,
+            "expected collapsed non-capital settlement hall to become STRUCT_RUIN_SITE after 120 collapse ticks"
+        );
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::CitizenMilestone
+                    && e.primary_entity == non_cap_rid
+                    && e.chronicle_tier == ChronicleTier::Historic
+                    && e.payload["kind"] == "settlement_abandoned"
+            }),
+            "expected Historic settlement_abandoned milestone"
+        );
     }
 }

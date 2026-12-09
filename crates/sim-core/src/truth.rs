@@ -62,6 +62,14 @@ pub struct EntityBelief {
     pub symptoms: BTreeMap<String, SymptomBelief>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrderOutcomeRecord {
+    pub tick: Tick,
+    pub verb: String,
+    pub accepted: bool,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EpistemicLedger {
     pub actor_id: ActorId,
@@ -70,6 +78,8 @@ pub struct EpistemicLedger {
     pub contradictions: Vec<ContradictionFlag>,
     pub pending_alerts: Vec<WakeAlert>,
     pub experiment_log: Vec<String>,
+    #[serde(default)]
+    pub recent_order_outcomes: Vec<OrderOutcomeRecord>,
 }
 
 impl EpistemicLedger {
@@ -81,6 +91,73 @@ impl EpistemicLedger {
             contradictions: Vec::new(),
             pending_alerts: Vec::new(),
             experiment_log: Vec::new(),
+            recent_order_outcomes: Vec::new(),
+        }
+    }
+
+    pub fn push_order_outcome(&mut self, rec: OrderOutcomeRecord) {
+        const CAP: usize = 16;
+        self.recent_order_outcomes.push(rec);
+        if self.recent_order_outcomes.len() > CAP {
+            let excess = self.recent_order_outcomes.len() - CAP;
+            self.recent_order_outcomes.drain(0..excess);
+        }
+    }
+
+    /// Push a `WakeAlert` with 15-tick deduplication on `(tag, entity_id)` and a 64-entry ring buffer.
+    pub fn push_alert_bounded(&mut self, alert: WakeAlert) {
+        const CAP: usize = 64;
+        const DEDUP_TICKS: u64 = 15;
+        let is_dup = self.pending_alerts.iter().rev().any(|prev| {
+            prev.tag == alert.tag
+                && prev.entity_id == alert.entity_id
+                && alert.tick.saturating_sub(prev.tick) < DEDUP_TICKS
+        });
+        if is_dup {
+            return;
+        }
+        self.pending_alerts.push(alert);
+        if self.pending_alerts.len() > CAP {
+            let excess = self.pending_alerts.len() - CAP;
+            self.pending_alerts.drain(0..excess);
+        }
+    }
+
+    pub fn push_contradiction_bounded(&mut self, flag: ContradictionFlag) {
+        const CAP: usize = 64;
+        self.contradictions.push(flag);
+        if self.contradictions.len() > CAP {
+            let excess = self.contradictions.len() - CAP;
+            self.contradictions.drain(0..excess);
+        }
+    }
+
+    pub fn push_experiment_bounded(&mut self, entry: String) {
+        const CAP: usize = 32;
+        self.experiment_log.push(entry);
+        if self.experiment_log.len() > CAP {
+            let excess = self.experiment_log.len() - CAP;
+            self.experiment_log.drain(0..excess);
+        }
+    }
+
+    /// Enforce ring-buffer caps across all append-only ledger logs so long runs never grow unbounded.
+    pub fn enforce_bounds(&mut self) {
+        if self.pending_alerts.len() > 64 {
+            let excess = self.pending_alerts.len() - 64;
+            self.pending_alerts.drain(0..excess);
+        }
+        if self.contradictions.len() > 64 {
+            let excess = self.contradictions.len() - 64;
+            self.contradictions.drain(0..excess);
+        }
+        if self.experiment_log.len() > 32 {
+            let excess = self.experiment_log.len() - 32;
+            self.experiment_log.drain(0..excess);
+        }
+        if self.recent_order_outcomes.len() > 16 {
+            let excess = self.recent_order_outcomes.len() - 16;
+            self.recent_order_outcomes.drain(0..excess);
         }
     }
 

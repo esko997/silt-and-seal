@@ -1498,6 +1498,42 @@ pub fn found_dynamic_settlement(
         .markets
         .insert(site_id, SiteMarket::default_for(site_id, new_rid));
 
+    // Seed the 5 regional Estates (matching LegendsGenerator::generate) so pops_v1, politics_v1,
+    // and people_v1 operate normally on dynamically founded frontier settlements.
+    for (e_idx, ek) in [
+        EstateKind::WaterGuild,
+        EstateKind::SporeClergy,
+        EstateKind::IronLevy,
+        EstateKind::Scribes,
+        EstateKind::Peasantry,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let eid = world.graph.alloc_id();
+        let eh = splitmix64(
+            world.seed
+                ^ new_rid.0.wrapping_mul(0x9E37_79B9)
+                ^ ((e_idx as u64).wrapping_mul(0x517C_C1B7)),
+        );
+        let influence = 0.15 + ((eh & 0xFF) as f64 / 255.0) * 0.20;
+        let loyalty = 0.55 + (((eh >> 8) & 0xFF) as f64 / 255.0) * 0.25;
+        let wealth = 60 + (((eh >> 16) % 120) as i64);
+        let unrest = 0.05 + (((eh >> 24) & 0xFF) as f64 / 255.0) * 0.17;
+        world.graph.estates.insert(
+            eid,
+            crate::graph::Estate {
+                id: eid,
+                region_id: new_rid,
+                estate_kind: ek,
+                influence,
+                loyalty,
+                wealth,
+                unrest,
+            },
+        );
+    }
+
     // 2. Add SettlementAnchor, stamp frontier structures + radius-14 territory, and create LandClaim
     let anchor_radius: u8 = match kind {
         PioneerKind::City => 8,
@@ -2036,19 +2072,43 @@ pub fn found_dynamic_settlement(
         if !p.alive || !settler_set.contains(&p.id) {
             continue;
         }
+        let ph = splitmix64(
+            world.seed
+                ^ new_rid.0.wrapping_mul(0xA11C_E001)
+                ^ (p.id as u64).wrapping_mul(0x94D0_49BB),
+        );
+        let home_x = 12u8 + (ph % 9) as u8;
+        let home_y = 12u8 + ((ph >> 4) % 6) as u8;
+        let (work_x, work_y) = match p.role {
+            HumanRole::Farmer => (
+                10u8 + ((ph >> 8) % 11) as u8,
+                if (ph >> 16) % 2 == 0 { 18 } else { 22 },
+            ),
+            HumanRole::WaterBearer => (6u8 + ((ph >> 8) % 19) as u8, 20),
+            HumanRole::Stonecutter => (22, 10),
+            HumanRole::Builder => (10u8 + ((ph >> 8) % 13) as u8, 14),
+            HumanRole::Baker | HumanRole::Trader => (16, 16),
+            HumanRole::SporeForager => (
+                4u8 + ((ph >> 8) % 23) as u8,
+                24u8 + ((ph >> 16) % 5) as u8,
+            ),
+            HumanRole::Scribe => (12, 10),
+            HumanRole::Healer | HumanRole::Elder => (18, 12),
+            HumanRole::Guard => (14, 14),
+        };
         p.region_id = new_rid;
         p.home_wx = sx;
         p.home_wy = sy;
         p.world_x = sx as f32;
         p.world_y = sy as f32;
-        p.x = 16;
-        p.y = 16;
-        p.home_x = 16;
-        p.home_y = 16;
-        p.work_x = 16;
-        p.work_y = 16;
-        p.target_x = 16;
-        p.target_y = 16;
+        p.x = home_x;
+        p.y = home_y;
+        p.home_x = home_x;
+        p.home_y = home_y;
+        p.work_x = work_x;
+        p.work_y = work_y;
+        p.target_x = work_x;
+        p.target_y = work_y;
         p.fsm_state = HumanFsmState::RestingHome;
         p.workplace_id = None;
         p.log_event(tick, format!("Settled {} {}", kind.label(), clean_name));
@@ -2121,13 +2181,25 @@ pub fn found_dynamic_settlement(
         15i64
     };
 
+    // Seed LogisticsV1 physical stocks via pending_stock_deltas so the founded town
+    // immediately has real food & water stocks on Tick + 1.
+    let init_water_stock = (tile_w as i64).max(60);
+    if food > 0 {
+        world
+            .pending_stock_deltas
+            .push((site_id, ResourceKind::Food, food as i64));
+    }
+    world
+        .pending_stock_deltas
+        .push((site_id, ResourceKind::Water, init_water_stock));
+
     world
         .truth
         .set_measured(new_rid, "stocks.food", FieldValue::Int(food as i64));
     world.truth.set_measured(
         new_rid,
         "stocks.water",
-        FieldValue::Int((tile_w as i64).max(60)),
+        FieldValue::Int(init_water_stock),
     );
     world
         .truth

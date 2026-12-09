@@ -31,8 +31,126 @@ fn base_resource_price(res: ResourceKind) -> f64 {
     }
 }
 
+#[inline]
+fn round2(v: f64) -> f64 {
+    let r = (v * 100.0).round() / 100.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+/// Strictly conserved coin distributor into alive local citizens' `coin_savings` (capped at 500.0).
+/// Falls back to alive citizens across `owner`'s controlled regions if `rid` has none.
+fn distribute_coin_to_local_citizens(
+    world: &mut WorldState,
+    rid: RegionId,
+    owner: ActorId,
+    pool: f64,
+) -> f64 {
+    let mut remaining_cents = (pool.max(0.0) * 100.0).round() as i64;
+    if remaining_cents <= 0 {
+        return 0.0;
+    }
+
+    let mut recipients: Vec<(u32, usize)> = world
+        .people
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.alive && p.region_id == rid)
+        .map(|(pi, p)| (p.id, pi))
+        .collect();
+    if recipients.is_empty() {
+        let owned: BTreeSet<RegionId> = world.graph.actor_regions(owner).into_iter().collect();
+        recipients = world
+            .people
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.alive && owned.contains(&p.region_id))
+            .map(|(pi, p)| (p.id, pi))
+            .collect();
+    }
+    if recipients.is_empty() {
+        return 0.0;
+    }
+    recipients.sort_by_key(|&(pid, _)| pid);
+    let recipient_indices: Vec<usize> = recipients.into_iter().map(|(_, pi)| pi).collect();
+
+    const CAP_CENTS: i64 = 50_000;
+    let mut eligible_count: i64 = 0;
+    for &pi in &recipient_indices {
+        if let Some(p) = world.people.get(pi) {
+            if p.alive {
+                let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+                if cur_cents < CAP_CENTS {
+                    eligible_count += 1;
+                }
+            }
+        }
+    }
+    if eligible_count == 0 {
+        return 0.0;
+    }
+
+    let equal_share = remaining_cents / eligible_count;
+    let mut absorbed_cents: i64 = 0;
+
+    if equal_share > 0 {
+        for &pi in &recipient_indices {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = world.people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = equal_share.min(remaining_cents).min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    if remaining_cents > 0 {
+        for &pi in &recipient_indices {
+            if remaining_cents <= 0 {
+                break;
+            }
+            let Some(p) = world.people.get_mut(pi) else {
+                continue;
+            };
+            if !p.alive {
+                continue;
+            }
+            let cur_cents = (p.coin_savings.max(0.0) * 100.0).round() as i64;
+            let room_cents = (CAP_CENTS - cur_cents).max(0);
+            if room_cents == 0 {
+                continue;
+            }
+            let pay = remaining_cents.min(room_cents);
+            if pay > 0 {
+                p.coin_savings = round2(((cur_cents + pay) as f64) / 100.0);
+                remaining_cents -= pay;
+                absorbed_cents += pay;
+            }
+        }
+    }
+
+    round2((absorbed_cents as f64) / 100.0)
+}
+
 fn compute_fx(curr: &CurrencyState) -> f64 {
-    ((curr.salvage_reserves / (curr.money_supply / 20.0).max(1.0)) * curr.purity).clamp(0.15, 2.0)
+    ((curr.salvage_reserves / (curr.money_supply / 20.0).max(1.0)) * curr.purity).clamp(0.10, 2.0)
 }
 
 fn ensure_currency(world: &mut WorldState, actor_id: ActorId) -> &mut CurrencyState {
@@ -97,7 +215,7 @@ fn execute_default(
     let (new_fx, new_purity) = {
         let curr = ensure_currency(world, actor_id);
         curr.credit_frozen_until = frozen_until;
-        curr.fx_vs_salvage = (curr.fx_vs_salvage * 0.55).max(0.15);
+        curr.fx_vs_salvage = (curr.fx_vs_salvage * 0.55).max(0.10);
         curr.purity = (curr.purity * 0.80).max(0.25);
         (curr.fx_vs_salvage, curr.purity)
     };
@@ -270,6 +388,8 @@ impl SimModule for EconomyV1 {
                     let mint = (curr.money_supply * rate * 0.6).max(50.0);
                     curr.treasury_coin += mint;
                     curr.money_supply += mint;
+                    curr.salvage_reserves =
+                        round2((curr.salvage_reserves * (1.0 - rate * 0.35)).max(5.0));
                     curr.debase_count += 1;
                     curr.fx_vs_salvage = compute_fx(curr);
                     (
@@ -542,6 +662,7 @@ impl SimModule for EconomyV1 {
         }
 
         // A. Local Clearing Market per Primary Settlement
+        let closed_economy_v2 = !ctx.world.region_inventories.is_empty();
         let rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
         let mut actor_tax_income: BTreeMap<ActorId, f64> = BTreeMap::new();
         let mut actor_inflations: BTreeMap<ActorId, Vec<f64>> = BTreeMap::new();
@@ -597,17 +718,38 @@ impl SimModule for EconomyV1 {
                 .map(|c| c.fx_vs_salvage)
                 .unwrap_or(1.0);
 
-            // Apply active site subsidies (deducting coin from controller treasury if available)
+            // Apply active site subsidies (deducting coin from controller treasury if available;
+            // strictly recycled into local citizens' coin_savings in closed-loop v2 mode)
             let mut sub_discount: BTreeMap<ResourceKind, f64> = BTreeMap::new();
             for res in ResourceKind::ALL {
                 let sub_amt = ctx.world.site_subsidies.get(&(sid, res)).copied().unwrap_or(0.0);
                 if sub_amt > 0.0 {
                     let per_tick_cost = sub_amt * 0.10;
                     let paid = if let Some(aid) = controller {
-                        if let Some(curr) = ctx.world.currencies.get_mut(&aid) {
-                            let spend = per_tick_cost.min(curr.treasury_coin).max(0.0);
-                            curr.treasury_coin -= spend;
-                            spend
+                        let avail = ctx
+                            .world
+                            .currencies
+                            .get(&aid)
+                            .map(|c| c.treasury_coin.max(0.0))
+                            .unwrap_or(0.0);
+                        let spend = per_tick_cost.min(avail).max(0.0);
+                        if spend > 0.0 {
+                            if closed_economy_v2 {
+                                let absorbed =
+                                    distribute_coin_to_local_citizens(ctx.world, rid, aid, spend);
+                                if absorbed > 0.0 {
+                                    if let Some(curr) = ctx.world.currencies.get_mut(&aid) {
+                                        curr.treasury_coin =
+                                            round2((curr.treasury_coin - absorbed).max(0.0));
+                                    }
+                                }
+                                absorbed
+                            } else if let Some(curr) = ctx.world.currencies.get_mut(&aid) {
+                                curr.treasury_coin -= spend;
+                                spend
+                            } else {
+                                0.0
+                            }
                         } else {
                             0.0
                         }
@@ -649,83 +791,263 @@ impl SimModule for EconomyV1 {
             let has_black_market_guild =
                 region_has_sect_tenet(ctx.world, rid, SectTenet::BlackMarketGuild, 30);
 
-            if let Some(cohorts) = ctx.world.pops.get_mut(&sid) {
-                for cohort in cohorts.iter_mut() {
-                    let headcount = (cohort.size.max(0) as f64) / 100.0;
-                    if headcount <= 0.0 {
-                        continue;
+            if closed_economy_v2 {
+                // Closed-loop v2 bridge: do NOT pay legacy v1 cohort thin-air wages or collect
+                // thin-air v1 taxes; project cohort wealth & need satisfaction from living v2
+                // citizens (`world.people`) and real physical warehouse stocks.
+                let mut alive_cnt = 0u32;
+                let mut sum_savings = 0.0f64;
+                let mut sum_hunger = 0.0f64;
+                let mut sum_mood = 0.0f64;
+                for p in &ctx.world.people {
+                    if p.alive && p.region_id == rid {
+                        alive_cnt += 1;
+                        sum_savings += p.coin_savings.max(0.0);
+                        sum_hunger += p.hunger as f64;
+                        sum_mood += p.mood as f64;
                     }
-                    let prod = profession_productivity(cohort.profession);
-                    let gross_wage =
-                        prod * 3.2 * yield_ratio.clamp(0.4, 1.3) / fx.max(0.35);
-                    let net_wage = gross_wage * (1.0 - region_tax);
-                    site_tax_coin += (gross_wage * region_tax) * headcount * 0.45;
-
-                    cohort.wealth += net_wage;
-                    if refuses_canal_tax
-                        && ctx
-                            .world
-                            .sects
-                            .get(&cohort.creed)
-                            .map(|s| s.tenets.contains(&SectTenet::RefusesCanalTax))
-                            .unwrap_or(false)
-                    {
-                        cohort.wealth += 0.4;
-                    }
-                    if has_black_market_guild {
-                        cohort.wealth += 0.25;
-                    }
-
-                    // Priority spending: Survival -> Everyday -> Status
-                    let spend_surv = cohort.wealth.min(surv_cost);
-                    cohort.wealth -= spend_surv;
-                    let raw_surv = (spend_surv / surv_cost).clamp(0.05, 1.0) * physical_surv_cap;
-
-                    let spend_ev = (cohort.wealth * 0.55).min(ev_cost);
-                    cohort.wealth -= spend_ev;
-                    let raw_ev = (spend_ev / ev_cost).clamp(0.05, 1.0);
-
-                    let spend_st = (cohort.wealth * 0.35).min(st_cost);
-                    cohort.wealth -= spend_st;
-                    let raw_st = (spend_st / st_cost).clamp(0.05, 1.0);
-
-                    cohort.wealth = cohort.wealth.clamp(0.0, 250.0);
-                    cohort.need_survival =
-                        (cohort.need_survival * 0.85 + raw_surv * 0.15).clamp(0.05, 1.0);
-                    cohort.need_everyday =
-                        (cohort.need_everyday * 0.85 + raw_ev * 0.15).clamp(0.05, 1.0);
-                    cohort.need_status =
-                        (cohort.need_status * 0.85 + raw_st * 0.15).clamp(0.05, 1.0);
-
-                    // Aggregate resource demand scaled so equilibrium stock ~200 yields demand/supply ~ 1.0
-                    demand_food += headcount * 0.40;
-                    demand_water += headcount * 0.38;
-                    demand_salvage += headcount * 0.26;
-                    demand_spores += headcount * 0.18;
                 }
-            }
-
-            if let Some(aid) = controller {
-                let mut effective_tax = if ctx.world.seized_customs.contains_key(&rid) {
-                    site_tax_coin * 0.60
+                let (avg_savings, satiety, mood_norm) = if alive_cnt > 0 {
+                    let n = alive_cnt as f64;
+                    (
+                        (sum_savings / n).clamp(0.0, 250.0),
+                        (1.0 - (sum_hunger / n) / 255.0).clamp(0.10, 1.0),
+                        (((sum_mood / n) + 100.0) / 200.0).clamp(0.05, 1.0),
+                    )
                 } else {
-                    site_tax_coin
+                    (12.0, 0.75, 0.55)
                 };
-                if refuses_canal_tax {
-                    effective_tax *= 0.80;
+                let v2_food_units = ctx
+                    .world
+                    .region_inventories
+                    .get(&rid)
+                    .map(|inv| {
+                        inv.get(CommodityKind::Bread)
+                            .saturating_add(inv.get(CommodityKind::Grain))
+                    })
+                    .unwrap_or(0);
+                let v2_food_cap = if v2_food_units > 0 {
+                    ((v2_food_units as f64) / 24.0).clamp(0.25, 1.0)
+                } else {
+                    physical_food_cap
+                };
+                let raw_surv = (satiety * 0.65 + v2_food_cap * 0.35).clamp(0.05, 1.0);
+                let raw_ev = ((avg_savings / 18.0).clamp(0.15, 1.0) * 0.60 + mood_norm * 0.40)
+                    .clamp(0.05, 1.0);
+                let raw_st = ((avg_savings / 35.0).clamp(0.10, 1.0) * 0.55 + mood_norm * 0.45)
+                    .clamp(0.05, 1.0);
+
+                if let Some(cohorts) = ctx.world.pops.get_mut(&sid) {
+                    for cohort in cohorts.iter_mut() {
+                        let headcount = (cohort.size.max(0) as f64) / 100.0;
+                        if headcount <= 0.0 {
+                            continue;
+                        }
+                        cohort.wealth =
+                            (cohort.wealth * 0.70 + avg_savings * 0.30).clamp(0.0, 250.0);
+                        cohort.need_survival =
+                            (cohort.need_survival * 0.85 + raw_surv * 0.15).clamp(0.05, 1.0);
+                        cohort.need_everyday =
+                            (cohort.need_everyday * 0.85 + raw_ev * 0.15).clamp(0.05, 1.0);
+                        cohort.need_status =
+                            (cohort.need_status * 0.85 + raw_st * 0.15).clamp(0.05, 1.0);
+                    }
                 }
-                *actor_tax_income.entry(aid).or_insert(0.0) += effective_tax;
+            } else {
+                if let Some(cohorts) = ctx.world.pops.get_mut(&sid) {
+                    for cohort in cohorts.iter_mut() {
+                        let headcount = (cohort.size.max(0) as f64) / 100.0;
+                        if headcount <= 0.0 {
+                            continue;
+                        }
+                        let prod = profession_productivity(cohort.profession);
+                        let gross_wage =
+                            prod * 3.2 * yield_ratio.clamp(0.4, 1.3) / fx.max(0.35);
+                        let net_wage = gross_wage * (1.0 - region_tax);
+                        site_tax_coin += (gross_wage * region_tax) * headcount * 0.45;
+
+                        cohort.wealth += net_wage;
+                        if refuses_canal_tax
+                            && ctx
+                                .world
+                                .sects
+                                .get(&cohort.creed)
+                                .map(|s| s.tenets.contains(&SectTenet::RefusesCanalTax))
+                                .unwrap_or(false)
+                        {
+                            cohort.wealth += 0.4;
+                        }
+                        if has_black_market_guild {
+                            cohort.wealth += 0.25;
+                        }
+
+                        // Priority spending: Survival -> Everyday -> Status
+                        let spend_surv = cohort.wealth.min(surv_cost);
+                        cohort.wealth -= spend_surv;
+                        let raw_surv =
+                            (spend_surv / surv_cost).clamp(0.05, 1.0) * physical_surv_cap;
+
+                        let spend_ev = (cohort.wealth * 0.55).min(ev_cost);
+                        cohort.wealth -= spend_ev;
+                        let raw_ev = (spend_ev / ev_cost).clamp(0.05, 1.0);
+
+                        let spend_st = (cohort.wealth * 0.35).min(st_cost);
+                        cohort.wealth -= spend_st;
+                        let raw_st = (spend_st / st_cost).clamp(0.05, 1.0);
+
+                        cohort.wealth = cohort.wealth.clamp(0.0, 250.0);
+                        cohort.need_survival =
+                            (cohort.need_survival * 0.85 + raw_surv * 0.15).clamp(0.05, 1.0);
+                        cohort.need_everyday =
+                            (cohort.need_everyday * 0.85 + raw_ev * 0.15).clamp(0.05, 1.0);
+                        cohort.need_status =
+                            (cohort.need_status * 0.85 + raw_st * 0.15).clamp(0.05, 1.0);
+
+                        // Aggregate resource demand scaled so equilibrium stock ~200 yields demand/supply ~ 1.0
+                        demand_food += headcount * 0.40;
+                        demand_water += headcount * 0.38;
+                        demand_salvage += headcount * 0.26;
+                        demand_spores += headcount * 0.18;
+                    }
+                }
+
+                if let Some(aid) = controller {
+                    let mut effective_tax = if ctx.world.seized_customs.contains_key(&rid) {
+                        site_tax_coin * 0.60
+                    } else {
+                        site_tax_coin
+                    };
+                    if refuses_canal_tax {
+                        effective_tax *= 0.80;
+                    }
+                    *actor_tax_income.entry(aid).or_insert(0.0) += effective_tax;
+                }
             }
 
-            let stocks = [
-                (ResourceKind::Food, food_stock, 45.0, demand_food),
-                (ResourceKind::Water, water_stock, 45.0, demand_water),
-                (ResourceKind::Salvage, salvage_stock, 20.0, demand_salvage),
-                (ResourceKind::Spores, spores_stock, 20.0, demand_spores),
-            ];
-            let fx_pressure = (1.0 / fx.max(0.25)).powf(0.35);
+            let v2_quotes_opt = if closed_economy_v2 {
+                ctx.world.commodity_markets.get(&rid).cloned()
+            } else {
+                None
+            };
 
-            let (new_food_price, inflation_ema) = {
+            let (new_food_price, inflation_ema) = if let Some(v2_quotes) = v2_quotes_opt {
+                // Project single v2 commodity price truth into SiteMarket so PeopleV1, PopsV1,
+                // and governor deception read the same market prices as trade_v2.
+                let spot_rel = |c: CommodityKind| -> f64 {
+                    v2_quotes
+                        .get(&c)
+                        .map(|q| q.spot_price / c.base_price())
+                        .unwrap_or(1.0)
+                };
+                let water_scarcity = if water_stock < 60 {
+                    1.0 + ((60.0 - water_stock as f64) / 60.0) * 0.55
+                } else {
+                    1.0
+                };
+                let food_target = base_resource_price(ResourceKind::Food)
+                    * (spot_rel(CommodityKind::Bread) * 0.65
+                        + spot_rel(CommodityKind::Grain) * 0.35)
+                    * (1.0 - sub_discount.get(&ResourceKind::Food).copied().unwrap_or(0.0));
+                let water_target = base_resource_price(ResourceKind::Water)
+                    * (spot_rel(CommodityKind::Timber) * 0.55
+                        + spot_rel(CommodityKind::Stone) * 0.45)
+                    * water_scarcity
+                    * (1.0 - sub_discount.get(&ResourceKind::Water).copied().unwrap_or(0.0));
+                let salvage_target = base_resource_price(ResourceKind::Salvage)
+                    * spot_rel(CommodityKind::SalvageAlloy)
+                    * (1.0 - sub_discount.get(&ResourceKind::Salvage).copied().unwrap_or(0.0));
+                let spores_target = base_resource_price(ResourceKind::Spores)
+                    * (spot_rel(CommodityKind::HerbalTonic) * 0.60
+                        + spot_rel(CommodityKind::Salt) * 0.40)
+                    * (1.0 - sub_discount.get(&ResourceKind::Spores).copied().unwrap_or(0.0));
+
+                let projected = [
+                    (
+                        ResourceKind::Food,
+                        food_target,
+                        v2_quotes
+                            .get(&CommodityKind::Bread)
+                            .map(|q| q.supply_per_cycle as f64)
+                            .unwrap_or(0.0)
+                            + v2_quotes
+                                .get(&CommodityKind::Grain)
+                                .map(|q| q.supply_per_cycle as f64)
+                                .unwrap_or(0.0),
+                        v2_quotes
+                            .get(&CommodityKind::Bread)
+                            .map(|q| q.demand_per_cycle as f64)
+                            .unwrap_or(0.0)
+                            + v2_quotes
+                                .get(&CommodityKind::Grain)
+                                .map(|q| q.demand_per_cycle as f64)
+                                .unwrap_or(0.0),
+                    ),
+                    (
+                        ResourceKind::Water,
+                        water_target,
+                        v2_quotes
+                            .get(&CommodityKind::Timber)
+                            .map(|q| q.supply_per_cycle as f64)
+                            .unwrap_or(0.0),
+                        v2_quotes
+                            .get(&CommodityKind::Timber)
+                            .map(|q| q.demand_per_cycle as f64)
+                            .unwrap_or(0.0),
+                    ),
+                    (
+                        ResourceKind::Salvage,
+                        salvage_target,
+                        v2_quotes
+                            .get(&CommodityKind::SalvageAlloy)
+                            .map(|q| q.supply_per_cycle as f64)
+                            .unwrap_or(0.0),
+                        v2_quotes
+                            .get(&CommodityKind::SalvageAlloy)
+                            .map(|q| q.demand_per_cycle as f64)
+                            .unwrap_or(0.0),
+                    ),
+                    (
+                        ResourceKind::Spores,
+                        spores_target,
+                        v2_quotes
+                            .get(&CommodityKind::HerbalTonic)
+                            .map(|q| q.supply_per_cycle as f64)
+                            .unwrap_or(0.0),
+                        v2_quotes
+                            .get(&CommodityKind::HerbalTonic)
+                            .map(|q| q.demand_per_cycle as f64)
+                            .unwrap_or(0.0),
+                    ),
+                ];
+
+                let mkt = ctx.world.markets.get_mut(&sid).unwrap();
+                for (res, target, sup, dem) in projected {
+                    let old_p = mkt
+                        .prices
+                        .get(&res)
+                        .copied()
+                        .unwrap_or_else(|| base_resource_price(res));
+                    let new_p = (old_p * 0.70 + target * 0.30).clamp(0.30, 14.0);
+                    mkt.prices.insert(res, new_p);
+                    mkt.last_supply.insert(res, sup);
+                    mkt.last_demand.insert(res, dem);
+                }
+
+                let fp = mkt.prices.get(&ResourceKind::Food).copied().unwrap_or(1.0);
+                let wp = mkt.prices.get(&ResourceKind::Water).copied().unwrap_or(1.0);
+                let basket_ratio = ((fp + wp) * 0.5) - 1.0;
+                mkt.inflation_ema =
+                    (mkt.inflation_ema * 0.85 + basket_ratio * 0.15).clamp(-0.6, 5.0);
+                (fp, mkt.inflation_ema)
+            } else {
+                let stocks = [
+                    (ResourceKind::Food, food_stock, 45.0, demand_food),
+                    (ResourceKind::Water, water_stock, 45.0, demand_water),
+                    (ResourceKind::Salvage, salvage_stock, 20.0, demand_salvage),
+                    (ResourceKind::Spores, spores_stock, 20.0, demand_spores),
+                ];
+                let fx_pressure = (1.0 / fx.max(0.25)).powf(0.35);
+
                 let mkt = ctx.world.markets.get_mut(&sid).unwrap();
                 for (res, stock, denom, dem) in stocks {
                     let supply = (stock as f64 / denom).max(1.0);
@@ -753,7 +1075,8 @@ impl SimModule for EconomyV1 {
                 let fp = mkt.prices.get(&ResourceKind::Food).copied().unwrap_or(1.0);
                 let wp = mkt.prices.get(&ResourceKind::Water).copied().unwrap_or(1.0);
                 let basket_ratio = ((fp + wp) * 0.5) - 1.0;
-                mkt.inflation_ema = (mkt.inflation_ema * 0.90 + basket_ratio * 0.10).clamp(-0.6, 5.0);
+                mkt.inflation_ema =
+                    (mkt.inflation_ema * 0.90 + basket_ratio * 0.10).clamp(-0.6, 5.0);
                 (fp, mkt.inflation_ema)
             };
 
@@ -854,7 +1177,6 @@ impl SimModule for EconomyV1 {
         }
 
         // B. Sovereign Currencies & Debt Service
-        let closed_economy_v2 = !ctx.world.region_inventories.is_empty();
         for &aid in &active_actors {
             let tax_inc = actor_tax_income.get(&aid).copied().unwrap_or(0.0);
             let cap_salvage = ctx
@@ -873,15 +1195,10 @@ impl SimModule for EconomyV1 {
 
             let curr = ensure_currency(ctx.world, aid);
             if closed_economy_v2 {
-                // v2.6 closed economy: household taxes are strictly conserved inside
-                // workplaces_v2 (no thin-air v1 tax_inc faucet or 50,000 cap), and
-                // trade_v2 owns fx_vs_salvage + monetary inflation_rate.
-                curr.salvage_reserves = curr.salvage_reserves.clamp(15.0, 5000.0);
-                if curr.credit_frozen_until > ctx.tick {
-                    let computed_fx = compute_fx(curr);
-                    curr.fx_vs_salvage = (curr.fx_vs_salvage * 0.92 + (computed_fx * 0.60) * 0.08)
-                        .clamp(0.15, 2.50);
-                }
+                // Closed-loop v2 economy: household taxes are strictly conserved inside
+                // workplaces_v2 (no thin-air v1 tax_inc faucet), and trade_v2 owns
+                // fx_vs_salvage + CPI/monetary inflation_rate 100%.
+                curr.salvage_reserves = curr.salvage_reserves.clamp(5.0, 25_000.0);
             } else {
                 curr.treasury_coin = (curr.treasury_coin + tax_inc).min(50_000.0);
                 let target_reserves = (cap_salvage * 1.8).clamp(30.0, 500.0);
@@ -952,8 +1269,25 @@ impl SimModule for EconomyV1 {
                         a.name.clone(),
                     )
                 };
-                let upkeep = (strength as f64) * 0.12;
-                let (paid, fx_vs_salvage) = {
+                let upkeep = round2((strength as f64) * 0.12);
+                let (paid, fx_vs_salvage) = if closed_economy_v2 {
+                    let (treas_before, fx_cur) = {
+                        let curr = ensure_currency(ctx.world, owner);
+                        (curr.treasury_coin.max(0.0), curr.fx_vs_salvage)
+                    };
+                    let can_afford = treas_before >= upkeep;
+                    let pay_target = if can_afford { upkeep } else { treas_before };
+                    if pay_target > 0.0 {
+                        let absorbed =
+                            distribute_coin_to_local_citizens(ctx.world, rid, owner, pay_target);
+                        if absorbed > 0.0 {
+                            let curr = ensure_currency(ctx.world, owner);
+                            curr.treasury_coin =
+                                round2((curr.treasury_coin - absorbed).max(0.0));
+                        }
+                    }
+                    (can_afford, fx_cur)
+                } else {
                     let curr = ensure_currency(ctx.world, owner);
                     if curr.treasury_coin >= upkeep {
                         curr.treasury_coin -= upkeep;
@@ -1017,8 +1351,8 @@ impl SimModule for EconomyV1 {
             }
         }
 
-        // C. Autonomous NPC Merchant Arbitrage (every 12 ticks)
-        if ctx.tick % 12 == 0 {
+        // C. Autonomous NPC Merchant Arbitrage (legacy v1 only; disabled in closed-loop v2 where trade_v2 owns convoys)
+        if !closed_economy_v2 && ctx.tick % 12 == 0 {
             let mut active_caravans = ctx
                 .world
                 .graph

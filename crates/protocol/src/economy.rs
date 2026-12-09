@@ -106,8 +106,8 @@ pub struct CurrencyState {
     pub salvage_reserves: f64,
     pub money_supply: f64,
     pub purity: f64,          // 1.0 pure -> 0.25 heavily debased
-    pub fx_vs_salvage: f64,   // 1.0 parity; drops on debasement or default
-    pub inflation_rate: f64,  // trailing seasonal inflation ratio
+    pub fx_vs_salvage: f64,   // 1.0 parity (0.10..=3.50); moves with backing, BoP, debasement, or default
+    pub inflation_rate: f64,  // trailing CPI basket + circulating liquidity inflation ratio
     pub debase_count: u32,
     pub credit_frozen_until: u64,
 }

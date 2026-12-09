@@ -374,6 +374,22 @@ impl ServerRuntime {
             self.wake_channels.insert(aid, tx);
         }
 
+        // Refund seasonal decree budget for any rejected orders emitted on this tick
+        // so failed experiments/prototypes never burn scarce seasonal decrees.
+        let rejected_actors: Vec<ActorId> = self
+            .engine
+            .bus
+            .current_tick_events
+            .iter()
+            .filter(|e| e.kind == EventKind::OrderRejected)
+            .map(|e| e.primary_entity)
+            .collect();
+        for aid in rejected_actors {
+            if let Some(tracker) = self.wake_trackers.get_mut(&aid) {
+                tracker.decrees_used_season = tracker.decrees_used_season.saturating_sub(1);
+            }
+        }
+
         // Persist newly emitted events & periodic snapshot
         let new_events: Vec<WorldEvent> = self
             .engine
@@ -431,6 +447,10 @@ impl ServerRuntime {
         // Evaluate budgeted Wake-Up Scheduler for each active actor
         let now = Instant::now();
         let hour_ago = now.checked_sub(Duration::from_secs(3600));
+        let base_hourly = self.wakeup_cfg.max_wakeups_per_hour;
+        let scaled_hourly_budget = (base_hourly.saturating_mul(10_000)
+            / (self.tick_ms.max(1_000) as usize))
+            .max(base_hourly);
         let actor_ids: Vec<ActorId> = self
             .engine
             .world
@@ -484,19 +504,43 @@ impl ServerRuntime {
             if reasons.is_empty() {
                 continue;
             }
+            // Never drop PeriodicSeason or CourierArrivedDiplomatic to hourly cap or min_gap_ticks
+            let has_protected_reason = reasons.iter().any(|r| {
+                matches!(
+                    r,
+                    WakeReason::PeriodicSeason | WakeReason::CourierArrivedDiplomatic(_)
+                )
+            });
             let within_gap = tick.saturating_sub(tracker.last_wake_tick) < self.wakeup_cfg.min_gap_ticks;
-            let over_hourly_budget = tracker.recent_wake_times.len() >= self.wakeup_cfg.max_wakeups_per_hour;
-            if within_gap || over_hourly_budget {
+            let over_hourly_budget = tracker.recent_wake_times.len() >= scaled_hourly_budget;
+            if !has_protected_reason && (within_gap || over_hourly_budget) {
                 continue;
             }
 
             tracker.last_wake_tick = tick;
             tracker.recent_wake_times.push_back(now);
-            let ticket = WakeTicket {
-                actor_id: aid,
-                tick,
-                season,
-                reasons,
+            let ticket = if let Some(mut existing) = tracker.pending_ticket.take() {
+                existing.tick = tick;
+                existing.season = season;
+                for r in reasons {
+                    if !existing.reasons.contains(&r) {
+                        existing.reasons.push(r);
+                    }
+                }
+                existing
+            } else {
+                let mut deduped = Vec::new();
+                for r in reasons {
+                    if !deduped.contains(&r) {
+                        deduped.push(r);
+                    }
+                }
+                WakeTicket {
+                    actor_id: aid,
+                    tick,
+                    season,
+                    reasons: deduped,
+                }
             };
             tracker.pending_ticket = Some(ticket.clone());
             if let Some(tx) = self.wake_channels.get(&aid) {
@@ -505,9 +549,17 @@ impl ServerRuntime {
         }
     }
 
+    pub fn decree_limit_for_actor(&self, actor_id: ActorId) -> u32 {
+        let own_regions = self.engine.world.graph.actor_regions(actor_id).len() as u32;
+        let scaled = 6u32
+            .saturating_add(2u32.saturating_mul(own_regions.saturating_sub(1)))
+            .min(18);
+        scaled.max(self.wakeup_cfg.decree_bandwidth_per_season)
+    }
+
     pub fn consume_decree_budget(&mut self, actor_id: ActorId) -> Result<(u32, u32), (u32, u32)> {
         let season_idx = self.engine.world.tick / 30;
-        let limit = self.wakeup_cfg.decree_bandwidth_per_season;
+        let limit = self.decree_limit_for_actor(actor_id);
         let tracker = self.wake_trackers.entry(actor_id).or_default();
         if tracker.last_season_index != season_idx {
             tracker.last_season_index = season_idx;

@@ -32,6 +32,64 @@ pub struct EcologyV1 {
     pub next_exp_id: u64,
 }
 
+impl EcologyV1 {
+    /// Lazily initialize ecological state for dynamically founded regions (deriving baseline
+    /// water_table, salinity, fertility, and spore_density from the settlement's worldmap tile).
+    fn ensure_region_initialized(&mut self, world: &WorldState, rid: RegionId) {
+        if self.regions.contains_key(&rid) || !world.graph.regions.contains_key(&rid) {
+            return;
+        }
+        let (water_table, salinity, fertility, spore_density) = if world.worldmap.is_initialized() {
+            if let Some(anc) = world.worldmap.settlement_anchor(rid) {
+                let tw = world.worldmap.get_water(anc.x, anc.y) as f64 / 255.0;
+                let ts = world.worldmap.get_salinity(anc.x, anc.y) as f64 / 255.0;
+                let tf = world.worldmap.get_fertility(anc.x, anc.y) as f64 / 255.0;
+                let sp = match anc.biome {
+                    BIOME_COASTAL_MARSH => 0.38,
+                    BIOME_ANCIENT_RUIN_FIELD => 0.30,
+                    BIOME_HARDWOOD_FOREST => 0.26,
+                    _ => 0.18,
+                };
+                (
+                    tw.clamp(0.25, 0.95),
+                    ts.clamp(0.05, 0.85),
+                    (0.45 + tf * 0.50).clamp(0.45, 0.95),
+                    sp,
+                )
+            } else {
+                Self::biome_tag_defaults(world.graph.regions[&rid].biome_tag.as_str())
+            }
+        } else {
+            Self::biome_tag_defaults(world.graph.regions[&rid].biome_tag.as_str())
+        };
+        let sal_pen = (salinity * world.physics.salinity_yield_penalty).min(0.80);
+        let water_fac = (water_table / 0.55).clamp(0.20, 1.15);
+        let last_yield_ratio = (fertility * water_fac * (1.0 - sal_pen)).clamp(0.20, 1.25);
+        self.regions.insert(
+            rid,
+            RegionEcoState {
+                water_table,
+                salinity,
+                fertility,
+                spore_density,
+                storm_ticks: 0,
+                sluice_stress: 0.20,
+                last_yield_ratio,
+            },
+        );
+    }
+
+    fn biome_tag_defaults(biome: &str) -> (f64, f64, f64, f64) {
+        match biome {
+            "alkali_steppe" => (0.48, 0.34, 0.68, 0.18),
+            "dried_sea" => (0.38, 0.42, 0.60, 0.12),
+            "spore_fen" => (0.68, 0.16, 0.78, 0.48),
+            "sluice_valley" => (0.64, 0.24, 0.80, 0.22),
+            _ => (0.44, 0.30, 0.70, 0.25),
+        }
+    }
+}
+
 impl SimModule for EcologyV1 {
     fn schema(&self) -> ModuleSchema {
         ModuleSchema {
@@ -196,6 +254,7 @@ impl SimModule for EcologyV1 {
                     .unwrap_or(2)
                     .clamp(1, 20);
                 let scale = (amount as f64 / 2.0).clamp(0.5, 3.0);
+                self.ensure_region_initialized(ctx.world, rid);
                 let Some(st) = self.regions.get_mut(&rid) else {
                     return Some(OrderOutcome::Rejected {
                         reason: format!("unknown region {rid}"),
@@ -253,6 +312,7 @@ impl SimModule for EcologyV1 {
         match action.action_name.as_str() {
             "apply_treatment" => {
                 let tag = action.arg_str(0, "tag").unwrap_or("").to_string();
+                self.ensure_region_initialized(ctx.world, action.target_entity);
                 if let Some(st) = self.regions.get_mut(&action.target_entity) {
                     apply_treatment_effect(st, &tag, &ctx.world.physics);
                     let has_salt_sinkhole = ctx
@@ -275,6 +335,7 @@ impl SimModule for EcologyV1 {
                 false
             }
             "repair_infra" => {
+                self.ensure_region_initialized(ctx.world, action.target_entity);
                 if let Some(st) = self.regions.get_mut(&action.target_entity) {
                     st.sluice_stress = (st.sluice_stress - 0.25).max(0.05);
                     if let Some(reg) = ctx.world.graph.regions.get(&action.target_entity) {
@@ -318,7 +379,17 @@ impl SimModule for EcologyV1 {
     fn tick(&mut self, ctx: &mut TickCtx) {
         let season = ctx.world.season();
         let physics = ctx.world.physics.clone();
-        let rids: Vec<RegionId> = self.regions.keys().copied().collect();
+        // Lazily initialize any dynamically founded regions missing from self.regions
+        let graph_rids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
+        for rid in &graph_rids {
+            self.ensure_region_initialized(ctx.world, *rid);
+        }
+        let rids: Vec<RegionId> = self
+            .regions
+            .keys()
+            .copied()
+            .filter(|rid| ctx.world.graph.regions.contains_key(rid))
+            .collect();
 
         // 1. Resolve matured empirical experiments
         let mut remaining = Vec::new();
@@ -529,6 +600,46 @@ impl SimModule for EcologyV1 {
 
             // Shared aquifer pull
             st.water_table = (st.water_table * 0.96 + basin_mean * 0.04).clamp(0.10, 0.95);
+
+            // Unified river hydrology coupling: persist upstream effluent & low-flow stress into RegionEcoState
+            if let Some(rm) = ctx.world.region_river_metrics.get(&rid) {
+                if rm.effluent > 0.22 {
+                    st.salinity = (st.salinity + rm.effluent * 0.004).min(0.95);
+                    st.fertility = (st.fertility - rm.effluent * 0.002).max(0.25);
+                }
+                if rm.water_flow < 0.72 {
+                    let deficit = 0.72 - rm.water_flow;
+                    st.water_table = (st.water_table - deficit * 0.006).max(0.12);
+                    st.salinity = (st.salinity + deficit * 0.003).min(0.95);
+                } else if rm.water_flow >= 0.85 {
+                    st.water_table = (st.water_table + 0.001).min(0.95);
+                }
+            }
+
+            // Unified Biosphere CA coupling: persist SaltReed soil reclamation and local salinity drift
+            if ctx.tick % 4 == 0 {
+                if let Some(bio) = ctx.world.biospheres.get(&rid) {
+                    if !bio.cells.is_empty() {
+                        let mut reed_cells = 0usize;
+                        let mut salt_sum = 0u64;
+                        for cell in &bio.cells {
+                            salt_sum += cell.salt as u64;
+                            if cell.organism == OrganismKind::SaltReed && cell.biomass >= 30 {
+                                reed_cells += 1;
+                            }
+                        }
+                        if reed_cells >= 8 {
+                            let reed_leach = ((reed_cells as f64) * 0.00045).min(0.014);
+                            st.salinity = (st.salinity - reed_leach).max(0.05);
+                            st.fertility = (st.fertility + reed_leach * 0.35).min(0.98);
+                        }
+                        let bio_sal =
+                            ((salt_sum as f64) / (bio.cells.len() as f64 * 255.0)).clamp(0.05, 0.90);
+                        st.salinity = (st.salinity * 0.985 + bio_sal * 0.015).clamp(0.05, 0.95);
+                    }
+                }
+            }
+
             if st.water_table < 0.30 {
                 st.salinity = (st.salinity + 0.0025).min(0.95);
                 if ctx.tick % 30 == 0 {
@@ -902,5 +1013,187 @@ fn push_site_biography(
     if site.biography.len() > 12 {
         let excess = site.biography.len() - 12;
         site.biography.drain(0..excess);
+    }
+}
+
+#[cfg(test)]
+mod pass3a_tests {
+    use super::*;
+    use crate::default_v1_modules;
+
+    #[test]
+    fn founded_city_gets_ecology_harvests_estates_and_stocks() {
+        let cfg = LegendsConfig {
+            region_count: 6,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("pass3a_founded_eco", 30301, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+
+        let actor_id = engine
+            .world
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .expect("expected active sovereign");
+        let cap_rid = engine.world.graph.actor_capital_region(actor_id).unwrap();
+        let settlers: Vec<u32> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == cap_rid)
+            .take(8)
+            .map(|p| p.id)
+            .collect();
+        assert!(settlers.len() >= 6);
+
+        let new_rid = sim_core::found_dynamic_settlement(
+            &mut engine.world,
+            actor_id,
+            "Frontier Oasis".to_string(),
+            128,
+            128,
+            PioneerKind::City,
+            settlers.clone(),
+            12,
+            8,
+            4,
+            16,
+        );
+
+        // 1. Verify 5 regional Estates were seeded
+        let estate_kinds: BTreeSet<EstateKind> = engine
+            .world
+            .graph
+            .estates
+            .values()
+            .filter(|e| e.region_id == new_rid)
+            .map(|e| e.estate_kind)
+            .collect();
+        assert_eq!(estate_kinds.len(), 5, "expected all 5 regional Estates on founded city");
+
+        // 2. Verify settlers received role-appropriate work coords (not all stuck at 16,16)
+        let moved_settlers: Vec<&Person> = engine
+            .world
+            .people
+            .iter()
+            .filter(|p| p.alive && p.region_id == new_rid)
+            .collect();
+        assert!(
+            moved_settlers
+                .iter()
+                .any(|p| p.work_x != 16 || p.work_y != 16),
+            "expected founded settlers to receive role-appropriate work coordinates"
+        );
+
+        // 3. Step 1 tick -> LogisticsV1 drains pending_stock_deltas & EcologyV1 lazily initializes
+        engine.step_n(1);
+        let food_after_1 = engine
+            .world
+            .truth
+            .get_measured(new_rid, "stocks.food")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let water_after_1 = engine
+            .world
+            .truth
+            .get_measured(new_rid, "stocks.water")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        assert!(food_after_1 > 0, "expected real LogisticsV1 food stock on Tick + 1");
+        assert!(water_after_1 > 0, "expected real LogisticsV1 water stock on Tick + 1");
+
+        // 4. Step through tick 10 -> EcologyV1 emits HarvestProduced/HarvestFailed for new_rid
+        engine.step_n(9);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                matches!(e.kind, EventKind::HarvestProduced | EventKind::HarvestFailed)
+                    && e.primary_entity == new_rid
+            }),
+            "expected EcologyV1 harvest event for dynamically founded settlement"
+        );
+    }
+
+    #[test]
+    fn river_effluent_and_salt_reeds_persist_in_ecology() {
+        let cfg = LegendsConfig {
+            region_count: 4,
+            actor_count: 2,
+            prehistory_years: 100,
+        };
+        let (w, b) = LegendsGenerator::generate("pass3a_eco_persist", 30302, &cfg);
+        let mut engine = SimEngine::new(w, b, default_v1_modules());
+        engine.step_n(1);
+
+        let rids: Vec<RegionId> = engine.world.graph.regions.keys().copied().collect();
+        let polluted_rid = rids[0];
+        let reed_rid = rids[1];
+
+        let sal_polluted_before = engine
+            .world
+            .truth
+            .get_hidden(polluted_rid, "eco.salinity")
+            .and_then(|v| v.as_f64())
+            .unwrap();
+        let sal_reed_before = engine
+            .world
+            .truth
+            .get_hidden(reed_rid, "eco.salinity")
+            .and_then(|v| v.as_f64())
+            .unwrap();
+
+        // Inject heavy river effluent on polluted_rid
+        engine.world.region_river_metrics.insert(
+            polluted_rid,
+            RegionRiverMetrics {
+                region_id: polluted_rid,
+                river_id: 1,
+                river_name: "West Silt River".into(),
+                river_pos_pct: 60,
+                water_flow: 0.55,
+                effluent: 1.5,
+                upstream_draw: 0.45,
+                pathogen_inflow: 0.0,
+            },
+        );
+
+        // Plant lush SaltReeds across reed_rid biosphere and keep it river-clean
+        if let Some(bio) = engine.world.biospheres.get_mut(&reed_rid) {
+            for cell in &mut bio.cells {
+                cell.organism = OrganismKind::SaltReed;
+                cell.biomass = 150;
+                cell.salt = 25;
+                cell.water = 160;
+            }
+        }
+        engine.world.region_river_metrics.remove(&reed_rid);
+
+        // Step 8 ticks (avoiding tick 24 river refresh)
+        engine.step_n(8);
+
+        let sal_polluted_after = engine
+            .world
+            .truth
+            .get_hidden(polluted_rid, "eco.salinity")
+            .and_then(|v| v.as_f64())
+            .unwrap();
+        let sal_reed_after = engine
+            .world
+            .truth
+            .get_hidden(reed_rid, "eco.salinity")
+            .and_then(|v| v.as_f64())
+            .unwrap();
+
+        assert!(
+            sal_polluted_after > sal_polluted_before,
+            "expected river effluent salinity increase to persist in EcologyV1 ({sal_polluted_before:.4} -> {sal_polluted_after:.4})"
+        );
+        assert!(
+            sal_reed_after < sal_reed_before,
+            "expected SaltReed reclamation to lower persistent EcologyV1 salinity ({sal_reed_before:.4} -> {sal_reed_after:.4})"
+        );
     }
 }

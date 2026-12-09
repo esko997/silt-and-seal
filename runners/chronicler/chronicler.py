@@ -321,33 +321,78 @@ def _select_spotlight_regions(
     to_tick: int,
     max_count: int = 2,
 ) -> list[dict[str, Any]]:
-    """Pick the 2 most interesting regions: outbreak/event/mood hotspot + contrasting/rotating town."""
+    """Pick the 2 most interesting regions weighted by Historic/Notable milestones + contrasting town."""
     if not regions:
         return []
 
-    event_hits: dict[int, int] = {}
+    milestone_kinds = {
+        "first_contact",
+        "border_dispute_opened",
+        "border_militia_mustered",
+        "border_claim_seized",
+        "claim_seized",
+        "seam_seized",
+        "city_founded",
+        "fob_founded",
+        "city_captured",
+        "chokepoint_skirmish",
+        "workplace_strike",
+        "credit_defaulted",
+        "credit_default",
+        "credit_extended",
+        "pioneer_intercepted",
+        "blueprint_licensed",
+        "master_brain_drain",
+    }
+    milestone_event_kinds = {
+        "region_captured",
+        "battle_resolved",
+        "coup_launched",
+        "sect_founded",
+        "world_scar_formed",
+        "debt_defaulted",
+        "army_mutinied",
+    }
+
+    event_score: dict[int, int] = {}
     for ev in window_events:
+        tier = str(ev.get("chronicle_tier") or "minor").lower()
+        base_w = 12 if tier == "historic" else (5 if tier == "notable" else 1)
+        p = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+        pkind = str(p.get("kind") or "").lower()
+        ekind = str(ev.get("kind") or "").lower()
+        is_milestone = (
+            pkind in milestone_kinds
+            or ekind in milestone_event_kinds
+            or p.get("blueprint_id") is not None
+        )
+        weight = base_w + (8 if (is_milestone and tier == "historic") else (4 if is_milestone else 0))
+
+        hit_rids: set[int] = set()
         pe = ev.get("primary_entity")
         if isinstance(pe, int):
-            event_hits[pe] = event_hits.get(pe, 0) + 1
-        p = ev.get("payload") or {}
-        if isinstance(p, dict):
-            for k in ("region", "region_id"):
-                rv = p.get(k)
-                if isinstance(rv, int):
-                    event_hits[rv] = event_hits.get(rv, 0) + 1
+            hit_rids.add(pe)
+        for sec in (ev.get("secondary_entities") or []):
+            if isinstance(sec, int):
+                hit_rids.add(sec)
+        for k in ("region", "region_id", "origin_region_id", "discovered_region_id"):
+            rv = p.get(k)
+            if isinstance(rv, int):
+                hit_rids.add(rv)
+        for rid in hit_rids:
+            event_score[rid] = event_score.get(rid, 0) + weight
 
     chosen: list[dict[str, Any]] = []
     chosen_ids: set[int] = set()
 
-    # 1. Primary spotlight: highest active sick_count, else highest event activity, else most extreme mood
+    # 1. Primary spotlight: highest weighted Historic/Notable milestone activity, then bounded sickness/mood
     def primary_key(r: dict[str, Any]) -> tuple[int, int, float, int]:
         rid = int(r.get("id", 0))
         ls = r.get("living_summary") or {}
-        sick = int(ls.get("sick_count") or 0)
-        hits = event_hits.get(rid, 0)
+        score = event_score.get(rid, 0)
+        sick = min(int(ls.get("sick_count") or 0), 4)
         mood = float(ls.get("avg_mood") or 0.0)
-        return (sick, hits, abs(mood), -rid)
+        return (score, sick, abs(mood), -rid)
 
     by_primary = sorted(regions, key=primary_key, reverse=True)
     if by_primary:
@@ -459,13 +504,15 @@ def fetch_window_dossier(
         couriers = world.get("couriers") or []
 
     prev_dispatches = world.get("chronicle_dispatches") or []
-    if not prev_dispatches:
+    if len(prev_dispatches) < 6:
         try:
-            disp_resp = api_request(f"{base}/v1/spectator/chronicles?limit=5", token=gm_token)
+            disp_resp = api_request(f"{base}/v1/spectator/chronicles?limit=8", token=gm_token)
             if isinstance(disp_resp, dict):
-                prev_dispatches = disp_resp.get("dispatches") or []
+                fetched = disp_resp.get("dispatches") or []
+                if len(fetched) > len(prev_dispatches):
+                    prev_dispatches = fetched
         except Exception:
-            prev_dispatches = []
+            pass
 
     actors = world.get("actors") or []
     regions = world.get("regions") or []
@@ -500,13 +547,13 @@ def fetch_window_dossier(
     reg_pairs = [f"e{r['id']}={r.get('name', '?')}" for r in regions]
     lines.append(", ".join(reg_pairs) if reg_pairs else "(none)")
 
-    # Previous 2 dispatch headlines so the Chronicler avoids repetition
+    # Previous 6 dispatch headlines so the Chronicler avoids repetition loops
     if prev_dispatches:
         sorted_prev = sorted(
             [d for d in prev_dispatches if isinstance(d, dict)],
             key=lambda d: (int(d.get("to_tick") or 0), int(d.get("id") or 0)),
             reverse=True,
-        )[:2]
+        )[:6]
         if sorted_prev:
             lines.append("")
             lines.append("PREVIOUS DISPATCH HEADLINES (DO NOT REPEAT OR PARAPHRASE THESE ANGLES):")
@@ -987,7 +1034,18 @@ def fetch_window_dossier(
 
     lines.append("")
     lines.append(f"NARRATED EVENTS IN TICKS {from_tick}..{to_tick} ({len(window_events)} total):")
-    for ev in window_events[-35:]:
+    tier_rank = {"historic": 3, "notable": 2, "minor": 1, "silent": 0}
+    prioritized_events = sorted(
+        window_events,
+        key=lambda ev: (
+            tier_rank.get(str(ev.get("chronicle_tier") or "minor").lower(), 1),
+            int(ev.get("tick") or 0),
+            int(ev.get("seq") or 0),
+        ),
+        reverse=True,
+    )[:35]
+    prioritized_events.sort(key=lambda ev: (int(ev.get("tick") or 0), int(ev.get("seq") or 0)))
+    for ev in prioritized_events:
         t = ev.get("tick", "?")
         tier = ev.get("chronicle_tier", "minor")
         narr = ev.get("narration") or f"{ev.get('kind', '?')} on e{ev.get('primary_entity', '?')}"

@@ -770,7 +770,15 @@ fn build_or_update_power_grid(
     added_watts: u32,
     dynamo_pos: (u16, u16),
 ) {
-    // Select up to 4 local workplaces sorted deterministically by Manhattan distance from dynamo
+    // Dynamically wire local workplaces up to (net_watts / 240).clamp(4, 16)
+    let existing_gen = world
+        .power_grids
+        .get(&rid)
+        .map(|g| g.generated_watts)
+        .unwrap_or(0);
+    let est_net = (existing_gen.saturating_add(added_watts) * 85) / 100;
+    let max_linked = ((est_net / 240).clamp(4, 16)) as usize;
+
     let mut local_wps: Vec<(u32, u32, u16, u16)> = world
         .workplaces
         .iter()
@@ -790,7 +798,7 @@ fn build_or_update_power_grid(
         })
         .collect();
     local_wps.sort();
-    local_wps.truncate(4);
+    local_wps.truncate(max_linked);
 
     let mut new_poles: Vec<(u16, u16)> = Vec::new();
     let mut new_links: Vec<(u16, u16, u16, u16)> = Vec::new();
@@ -872,17 +880,42 @@ fn inscribe_blueprint_codex(
 ) -> Option<u32> {
     let entry_id = format!("codex_tech_{}", bp.code);
 
-    // Prefer an archive in this region, then any archive controlled by actor_id, then any archive
+    // Prefer an owned archive in this region, then any archive owned by actor_id;
+    // if all owned/local archives are full, auto-expand capacity_slots += 2 instead of
+    // ever leaking blueprint Codex-Chips into a foreign actor's archive.
     let own_sites: BTreeSet<SiteId> = actor_id
         .map(|aid| world.graph.actor_sites(aid).into_iter().collect())
         .unwrap_or_default();
+    let owns_archive = |a: &Archive| -> bool {
+        match actor_id {
+            Some(aid) => {
+                own_sites.contains(&a.site_id)
+                    || world.graph.region_controller.get(&a.region_id).copied().flatten()
+                        == Some(aid)
+            }
+            // For unowned frontier/independent regions, prefer local archive, else any unowned archive
+            // (never leaking an owned sovereign's blueprint into a rival sovereign's archive).
+            None => {
+                a.region_id == rid
+                    || world
+                        .graph
+                        .region_controller
+                        .get(&a.region_id)
+                        .copied()
+                        .flatten()
+                        .is_none()
+            }
+        }
+    };
 
+    let mut need_expand = false;
     let chosen_aid = world
         .graph
         .archives
         .values()
         .find(|a| {
             a.region_id == rid
+                && owns_archive(a)
                 && (a.entries.contains_key(&entry_id)
                     || a.entries.len() < a.capacity_slots as usize)
         })
@@ -893,22 +926,39 @@ fn inscribe_blueprint_codex(
                 .archives
                 .values()
                 .find(|a| {
-                    own_sites.contains(&a.site_id)
+                    owns_archive(a)
                         && (a.entries.contains_key(&entry_id)
                             || a.entries.len() < a.capacity_slots as usize)
                 })
                 .map(|a| a.id)
         })
         .or_else(|| {
+            // All owned/local archives are full: select local or owned archive and expand it
+            need_expand = true;
             world
                 .graph
                 .archives
                 .values()
-                .find(|a| {
-                    a.entries.contains_key(&entry_id)
-                        || a.entries.len() < a.capacity_slots as usize
-                })
+                .find(|a| a.region_id == rid && owns_archive(a))
+                .or_else(|| world.graph.archives.values().find(|a| owns_archive(a)))
                 .map(|a| a.id)
+        })
+        .or_else(|| {
+            // Independent/unowned town with no archive yet: erect a local town Codex Archive
+            // at the region's primary site so inventions are recorded without leaking to rivals.
+            let site_id = world.graph.region_primary_site(rid)?;
+            let new_aid = world.graph.alloc_id();
+            world.graph.archives.insert(
+                new_aid,
+                Archive {
+                    id: new_aid,
+                    site_id,
+                    region_id: rid,
+                    capacity_slots: 8,
+                    entries: BTreeMap::new(),
+                },
+            );
+            Some(new_aid)
         })?;
 
     let coupler_desc: Vec<String> = bp.couplers.iter().map(|c| c.label()).collect();
@@ -928,6 +978,12 @@ fn inscribe_blueprint_codex(
     );
 
     if let Some(arc) = world.graph.archives.get_mut(&chosen_aid) {
+        if need_expand
+            && !arc.entries.contains_key(&entry_id)
+            && arc.entries.len() >= arc.capacity_slots as usize
+        {
+            arc.capacity_slots = arc.capacity_slots.saturating_add(2);
+        }
         let mut entry = ArchiveEntry {
             entry_id: entry_id.clone(),
             kind: EntryKind::CodexChip,
@@ -986,6 +1042,7 @@ fn inscribe_licensed_blueprint_codex(
     let entry_id = format!("codex_tech_{}", bp.code);
     let own_sites: BTreeSet<SiteId> = world.graph.actor_sites(licensee).into_iter().collect();
 
+    let mut need_expand = false;
     let chosen_aid = world
         .graph
         .archives
@@ -1008,6 +1065,22 @@ fn inscribe_licensed_blueprint_codex(
                             || a.entries.len() < a.capacity_slots as usize)
                 })
                 .map(|a| a.id)
+        })
+        .or_else(|| {
+            need_expand = true;
+            world
+                .graph
+                .archives
+                .values()
+                .find(|a| a.region_id == dest_rid && own_sites.contains(&a.site_id))
+                .or_else(|| {
+                    world
+                        .graph
+                        .archives
+                        .values()
+                        .find(|a| own_sites.contains(&a.site_id))
+                })
+                .map(|a| a.id)
         })?;
 
     let coupler_desc: Vec<String> = bp.couplers.iter().map(|c| c.label()).collect();
@@ -1027,6 +1100,12 @@ fn inscribe_licensed_blueprint_codex(
     );
 
     if let Some(arc) = world.graph.archives.get_mut(&chosen_aid) {
+        if need_expand
+            && !arc.entries.contains_key(&entry_id)
+            && arc.entries.len() >= arc.capacity_slots as usize
+        {
+            arc.capacity_slots = arc.capacity_slots.saturating_add(2);
+        }
         let mut entry = ArchiveEntry {
             entry_id: entry_id.clone(),
             kind: EntryKind::CodexChip,
@@ -1560,6 +1639,13 @@ fn best_stocked(mats: &BTreeSet<MaterialKind>, order: &[MaterialKind]) -> Option
 
 fn structural_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
     match m {
+        MaterialKind::Fiber => &[
+            MaterialKind::Wood,
+            MaterialKind::Stone,
+            MaterialKind::Copper,
+            MaterialKind::Iron,
+            MaterialKind::SalvageAlloy,
+        ],
         MaterialKind::Wood => &[
             MaterialKind::Stone,
             MaterialKind::Copper,
@@ -1633,6 +1719,11 @@ fn ore_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
 
 fn preservation_upgrade_ladder(m: MaterialKind) -> &'static [MaterialKind] {
     match m {
+        MaterialKind::Fiber => &[
+            MaterialKind::Clay,
+            MaterialKind::Salt,
+            MaterialKind::SilicaGlass,
+        ],
         MaterialKind::Clay => &[MaterialKind::Salt, MaterialKind::SilicaGlass],
         MaterialKind::Salt => &[MaterialKind::SilicaGlass],
         _ => &[],
@@ -1826,13 +1917,15 @@ fn propose_local_candidate_graphs(
         }
     }
 
-    // 1e. Rolling Contact (Freight Carts) across stocked structural materials
+    // 1e. Rolling Contact (Freight Carts & Fiber Rope Hoists) across stocked structural materials
     if has_corridors
+        || has(MaterialKind::Fiber)
         || has(MaterialKind::Wood)
         || has(MaterialKind::Iron)
         || has(MaterialKind::SalvageAlloy)
     {
         for &rm in &[
+            MaterialKind::Fiber,
             MaterialKind::Wood,
             MaterialKind::Stone,
             MaterialKind::Copper,
@@ -1931,6 +2024,7 @@ fn propose_local_candidate_graphs(
         MaterialKind::Salt,
         MaterialKind::SilicaGlass,
         MaterialKind::Clay,
+        MaterialKind::Fiber,
     ] {
         if has(agent) {
             tier1_seeds.push(vec![Coupler::Preservation { agent }]);
@@ -2185,13 +2279,9 @@ fn propose_local_candidate_graphs(
             if !strictly_better {
                 continue;
             }
-            let extra_mastery = if mutated.len() >= 4 {
-                10
-            } else if mutated.len() == 3 {
-                4
-            } else {
-                0
-            };
+            let extra_mastery = (4u8)
+                .saturating_mul(mutated.len().saturating_sub(2) as u8)
+                .min(24);
             let dp = new_eval.power_watts.saturating_sub(old_eval.power_watts);
             let dg = new_eval.grid_watts.saturating_sub(old_eval.grid_watts);
             let de = (new_eval.efficiency_pct.saturating_sub(old_eval.efficiency_pct) as u32) * 60;
@@ -2218,9 +2308,9 @@ fn propose_local_candidate_graphs(
         }
     }
 
-    // --- TIER 3: Compound Multi-Coupler Synthesis (up to 4 couplers total) ---
+    // --- TIER 3: Compound Multi-Coupler Synthesis (up to 6 couplers total) ---
     for (bp, old_eval, _) in &known_evals {
-        if bp.couplers.len() >= 4 {
+        if bp.couplers.len() >= 6 {
             continue;
         }
         if blueprint_uses_water_torque(&bp.couplers) && !has_river {
@@ -2357,11 +2447,9 @@ fn propose_local_candidate_graphs(
             if !strictly_better {
                 continue;
             }
-            let extra_mastery = match compound.len() {
-                4 => 15,
-                3 => 8,
-                _ => 0,
-            };
+            let extra_mastery = (6u8)
+                .saturating_mul(compound.len().saturating_sub(2) as u8)
+                .min(36);
             let dp = new_eval.power_watts.saturating_sub(old_eval.power_watts);
             let dg = new_eval.grid_watts.saturating_sub(old_eval.grid_watts);
             let de = (new_eval.efficiency_pct.saturating_sub(old_eval.efficiency_pct) as u32) * 70;
@@ -2395,12 +2483,50 @@ fn propose_local_candidate_graphs(
 
 fn organic_invention_cooldown_ticks(total_blueprints: usize) -> u64 {
     if total_blueprints < 15 {
-        120
+        150
     } else if total_blueprints < 30 {
-        180
+        210
     } else {
-        270
+        300
     }
+}
+
+/// True when `actor_id` owns an archive containing a readable (`clarity >= 0.55`)
+/// `EntryKind::CodexChip` matching `codex_tech_{code}` or `stolen_codex_tech_{code}`.
+pub fn actor_holds_readable_blueprint_codex(
+    world: &WorldState,
+    actor_id: ActorId,
+    code: &str,
+) -> bool {
+    let direct_key = format!("codex_tech_{code}");
+    let stolen_key = format!("stolen_codex_tech_{code}");
+    world.graph.archives.values().any(|a| {
+        let owns = world
+            .graph
+            .site_controller
+            .get(&a.site_id)
+            .copied()
+            .flatten()
+            == Some(actor_id)
+            || world
+                .graph
+                .region_controller
+                .get(&a.region_id)
+                .copied()
+                .flatten()
+                == Some(actor_id);
+        if !owns {
+            return false;
+        }
+        [direct_key.as_str(), stolen_key.as_str()]
+            .iter()
+            .any(|key| {
+                a.entries
+                    .get(*key)
+                    .map(|e| e.kind == EntryKind::CodexChip && e.clarity >= 0.55)
+                    .unwrap_or(false)
+            })
+    })
 }
 
 /// Composable 6-Domain Physical Tech Substrate module:
@@ -2410,12 +2536,15 @@ fn organic_invention_cooldown_ticks(total_blueprints: usize) -> u64 {
 pub struct TechV2Module {
     #[serde(default)]
     pub last_organic_invention_tick: u64,
+    #[serde(default)]
+    pub last_organic_by_region: BTreeMap<RegionId, u64>,
 }
 
 impl TechV2Module {
     pub fn new() -> Self {
         Self {
             last_organic_invention_tick: 0,
+            last_organic_by_region: BTreeMap::new(),
         }
     }
 }
@@ -2554,22 +2683,17 @@ impl SimModule for TechV2Module {
         }
 
         // 2. Every 30 ticks (starting at tick 90): era-paced bottom-up evolutionary tinkering
-        //    Cooldown scales smoothly by global blueprint count (<15 -> 120t, <30 -> 180t, >=30 -> 270t)
-        //    with NO per-city cap, subject to real material stock, craft mastery, & monopoly friction.
+        //    Per-region cooldown scales smoothly by global blueprint count (<15 -> 150t, <30 -> 210t, >=30 -> 300t)
+        //    so multiple cities can diverge technologically without starving each other.
         if tick >= 90 && tick % 30 == 0 {
             let cooldown_ticks = organic_invention_cooldown_ticks(ctx.world.tech_blueprints.len());
-            let cooldown_clear = self.last_organic_invention_tick == 0
-                || tick.saturating_sub(self.last_organic_invention_tick) >= cooldown_ticks;
-            if !cooldown_clear {
-                return;
-            }
 
             let region_ids: Vec<RegionId> = ctx.world.graph.regions.keys().copied().collect();
             if region_ids.is_empty() {
                 return;
             }
 
-            let existing_codes: BTreeSet<String> = ctx
+            let mut existing_codes: BTreeSet<String> = ctx
                 .world
                 .tech_blueprints
                 .iter()
@@ -2577,8 +2701,13 @@ impl SimModule for TechV2Module {
                 .collect();
 
             let start = ((tick / 30) as usize) % region_ids.len();
+            let mut invented_this_tick: usize = 0;
             for offset in 0..region_ids.len() {
                 let rid = region_ids[(start + offset) % region_ids.len()];
+                let last_r = self.last_organic_by_region.get(&rid).copied().unwrap_or(0);
+                if last_r > 0 && tick.saturating_sub(last_r) < cooldown_ticks {
+                    continue;
+                }
                 let (inv_pid, inv_name) = pick_lead_artisan(ctx.world, rid);
                 if inv_pid.is_none() {
                     continue;
@@ -2633,7 +2762,7 @@ impl SimModule for TechV2Module {
                 }
 
                 if let Some((couplers, eval)) = chosen {
-                    install_blueprint_in_region(
+                    let bp = install_blueprint_in_region(
                         ctx.world,
                         ctx.bus,
                         tick,
@@ -2644,8 +2773,13 @@ impl SimModule for TechV2Module {
                         inv_pid,
                         &inv_name,
                     );
+                    existing_codes.insert(bp.code);
+                    self.last_organic_by_region.insert(rid, tick);
                     self.last_organic_invention_tick = tick;
-                    break;
+                    invented_this_tick += 1;
+                    if invented_this_tick >= 2 {
+                        break;
+                    }
                 }
             }
         }
@@ -2804,6 +2938,78 @@ impl SimModule for TechV2Module {
                         reason: "adopt_blueprint requires a valid target 'region'".into(),
                     });
                 };
+
+                let Some(bp_snapshot) = ctx
+                    .world
+                    .tech_blueprints
+                    .iter()
+                    .find(|b| b.id == bp_id)
+                    .cloned()
+                else {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!("blueprint #{bp_id} not found"),
+                    });
+                };
+
+                // 1. Knowledge / readable Codex-Chip gate
+                let is_inventor = bp_snapshot.origin_actor_id == Some(order.actor_id);
+                let knows_bp = is_inventor
+                    || bp_snapshot.known_by_actors.contains(&order.actor_id)
+                    || actor_holds_readable_blueprint_codex(
+                        ctx.world,
+                        order.actor_id,
+                        &bp_snapshot.code,
+                    );
+                if !knows_bp {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "actor {} does not know blueprint #{bp_id} or hold a readable Codex-Chip (clarity >= 0.55)",
+                            order.actor_id
+                        ),
+                    });
+                }
+
+                // 2. Target region control gate (never allow adopting into rival territory;
+                //    non-inventors must own the target region outright)
+                let region_owner = ctx
+                    .world
+                    .graph
+                    .region_controller
+                    .get(&rid)
+                    .copied()
+                    .flatten();
+                if let Some(owner) = region_owner {
+                    if owner != order.actor_id {
+                        return Some(OrderOutcome::Rejected {
+                            reason: format!(
+                                "actor {} does not control target region {rid}",
+                                order.actor_id
+                            ),
+                        });
+                    }
+                } else if !is_inventor {
+                    return Some(OrderOutcome::Rejected {
+                        reason: format!(
+                            "actor {} does not control target region {rid}",
+                            order.actor_id
+                        ),
+                    });
+                }
+
+                // 3. Real material & craft mastery prerequisites gate
+                let eval = evaluate_blueprint(&bp_snapshot.couplers);
+                if let Err(reason) = check_mastery_prerequisites(ctx.world, rid, &eval) {
+                    let origin_ok = is_inventor
+                        && check_mastery_prerequisites(
+                            ctx.world,
+                            bp_snapshot.origin_region_id,
+                            &eval,
+                        )
+                        .is_ok();
+                    if !origin_ok {
+                        return Some(OrderOutcome::Rejected { reason });
+                    }
+                }
 
                 let Some(bp) = adopt_blueprint_in_region(
                     ctx.world,
@@ -3171,12 +3377,12 @@ mod tests {
 
     #[test]
     fn era_scaled_organic_cooldown_paces_without_freezing() {
-        assert_eq!(organic_invention_cooldown_ticks(0), 120);
-        assert_eq!(organic_invention_cooldown_ticks(14), 120);
-        assert_eq!(organic_invention_cooldown_ticks(15), 180);
-        assert_eq!(organic_invention_cooldown_ticks(29), 180);
-        assert_eq!(organic_invention_cooldown_ticks(30), 270);
-        assert_eq!(organic_invention_cooldown_ticks(100), 270);
+        assert_eq!(organic_invention_cooldown_ticks(0), 150);
+        assert_eq!(organic_invention_cooldown_ticks(14), 150);
+        assert_eq!(organic_invention_cooldown_ticks(15), 210);
+        assert_eq!(organic_invention_cooldown_ticks(29), 210);
+        assert_eq!(organic_invention_cooldown_ticks(30), 300);
+        assert_eq!(organic_invention_cooldown_ticks(100), 300);
     }
 
     #[test]
@@ -3381,6 +3587,157 @@ mod tests {
             sawmill.active_tech_name.as_deref(),
             Some("Crude Oil-Fired Salvage Alloy Steam Bore Drill"),
             "weaker 1230W workplace should be upgraded first to evolved 6574W machinery"
+        );
+    }
+
+    #[test]
+    fn inscribe_codex_expands_own_archive_never_leaks_and_adopt_enforces_security() {
+        let cfg = LegendsConfig::default();
+        let (mut w, mut b) = LegendsGenerator::generate("tech_security_test", 94301, &cfg);
+
+        let sovereigns: Vec<ActorId> = w
+            .graph
+            .actors
+            .values()
+            .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .map(|a| a.id)
+            .collect();
+        assert!(sovereigns.len() >= 2);
+        let owner_a = sovereigns[0];
+        let rival_b = sovereigns[1];
+        let cap_a = w.graph.actor_capital_region(owner_a).unwrap();
+        let cap_b = w.graph.actor_capital_region(rival_b).unwrap();
+
+        // Fill all archives owned by owner_a to capacity to verify auto-expansion instead of rival leakage
+        let a_sites: BTreeSet<SiteId> = w.graph.actor_sites(owner_a).into_iter().collect();
+        for arc in w.graph.archives.values_mut() {
+            if a_sites.contains(&arc.site_id) {
+                arc.capacity_slots = arc.entries.len() as u16;
+            }
+        }
+
+        let couplers = parse_prototype_preset("steam_piston").unwrap();
+        let eval = evaluate_blueprint(&couplers);
+        let bp = install_blueprint_in_region(
+            &mut w,
+            &mut b,
+            10,
+            &eval,
+            &couplers,
+            cap_a,
+            Some(owner_a),
+            None,
+            "Master A",
+        );
+
+        let codex_key = format!("codex_tech_{}", bp.code);
+        let in_own = w.graph.archives.values().any(|a| {
+            a_sites.contains(&a.site_id) && a.entries.contains_key(&codex_key)
+        });
+        let leaked_to_rival = w.graph.archives.values().any(|a| {
+            !a_sites.contains(&a.site_id) && a.entries.contains_key(&codex_key)
+        });
+        assert!(in_own, "expected CodexChip inscribed into auto-expanded owner archive");
+        assert!(!leaked_to_rival, "blueprint CodexChip must NEVER leak into a foreign archive");
+
+        // Now test adopt_blueprint security via SimEngine
+        let mut engine = SimEngine::new(w, b, vec![Box::new(TechV2Module::new())]);
+        let mut adopt_params = BTreeMap::new();
+        adopt_params.insert("blueprint_id".into(), FieldValue::Int(bp.id as i64));
+        adopt_params.insert("region".into(), FieldValue::Entity(cap_b));
+
+        // 1. Rival without knowledge/CodexChip must be rejected
+        engine.submit_order(rival_b, "adopt_blueprint", adopt_params.clone());
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "adopt_blueprint"
+                    && e.primary_entity == rival_b
+            }),
+            "expected rival adopt_blueprint without knowledge/CodexChip to be rejected"
+        );
+
+        // 2. Owner attempting to adopt into rival's region must be rejected
+        engine.submit_order(owner_a, "adopt_blueprint", adopt_params.clone());
+        engine.step_n(1);
+        assert!(
+            engine.bus.history.iter().any(|e| {
+                e.kind == EventKind::OrderRejected
+                    && e.payload["verb"] == "adopt_blueprint"
+                    && e.primary_entity == owner_a
+            }),
+            "expected adopt_blueprint into rival-owned region to be rejected"
+        );
+
+        // 3. Rival with stolen CodexChip at clarity >= 0.55 + materials & mastery succeeds
+        let b_arc_id = engine
+            .world
+            .graph
+            .archives
+            .values()
+            .find(|a| a.region_id == cap_b)
+            .map(|a| a.id)
+            .expect("expected rival archive");
+        if let Some(arc) = engine.world.graph.archives.get_mut(&b_arc_id) {
+            arc.entries.insert(
+                format!("stolen_codex_tech_{}", bp.code),
+                ArchiveEntry {
+                    entry_id: format!("stolen_codex_tech_{}", bp.code),
+                    kind: EntryKind::CodexChip,
+                    tags: vec!["codex".into(), "tech".into()],
+                    title: format!("Stolen: {}", bp.name),
+                    body: "BLUEPRINT".into(),
+                    authored_tick: 10,
+                    last_recopied_tick: 10,
+                    clarity: 0.85,
+                    provenance: EntryProvenance::Authored,
+                    biography: Vec::new(),
+                },
+            );
+        }
+        {
+            let inv = engine.world.region_inventories.entry(cap_b).or_default();
+            inv.add(CommodityKind::IronIngot, 20);
+            inv.add(CommodityKind::Coal, 20);
+        }
+        let smelt_id = engine.world.skill_registry.register_or_get(
+            "metal_smelting",
+            "Metal Smelting",
+            "Smelter",
+            APT_STRENGTH,
+            SkillOrigin::BaseCraft,
+            0,
+        );
+        let kiln_id = engine.world.skill_registry.register_or_get(
+            "kiln_firing",
+            "Kiln Firing",
+            "Potter",
+            APT_DEXTERITY,
+            SkillOrigin::BaseCraft,
+            0,
+        );
+        if let Some(p) = engine
+            .world
+            .people
+            .iter_mut()
+            .find(|p| p.alive && p.region_id == cap_b)
+        {
+            p.set_skill_level(smelt_id, 60);
+            p.set_skill_level(kiln_id, 52);
+        }
+
+        engine.submit_order(rival_b, "adopt_blueprint", adopt_params);
+        engine.step_n(1);
+        assert!(
+            engine
+                .world
+                .tech_blueprints
+                .iter()
+                .find(|b| b.id == bp.id)
+                .map(|b| b.known_by_actors.contains(&rival_b))
+                .unwrap_or(false),
+            "expected rival with readable stolen CodexChip + materials + mastery to adopt blueprint"
         );
     }
 }
