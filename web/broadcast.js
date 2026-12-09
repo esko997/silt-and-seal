@@ -3186,7 +3186,13 @@ function apiHeaders() {
 async function apiGet(path) {
   const sep = path.includes("?") ? "&" : "?";
   const url = state.token ? `${path}${sep}token=${encodeURIComponent(state.token)}` : path;
-  const res = await fetch(url, { headers: apiHeaders() });
+  let res = await fetch(url, { headers: apiHeaders() });
+  if ((res.status === 401 || res.status === 403) && state.token) {
+    // Stale token from a previous world: clear cached token and fall back to public observatory mode
+    state.token = "";
+    localStorage.removeItem("silt_gm_token");
+    res = await fetch(path, { headers: apiHeaders() });
+  }
   if (res.status === 401 || res.status === 403) {
     $("auth-inline")?.classList.remove("hidden");
     throw new Error("auth_required");

@@ -252,7 +252,15 @@ function getApiHeaders() {
 }
 
 async function apiGet(path) {
-  const res = await fetch(path, { headers: getApiHeaders() });
+  let res = await fetch(path, { headers: getApiHeaders() });
+  if ((res.status === 401 || res.status === 403) && state.token) {
+    // Stale token from a previous world: clear it and retry cleanly in Public Observatory Mode
+    state.token = "";
+    localStorage.removeItem("silt_gm_token");
+    const inp = $("input-token");
+    if (inp) inp.value = "";
+    res = await fetch(path, { headers: getApiHeaders() });
+  }
   if (!res.ok) {
     let txt = "";
     try { txt = await res.text(); } catch {}
@@ -263,7 +271,14 @@ async function apiGet(path) {
 
 async function apiGetOptional(path) {
   try {
-    const res = await fetch(path, { headers: getApiHeaders() });
+    let res = await fetch(path, { headers: getApiHeaders() });
+    if ((res.status === 401 || res.status === 403) && state.token) {
+      state.token = "";
+      localStorage.removeItem("silt_gm_token");
+      const inp = $("input-token");
+      if (inp) inp.value = "";
+      res = await fetch(path, { headers: getApiHeaders() });
+    }
     if (!res.ok) return null;
     return await res.json();
   } catch {
