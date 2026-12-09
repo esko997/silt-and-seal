@@ -74,6 +74,13 @@
     <span id="dir-caption-text">Sweeping the Silt &amp; Seal basin…</span>
   </div>
 
+  <!-- Epistemic Fog Lens Banner (visible when viewing through a Sovereign's eyes) -->
+  <div id="epistemic-lens-banner" class="hidden" role="status" aria-live="polite">
+    <span class="lens-banner-dot"></span>
+    <span id="epistemic-lens-text">👁 THROUGH SOVEREIGN'S EYES · FOG OF WAR &amp; LEDGER LIES</span>
+    <button type="button" class="lens-exit-btn obs-hide" id="btn-epistemic-exit" title="Return to GOD-EYE view (E)">✕ GOD-EYE</button>
+  </div>
+
   <!-- Top-Right Minimal Broadcast Pill -->
   <header id="broadcast-pill">
     <span class="live-badge" id="live-badge">
@@ -83,6 +90,7 @@
     <span class="pill-sep obs-hide"></span>
     <button class="b-btn active obs-hide" id="btn-director" title="Toggle AI Camera Director (D)">🎬 DIRECTOR: AUTO</button>
     <button class="b-btn obs-hide" id="btn-mode" title="Cycle Broadcast Mode (M)">📐 MODE: AUTO</button>
+    <button class="b-btn obs-hide" id="btn-epistemic-lens" title="Cycle 3D Epistemic Fog Lens (E): GOD-EYE → Sovereign POV">👁 GOD-EYE</button>
     <button class="b-btn obs-hide" id="btn-minds" title="Toggle Live Model Thinking Stream (T)">🧠 MINDS</button>
     <button class="b-btn obs-hide" id="btn-audio" title="Toggle Procedural DMCA-Safe Audio (A)">🔇 AUDIO</button>
     <button class="b-btn obs-hide" id="btn-poll" title="Toggle Viewer Poll Bar (P)">🗳 POLL</button>
@@ -99,6 +107,9 @@
     <div class="breaking-content">
       <div class="breaking-kicker" id="breaking-kicker">BASIN FLASH BULLETIN</div>
       <div class="breaking-headline" id="breaking-headline">—</div>
+    </div>
+    <div class="breaking-actions obs-hide">
+      <button type="button" class="breaking-why-btn" id="btn-breaking-why" title="Trace causal provenance chain">↗ Why?</button>
     </div>
   </div>
 
@@ -224,6 +235,27 @@
       </div>
     </div>
   </footer>
+
+  <!-- Interactive Causal Provenance DAG Modal ("Trace Why ↗") -->
+  <div id="causal-modal" class="causal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="causal-modal-title">
+    <div class="causal-sheet">
+      <div class="causal-head">
+        <div class="causal-head-left">
+          <span class="causal-glyph">⛓</span>
+          <h2 id="causal-modal-title" class="causal-title">CAUSAL PROVENANCE DAG</h2>
+          <span class="causal-badge" id="causal-meta-badge">SEQ #—</span>
+        </div>
+        <button type="button" class="minds-ctrl-btn" id="btn-causal-close" title="Close (Esc)">✕ CLOSE</button>
+      </div>
+      <div class="causal-subbar" id="causal-subbar">Tracing upstream root causes and downstream consequences…</div>
+      <div class="causal-dag-viewport" id="causal-dag-viewport">
+        <div class="causal-dag-canvas" id="causal-dag-canvas">
+          <svg class="causal-svg-layer" id="causal-svg-layer" aria-hidden="true"></svg>
+          <div class="causal-columns" id="causal-columns"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <script type="module" src="./broadcast.js"></script>
 </body>

@@ -74,7 +74,8 @@ impl EventBus {
         self.deception_intents.clear();
     }
 
-    pub fn emit(
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit_with_causes(
         &mut self,
         tick: u64,
         source_module: impl Into<String>,
@@ -83,6 +84,7 @@ impl EventBus {
         secondary_entities: Vec<EntityId>,
         payload: serde_json::Value,
         chronicle_tier: ChronicleTier,
+        caused_by: Vec<u64>,
     ) -> u64 {
         self.next_seq += 1;
         let ev = WorldEvent {
@@ -94,10 +96,297 @@ impl EventBus {
             secondary_entities,
             payload,
             chronicle_tier,
+            caused_by,
         };
         self.current_tick_events.push(ev.clone());
         self.history.push(ev);
         self.next_seq
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn emit(
+        &mut self,
+        tick: u64,
+        source_module: impl Into<String>,
+        kind: EventKind,
+        primary_entity: EntityId,
+        secondary_entities: Vec<EntityId>,
+        payload: serde_json::Value,
+        chronicle_tier: ChronicleTier,
+    ) -> u64 {
+        let caused_by =
+            self.inferred_causal_parents(tick, kind, primary_entity, &secondary_entities);
+        self.emit_with_causes(
+            tick,
+            source_module,
+            kind,
+            primary_entity,
+            secondary_entities,
+            payload,
+            chronicle_tier,
+            caused_by,
+        )
+    }
+
+    fn inferred_causal_parents(
+        &self,
+        tick: u64,
+        kind: EventKind,
+        primary_entity: EntityId,
+        secondary_entities: &[EntityId],
+    ) -> Vec<u64> {
+        let mut causes = Vec::with_capacity(2);
+        let mut seen_kinds: [Option<EventKind>; 2] = [None, None];
+
+        for cand in self.history.iter().rev().take(120) {
+            if tick.saturating_sub(cand.tick) > 200 {
+                break;
+            }
+            if !Self::events_share_entity(
+                primary_entity,
+                secondary_entities,
+                cand.primary_entity,
+                &cand.secondary_entities,
+            ) {
+                continue;
+            }
+            if !Self::is_causal_parent_kind(kind, cand.kind) {
+                continue;
+            }
+            if seen_kinds.iter().any(|k| *k == Some(cand.kind)) {
+                continue;
+            }
+            seen_kinds[causes.len()] = Some(cand.kind);
+            causes.push(cand.seq);
+            if causes.len() >= 2 {
+                break;
+            }
+        }
+        causes
+    }
+
+    fn events_share_entity(
+        a_primary: EntityId,
+        a_secondary: &[EntityId],
+        b_primary: EntityId,
+        b_secondary: &[EntityId],
+    ) -> bool {
+        if a_primary == b_primary {
+            return true;
+        }
+        if b_secondary.contains(&a_primary) || a_secondary.contains(&b_primary) {
+            return true;
+        }
+        a_secondary.iter().any(|e| b_secondary.contains(e))
+    }
+
+    fn is_causal_parent_kind(effect: EventKind, cause: EventKind) -> bool {
+        match effect {
+            EventKind::ArmyMutinied
+            | EventKind::CoupLaunched
+            | EventKind::SovereignExiled
+            | EventKind::ActorAbdicated
+            | EventKind::ExileRevoltIncited
+            | EventKind::MercenaryDefected => matches!(
+                cause,
+                EventKind::ContradictionDetected
+                    | EventKind::AuditDiscrepancyFound
+                    | EventKind::SkimCommitted
+                    | EventKind::FailureHidden
+                    | EventKind::PriceSpike
+                    | EventKind::CurrencyDebased
+                    | EventKind::DebtDefaulted
+                    | EventKind::UnrestSpike
+                    | EventKind::OfficialPurged
+                    | EventKind::VendettaFormed
+                    | EventKind::BattleResolved
+                    | EventKind::RegionCaptured
+                    | EventKind::HarvestFailed
+                    | EventKind::GranaryLooted
+            ),
+            EventKind::UnrestSpike
+            | EventKind::HeresyEmerged
+            | EventKind::CreedSchism
+            | EventKind::SectFounded => matches!(
+                cause,
+                EventKind::HarvestFailed
+                    | EventKind::PriceSpike
+                    | EventKind::CurrencyDebased
+                    | EventKind::DebtDefaulted
+                    | EventKind::OutbreakDeclared
+                    | EventKind::ContagionSpread
+                    | EventKind::OfficialPurged
+                    | EventKind::SkimCommitted
+                    | EventKind::GranaryLooted
+                    | EventKind::RefugeeArrived
+                    | EventKind::CultProselytized
+                    | EventKind::WorldScarFormed
+            ),
+            EventKind::OfficialPurged | EventKind::VendettaFormed => matches!(
+                cause,
+                EventKind::AuditDiscrepancyFound
+                    | EventKind::ContradictionDetected
+                    | EventKind::SkimCommitted
+                    | EventKind::FailureHidden
+                    | EventKind::CoupLaunched
+                    | EventKind::OfficialPurged
+                    | EventKind::StashSeized
+                    | EventKind::IntelLeaked
+            ),
+            EventKind::OutbreakDeclared
+            | EventKind::ContagionSpread
+            | EventKind::PathogenEmerged => matches!(
+                cause,
+                EventKind::RefugeeArrived
+                    | EventKind::RefugeeWaveSpawned
+                    | EventKind::ContagionSpread
+                    | EventKind::PathogenEmerged
+                    | EventKind::OutbreakDeclared
+                    | EventKind::SporeCloudDrifted
+                    | EventKind::AquiferShifted
+                    | EventKind::StormFormed
+                    | EventKind::HarvestFailed
+            ),
+            EventKind::HealerTreatedOutbreak => matches!(
+                cause,
+                EventKind::OutbreakDeclared
+                    | EventKind::ContagionSpread
+                    | EventKind::PathogenEmerged
+            ),
+            EventKind::BattleResolved
+            | EventKind::RegionCaptured
+            | EventKind::ArmyMoved
+            | EventKind::CaravanRaided
+            | EventKind::GranaryLooted => matches!(
+                cause,
+                EventKind::ArmyMoved
+                    | EventKind::ArmyForaged
+                    | EventKind::BattleResolved
+                    | EventKind::RegionCaptured
+                    | EventKind::CoupLaunched
+                    | EventKind::ExileRevoltIncited
+                    | EventKind::MercenaryContracted
+                    | EventKind::UnrestSpike
+                    | EventKind::PriceSpike
+                    | EventKind::HarvestFailed
+                    | EventKind::OrderExecuted
+                    | EventKind::PolicyFired
+                    | EventKind::CitizenMilestone
+            ),
+            EventKind::ArchiveCaptured | EventKind::ArchiveBurned | EventKind::ArchiveStolen => {
+                matches!(
+                    cause,
+                    EventKind::RegionCaptured
+                        | EventKind::BattleResolved
+                        | EventKind::CoupLaunched
+                        | EventKind::UnrestSpike
+                        | EventKind::CourierIntercepted
+                )
+            }
+            EventKind::PriceSpike
+            | EventKind::DebtDefaulted
+            | EventKind::CurrencyDebased
+            | EventKind::CustomsSeized => matches!(
+                cause,
+                EventKind::CurrencyDebased
+                    | EventKind::DebtBorrowed
+                    | EventKind::DebtDefaulted
+                    | EventKind::HarvestFailed
+                    | EventKind::CaravanRaided
+                    | EventKind::OutbreakDeclared
+                    | EventKind::ContagionSpread
+                    | EventKind::RegionCaptured
+                    | EventKind::BattleResolved
+                    | EventKind::InfrastructureFailed
+                    | EventKind::StormFormed
+                    | EventKind::TariffEvaded
+                    | EventKind::OrderExecuted
+            ),
+            EventKind::MerchantArbitrageDispatched | EventKind::DebtBorrowed => matches!(
+                cause,
+                EventKind::PriceSpike
+                    | EventKind::HarvestFailed
+                    | EventKind::CurrencyDebased
+                    | EventKind::CaravanRaided
+            ),
+            EventKind::RefugeeWaveSpawned | EventKind::RefugeeArrived => matches!(
+                cause,
+                EventKind::RefugeeWaveSpawned
+                    | EventKind::PriceSpike
+                    | EventKind::HarvestFailed
+                    | EventKind::OutbreakDeclared
+                    | EventKind::ContagionSpread
+                    | EventKind::RegionCaptured
+                    | EventKind::BattleResolved
+                    | EventKind::StormFormed
+                    | EventKind::WorldScarFormed
+                    | EventKind::UnrestSpike
+                    | EventKind::AquiferShifted
+            ),
+            EventKind::HarvestFailed
+            | EventKind::InfrastructureFailed
+            | EventKind::WorldScarFormed => matches!(
+                cause,
+                EventKind::StormFormed
+                    | EventKind::AquiferShifted
+                    | EventKind::SporeCloudDrifted
+                    | EventKind::InfrastructureWorn
+                    | EventKind::InfrastructureFailed
+                    | EventKind::BattleResolved
+                    | EventKind::CoupLaunched
+                    | EventKind::ExperimentResolved
+                    | EventKind::ArchiveBurned
+            ),
+            EventKind::BuildingCompleted
+            | EventKind::CodexAdopted
+            | EventKind::ExperimentResolved => matches!(
+                cause,
+                EventKind::BuildingStarted
+                    | EventKind::CodexInscribed
+                    | EventKind::CitizenMilestone
+                    | EventKind::OrderExecuted
+                    | EventKind::PolicyFired
+                    | EventKind::HarvestProduced
+            ),
+            EventKind::TownFestivalHeld => matches!(
+                cause,
+                EventKind::CitizenMilestone
+                    | EventKind::HarvestProduced
+                    | EventKind::BuildingCompleted
+                    | EventKind::HealerTreatedOutbreak
+                    | EventKind::LegendsMilestone
+            ),
+            EventKind::CitizenMilestone => matches!(
+                cause,
+                EventKind::CitizenMilestone
+                    | EventKind::OrderExecuted
+                    | EventKind::PolicyFired
+                    | EventKind::HarvestProduced
+                    | EventKind::BattleResolved
+                    | EventKind::RegionCaptured
+                    | EventKind::BuildingCompleted
+                    | EventKind::OutbreakDeclared
+                    | EventKind::PriceSpike
+            ),
+            EventKind::AuditDiscrepancyFound
+            | EventKind::ContradictionDetected
+            | EventKind::StashSeized => matches!(
+                cause,
+                EventKind::SkimCommitted
+                    | EventKind::FailureHidden
+                    | EventKind::TariffEvaded
+                    | EventKind::CourierAltered
+                    | EventKind::CourierIntercepted
+                    | EventKind::AuditDispatched
+                    | EventKind::OrderRejected
+                    | EventKind::IntelLeaked
+            ),
+            EventKind::CourierAltered | EventKind::CourierDelivered => matches!(
+                cause,
+                EventKind::DispatchSent | EventKind::CourierIntercepted | EventKind::CourierAltered
+            ),
+            _ => false,
+        }
     }
 
     pub fn push_deception(&mut self, intent: DeceptionIntent) {

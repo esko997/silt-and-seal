@@ -697,6 +697,7 @@ body.obs-mode .obs-hide {
 #breaking-banner.visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
+  pointer-events: auto;
 }
 
 #breaking-banner.tone-tech {
@@ -1696,9 +1697,9 @@ body.obs-mode .obs-hide {
 
 .live-feed-item {
   display: flex;
-  align-items: flex-start;
-  gap: 6px;
-  padding: 5px 7px;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 6px 5px 7px;
   border-radius: 6px;
   background: rgba(15, 21, 32, 0.72);
   border: 1px solid rgba(255, 255, 255, 0.08);
@@ -1707,8 +1708,39 @@ body.obs-mode .obs-hide {
   font-size: 10.5px;
   line-height: 1.3;
   text-align: left;
-  cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.live-feed-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  cursor: pointer;
+}
+
+.live-feed-why-btn {
+  flex: 0 0 auto;
+  appearance: none;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(108, 250, 255, 0.1);
+  border: 1px solid rgba(108, 250, 255, 0.36);
+  color: #a5f3fc;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 9.2px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.live-feed-why-btn:hover {
+  background: rgba(108, 250, 255, 0.25);
+  border-color: rgba(108, 250, 255, 0.85);
+  color: #ffffff;
 }
 
 .live-feed-item:hover {
@@ -2099,6 +2131,470 @@ body.obs-mode .obs-hide {
   border-top: 1px solid rgba(255, 255, 255, 0.07);
 }
 
+/* -------------------------------------------------------------------------
+   Phase 2 (v2.9): 3D Epistemic Fog Lens + Ledger Lie Holograms + Causal DAG
+   ------------------------------------------------------------------------- */
+#btn-epistemic-lens.lens-active {
+  background: linear-gradient(135deg, rgba(180, 120, 48, 0.34), rgba(120, 62, 24, 0.42));
+  border-color: rgba(246, 213, 142, 0.88);
+  color: #fef3c7;
+  box-shadow: 0 0 14px rgba(224, 154, 62, 0.34);
+}
+
+#epistemic-lens-banner {
+  position: fixed;
+  top: 90px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 23;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  max-width: min(680px, calc(100vw - 680px));
+  padding: 5px 12px 5px 11px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(28, 20, 13, 0.94), rgba(19, 14, 10, 0.94));
+  border: 1.5px solid rgba(224, 154, 62, 0.76);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.68), 0 0 18px rgba(224, 154, 62, 0.22);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #fde68a;
+  text-transform: uppercase;
+  white-space: nowrap;
+  pointer-events: auto;
+}
+
+#epistemic-lens-banner.has-lies {
+  border-color: rgba(239, 68, 68, 0.85);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.72), 0 0 22px rgba(239, 68, 68, 0.28);
+}
+
+.lens-banner-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 10px #f59e0b;
+  flex-shrink: 0;
+  animation: pulseFast 1.3s ease-in-out infinite;
+}
+
+#epistemic-lens-banner.has-lies .lens-banner-dot {
+  background: #ef4444;
+  box-shadow: 0 0 10px #ef4444;
+}
+
+#epistemic-lens-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.lens-exit-btn {
+  appearance: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.09);
+  border: 1px solid rgba(246, 213, 142, 0.45);
+  color: #fef3c7;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.lens-exit-btn:hover {
+  background: rgba(239, 68, 68, 0.28);
+  border-color: rgba(248, 113, 113, 0.85);
+  color: #fff;
+}
+
+/* Dramatic Pulsing Crimson Ledger-Lie Floating Hologram above Deceived Towns */
+.map-deception-holo {
+  position: absolute;
+  transform: translate(-50%, calc(-100% - 34px));
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  background: linear-gradient(160deg, rgba(58, 10, 16, 0.94), rgba(24, 7, 11, 0.94));
+  border: 1.5px solid rgba(248, 113, 113, 0.95);
+  box-shadow: 0 0 22px rgba(239, 68, 68, 0.62), 0 6px 18px rgba(0, 0, 0, 0.72);
+  color: #fee2e2;
+  font-family: var(--font-mono);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 9;
+  animation: lieHoloPulse 1.45s ease-in-out infinite;
+}
+
+.map-deception-holo::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: -7px;
+  transform: translateX(-50%);
+  width: 0;
+  height: 0;
+  border-left: 6px solid transparent;
+  border-right: 6px solid transparent;
+  border-top: 7px solid rgba(248, 113, 113, 0.95);
+}
+
+.lie-holo-head {
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  color: #ff9999;
+  text-transform: uppercase;
+}
+
+.lie-holo-diff {
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.lie-holo-diff .val-believed {
+  color: #fde68a;
+  text-decoration: line-through;
+  text-decoration-color: rgba(248, 113, 113, 0.9);
+}
+
+.lie-holo-diff .val-truth {
+  color: #6cfaff;
+}
+
+.lie-holo-sub {
+  font-size: 9px;
+  color: #fca5a5;
+  opacity: 0.92;
+}
+
+@keyframes lieHoloPulse {
+  0%, 100% {
+    box-shadow: 0 0 18px rgba(239, 68, 68, 0.55), 0 6px 18px rgba(0, 0, 0, 0.72);
+    border-color: rgba(248, 113, 113, 0.95);
+  }
+  50% {
+    box-shadow: 0 0 30px rgba(239, 68, 68, 0.92), 0 6px 20px rgba(0, 0, 0, 0.78);
+    border-color: #ffffff;
+  }
+}
+
+/* Breaking News "Why?" Button */
+.breaking-actions {
+  display: flex;
+  align-items: center;
+  padding: 0 12px 0 4px;
+  flex-shrink: 0;
+}
+
+.breaking-why-btn {
+  appearance: none;
+  padding: 6px 11px;
+  border-radius: 5px;
+  background: rgba(108, 250, 255, 0.16);
+  border: 1px solid rgba(108, 250, 255, 0.65);
+  color: #cffafe;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, transform 0.12s ease, border-color 0.15s ease;
+}
+
+.breaking-why-btn:hover {
+  background: rgba(108, 250, 255, 0.32);
+  border-color: #ffffff;
+  color: #ffffff;
+  transform: translateY(-1px);
+}
+
+/* -------------------------------------------------------------------------
+   Interactive "Trace Why ↗" Causal Provenance DAG Modal (Dark Obsidian)
+   ------------------------------------------------------------------------- */
+.causal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(5, 7, 11, 0.82);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+}
+
+.causal-sheet {
+  width: min(1240px, 96vw);
+  max-height: 88vh;
+  display: flex;
+  flex-direction: column;
+  background: linear-gradient(165deg, rgba(11, 15, 23, 0.98) 0%, rgba(7, 10, 16, 0.98) 100%);
+  border: 1.5px solid rgba(108, 250, 255, 0.55);
+  border-radius: 10px;
+  box-shadow: 0 28px 80px rgba(0, 0, 0, 0.86), 0 0 42px rgba(56, 189, 248, 0.16);
+  overflow: hidden;
+  user-select: text;
+}
+
+.causal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 14px;
+  background: rgba(15, 22, 34, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.causal-head-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.causal-glyph {
+  color: var(--cyan);
+  font-size: 16px;
+}
+
+.causal-title {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #f8fafc;
+}
+
+.causal-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(108, 250, 255, 0.14);
+  border: 1px solid rgba(108, 250, 255, 0.45);
+  color: #a5f3fc;
+}
+
+.causal-badge.fallback {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.55);
+  color: #fde68a;
+}
+
+.causal-subbar {
+  padding: 7px 14px;
+  background: rgba(9, 13, 20, 0.92);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.07);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.causal-dag-viewport {
+  flex: 1 1 auto;
+  min-height: 280px;
+  overflow: auto;
+  padding: 18px 20px 22px;
+  background:
+    radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.05), transparent 50%),
+    radial-gradient(circle at 80% 80%, rgba(224, 154, 62, 0.05), transparent 50%),
+    #080c12;
+}
+
+.causal-dag-canvas {
+  position: relative;
+  min-width: 820px;
+  min-height: 240px;
+}
+
+.causal-svg-layer {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  z-index: 1;
+  overflow: visible;
+}
+
+.causal-columns {
+  position: relative;
+  z-index: 2;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(210px, 1fr));
+  gap: 34px;
+  align-items: start;
+}
+
+.causal-col {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.causal-col-head {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  padding: 5px 8px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.causal-col-head.role-root_cause { color: #fde68a; border-color: rgba(245, 158, 11, 0.42); background: rgba(245, 158, 11, 0.08); }
+.causal-col-head.role-ancestor   { color: #c4b5fd; border-color: rgba(167, 139, 250, 0.4); background: rgba(167, 139, 250, 0.08); }
+.causal-col-head.role-focus      { color: #6cfaff; border-color: rgba(108, 250, 255, 0.62); background: rgba(108, 250, 255, 0.11); }
+.causal-col-head.role-effect     { color: #86efac; border-color: rgba(77, 212, 155, 0.45); background: rgba(77, 212, 155, 0.08); }
+
+.causal-col-empty {
+  padding: 14px 10px;
+  border-radius: 7px;
+  border: 1px dashed rgba(255, 255, 255, 0.12);
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  text-align: center;
+}
+
+.causal-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 11px;
+  border-radius: 8px;
+  background: rgba(14, 20, 31, 0.95);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-left: 3px solid var(--brass);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.46);
+  transition: border-color 0.16s ease, transform 0.14s ease;
+}
+
+.causal-node-card:hover {
+  border-color: rgba(108, 250, 255, 0.72);
+  transform: translateY(-1px);
+}
+
+.causal-node-card.role-root_cause { border-left-color: #f59e0b; }
+.causal-node-card.role-ancestor   { border-left-color: #a78bfa; }
+.causal-node-card.role-focus {
+  border-color: rgba(108, 250, 255, 0.85);
+  border-left-color: #6cfaff;
+  background: linear-gradient(155deg, rgba(14, 30, 42, 0.96), rgba(11, 17, 27, 0.96));
+  box-shadow: 0 0 24px rgba(108, 250, 255, 0.2), 0 10px 26px rgba(0, 0, 0, 0.56);
+}
+.causal-node-card.role-effect     { border-left-color: #4dd49b; }
+
+.causal-node-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+}
+
+.causal-tick-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(245, 158, 11, 0.18);
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  color: #fde68a;
+  font-weight: 800;
+}
+
+.causal-kind-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(108, 250, 255, 0.12);
+  border: 1px solid rgba(108, 250, 255, 0.34);
+  color: #bae6fd;
+  font-weight: 700;
+  max-width: 155px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.causal-tier-pill {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.06);
+  color: #94a3b8;
+  font-weight: 700;
+  text-transform: uppercase;
+}
+.causal-tier-pill.historic { color: #fde68a; background: rgba(245, 158, 11, 0.2); }
+.causal-tier-pill.notable  { color: #a5f3fc; background: rgba(56, 189, 248, 0.16); }
+
+.causal-node-narration {
+  font-size: 11.5px;
+  line-height: 1.44;
+  color: #e6eef8;
+  word-break: break-word;
+}
+
+.causal-node-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 4px;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+}
+
+.causal-node-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.causal-focus-btn {
+  appearance: none;
+  padding: 2px 7px;
+  border-radius: 4px;
+  background: rgba(224, 154, 62, 0.18);
+  border: 1px solid rgba(246, 213, 142, 0.55);
+  color: #fef3c7;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.causal-focus-btn:hover {
+  background: rgba(224, 154, 62, 0.38);
+  border-color: #ffffff;
+  color: #ffffff;
+}
+
 /* Responsive adjustments for smaller viewports */
 @media (max-width: 1200px) {
   #hud-top-left { width: 264px; }
@@ -2106,4 +2602,5 @@ body.obs-mode .obs-hide {
   #pip-canvas { width: 166px; height: 166px; }
   #split-screen { min-width: 440px; width: calc(100vw - 220px); }
   #director-caption { display: none; }
+  #epistemic-lens-banner { top: 60px; max-width: calc(100vw - 32px); }
 }

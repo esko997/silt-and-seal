@@ -652,6 +652,27 @@
     </div>
   </div>
 
+  <!-- ======================== CAUSAL PROVENANCE DAG MODAL ("Trace Why ↗") ======================== -->
+  <div id="causal-modal" class="modal-backdrop causal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="causal-modal-title">
+    <div class="causal-modal-sheet">
+      <div class="causal-modal-head">
+        <div class="causal-head-left">
+          <span class="causal-glyph" aria-hidden="true">⛓</span>
+          <h2 id="causal-modal-title" class="causal-modal-title">CAUSAL PROVENANCE DAG</h2>
+          <span class="badge badge-cyan" id="causal-meta-badge">SEQ #—</span>
+        </div>
+        <button type="button" id="btn-causal-close" class="tbtn" title="Close Causal Provenance DAG [Esc]">✕ CLOSE</button>
+      </div>
+      <div class="causal-subbar" id="causal-subbar">Tracing upstream root causes and downstream effects…</div>
+      <div class="causal-dag-viewport" id="causal-dag-viewport">
+        <div class="causal-dag-canvas" id="causal-dag-canvas">
+          <svg class="causal-svg-layer" id="causal-svg-layer" aria-hidden="true"></svg>
+          <div class="causal-columns" id="causal-columns"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- ======================== TOAST ======================== -->
   <div class="gm-toast hidden" id="gm-toast" role="status"></div>
 

@@ -199,6 +199,501 @@ pub async fn get_epistemic_diff(
     Ok(Json(report))
 }
 
+#[derive(Deserialize)]
+pub struct CausalChainQuery {
+    pub seq: Option<u64>,
+    pub depth: Option<usize>,
+    pub token: Option<String>,
+}
+
+fn resolve_entity_region(w: &sim_core::WorldState, id: EntityId) -> Option<RegionId> {
+    if w.graph.regions.contains_key(&id) {
+        return Some(id);
+    }
+    if let Some(s) = w.graph.sites.get(&id) {
+        return Some(s.region_id);
+    }
+    if let Some(arc) = w.graph.archives.get(&id) {
+        return Some(arc.region_id);
+    }
+    if let Some(est) = w.graph.estates.get(&id) {
+        return Some(est.region_id);
+    }
+    if let Some(ch) = w.graph.characters.get(&id) {
+        return Some(ch.location_region_id);
+    }
+    if let Some(army) = w.graph.armies.get(&id) {
+        return Some(army.location.current_region());
+    }
+    if let Some(car) = w.graph.caravans.get(&id) {
+        return Some(car.location.current_region());
+    }
+    if let Some(c) = w.graph.couriers.get(&id) {
+        return Some(c.location.current_region());
+    }
+    if let Some(op) = w.graph.operatives.get(&id) {
+        return Some(op.location.current_region());
+    }
+    if let Some(an) = w.graph.anomalies.get(&id) {
+        return Some(an.region_id);
+    }
+    if let Some(rw) = w.graph.refugees.get(&id) {
+        return Some(rw.location.current_region());
+    }
+    if let Some(route) = w.graph.routes.get(&id) {
+        return Some(route.from_region);
+    }
+    if w.graph.actors.contains_key(&id) {
+        return w
+            .graph
+            .actor_capital_region(id)
+            .or_else(|| w.graph.actor_regions(id).into_iter().next());
+    }
+    None
+}
+
+fn resolve_event_location(w: &sim_core::WorldState, ev: &WorldEvent) -> (String, u16, u16) {
+    let rid = resolve_entity_region(w, ev.primary_entity)
+        .or_else(|| {
+            ev.secondary_entities
+                .iter()
+                .find_map(|&id| resolve_entity_region(w, id))
+        })
+        .or_else(|| {
+            payload_entity(&ev.payload, "region")
+                .or_else(|| payload_entity(&ev.payload, "region_id"))
+                .and_then(|id| resolve_entity_region(w, id))
+        });
+
+    let payload_xy = ev
+        .payload
+        .get("x")
+        .and_then(|v| v.as_u64())
+        .zip(ev.payload.get("y").and_then(|v| v.as_u64()))
+        .map(|(x, y)| (x.min(u16::MAX as u64) as u16, y.min(u16::MAX as u64) as u16));
+
+    if let Some(rid) = rid {
+        if let Some(anchor) = w.worldmap.settlement_anchor(rid) {
+            let (x, y) = payload_xy.unwrap_or((anchor.x, anchor.y));
+            return (anchor.name.clone(), x, y);
+        }
+        let name = resolve_region_name(w, rid);
+        let (x, y) = payload_xy.unwrap_or((w.worldmap.width / 2, w.worldmap.height / 2));
+        return (name, x, y);
+    }
+
+    let name = resolve_region_name(w, ev.primary_entity);
+    let (x, y) = payload_xy.unwrap_or((w.worldmap.width / 2, w.worldmap.height / 2));
+    (name, x, y)
+}
+
+pub async fn get_causal_chain(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<CausalChainQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+    let history = &rt.engine.bus.history;
+    let max_depth = q.depth.unwrap_or(5).min(8);
+
+    let by_seq: std::collections::HashMap<u64, &WorldEvent> =
+        history.iter().map(|ev| (ev.seq, ev)).collect();
+
+    let root_seq = match q.seq {
+        Some(seq) => {
+            if !by_seq.contains_key(&seq) {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(ApiErrorBody {
+                        code: "not_found".into(),
+                        message: format!("no event with seq {seq}"),
+                    }),
+                ));
+            }
+            seq
+        }
+        None => {
+            let fallback = history
+                .iter()
+                .rev()
+                .find(|ev| ev.chronicle_tier >= ChronicleTier::Notable)
+                .or_else(|| history.last());
+            match fallback {
+                Some(ev) => ev.seq,
+                None => {
+                    return Ok(Json(serde_json::json!({
+                        "root_seq": serde_json::Value::Null,
+                        "nodes": [],
+                        "edges": [],
+                    })));
+                }
+            }
+        }
+    };
+
+    let mut depths: std::collections::BTreeMap<u64, i32> = std::collections::BTreeMap::new();
+    let mut edges_set: std::collections::BTreeSet<(u64, u64)> = std::collections::BTreeSet::new();
+    let mut queue: std::collections::VecDeque<(u64, usize)> = std::collections::VecDeque::new();
+
+    depths.insert(root_seq, 0);
+    queue.push_back((root_seq, 0));
+
+    // Walk `caused_by` backwards up to `max_depth` hops (deduplicated BFS).
+    while let Some((cur_seq, hops)) = queue.pop_front() {
+        if hops >= max_depth {
+            continue;
+        }
+        if let Some(&ev) = by_seq.get(&cur_seq) {
+            for &parent_seq in &ev.caused_by {
+                if by_seq.contains_key(&parent_seq) {
+                    edges_set.insert((parent_seq, cur_seq));
+                    if !depths.contains_key(&parent_seq) {
+                        depths.insert(parent_seq, -((hops + 1) as i32));
+                        queue.push_back((parent_seq, hops + 1));
+                    }
+                }
+            }
+        }
+    }
+
+    // Include direct forward children (1 hop where `child.caused_by.contains(&root_seq)`).
+    for ev in history {
+        if ev.seq != root_seq && ev.caused_by.contains(&root_seq) {
+            edges_set.insert((root_seq, ev.seq));
+            depths.entry(ev.seq).or_insert(1);
+        }
+    }
+
+    let mut node_rows: Vec<(i32, u64, u64, serde_json::Value)> = Vec::with_capacity(depths.len());
+    for (&seq, &depth) in &depths {
+        let Some(&ev) = by_seq.get(&seq) else {
+            continue;
+        };
+        let role = if seq == root_seq {
+            "focus"
+        } else if depth > 0 {
+            "effect"
+        } else {
+            let has_included_parent = ev
+                .caused_by
+                .iter()
+                .any(|p| *p != seq && depths.contains_key(p));
+            if has_included_parent {
+                "ancestor"
+            } else {
+                "root_cause"
+            }
+        };
+        let (region_name, x, y) = resolve_event_location(w, ev);
+        node_rows.push((
+            depth,
+            ev.tick,
+            ev.seq,
+            serde_json::json!({
+                "seq": ev.seq,
+                "tick": ev.tick,
+                "kind": ev.kind,
+                "module": ev.source_module,
+                "tier": ev.chronicle_tier,
+                "narration": narrate_event(w, ev),
+                "primary_entity": ev.primary_entity,
+                "region_name": region_name,
+                "x": x,
+                "y": y,
+                "role": role,
+                "depth": depth,
+                "caused_by": ev.caused_by,
+            }),
+        ));
+    }
+    node_rows.sort_by_key(|(depth, tick, seq, _)| (*depth, *tick, *seq));
+    let nodes: Vec<serde_json::Value> = node_rows.into_iter().map(|(_, _, _, v)| v).collect();
+
+    let edges: Vec<serde_json::Value> = edges_set
+        .into_iter()
+        .map(|(from, to)| serde_json::json!({ "from": from, "to": to }))
+        .collect();
+
+    Ok(Json(serde_json::json!({
+        "root_seq": root_seq,
+        "nodes": nodes,
+        "edges": edges,
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct EpistemicLensQuery {
+    pub actor: Option<String>,
+    pub token: Option<String>,
+}
+
+pub async fn get_epistemic_lens(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<EpistemicLensQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorBody>)> {
+    auth_spectator_or_gm(&state, &headers, q.token.as_deref()).await?;
+    let rt = state.inner.read().await;
+    let w = &rt.engine.world;
+
+    let aid = match q.actor.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let parsed = parse_entity_id(raw).ok_or_else(|| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(ApiErrorBody {
+                        code: "bad_actor_id".into(),
+                        message: format!("invalid actor id '{raw}'"),
+                    }),
+                )
+            })?;
+            if !w.graph.actors.contains_key(&parsed) {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    Json(ApiErrorBody {
+                        code: "not_found".into(),
+                        message: format!("no actor with id {parsed}"),
+                    }),
+                ));
+            }
+            parsed
+        }
+        None => w
+            .graph
+            .actors
+            .values()
+            .find(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+            .or_else(|| w.graph.actors.values().find(|a| a.active))
+            .or_else(|| w.graph.actors.values().next())
+            .map(|a| a.id)
+            .ok_or_else(|| {
+                (
+                    StatusCode::NOT_FOUND,
+                    Json(ApiErrorBody {
+                        code: "not_found".into(),
+                        message: "no actors available in world".into(),
+                    }),
+                )
+            })?,
+    };
+
+    let actor_name = resolve_actor_name(w, aid);
+
+    // 1. Known actors: self + known_actors_by_actor + first_contacts partners.
+    let mut known_actor_set: std::collections::BTreeSet<ActorId> =
+        std::collections::BTreeSet::new();
+    known_actor_set.insert(aid);
+    if let Some(known) = w.known_actors_by_actor.get(&aid) {
+        for &other in known {
+            known_actor_set.insert(other);
+        }
+    }
+    for fc in &w.first_contacts {
+        if fc.actor_a == aid {
+            known_actor_set.insert(fc.actor_b);
+        } else if fc.actor_b == aid {
+            known_actor_set.insert(fc.actor_a);
+        }
+    }
+
+    // 2. Known seams: durable known_seams_by_actor + seams claimed by this actor.
+    let mut known_seam_set: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+    if let Some(seams) = w.known_seams_by_actor.get(&aid) {
+        for &sid in seams {
+            known_seam_set.insert(sid);
+        }
+    }
+    for seam in &w.worldmap.seams {
+        if seam.claimed_by_actor == Some(aid) {
+            known_seam_set.insert(seam.id);
+        }
+    }
+
+    // 3. Owned and known regions.
+    let owned_regions: std::collections::BTreeSet<RegionId> =
+        w.graph.actor_regions(aid).into_iter().collect();
+    let mut known_region_set: std::collections::BTreeSet<RegionId> = owned_regions.clone();
+    if let Some(known_regs) = w.known_regions_by_actor.get(&aid) {
+        for &rid in known_regs {
+            known_region_set.insert(rid);
+        }
+    }
+    for fc in &w.first_contacts {
+        if fc.actor_a == aid || fc.actor_b == aid {
+            known_region_set.insert(fc.discovered_region_id);
+        }
+    }
+    for &other_aid in &known_actor_set {
+        for rid in w.graph.actor_regions(other_aid) {
+            known_region_set.insert(rid);
+        }
+    }
+
+    // 4. Vision bubbles for the 3D parchment fog mask.
+    let mut vision_bubbles: Vec<serde_json::Value> = Vec::new();
+    for s in &w.worldmap.settlements {
+        let is_owned = owned_regions.contains(&s.region_id)
+            || w.graph
+                .region_controller
+                .get(&s.region_id)
+                .copied()
+                .flatten()
+                == Some(aid);
+        if is_owned {
+            vision_bubbles.push(serde_json::json!({
+                "x": s.x,
+                "y": s.y,
+                "radius": 38,
+                "kind": "settlement",
+            }));
+        }
+    }
+
+    let own_claims: Vec<(i32, i32, i32)> = w
+        .land_claims
+        .iter()
+        .filter(|lc| lc.actor_id == aid)
+        .map(|lc| {
+            let radius = lc.radius as u16 + 16;
+            vision_bubbles.push(serde_json::json!({
+                "x": lc.x,
+                "y": lc.y,
+                "radius": radius,
+                "kind": "land_claim",
+            }));
+            (lc.x as i32, lc.y as i32, radius as i32)
+        })
+        .collect();
+
+    let active_scouts: Vec<(i32, i32)> = w
+        .scout_parties
+        .iter()
+        .filter(|sp| sp.actor_id == aid && sp.status != "completed")
+        .map(|sp| {
+            let sx = sp.x.round().clamp(0.0, u16::MAX as f32) as u16;
+            let sy = sp.y.round().clamp(0.0, u16::MAX as f32) as u16;
+            vision_bubbles.push(serde_json::json!({
+                "x": sx,
+                "y": sy,
+                "radius": 22,
+                "kind": "scout",
+            }));
+            (sx as i32, sy as i32)
+        })
+        .collect();
+
+    let known_seam_coords: Vec<(i32, i32)> = w
+        .worldmap
+        .seams
+        .iter()
+        .filter(|seam| known_seam_set.contains(&seam.id))
+        .map(|seam| {
+            vision_bubbles.push(serde_json::json!({
+                "x": seam.x,
+                "y": seam.y,
+                "radius": 14,
+                "kind": "seam",
+            }));
+            (seam.x as i32, seam.y as i32)
+        })
+        .collect();
+
+    // Regions near claimed land, active scouts, or known seams are also known.
+    for s in &w.worldmap.settlements {
+        if known_region_set.contains(&s.region_id) {
+            continue;
+        }
+        let sx = s.x as i32;
+        let sy = s.y as i32;
+        let near_claim = own_claims
+            .iter()
+            .any(|&(cx, cy, r)| (sx - cx).pow(2) + (sy - cy).pow(2) <= r * r);
+        let near_scout = active_scouts
+            .iter()
+            .any(|&(cx, cy)| (sx - cx).pow(2) + (sy - cy).pow(2) <= 22 * 22);
+        let near_seam = known_seam_coords
+            .iter()
+            .any(|&(cx, cy)| (sx - cx).pow(2) + (sy - cy).pow(2) <= 14 * 14);
+        if near_claim || near_scout || near_seam {
+            known_region_set.insert(s.region_id);
+        }
+    }
+
+    // 5. Per-settlement epistemic projection & deception detection.
+    let ledger = w.ledgers.get(&aid);
+    let mut regions_out: Vec<serde_json::Value> = Vec::with_capacity(w.worldmap.settlements.len());
+    for s in &w.worldmap.settlements {
+        let rid = s.region_id;
+        let owned = owned_regions.contains(&rid)
+            || w.graph.region_controller.get(&rid).copied().flatten() == Some(aid);
+        let visible = owned || known_region_set.contains(&rid);
+
+        let mut deceptions: Vec<serde_json::Value> = Vec::new();
+        let mut stale_ticks: u64 = 0;
+
+        if let Some(led) = ledger {
+            let mut entity_ids: Vec<EntityId> = vec![rid];
+            if let Some(reg) = w.graph.regions.get(&rid) {
+                entity_ids.extend(reg.site_ids.iter().copied());
+            }
+            for eid in entity_ids {
+                if let Some(belief) = led.entities.get(&eid) {
+                    for (field, rec) in &belief.fields {
+                        let age = rec.age_ticks(w.tick);
+                        if age > stale_ticks {
+                            stale_ticks = age;
+                        }
+                        if let Some(trace) = &rec.deception_trace {
+                            let truth_val = w
+                                .truth
+                                .get_measured(eid, field)
+                                .unwrap_or(&trace.true_value_at_obs);
+                            deceptions.push(serde_json::json!({
+                                "field": field,
+                                "believed_value": fmt_fv(&rec.value),
+                                "truth_value": fmt_fv(truth_val),
+                                "reason": trace.motive,
+                                "stale_ticks": age,
+                                "summary": trace.summary,
+                            }));
+                        }
+                    }
+                }
+            }
+        }
+
+        let deceived = !deceptions.is_empty();
+        regions_out.push(serde_json::json!({
+            "region_id": rid,
+            "name": s.name,
+            "x": s.x,
+            "y": s.y,
+            "owned": owned,
+            "visible": visible,
+            "deceived": deceived,
+            "deceptions": deceptions,
+            "stale_ticks": stale_ticks,
+        }));
+    }
+
+    let known_actor_ids: Vec<u64> = known_actor_set.into_iter().map(|id| id.0).collect();
+    let known_region_ids: Vec<u64> = known_region_set.into_iter().map(|id| id.0).collect();
+    let known_seam_ids: Vec<u32> = known_seam_set.into_iter().collect();
+
+    Ok(Json(serde_json::json!({
+        "tick": w.tick,
+        "actor_id": aid,
+        "actor_name": actor_name,
+        "known_actor_ids": known_actor_ids,
+        "known_region_ids": known_region_ids,
+        "known_seam_ids": known_seam_ids,
+        "vision_bubbles": vision_bubbles,
+        "regions": regions_out,
+    })))
+}
+
 pub async fn get_all_couriers(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5694,7 +6189,7 @@ pub async fn get_world_snapshot(
         rt.engine.state_hash()
     };
 
-    let recent_events: Vec<NarratedEvent> = rt
+    let recent_events: Vec<serde_json::Value> = rt
         .engine
         .bus
         .history
@@ -5702,9 +6197,19 @@ pub async fn get_world_snapshot(
         .rev()
         .filter(|e| e.chronicle_tier != ChronicleTier::Silent && (!is_historical || e.tick <= w.tick))
         .take(40)
-        .map(|e| NarratedEvent {
-            narration: narrate_event(w, e),
-            event: e.clone(),
+        .map(|e| {
+            serde_json::json!({
+                "seq": e.seq,
+                "tick": e.tick,
+                "source_module": &e.source_module,
+                "kind": e.kind,
+                "primary_entity": e.primary_entity,
+                "secondary_entities": &e.secondary_entities,
+                "payload": &e.payload,
+                "chronicle_tier": e.chronicle_tier,
+                "caused_by": &e.caused_by,
+                "narration": narrate_event(w, e),
+            })
         })
         .collect();
 
@@ -6583,6 +7088,7 @@ pub async fn get_chronicle_export(
                 "narration": narrate_event(w, ev),
                 "primary_entity": ev.primary_entity,
                 "region_name": resolve_region_name(w, ev.primary_entity),
+                "caused_by": &ev.caused_by,
             })
         })
         .collect();
@@ -9522,6 +10028,321 @@ mod tests {
                     "missing conservation key '{ckey}' in /v1/spectator/economy"
                 );
             }
+        });
+
+        handle.await.unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn causal_chain_walks_parent_dag_and_returns_edges() {
+        let (state, _bundle) =
+            AppState::bootstrap("causal_chain_unit", 42, None, 1000, true).unwrap();
+        state.set_public_spectator(true).await;
+
+        let (seq1, seq2, seq3, seq4) = {
+            let mut rt = state.inner.write().await;
+            let rid = *rt.engine.world.graph.regions.keys().next().unwrap();
+
+            // 1. Root cause (no prior matching parents)
+            let s1 = rt.engine.bus.emit(
+                10,
+                "epistemic.v1",
+                EventKind::CourierIntercepted,
+                rid,
+                vec![],
+                serde_json::json!({ "region": rid }),
+                ChronicleTier::Minor,
+            );
+            // 2. Automatically inferred child of CourierIntercepted -> AuditDiscrepancyFound
+            let s2 = rt.engine.bus.emit(
+                15,
+                "epistemic.v1",
+                EventKind::AuditDiscrepancyFound,
+                rid,
+                vec![],
+                serde_json::json!({ "region": rid, "field": "stocks.food" }),
+                ChronicleTier::Notable,
+            );
+            // 3. Automatically inferred child of AuditDiscrepancyFound -> ArmyMutinied (2-hop chain)
+            let s3 = rt.engine.bus.emit(
+                20,
+                "economy.v1",
+                EventKind::ArmyMutinied,
+                rid,
+                vec![],
+                serde_json::json!({ "region": rid }),
+                ChronicleTier::Historic,
+            );
+            // 4. Direct forward effect using explicit `emit_with_causes`
+            let s4 = rt.engine.bus.emit_with_causes(
+                25,
+                "politics.v1",
+                EventKind::SovereignExiled,
+                rid,
+                vec![],
+                serde_json::json!({ "region": rid }),
+                ChronicleTier::Historic,
+                vec![s3],
+            );
+            (s1, s2, s3, s4)
+        };
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+
+            // 1. Explicit focus seq3: walks 2 hops back to seq1 and 1 hop forward to seq4
+            let mut resp = client
+                .get(&format!("{base}/v1/spectator/causal-chain?seq={seq3}&depth=5"))
+                .call()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let dag: serde_json::Value = resp.body_mut().read_json().unwrap();
+            assert_eq!(dag["root_seq"].as_u64(), Some(seq3));
+
+            let nodes = dag["nodes"].as_array().unwrap();
+            let find_node = |target: u64| {
+                nodes
+                    .iter()
+                    .find(|n| n["seq"].as_u64() == Some(target))
+                    .unwrap_or_else(|| panic!("missing node seq {target} in {nodes:?}"))
+            };
+
+            let n1 = find_node(seq1);
+            assert_eq!(n1["role"].as_str(), Some("root_cause"));
+            assert_eq!(n1["depth"].as_i64(), Some(-2));
+            assert!(n1["x"].as_u64().is_some());
+            assert!(n1["y"].as_u64().is_some());
+            assert!(!n1["narration"].as_str().unwrap_or("").is_empty());
+
+            let n2 = find_node(seq2);
+            assert_eq!(n2["role"].as_str(), Some("ancestor"));
+            assert_eq!(n2["depth"].as_i64(), Some(-1));
+            assert_eq!(
+                n2["caused_by"].as_array().unwrap(),
+                &vec![serde_json::json!(seq1)]
+            );
+
+            let n3 = find_node(seq3);
+            assert_eq!(n3["role"].as_str(), Some("focus"));
+            assert_eq!(n3["depth"].as_i64(), Some(0));
+            assert_eq!(
+                n3["caused_by"].as_array().unwrap(),
+                &vec![serde_json::json!(seq2)]
+            );
+
+            let n4 = find_node(seq4);
+            assert_eq!(n4["role"].as_str(), Some("effect"));
+            assert_eq!(n4["depth"].as_i64(), Some(1));
+
+            let edges: std::collections::BTreeSet<(u64, u64)> = dag["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| (e["from"].as_u64().unwrap(), e["to"].as_u64().unwrap()))
+                .collect();
+            assert!(edges.contains(&(seq1, seq2)), "missing edge {seq1}->{seq2}");
+            assert!(edges.contains(&(seq2, seq3)), "missing edge {seq2}->{seq3}");
+            assert!(edges.contains(&(seq3, seq4)), "missing edge {seq3}->{seq4}");
+
+            // 2. Omitted `seq` defaults to newest Notable/Historic event (seq4)
+            let mut def_resp = client
+                .get(&format!("{base}/v1/spectator/causal-chain"))
+                .call()
+                .unwrap();
+            assert_eq!(def_resp.status().as_u16(), 200);
+            let def_dag: serde_json::Value = def_resp.body_mut().read_json().unwrap();
+            assert_eq!(def_dag["root_seq"].as_u64(), Some(seq4));
+
+            // 3. `/v1/spectator/world` exposes `seq` and `caused_by` on `recent_events`
+            let mut wresp = client
+                .get(&format!("{base}/v1/spectator/world"))
+                .call()
+                .unwrap();
+            assert_eq!(wresp.status().as_u16(), 200);
+            let world_json: serde_json::Value = wresp.body_mut().read_json().unwrap();
+            let recents = world_json["recent_events"].as_array().unwrap();
+            let ev3 = recents
+                .iter()
+                .find(|e| e["seq"].as_u64() == Some(seq3))
+                .expect("expected seq3 in recent_events");
+            assert_eq!(
+                ev3["caused_by"].as_array().unwrap(),
+                &vec![serde_json::json!(seq2)]
+            );
+        });
+
+        handle.await.unwrap();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn epistemic_lens_hides_uncontacted_rivals_and_flags_deception() {
+        let (state, _bundle) =
+            AppState::bootstrap("epistemic_lens_unit", 42, None, 1000, true).unwrap();
+        state.set_public_spectator(true).await;
+
+        let (actor_a, actor_b, own_rid, rival_rid) = {
+            let mut rt = state.inner.write().await;
+            let sovereigns: Vec<ActorId> = rt
+                .engine
+                .world
+                .graph
+                .actors
+                .values()
+                .filter(|a| a.active && a.actor_kind == ActorKind::Sovereign)
+                .map(|a| a.id)
+                .collect();
+            assert!(sovereigns.len() >= 2, "expected at least 2 sovereign actors");
+            let a = sovereigns[0];
+            let b = sovereigns[1];
+            let own_r = rt.engine.world.graph.actor_regions(a)[0];
+            let rival_r = rt.engine.world.graph.actor_regions(b)[0];
+
+            rt.engine.world.tick = 18;
+            rt.engine
+                .world
+                .truth
+                .set_measured(own_r, "stocks.food", FieldValue::Int(120));
+            let ledger = rt
+                .engine
+                .world
+                .ledgers
+                .entry(a)
+                .or_insert_with(|| sim_core::EpistemicLedger::new(a));
+            ledger.upsert_field(
+                own_r,
+                EntityKind::Region,
+                "stocks.food",
+                BeliefRecord {
+                    value: FieldValue::Int(240),
+                    observed_tick: 12,
+                    received_tick: 13,
+                    source: InfoSource::OfficialReport(EntityId(999)),
+                    audit_status: AuditStatus::Official,
+                    deception_trace: Some(DeceptionTrace {
+                        perpetrator: EntityId(999),
+                        motive: DeceptionMotive::CoverEmbezzlement,
+                        true_value_at_obs: FieldValue::Int(120),
+                        reported_value: FieldValue::Int(240),
+                        tick_committed: 12,
+                        summary: "Governor padded granary tallies by 120 food".into(),
+                    }),
+                },
+            );
+            (a, b, own_r, rival_r)
+        };
+
+        let app = build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base = format!("http://{addr}");
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let handle = tokio::task::spawn_blocking(move || {
+            let client: ureq::Agent = ureq::Agent::config_builder()
+                .http_status_as_error(false)
+                .build()
+                .into();
+
+            let mut resp = client
+                .get(&format!(
+                    "{base}/v1/spectator/epistemic-lens?actor=e{}",
+                    actor_a.0
+                ))
+                .call()
+                .unwrap();
+            assert_eq!(resp.status().as_u16(), 200);
+            let lens: serde_json::Value = resp.body_mut().read_json().unwrap();
+
+            assert_eq!(lens["actor_id"].as_u64(), Some(actor_a.0));
+            assert!(!lens["actor_name"].as_str().unwrap_or("").is_empty());
+
+            let known_actors: Vec<u64> = lens["known_actor_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_u64())
+                .collect();
+            assert!(known_actors.contains(&actor_a.0));
+            assert!(
+                !known_actors.contains(&actor_b.0),
+                "uncontacted rival {} should not be in known_actor_ids",
+                actor_b.0
+            );
+
+            let known_regions: Vec<u64> = lens["known_region_ids"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_u64())
+                .collect();
+            assert!(known_regions.contains(&own_rid.0));
+            assert!(
+                !known_regions.contains(&rival_rid.0),
+                "uncontacted rival region {} should not be in known_region_ids",
+                rival_rid.0
+            );
+
+            let bubbles = lens["vision_bubbles"].as_array().unwrap();
+            assert!(
+                bubbles
+                    .iter()
+                    .any(|b| b["kind"].as_str() == Some("settlement") && b["radius"].as_u64() == Some(38)),
+                "expected owned settlement vision bubble with radius 38"
+            );
+
+            let regions = lens["regions"].as_array().unwrap();
+            let own_entry = regions
+                .iter()
+                .find(|r| r["region_id"].as_u64() == Some(own_rid.0))
+                .expect("expected own region in lens.regions");
+            assert_eq!(own_entry["owned"].as_bool(), Some(true));
+            assert_eq!(own_entry["visible"].as_bool(), Some(true));
+            assert_eq!(own_entry["deceived"].as_bool(), Some(true));
+            assert!(own_entry["stale_ticks"].as_u64().unwrap_or(0) >= 6);
+            let deceptions = own_entry["deceptions"].as_array().unwrap();
+            let food_lie = deceptions
+                .iter()
+                .find(|d| d["field"].as_str() == Some("stocks.food"))
+                .expect("expected stocks.food deception entry");
+            assert_eq!(food_lie["believed_value"].as_str(), Some("240"));
+            assert_eq!(food_lie["truth_value"].as_str(), Some("120"));
+            assert_eq!(food_lie["reason"].as_str(), Some("cover_embezzlement"));
+            assert_eq!(food_lie["stale_ticks"].as_u64(), Some(6));
+            assert!(!food_lie["summary"].as_str().unwrap_or("").is_empty());
+
+            let rival_entry = regions
+                .iter()
+                .find(|r| r["region_id"].as_u64() == Some(rival_rid.0))
+                .expect("expected rival region in lens.regions");
+            assert_eq!(rival_entry["owned"].as_bool(), Some(false));
+            assert_eq!(rival_entry["visible"].as_bool(), Some(false));
+            assert_eq!(rival_entry["deceived"].as_bool(), Some(false));
+
+            // Also verify omitted `actor` defaults cleanly to first active Sovereign
+            let mut def_resp = client
+                .get(&format!("{base}/v1/spectator/epistemic-lens"))
+                .call()
+                .unwrap();
+            assert_eq!(def_resp.status().as_u16(), 200);
+            let def_lens: serde_json::Value = def_resp.body_mut().read_json().unwrap();
+            assert_eq!(def_lens["actor_id"].as_u64(), Some(actor_a.0));
         });
 
         handle.await.unwrap();

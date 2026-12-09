@@ -93,6 +93,12 @@ const state = {
   townSelectedCitizenId: null,
   townCitizenSearch: "",
 
+  // Phase 2 (v2.9): Causal Provenance DAG Modal
+  causalModalOpen: false,
+  causalChainData: null,
+  causalCrisisRows: [],
+  causalEventRows: [],
+
   // UI Filter states (preserved across live ticks)
   matrixMode: "stock", // "stock" | "price" | "sd" | "all"
   matrixRegion: "",
@@ -398,7 +404,8 @@ function renderDataTable(containerId, tableId, columns, rows, opts = {}) {
 
   if (typeof opts.onRowClick === "function") {
     for (const tr of el.querySelectorAll("tbody tr[data-row-idx]")) {
-      tr.onclick = () => {
+      tr.onclick = (ev) => {
+        if (ev?.target?.closest?.("button, a")) return;
         const idx = Number(tr.dataset.rowIdx);
         if (list[idx] != null) opts.onRowClick(list[idx]);
       };
@@ -1195,8 +1202,10 @@ function renderOverviewTab() {
   if (state.regionFilterId != null) {
     crises = crises.filter((c) => parseNumId(c.region_id) === state.regionFilterId);
   }
+  const crisisRows = crises.map((c, idx) => ({ ...c, _traceIdx: idx }));
+  state.causalCrisisRows = crisisRows;
   const meta = $("overview-crises-meta");
-  if (meta) meta.textContent = `${crises.length} alert${crises.length === 1 ? "" : "s"}`;
+  if (meta) meta.textContent = `${crisisRows.length} alert${crisisRows.length === 1 ? "" : "s"}`;
 
   renderDataTable(
     "tbl-overview-crises",
@@ -1225,8 +1234,15 @@ function renderOverviewTab() {
         render: (r) => esc(r.summary || r.message || r.title || r.detail || "—"),
       },
       { key: "tick", label: "Tick", num: true, render: (r) => (r.tick != null ? `T${r.tick}` : `T${w?.tick ?? 0}`) },
+      {
+        key: "trace",
+        label: "Why",
+        sortable: false,
+        csvVal: () => "",
+        render: (r) => `<button type="button" class="tbtn tbtn-trace" data-trace-crisis="${r._traceIdx}" title="Trace causal provenance DAG">↗ Trace</button>`,
+      },
     ],
-    crises,
+    crisisRows,
     {
       emptyText: "Zero active basin crises.",
       onRowClick: (r) => {
@@ -2944,7 +2960,10 @@ function renderChronicleTab() {
         if (!hay.includes(eq)) return false;
       }
       return true;
-    });
+    })
+    .map((e, idx) => ({ ...e, _traceIdx: idx }));
+
+  state.causalEventRows = filteredEv;
 
   renderDataTable(
     "tbl-chron-events",
@@ -2963,6 +2982,13 @@ function renderChronicleTab() {
       { key: "module", label: "Module", render: (r) => `<span class="c-muted">${esc(r.module || "sim")}</span>` },
       { key: "kind", label: "Kind", render: (r) => `<span class="c-cyan">${esc(r.kind || "event")}</span>` },
       { key: "narration", label: "Narration", wrap: true, render: (r) => esc(r.narration || JSON.stringify(r.payload || {})) },
+      {
+        key: "trace",
+        label: "Why",
+        sortable: false,
+        csvVal: () => "",
+        render: (r) => `<button type="button" class="tbtn tbtn-trace" data-trace-event="${r._traceIdx}" title="Trace causal provenance DAG">↗ Trace</button>`,
+      },
     ],
     filteredEv,
     { defaultSort: { key: "tick", dir: "desc" }, emptyText: "No events match filters." }
@@ -3147,6 +3173,353 @@ function renderTownCitizenDetail(p) {
     ${ties ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px">${ties}</div>` : ""}
     ${journal ? `<div style="font-family:var(--mono);font-size:10.5px;color:#cbd5e1">${journal}</div>` : `<div class="c-dim">No journal entries.</div>`}
   `;
+}
+
+// ======================== PHASE 2 (v2.9): CAUSAL PROVENANCE DAG MODAL ========================
+
+function collectKnownEventsPool() {
+  const byKey = new Map();
+  const add = (arr) => {
+    if (!Array.isArray(arr)) return;
+    for (const e of arr) {
+      if (!e || typeof e !== "object") continue;
+      const k = e.seq != null ? `seq:${e.seq}` : `k:${e.tick ?? 0}:${e.kind ?? ""}:${String(e.narration || "").slice(0, 40)}`;
+      if (!byKey.has(k)) byKey.set(k, e);
+    }
+  };
+  add(state.chronicle);
+  add(state.world?.recent_events);
+  return Array.from(byKey.values()).sort((a, b) => num(a.tick, 0) - num(b.tick, 0) || num(a.seq, 0) - num(b.seq, 0));
+}
+
+function resolveCausalRegion(node) {
+  const pe = parseNumId(node?.primary_entity ?? node?.region_id);
+  const settMap = new Map((state.worldOverview?.settlements || []).map((s) => [parseNumId(s.region_id), s]));
+  const regMap = new Map((state.world?.regions || []).map((r) => [parseNumId(r.id), r]));
+  if (pe != null && (settMap.has(pe) || regMap.has(pe))) {
+    const s = settMap.get(pe);
+    const r = regMap.get(pe);
+    return {
+      regionId: pe,
+      regionName: node?.region_name || r?.name || s?.name || `Region e${pe}`,
+      x: node?.x ?? s?.x ?? null,
+      y: node?.y ?? s?.y ?? null,
+    };
+  }
+  if (node?.region_name) {
+    const target = String(node.region_name).toLowerCase();
+    for (const s of settMap.values()) {
+      if (String(s.name || "").toLowerCase() === target) {
+        return { regionId: parseNumId(s.region_id), regionName: s.name, x: s.x, y: s.y };
+      }
+    }
+  }
+  return {
+    regionId: null,
+    regionName: node?.region_name || null,
+    x: node?.x ?? null,
+    y: node?.y ?? null,
+  };
+}
+
+function synthesizeCausalChainFallback(seed) {
+  const pool = collectKnownEventsPool();
+  const seedSeq = seed?.seq != null && Number.isFinite(Number(seed.seq)) ? Number(seed.seq) : null;
+  const seedRegId = parseNumId(seed?.region_id ?? seed?.primary_entity);
+
+  let focusEv = seedSeq != null ? pool.find((e) => Number(e.seq) === seedSeq) : null;
+  if (!focusEv && seed?.summary) {
+    const needle = String(seed.summary).slice(0, 32).toLowerCase();
+    focusEv = pool.slice().reverse().find((e) => String(e.narration || "").toLowerCase().includes(needle));
+  }
+  if (!focusEv && seedRegId != null) {
+    focusEv = pool.slice().reverse().find((e) => parseNumId(e.primary_entity) === seedRegId);
+  }
+
+  const focusRaw = focusEv || {
+    seq: seedSeq ?? (num(pool[pool.length - 1]?.seq, 0) + 1),
+    tick: num(seed?.tick ?? state.world?.tick, 0),
+    kind: seed?.kind || seed?.category || "crisis_alert",
+    chronicle_tier: seed?.chronicle_tier || seed?.tier || "notable",
+    narration: seed?.narration || seed?.summary || seed?.message || seed?.title || "Selected telemetry event",
+    primary_entity: seed?.primary_entity ?? seed?.region_id ?? null,
+    region_name: seed?.region_name || (seedRegId != null ? resolveRegionName(seedRegId) : null),
+  };
+
+  const focusSeq = num(focusRaw.seq, 0);
+  const focusTick = num(focusRaw.tick, 0);
+  const focusPe = parseNumId(focusRaw.primary_entity ?? seed?.region_id);
+  const focusLoc = resolveCausalRegion(focusRaw);
+  const regNeedle = String(focusLoc.regionName || "").toLowerCase();
+  const actorNeedle = String(seed?.actor_name || "").toLowerCase();
+
+  const matchesRelated = (e) => {
+    if (num(e.seq, -1) === focusSeq && e.seq != null) return false;
+    if (focusPe != null && parseNumId(e.primary_entity) === focusPe) return true;
+    const hay = `${e.narration || ""} ${e.kind || ""}`.toLowerCase();
+    if (regNeedle.length > 2 && hay.includes(regNeedle)) return true;
+    if (actorNeedle.length > 2 && hay.includes(actorNeedle)) return true;
+    return false;
+  };
+
+  let before = pool.filter(
+    (e) => matchesRelated(e) && (num(e.tick, 0) < focusTick || (num(e.tick, 0) === focusTick && num(e.seq, 0) < focusSeq))
+  );
+  let after = pool.filter(
+    (e) => matchesRelated(e) && (num(e.tick, 0) > focusTick || (num(e.tick, 0) === focusTick && num(e.seq, 0) > focusSeq))
+  );
+
+  if (before.length < 2) {
+    const pad = pool.filter(
+      (e) =>
+        num(e.seq, -1) !== focusSeq &&
+        !before.some((b) => b.seq != null && b.seq === e.seq) &&
+        (num(e.tick, 0) < focusTick || (num(e.tick, 0) === focusTick && num(e.seq, 0) < focusSeq)) &&
+        !String(e.kind || "").toLowerCase().includes("decay")
+    );
+    before = [...pad.slice(-(2 - before.length)), ...before];
+  }
+
+  const pickedBefore = before.slice(-3);
+  const pickedAfter = after.slice(0, 1);
+
+  const toNode = (e, role, depth) => {
+    const loc = resolveCausalRegion(e);
+    return {
+      seq: num(e.seq, 0),
+      tick: num(e.tick, 0),
+      kind: e.kind || "event",
+      tier: String(e.chronicle_tier || e.tier || "notable").toLowerCase(),
+      narration: e.narration || JSON.stringify(e.payload || {}),
+      primary_entity: e.primary_entity ?? loc.regionId ?? null,
+      region_name: loc.regionName,
+      x: loc.x,
+      y: loc.y,
+      role,
+      depth,
+      caused_by: [],
+    };
+  };
+
+  const nodes = [];
+  const edges = [];
+
+  pickedBefore.forEach((e, idx) => {
+    nodes.push(toNode(e, idx === 0 ? "root_cause" : "ancestor", idx - pickedBefore.length));
+  });
+  const focusNode = toNode(focusRaw, "focus", 0);
+  nodes.push(focusNode);
+  pickedAfter.forEach((e, idx) => {
+    nodes.push(toNode(e, "effect", idx + 1));
+  });
+
+  for (let i = 0; i < nodes.length - 1; i++) {
+    edges.push({ from: nodes[i].seq, to: nodes[i + 1].seq });
+  }
+
+  return {
+    root_seq: focusNode.seq,
+    nodes,
+    edges,
+    _fallback: true,
+  };
+}
+
+function closeCausalModal() {
+  state.causalModalOpen = false;
+  $("causal-modal")?.classList.add("hidden");
+}
+
+function drawCausalSvgConnectors(chain) {
+  const svg = $("causal-svg-layer");
+  const canvas = $("causal-dag-canvas");
+  if (!svg || !canvas || !chain) return;
+
+  const cRect = canvas.getBoundingClientRect();
+  const w = Math.max(canvas.scrollWidth, cRect.width, 1);
+  const h = Math.max(canvas.scrollHeight, cRect.height, 1);
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.setAttribute("width", String(w));
+  svg.setAttribute("height", String(h));
+
+  const nodeEls = new Map();
+  for (const el of canvas.querySelectorAll(".causal-node-card[data-seq]")) {
+    nodeEls.set(String(el.dataset.seq), el);
+  }
+  const roleBySeq = new Map((chain.nodes || []).map((n) => [String(n.seq), n.role]));
+
+  const defs = `
+    <defs>
+      <marker id="desk-causal-arr-in" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#38bdf8" />
+      </marker>
+      <marker id="desk-causal-arr-out" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#10b981" />
+      </marker>
+    </defs>
+  `;
+
+  const paths = [];
+  for (const ed of chain.edges || []) {
+    const fromEl = nodeEls.get(String(ed.from));
+    const toEl = nodeEls.get(String(ed.to));
+    if (!fromEl || !toEl) continue;
+
+    const r1 = fromEl.getBoundingClientRect();
+    const r2 = toEl.getBoundingClientRect();
+    const isEffect = roleBySeq.get(String(ed.to)) === "effect";
+    const stroke = isEffect ? "#10b981" : "#38bdf8";
+    const marker = isEffect ? "url(#desk-causal-arr-out)" : "url(#desk-causal-arr-in)";
+    let dAttr = "";
+    if (r2.left > r1.right + 8) {
+      const x1 = r1.right - cRect.left;
+      const y1 = r1.top + r1.height * 0.5 - cRect.top;
+      const x2 = r2.left - cRect.left;
+      const y2 = r2.top + r2.height * 0.5 - cRect.top;
+      const dx = Math.max(24, Math.abs(x2 - x1) * 0.48);
+      dAttr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    } else {
+      const x1 = r1.left + r1.width * 0.5 - cRect.left;
+      const y1 = r1.bottom - cRect.top;
+      const x2 = r2.left + r2.width * 0.5 - cRect.left;
+      const y2 = r2.top - cRect.top;
+      const dy = Math.max(18, Math.abs(y2 - y1) * 0.45);
+      dAttr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + dy).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - dy).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    }
+    paths.push(
+      `<path d="${dAttr}" fill="none" stroke="${stroke}" stroke-width="2" stroke-opacity="0.78" marker-end="${marker}" />`
+    );
+  }
+  svg.innerHTML = defs + paths.join("");
+}
+
+function renderCausalModal(chain) {
+  const colsEl = $("causal-columns");
+  const badgeEl = $("causal-meta-badge");
+  const subEl = $("causal-subbar");
+  if (!colsEl || !chain) return;
+
+  const nodes = Array.isArray(chain.nodes) ? chain.nodes : [];
+  const edges = Array.isArray(chain.edges) ? chain.edges : [];
+
+  if (badgeEl) {
+    badgeEl.textContent = chain._fallback
+      ? `SEQ #${chain.root_seq ?? "—"} · CLIENT SYNTHESIS`
+      : `SEQ #${chain.root_seq ?? "—"} · ${nodes.length} NODES`;
+    badgeEl.className = `badge ${chain._fallback ? "badge-amber" : "badge-cyan"}`;
+  }
+  if (subEl) {
+    subEl.textContent = chain._fallback
+      ? `Synthesized ${nodes.length}-node causal story (${edges.length} links) from buffered event history · Click [📍 Town] to inspect citizens or [↗ Trace] to re-center.`
+      : `Backend causal provenance graph (${nodes.length} nodes, ${edges.length} links) · Click [📍 Town] to inspect citizens or [↗ Trace] to re-center.`;
+  }
+
+  const buckets = { root_cause: [], ancestor: [], focus: [], effect: [] };
+  for (const n of nodes) {
+    const role = buckets[n.role]
+      ? n.role
+      : Number(n.depth) < -1
+      ? "root_cause"
+      : Number(n.depth) < 0
+      ? "ancestor"
+      : Number(n.depth) > 0
+      ? "effect"
+      : "focus";
+    buckets[role].push(n);
+  }
+  for (const k of Object.keys(buckets)) {
+    buckets[k].sort((a, b) => num(a.tick, 0) - num(b.tick, 0) || num(a.seq, 0) - num(b.seq, 0));
+  }
+
+  const laneSpecs = [
+    { key: "root_cause", label: "ROOT CAUSES" },
+    { key: "ancestor", label: "CHAIN" },
+    { key: "focus", label: "FOCUS EVENT" },
+    { key: "effect", label: "DOWNSTREAM EFFECTS" },
+  ];
+
+  colsEl.innerHTML = laneSpecs
+    .map((lane) => {
+      const list = buckets[lane.key];
+      const cards = list.length
+        ? list
+            .map((n) => {
+              const loc = resolveCausalRegion(n);
+              const tier = String(n.tier || "notable").toLowerCase();
+              const tierCls = tier === "historic" ? "badge-amber" : tier === "notable" ? "badge-cyan" : "badge-muted";
+              const kindPretty = String(n.kind || "event").replaceAll("_", " ");
+              const locTxt = loc.regionName || (loc.x != null && loc.y != null ? `(${Math.round(loc.x)}, ${Math.round(loc.y)})` : "Basin");
+              return `
+                <article class="causal-node-card role-${lane.key}" data-seq="${esc(n.seq)}">
+                  <div class="causal-node-meta">
+                    <span class="badge badge-amber">T${esc(n.tick ?? "?")}</span>
+                    <span class="badge badge-cyan">${esc(kindPretty)}</span>
+                    <span class="badge ${tierCls}">${esc(tier.toUpperCase())}</span>
+                  </div>
+                  <div class="causal-node-narration">${esc(n.narration || "—")}</div>
+                  <div class="causal-node-foot">
+                    <span>${esc(locTxt)} · #${esc(n.seq)}</span>
+                    <span class="causal-node-actions">
+                      ${loc.regionId != null ? `<button type="button" class="tbtn tbtn-trace" data-causal-town="${loc.regionId}" title="Open Town Citizen Drill-Down">📍 Town</button>` : ""}
+                      ${lane.key !== "focus" && n.seq != null ? `<button type="button" class="tbtn" data-causal-retrace="${esc(n.seq)}" title="Re-center DAG on this event">↗</button>` : ""}
+                    </span>
+                  </div>
+                </article>`;
+            })
+            .join("")
+        : `<div class="causal-col-empty">None recorded</div>`;
+
+      return `
+        <div class="causal-col">
+          <div class="causal-col-head role-${lane.key}">
+            <span>${lane.label}</span>
+            <span>${list.length}</span>
+          </div>
+          ${cards}
+        </div>`;
+    })
+    .join("");
+
+  for (const btn of colsEl.querySelectorAll("[data-causal-town]")) {
+    btn.onclick = () => {
+      const rid = Number(btn.dataset.causalTown);
+      closeCausalModal();
+      openTownModal(rid);
+    };
+  }
+  for (const btn of colsEl.querySelectorAll("[data-causal-retrace]")) {
+    btn.onclick = () => {
+      openCausalModal({ seq: Number(btn.dataset.causalRetrace) });
+    };
+  }
+
+  requestAnimationFrame(() => drawCausalSvgConnectors(chain));
+}
+
+async function openCausalModal(seed) {
+  const modal = $("causal-modal");
+  if (!modal) return;
+  state.causalModalOpen = true;
+  modal.classList.remove("hidden");
+  $("causal-meta-badge").textContent = seed?.seq != null ? `SEQ #${seed.seq}` : "TRACING…";
+  $("causal-meta-badge").className = "badge badge-cyan";
+  $("causal-subbar").textContent = "Querying /v1/spectator/causal-chain…";
+  $("causal-columns").innerHTML = "";
+  $("causal-svg-layer").innerHTML = "";
+
+  let chain = null;
+  if (seed?.seq != null && Number.isFinite(Number(seed.seq))) {
+    const resp = await apiGetOptional(`/v1/spectator/causal-chain?seq=${encodeURIComponent(seed.seq)}&depth=5`);
+    if (resp && Array.isArray(resp.nodes) && resp.nodes.length > 0) {
+      chain = resp;
+    }
+  }
+  if (!chain) {
+    chain = synthesizeCausalChainFallback(seed);
+  }
+  if (!state.causalModalOpen) return;
+  state.causalChainData = chain;
+  renderCausalModal(chain);
 }
 
 // ======================== SHARED SELECT & EXPORT HELPERS ========================
@@ -3715,15 +4088,39 @@ function wireEvents() {
     if (ev.target === $("town-modal")) closeTownModal();
   });
 
+  // Causal Provenance DAG Modal ("Trace Why ↗")
+  $("btn-causal-close")?.addEventListener("click", () => closeCausalModal());
+  $("causal-modal")?.addEventListener("mousedown", (ev) => {
+    if (ev.target === $("causal-modal")) closeCausalModal();
+  });
+  $("tbl-overview-crises")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-trace-crisis]");
+    if (!btn) return;
+    ev.stopPropagation();
+    const row = state.causalCrisisRows[Number(btn.dataset.traceCrisis)];
+    if (row) openCausalModal(row);
+  });
+  $("tbl-chron-events")?.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("[data-trace-event]");
+    if (!btn) return;
+    ev.stopPropagation();
+    const row = state.causalEventRows[Number(btn.dataset.traceEvent)];
+    if (row) openCausalModal(row);
+  });
+
   window.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") {
-      if (state.townModalOpen) closeTownModal();
+      if (state.causalModalOpen) closeCausalModal();
+      else if (state.townModalOpen) closeTownModal();
       else if (window.SiltTale?.isOpen?.()) window.SiltTale.close();
     }
   });
 
   window.addEventListener("resize", () => {
     if (state.activeTab === "overview") renderAllSparklines();
+    if (state.causalModalOpen && state.causalChainData) {
+      requestAnimationFrame(() => drawCausalSvgConnectors(state.causalChainData));
+    }
   });
 }
 
@@ -3760,6 +4157,7 @@ window.SiltApp = {
   openMintTab: () => switchTab("economy"),
   openTechTab: () => switchTab("tech"),
   openWarTab: () => switchTab("war"),
+  openCausalModal: (seed) => openCausalModal(seed),
   flyToWorld: (_x, _y, _zoom, label, regionId, personId, workplaceId = null) => {
     if (personId != null && regionId != null) {
       openTownModal(regionId, personId);

@@ -58,6 +58,8 @@ pub fn build_router_with_web(state: AppState, web_dir: Option<PathBuf>) -> Route
         .route("/v1/spectator/ascii-site", get(handlers_spectator::get_ascii_site))
         .route("/v1/spectator/snapshots", get(handlers_spectator::get_snapshots))
         .route("/v1/spectator/epistemic-diff", get(handlers_spectator::get_epistemic_diff))
+        .route("/v1/spectator/epistemic-lens", get(handlers_spectator::get_epistemic_lens))
+        .route("/v1/spectator/causal-chain", get(handlers_spectator::get_causal_chain))
         .route("/v1/spectator/couriers", get(handlers_spectator::get_all_couriers))
         .route("/v1/spectator/thoughts", get(handlers_spectator::get_thoughts))
         .route("/v1/spectator/chronicle", get(handlers_spectator::get_chronicle))

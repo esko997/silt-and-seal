@@ -161,4 +161,6 @@ pub struct WorldEvent {
     pub secondary_entities: Vec<EntityId>,
     pub payload: serde_json::Value,
     pub chronicle_tier: ChronicleTier,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caused_by: Vec<u64>,
 }

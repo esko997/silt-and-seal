@@ -15,6 +15,7 @@ const OBS_MODE = URL_PARAMS.get("obs") === "1" || URL_PARAMS.get("obs") === "tru
 const AUTO_AUDIO = URL_PARAMS.get("audio") === "1" || URL_PARAMS.get("audio") === "true";
 const AUTO_TWITCH_POLL = URL_PARAMS.get("twitch") === "1" || URL_PARAMS.get("poll") === "1";
 const AUTO_MINDS = URL_PARAMS.get("minds") === "1" || URL_PARAMS.get("minds") === "true";
+const URL_LENS_RAW = (URL_PARAMS.get("lens") || "").trim();
 const URL_TOKEN = URL_PARAMS.get("token") || "";
 
 if (OBS_MODE) {
@@ -268,6 +269,13 @@ const state = {
   mindsCompare: false,
   mindStreams: new Map(), // actorIdStr -> { state, model, step, maxSteps, tps, summary, reasoning, command, result, updatedMs }
   inspectedEntity: null,
+
+  // Phase 2 (v2.9): 3D Epistemic Fog Lens & Causal Provenance DAG Modal
+  epistemicLensActorId: URL_LENS_RAW ? normId(URL_LENS_RAW) : null,
+  epistemicLensCache: new Map(), // actorIdStr -> { fetchedAtMs, data, fallback }
+  epistemicLensData: null,
+  causalModalOpen: false,
+  causalChainData: null,
 };
 
 function parseActivityMind(act) {
@@ -767,6 +775,7 @@ class BroadcastStage3D {
     this.currentSeasonKey = "dry";
     this._setupLights();
     this._setupWaterAndClouds();
+    this._setupEpistemicFog();
     this._setupWeatherParticles();
     this._setupMicroNoiseTexture();
     this._setupPointerControls();
@@ -901,6 +910,138 @@ class BroadcastStage3D {
     this.cloudMesh = new THREE.Mesh(cloudGeo, cloudMat);
     this.cloudMesh.position.y = 14.5;
     this.scene.add(this.cloudMesh);
+  }
+
+  _setupEpistemicFog() {
+    // 128x128 dynamic CanvasTexture Cartographic Sepia Parchment Fog Veil hovering at y = 11.2
+    const c = document.createElement("canvas");
+    c.width = 128;
+    c.height = 128;
+    this.epistemicFogCanvas = c;
+    this.epistemicFogCtx = c.getContext("2d");
+
+    this.epistemicFogTex = new THREE.CanvasTexture(c);
+    this.epistemicFogTex.magFilter = THREE.LinearFilter;
+    this.epistemicFogTex.minFilter = THREE.LinearFilter;
+    this.epistemicFogTex.generateMipmaps = false;
+    this.epistemicFogTex.colorSpace = THREE.SRGBColorSpace;
+
+    const fogGeo = new THREE.PlaneGeometry(WORLD_SIZE * 1.005, WORLD_SIZE * 1.005, 1, 1);
+    fogGeo.rotateX(-Math.PI / 2);
+    const fogMat = new THREE.MeshBasicMaterial({
+      map: this.epistemicFogTex,
+      transparent: true,
+      opacity: 0.93,
+      depthWrite: false,
+    });
+    this.epistemicFogMesh = new THREE.Mesh(fogGeo, fogMat);
+    this.epistemicFogMesh.position.y = 11.2;
+    this.epistemicFogMesh.visible = false;
+    this.epistemicFogMesh.renderOrder = 12;
+    this.scene.add(this.epistemicFogMesh);
+  }
+
+  updateEpistemicFog(lensData) {
+    if (!this.epistemicFogMesh || !this.epistemicFogCtx) return;
+    if (!lensData) {
+      this.epistemicFogMesh.visible = false;
+      return;
+    }
+
+    const ctx = this.epistemicFogCtx;
+    const S = 128;
+    ctx.save();
+    ctx.clearRect(0, 0, S, S);
+
+    // 1. Rich dark sepia parchment base with subtle radial antique vignette
+    const bgGrad = ctx.createRadialGradient(S * 0.5, S * 0.5, S * 0.12, S * 0.5, S * 0.5, S * 0.72);
+    bgGrad.addColorStop(0, "rgba(38, 29, 19, 0.86)");
+    bgGrad.addColorStop(0.68, "rgba(28, 21, 14, 0.92)");
+    bgGrad.addColorStop(1, "rgba(18, 13, 9, 0.96)");
+    ctx.fillStyle = bgGrad;
+    ctx.fillRect(0, 0, S, S);
+
+    // 2. Subtle sepia cartographic compass grid lines & rhumb rays
+    ctx.strokeStyle = "rgba(206, 168, 108, 0.18)";
+    ctx.lineWidth = 0.6;
+    for (let g = 16; g < S; g += 16) {
+      ctx.beginPath();
+      ctx.moveTo(g + 0.5, 0);
+      ctx.lineTo(g + 0.5, S);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, g + 0.5);
+      ctx.lineTo(S, g + 0.5);
+      ctx.stroke();
+    }
+
+    // Central cartographic compass rose & rhumb lines
+    ctx.strokeStyle = "rgba(224, 178, 106, 0.22)";
+    ctx.lineWidth = 0.55;
+    for (let a = 0; a < 8; a++) {
+      const ang = (a / 8) * Math.PI * 2;
+      ctx.beginPath();
+      ctx.moveTo(64, 64);
+      ctx.lineTo(64 + Math.cos(ang) * 90, 64 + Math.sin(ang) * 90);
+      ctx.stroke();
+    }
+    ctx.beginPath();
+    ctx.arc(64, 64, 10, 0, Math.PI * 2);
+    ctx.stroke();
+
+    // 3. Hand-drawn ink waves & stippled flourishes across unexplored darkness
+    ctx.strokeStyle = "rgba(176, 136, 82, 0.24)";
+    ctx.lineWidth = 0.7;
+    for (let wy = 10; wy < S; wy += 18) {
+      for (let wx = 8; wx < S; wx += 24) {
+        const shift = ((wy / 18) % 2) * 10;
+        const x0 = (wx + shift) % (S - 12);
+        ctx.beginPath();
+        ctx.moveTo(x0, wy);
+        ctx.quadraticCurveTo(x0 + 3, wy - 2.2, x0 + 6, wy);
+        ctx.quadraticCurveTo(x0 + 9, wy + 2.2, x0 + 12, wy);
+        ctx.stroke();
+      }
+    }
+
+    // 4. Smooth alpha cutouts around every vision bubble
+    const bubbles = Array.isArray(lensData.vision_bubbles) ? lensData.vision_bubbles : [];
+    const scaleX = S / Math.max(1, this.worldW);
+    const scaleY = S / Math.max(1, this.worldH);
+
+    ctx.globalCompositeOperation = "destination-out";
+    for (const b of bubbles) {
+      const cx = clamp((Number(b.x) || 0) * scaleX, 0, S);
+      const cy = clamp((Number(b.y) || 0) * scaleY, 0, S);
+      const cr = clamp((Number(b.radius) || 28) * scaleX, 5, S * 0.75);
+      const cutGrad = ctx.createRadialGradient(cx, cy, cr * 0.52, cx, cy, cr);
+      cutGrad.addColorStop(0, "rgba(0, 0, 0, 1)");
+      cutGrad.addColorStop(0.72, "rgba(0, 0, 0, 0.88)");
+      cutGrad.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = cutGrad;
+      ctx.beginPath();
+      ctx.arc(cx, cy, cr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 5. Gilded sepia ink frontier rings along bubble perimeters
+    ctx.globalCompositeOperation = "source-over";
+    ctx.strokeStyle = "rgba(240, 198, 120, 0.45)";
+    ctx.lineWidth = 0.8;
+    ctx.setLineDash([2.5, 2]);
+    for (const b of bubbles) {
+      const cx = clamp((Number(b.x) || 0) * scaleX, 0, S);
+      const cy = clamp((Number(b.y) || 0) * scaleY, 0, S);
+      const cr = clamp((Number(b.radius) || 28) * scaleX, 5, S * 0.75);
+      ctx.beginPath();
+      ctx.arc(cx, cy, cr * 0.9, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    this.epistemicFogTex.needsUpdate = true;
+    this.epistemicFogMesh.visible = true;
   }
 
   _setupWeatherParticles() {
@@ -1802,6 +1943,9 @@ class BroadcastStage3D {
     this.waterTex.offset.y = (elapsed * 0.011) % 1;
     this.cloudTex.offset.x = (elapsed * 0.0085) % 1;
     this.cloudTex.offset.y = (elapsed * 0.0052) % 1;
+    if (this.epistemicFogMesh && this.epistemicFogMesh.visible) {
+      this.epistemicFogMesh.material.opacity = 0.91 + Math.sin(elapsed * 0.85) * 0.025;
+    }
 
     // 3. Animate seasonal weather particles
     this.weatherMat.color.lerp(preset.particleColor, lightLerp);
@@ -2123,6 +2267,7 @@ class CameraDirector {
     this.activeActorId = null;
     this.activeCitizenData = null;
     this.activeSplitData = null;
+    this.activeBreakingEvent = null;
   }
 
   setAuto(val) {
@@ -2253,6 +2398,7 @@ class CameraDirector {
     this._hideAllModeCards();
     this.mode = "BREAKING";
     this.modeUntilMs = nowMs + 10000;
+    this.activeBreakingEvent = ev;
 
     const banner = $("breaking-banner");
     if (banner) {
@@ -3164,11 +3310,45 @@ function updateProjectedOverlays(nowMs) {
   const W = window.innerWidth;
   const H = window.innerHeight;
 
+  // Epistemic Fog Lens lookup (when viewing through a Sovereign's eyes instead of GOD-EYE)
+  const lensActive = state.epistemicLensActorId != null && state.epistemicLensData != null;
+  const lensRegionMap = new Map();
+  const lensKnownRegions = new Set();
+  const lensBubbles = lensActive && Array.isArray(state.epistemicLensData.vision_bubbles)
+    ? state.epistemicLensData.vision_bubbles
+    : [];
+  if (lensActive) {
+    for (const kid of state.epistemicLensData.known_region_ids || []) {
+      lensKnownRegions.add(normId(kid));
+    }
+    for (const lr of state.epistemicLensData.regions || []) {
+      lensRegionMap.set(normId(lr.region_id), lr);
+    }
+  }
+  const inVisionBubble = (tx, ty) => {
+    if (!lensActive || lensBubbles.length === 0) return true;
+    for (const b of lensBubbles) {
+      const r = Number(b.radius) || 28;
+      if (Math.hypot((Number(tx) || 0) - (Number(b.x) || 0), (Number(ty) || 0) - (Number(b.y) || 0)) <= r) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   // Project Settlement Labels (cull off-screen & prioritize capitals/sieges)
   const settlements = state.overview.settlements || [];
   for (const s of settlements) {
     const rid = normId(s.region_id);
     const aid = normId(s.controller_actor);
+    const lensReg = lensActive ? lensRegionMap.get(rid) : null;
+    if (lensActive) {
+      const isVis = lensReg
+        ? Boolean(lensReg.visible || lensReg.owned)
+        : (aid === state.epistemicLensActorId || lensKnownRegions.has(rid) || inVisionBubble(s.x, s.y));
+      if (!isVis) continue;
+    }
+
     const isAbandoned = Boolean(s.abandoned === true || (s.pop_total === 0 && !s.controller_actor));
     const cap = aid ? state.capitalByActor.get(aid) : null;
     const isCap = !isAbandoned && Boolean(s.is_capital || (cap && normId(cap.region_id) === rid));
@@ -3220,8 +3400,31 @@ function updateProjectedOverlays(nowMs) {
       </div>
     `);
 
+    // Truth-vs-Belief Crimson Ledger Lie Floating Hologram above deceived settlements!
+    if (lensActive && lensReg && lensReg.deceived) {
+      const decs = Array.isArray(lensReg.deceptions) ? lensReg.deceptions : [];
+      const dec = decs[0] || {};
+      const extraCnt = decs.length > 1 ? ` +${decs.length - 1}` : "";
+      const fieldPrefix = dec.field ? `${esc(dec.field)}: ` : "";
+      const hasVals = dec.believed_value != null && dec.truth_value != null && String(dec.believed_value) !== "" && String(dec.truth_value) !== "";
+      const diffHtml = hasVals
+        ? `${fieldPrefix}BELIEVED <span class="val-believed">${esc(dec.believed_value)}</span> vs TRUTH <span class="val-truth">${esc(dec.truth_value)}</span>`
+        : esc(shortText(dec.summary || "Falsified ledger report detected!", 48));
+      const subParts = [];
+      if (dec.reason) subParts.push(String(dec.reason).replace(/([a-z])([A-Z])/g, "$1 $2"));
+      const staleVal = dec.stale_ticks ?? lensReg.stale_ticks;
+      if (staleVal != null && Number(staleVal) > 0) subParts.push(`${staleVal}t stale`);
+      html.push(`
+        <div class="map-deception-holo" style="left:${scr.x.toFixed(1)}px;top:${scr.y.toFixed(1)}px;">
+          <div class="lie-holo-head">⚠ LEDGER LIE!${extraCnt}</div>
+          <div class="lie-holo-diff">${diffHtml}</div>
+          ${subParts.length ? `<div class="lie-holo-sub">${esc(subParts.join(" · "))}</div>` : ""}
+        </div>
+      `);
+    }
+
     // Live AI Sovereign Thinking Pill directly above deliberating capitals!
-    if (isCap && actor && actor.active) {
+    if (isCap && actor && actor.active && !(lensActive && lensReg && lensReg.deceived)) {
       const actSt = String(actor.activity?.state || "").toLowerCase();
       if (actSt === "thinking" || actSt === "tool") {
         const modelShort = String(actor.activity?.model || "AI").split(":")[0];
@@ -3238,6 +3441,7 @@ function updateProjectedOverlays(nowMs) {
 
   // Project Courier Envelope Subject Tags above physical overland couriers
   for (const cr of collectOverlandCouriers(state.overview, state.world).slice(0, 6)) {
+    if (lensActive && !inVisionBubble(cr.x, cr.y)) continue;
     const [wx, wz] = stage.tileToWorld(cr.x, cr.y);
     const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(cr.x, cr.y)) + 2.6;
     const scr = stage.projectToScreen(wx, wy, wz);
@@ -3253,6 +3457,7 @@ function updateProjectedOverlays(nowMs) {
   const labeledConvoys = [];
   for (const cv of (state.overview.trade_convoys || []).slice(0, 12)) {
     if (labeledConvoys.length >= 3) break;
+    if (lensActive && !inVisionBubble(cv.x, cv.y)) continue;
     const [wx, wz] = stage.tileToWorld(cv.x, cv.y);
     const wy = Math.max(WATER_LEVEL + 0.3, stage.sampleHeight(cv.x, cv.y)) + 1.9;
     const scr = stage.projectToScreen(wx, wy, wz);
@@ -3382,6 +3587,14 @@ function renderPipMinimap(nowMs) {
     pipCtx.arc(p.tx * sx, p.ty * sy, rad, 0, Math.PI * 2);
     pipCtx.stroke();
     pipCtx.globalAlpha = 1;
+  }
+
+  // Mirror sepia Epistemic Fog onto PiP Continent Radar when lens is active
+  if (state.epistemicLensActorId != null && stage.epistemicFogMesh?.visible && stage.epistemicFogCanvas) {
+    pipCtx.save();
+    pipCtx.globalAlpha = 0.78;
+    pipCtx.drawImage(stage.epistemicFogCanvas, 0, 0, W, H);
+    pipCtx.restore();
   }
 
   // Glowing white 3D camera viewport footprint
@@ -3600,6 +3813,18 @@ function detectDramaticChanges() {
   if (!ov || !world) return;
 
   const isFirst = !state.initializedEvents;
+  const recentEvs = world.recent_events || [];
+  const findRecentSeq = (entityId, keyword) => {
+    const eid = entityId != null ? normId(entityId) : null;
+    const kw = String(keyword || "").toLowerCase();
+    for (let i = recentEvs.length - 1; i >= 0; i--) {
+      const e = recentEvs[i];
+      if (e.seq == null) continue;
+      if (eid && e.primary_entity != null && normId(e.primary_entity) === eid) return e.seq;
+      if (kw && (`${e.kind || ""} ${e.narration || ""}`.toLowerCase().includes(kw))) return e.seq;
+    }
+    return null;
+  };
 
   // 1. Settlement Controller Flips (City Captures) & Newly Abandoned Ruins
   for (const s of ov.settlements || []) {
@@ -3616,6 +3841,11 @@ function detectDramaticChanges() {
         tx: s.x,
         ty: s.y,
         sfx: "war",
+        seq: findRecentSeq(s.region_id, s.name),
+        tick: world.tick ?? 0,
+        kind: "settlement_captured",
+        primary_entity: s.region_id,
+        region_name: s.name,
         bubble: { speaker: s.name, text: `Banners raised for ${newOwner}!`, kind: "siege" },
       });
     }
@@ -3631,6 +3861,11 @@ function detectDramaticChanges() {
         tx: s.x,
         ty: s.y,
         sfx: "breaking",
+        seq: findRecentSeq(s.region_id, s.name),
+        tick: world.tick ?? 0,
+        kind: "settlement_abandoned",
+        primary_entity: s.region_id,
+        region_name: s.name,
       });
     }
     if (isAband) state.prevAbandoned.add(rid);
@@ -3648,6 +3883,11 @@ function detectDramaticChanges() {
         tx: bp.origin_x,
         ty: bp.origin_y,
         sfx: "tech",
+        seq: findRecentSeq(bp.origin_region_id, bp.name),
+        tick: bp.discovered_tick ?? world.tick ?? 0,
+        kind: "tech_blueprint_discovered",
+        primary_entity: bp.origin_region_id ?? null,
+        region_name: bp.origin_region_name || null,
         bubble: { speaker: bp.inventor_name || "INVENTOR", text: `Breakthrough! Blueprint forged: ${bp.name}`, kind: "tech" },
       });
     }
@@ -3666,6 +3906,10 @@ function detectDramaticChanges() {
         tx: sk.x,
         ty: sk.y,
         sfx: "war",
+        seq: findRecentSeq(sk.attacker_actor_id, "skirmish"),
+        tick: sk.tick ?? world.tick ?? 0,
+        kind: "chokepoint_skirmish",
+        primary_entity: sk.attacker_actor_id ?? null,
         bubble: { speaker: "SKIRMISH", text: shortText(sk.summary || "Steel clashes on the pass!", 80), kind: "siege" },
       });
       const [wx, wz] = stage.tileToWorld(sk.x, sk.y);
@@ -3686,6 +3930,10 @@ function detectDramaticChanges() {
         tx: fc.x,
         ty: fc.y,
         sfx: "breaking",
+        seq: findRecentSeq(fc.actor_a, "contact"),
+        tick: fc.tick ?? world.tick ?? 0,
+        kind: "first_contact",
+        primary_entity: fc.actor_a ?? null,
       });
     }
     state.seenFirstContactKeys.add(key);
@@ -3765,6 +4013,12 @@ function detectDramaticChanges() {
           tx: s?.x ?? 128,
           ty: s?.y ?? 128,
           sfx: "war",
+          seq: ev.seq ?? null,
+          tick: ev.tick ?? state.world?.tick ?? 0,
+          kind: ev.kind || "crisis",
+          narration: ev.narration || "",
+          primary_entity: ev.primary_entity ?? null,
+          region_name: s?.name || null,
         });
       }
     }
@@ -3898,6 +4152,11 @@ async function refreshAll(force = false) {
     renderLiveBeatsBar();
     if (state.mindsOpen) renderLiveMindsDrawer();
     if (state.inspectedEntity) renderEntityInspector(state.inspectedEntity);
+    if (state.epistemicLensActorId != null) {
+      fetchEpistemicLens(state.epistemicLensActorId, false);
+    } else {
+      updateEpistemicLensUi();
+    }
 
     if (director.mode === "SOVEREIGN_POV" && director.activeActorId) {
       const activeActor = state.actorMap.get(director.activeActorId);
@@ -4191,7 +4450,12 @@ function renderLiveEventFeed() {
 
     const sett = state.settlementMap.get(normId(ev.primary_entity));
     items.push({
+      seq: ev.seq ?? null,
       tick: ev.tick ?? state.world.tick ?? 0,
+      kind: ev.kind || "event",
+      narration: raw,
+      primary_entity: ev.primary_entity ?? null,
+      region_name: sett?.name || null,
       ico,
       tone,
       text: short,
@@ -4207,7 +4471,12 @@ function renderLiveEventFeed() {
     if (!hl || seenText.has(hl)) continue;
     seenText.add(hl);
     items.push({
-      tick: d.tick_to ?? d.tick ?? state.world.tick ?? 0,
+      seq: null,
+      tick: d.tick_to ?? d.to_tick ?? d.tick ?? state.world.tick ?? 0,
+      kind: "chronicle_dispatch",
+      narration: d.headline || d.body || hl,
+      primary_entity: null,
+      region_name: null,
       ico: "📜",
       tone: "gold",
       text: hl,
@@ -4222,11 +4491,13 @@ function renderLiveEventFeed() {
     return;
   }
   for (const it of items) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = `live-feed-item tone-${it.tone}`;
-    btn.innerHTML = `<span class="live-feed-ico">${it.ico}</span><span class="live-feed-txt"><span class="live-feed-tick">T${it.tick}</span>${esc(it.text)}</span>`;
-    btn.onclick = () => {
+    const row = document.createElement("div");
+    row.className = `live-feed-item tone-${it.tone}`;
+
+    const main = document.createElement("div");
+    main.className = "live-feed-main";
+    main.innerHTML = `<span class="live-feed-ico">${it.ico}</span><span class="live-feed-txt"><span class="live-feed-tick">T${it.tick}</span>${esc(it.text)}</span>`;
+    main.onclick = () => {
       if (it.tx != null && it.ty != null) {
         director.setAuto(false);
         director._hideAllModeCards();
@@ -4234,7 +4505,20 @@ function renderLiveEventFeed() {
         director._setCaption("EVENT", "", it.text);
       }
     };
-    list.appendChild(btn);
+
+    const whyBtn = document.createElement("button");
+    whyBtn.type = "button";
+    whyBtn.className = "live-feed-why-btn obs-hide";
+    whyBtn.title = "Trace causal provenance DAG for this event";
+    whyBtn.textContent = "↗ Why?";
+    whyBtn.onclick = (e) => {
+      e.stopPropagation();
+      openCausalModal(it);
+    };
+
+    row.appendChild(main);
+    row.appendChild(whyBtn);
+    list.appendChild(row);
   }
 }
 
@@ -4378,6 +4662,594 @@ function connectWebSocket() {
 }
 
 // ---------------------------------------------------------------------------
+// 9B. Phase 2 (v2.9): 3D Truth-vs-Belief Epistemic Fog Lens (B2)
+// ---------------------------------------------------------------------------
+function parseDeceptionValuesFromSummary(summary) {
+  const txt = String(summary || "");
+  // Match patterns like "believed 5293 vs truth 1023", "reported 5293 (actual 1023)", etc.
+  const m1 = txt.match(/(?:believed|reported|ledger|claims?)\s*[:=]?\s*([0-9][0-9.,]*)\b[\s\S]{0,40}?\b(?:truth|actual|real|true|vs\.?)\s*[:=]?\s*([0-9][0-9.,]*)/i);
+  if (m1) return { believed: m1[1], truth: m1[2] };
+  const m2 = txt.match(/([0-9][0-9.,]*)\s*(?:vs\.?|instead of|actually)\s*([0-9][0-9.,]*)/i);
+  if (m2) return { believed: m2[1], truth: m2[2] };
+  return { believed: null, truth: null };
+}
+
+function synthesizeEpistemicLensFallback(actorIdStr) {
+  const actor = state.actorMap.get(actorIdStr);
+  const actorName = actor?.name || `Actor e${actorIdStr}`;
+  const ov = state.overview || {};
+  const world = state.world || {};
+
+  const visionBubbles = [];
+  const ownedRegionIds = new Set();
+  const knownActorIds = new Set([Number(actorIdStr)]);
+
+  // 1. Owned settlements (r=38)
+  for (const s of ov.settlements || []) {
+    if (!s.abandoned && normId(s.controller_actor) === actorIdStr) {
+      ownedRegionIds.add(normId(s.region_id));
+      visionBubbles.push({ x: Number(s.x) || 128, y: Number(s.y) || 128, radius: 38, kind: "settlement" });
+    }
+  }
+  // 2. Land claims
+  for (const lc of ov.land_claims || []) {
+    if (normId(lc.actor_id) === actorIdStr) {
+      visionBubbles.push({
+        x: Number(lc.x) || 128,
+        y: Number(lc.y) || 128,
+        radius: Math.max(22, (Number(lc.radius) || 10) * 2.2),
+        kind: "claim",
+      });
+    }
+  }
+  // 3. Active scouts (r=22)
+  for (const sp of ov.scouts || []) {
+    if (normId(sp.actor_id) === actorIdStr) {
+      visionBubbles.push({ x: Number(sp.x) || 128, y: Number(sp.y) || 128, radius: 22, kind: "scout" });
+    }
+  }
+  // 4. Active levies & pioneers belonging to this actor
+  for (const lv of ov.levies || []) {
+    if (normId(lv.actor_id) === actorIdStr && lv.status !== "demobilized") {
+      visionBubbles.push({ x: Number(lv.x) || 128, y: Number(lv.y) || 128, radius: 20, kind: "levy" });
+    }
+  }
+  for (const pc of ov.pioneer_convoys || []) {
+    if (normId(pc.actor_id) === actorIdStr) {
+      visionBubbles.push({ x: Number(pc.x) || 128, y: Number(pc.y) || 128, radius: 20, kind: "pioneer" });
+    }
+  }
+
+  // Known actors from first contacts
+  for (const fc of ov.first_contacts || []) {
+    if (normId(fc.actor_a) === actorIdStr && fc.actor_b != null) knownActorIds.add(Number(normId(fc.actor_b)));
+    if (normId(fc.actor_b) === actorIdStr && fc.actor_a != null) knownActorIds.add(Number(normId(fc.actor_a)));
+  }
+
+  // Extract active deceptions from state.world.crises matching actor name or owned regions
+  const actorDeceptions = [];
+  const nameLower = actorName.toLowerCase();
+  for (const c of world.crises || []) {
+    const kindStr = String(c.kind || "").toLowerCase();
+    if (kindStr !== "active_deception" && !kindStr.includes("deception")) continue;
+    const sumStr = String(c.summary || c.message || c.detail || "");
+    const sumLower = sumStr.toLowerCase();
+    const cActorId = c.actor_id != null ? normId(c.actor_id) : null;
+    const cRegId = c.region_id != null ? normId(c.region_id) : null;
+    const matchesActor =
+      cActorId === actorIdStr ||
+      (c.actor_name && String(c.actor_name).toLowerCase().includes(nameLower)) ||
+      (nameLower.length > 2 && sumLower.includes(nameLower)) ||
+      (cRegId != null && ownedRegionIds.has(cRegId));
+    if (!matchesActor) continue;
+
+    const parsedVals = parseDeceptionValuesFromSummary(sumStr);
+    actorDeceptions.push({
+      region_id: cRegId,
+      region_name: c.region_name || null,
+      field: c.field || "ledger",
+      believed_value: c.believed_value ?? parsedVals.believed,
+      truth_value: c.truth_value ?? parsedVals.truth,
+      reason: c.reason || "FalsifiedReport",
+      stale_ticks: c.stale_ticks ?? 0,
+      summary: sumStr || "Active epistemic deception on regional ledger",
+    });
+  }
+
+  const cap = state.capitalByActor.get(actorIdStr);
+  const capRid = cap ? normId(cap.region_id) : null;
+  const knownRegionIds = [];
+  const regions = [];
+
+  for (const s of ov.settlements || []) {
+    const rid = normId(s.region_id);
+    const owned = normId(s.controller_actor) === actorIdStr;
+    const visible = owned || visionBubbles.some((b) => Math.hypot((s.x || 0) - b.x, (s.y || 0) - b.y) <= b.radius);
+    if (visible) knownRegionIds.push(Number(rid));
+
+    const sNameLower = String(s.name || "").toLowerCase();
+    const matched = actorDeceptions.filter((d) => {
+      if (d.region_id != null && d.region_id === rid) return true;
+      if (d.region_name && String(d.region_name).toLowerCase() === sNameLower) return true;
+      if (sNameLower.length > 2 && String(d.summary || "").toLowerCase().includes(sNameLower)) return true;
+      if (d.region_id == null && !d.region_name && capRid && rid === capRid) return true;
+      return false;
+    });
+
+    regions.push({
+      region_id: Number(rid),
+      name: s.name || `Region e${rid}`,
+      x: Number(s.x) || 128,
+      y: Number(s.y) || 128,
+      owned,
+      visible,
+      stale_ticks: matched[0]?.stale_ticks ?? 0,
+      deceived: matched.length > 0,
+      deceptions: matched,
+    });
+  }
+
+  return {
+    actor_id: Number(actorIdStr),
+    actor_name: actorName,
+    known_actor_ids: Array.from(knownActorIds),
+    known_region_ids: knownRegionIds,
+    known_seam_ids: [],
+    vision_bubbles: visionBubbles,
+    regions,
+    _fallback: true,
+  };
+}
+
+async function fetchEpistemicLens(actorIdStr, force = false) {
+  if (!actorIdStr) return null;
+  const now = performance.now();
+  const cached = state.epistemicLensCache.get(actorIdStr);
+  if (!force && cached && now - cached.fetchedAtMs < 5000) {
+    if (state.epistemicLensActorId === actorIdStr) {
+      state.epistemicLensData = cached.data;
+      stage.updateEpistemicFog(cached.data);
+      updateEpistemicLensUi();
+    }
+    return cached.data;
+  }
+
+  let data = null;
+  let usedFallback = false;
+  try {
+    data = await apiGet(`/v1/spectator/epistemic-lens?actor=e${encodeURIComponent(actorIdStr)}`);
+  } catch {
+    data = synthesizeEpistemicLensFallback(actorIdStr);
+    usedFallback = true;
+  }
+
+  state.epistemicLensCache.set(actorIdStr, { fetchedAtMs: performance.now(), data, fallback: usedFallback });
+  if (state.epistemicLensActorId === actorIdStr) {
+    state.epistemicLensData = data;
+    stage.updateEpistemicFog(data);
+    updateEpistemicLensUi();
+  }
+  return data;
+}
+
+function updateEpistemicLensUi() {
+  const btn = $("btn-epistemic-lens");
+  const banner = $("epistemic-lens-banner");
+  const bannerTxt = $("epistemic-lens-text");
+
+  if (state.epistemicLensActorId == null) {
+    if (btn) {
+      btn.textContent = "👁 GOD-EYE";
+      btn.classList.remove("lens-active");
+    }
+    if (banner) {
+      banner.classList.add("hidden");
+      banner.classList.remove("has-lies");
+    }
+    return;
+  }
+
+  const aid = state.epistemicLensActorId;
+  const actor = state.actorMap.get(aid);
+  const actorName = state.epistemicLensData?.actor_name || actor?.name || `Actor e${aid}`;
+  const lieCount = (state.epistemicLensData?.regions || []).filter((r) => r.deceived).length;
+
+  if (btn) {
+    btn.textContent = `👁 ${shortText(actorName, 14).toUpperCase()}`;
+    btn.classList.add("lens-active");
+  }
+  if (banner) {
+    banner.classList.remove("hidden");
+    banner.classList.toggle("has-lies", lieCount > 0);
+  }
+  if (bannerTxt) {
+    const lieSuffix = lieCount > 0 ? ` · ⚠ ${lieCount} ACTIVE LIE${lieCount === 1 ? "" : "S"}` : "";
+    bannerTxt.textContent = `👁 THROUGH ${actorName.toUpperCase()}'S EYES · FOG OF WAR & LEDGER LIES${lieSuffix}`;
+  }
+}
+
+function setEpistemicLensActor(actorIdOrNull, focusCapital = false) {
+  const nextId = actorIdOrNull != null ? normId(actorIdOrNull) : null;
+  state.epistemicLensActorId = nextId;
+
+  if (nextId == null) {
+    state.epistemicLensData = null;
+    stage.updateEpistemicFog(null);
+    updateEpistemicLensUi();
+    return;
+  }
+
+  // Apply immediate fallback/cached veil so transition feels instant, then refresh from backend
+  const cached = state.epistemicLensCache.get(nextId);
+  const immediate = cached ? cached.data : synthesizeEpistemicLensFallback(nextId);
+  state.epistemicLensData = immediate;
+  stage.updateEpistemicFog(immediate);
+  updateEpistemicLensUi();
+
+  if (focusCapital) {
+    const cap = state.capitalByActor.get(nextId);
+    if (cap) {
+      director.setAuto(false);
+      director._hideAllModeCards();
+      stage.focusTile(cap.x, cap.y, 44, 0.68);
+      const aName = state.actorMap.get(nextId)?.name || `Actor e${nextId}`;
+      director._setCaption("EPISTEMIC LENS", "pov", `Viewing through ${aName}'s fog of war`);
+    }
+  }
+
+  fetchEpistemicLens(nextId, true);
+}
+
+function cycleEpistemicLens() {
+  const allActors = (state.world?.actors || []).slice();
+  const active = allActors.filter((a) => a.active);
+  const list = active.length > 0 ? active : allActors;
+  if (list.length === 0) {
+    setEpistemicLensActor(null, false);
+    return;
+  }
+  const ids = list.map((a) => normId(a.id));
+  if (state.epistemicLensActorId == null) {
+    setEpistemicLensActor(ids[0], true);
+    return;
+  }
+  const idx = ids.indexOf(state.epistemicLensActorId);
+  if (idx === -1 || idx + 1 >= ids.length) {
+    setEpistemicLensActor(null, false);
+  } else {
+    setEpistemicLensActor(ids[idx + 1], true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 9C. Phase 2 (v2.9): Interactive "Trace Why ↗" Causal Provenance DAG Modal (B4)
+// ---------------------------------------------------------------------------
+function resolveEventCoords(node) {
+  if (node && node.x != null && node.y != null && Number.isFinite(Number(node.x)) && Number.isFinite(Number(node.y))) {
+    return { x: Number(node.x), y: Number(node.y), regionName: node.region_name || null };
+  }
+  const pe = node?.primary_entity != null ? normId(node.primary_entity) : null;
+  if (pe) {
+    const s = state.settlementMap.get(pe);
+    if (s) return { x: Number(s.x), y: Number(s.y), regionName: node.region_name || s.name };
+    const cap = state.capitalByActor.get(pe);
+    if (cap) return { x: Number(cap.x), y: Number(cap.y), regionName: node.region_name || cap.name };
+  }
+  if (node?.region_name) {
+    const target = String(node.region_name).toLowerCase();
+    for (const s of state.settlementMap.values()) {
+      if (String(s.name || "").toLowerCase() === target) {
+        return { x: Number(s.x), y: Number(s.y), regionName: s.name };
+      }
+    }
+  }
+  return { x: null, y: null, regionName: node?.region_name || null };
+}
+
+function synthesizeCausalChainFallback(seed) {
+  const recent = (state.world?.recent_events || []).slice().sort((a, b) => (a.tick || 0) - (b.tick || 0) || (a.seq || 0) - (b.seq || 0));
+  const seedSeq = seed?.seq != null ? Number(seed.seq) : null;
+  let focusEv = seedSeq != null ? recent.find((e) => Number(e.seq) === seedSeq) : null;
+
+  if (!focusEv && seed?.narration) {
+    const needle = String(seed.narration).slice(0, 36).toLowerCase();
+    focusEv = recent.slice().reverse().find((e) => String(e.narration || "").toLowerCase().includes(needle));
+  }
+  if (!focusEv && seed?.primary_entity != null) {
+    const pe = normId(seed.primary_entity);
+    focusEv = recent.slice().reverse().find((e) => normId(e.primary_entity) === pe);
+  }
+
+  const focusNodeRaw = focusEv || {
+    seq: seedSeq ?? ((recent[recent.length - 1]?.seq || 0) + 1),
+    tick: seed?.tick ?? state.world?.tick ?? 0,
+    kind: seed?.kind || "world_event",
+    tier: seed?.tier || "notable",
+    narration: seed?.narration || seed?.title || "Selected basin event",
+    primary_entity: seed?.primary_entity ?? null,
+    region_name: seed?.region_name || null,
+    x: seed?.tx ?? seed?.x ?? null,
+    y: seed?.ty ?? seed?.y ?? null,
+  };
+
+  const focusSeq = Number(focusNodeRaw.seq ?? 0);
+  const focusTick = Number(focusNodeRaw.tick ?? 0);
+  const focusPe = focusNodeRaw.primary_entity != null ? normId(focusNodeRaw.primary_entity) : null;
+  const focusLoc = resolveEventCoords(focusNodeRaw);
+  const regNeedle = String(focusLoc.regionName || "").toLowerCase();
+
+  const matchesRelated = (e) => {
+    if (Number(e.seq) === focusSeq) return false;
+    if (focusPe && e.primary_entity != null && normId(e.primary_entity) === focusPe) return true;
+    if (regNeedle.length > 2 && String(e.narration || "").toLowerCase().includes(regNeedle)) return true;
+    return false;
+  };
+
+  let before = recent.filter((e) => matchesRelated(e) && ((e.tick || 0) < focusTick || ((e.tick || 0) === focusTick && (e.seq || 0) < focusSeq)));
+  let after = recent.filter((e) => matchesRelated(e) && ((e.tick || 0) > focusTick || ((e.tick || 0) === focusTick && (e.seq || 0) > focusSeq)));
+
+  // Pad with closest basin events if fewer than 2 matching predecessors exist
+  if (before.length < 2) {
+    const fallbackBefore = recent.filter(
+      (e) =>
+        Number(e.seq) !== focusSeq &&
+        !before.some((b) => b.seq === e.seq) &&
+        ((e.tick || 0) < focusTick || ((e.tick || 0) === focusTick && (e.seq || 0) < focusSeq)) &&
+        !String(e.kind || "").toLowerCase().includes("decay")
+    );
+    before = [...fallbackBefore.slice(-(2 - before.length)), ...before];
+  }
+
+  const pickedBefore = before.slice(-3);
+  const pickedAfter = after.slice(0, 1);
+
+  const toNode = (e, role, depth) => {
+    const loc = resolveEventCoords(e);
+    return {
+      seq: Number(e.seq ?? 0),
+      tick: Number(e.tick ?? 0),
+      kind: e.kind || "event",
+      tier: String(e.chronicle_tier || e.tier || "notable").toLowerCase(),
+      narration: e.narration || String(e.kind || "Event"),
+      primary_entity: e.primary_entity ?? null,
+      region_name: loc.regionName,
+      x: loc.x,
+      y: loc.y,
+      role,
+      depth,
+      caused_by: [],
+    };
+  };
+
+  const nodes = [];
+  const edges = [];
+
+  pickedBefore.forEach((e, idx) => {
+    const isRoot = idx === 0;
+    const role = isRoot ? "root_cause" : "ancestor";
+    const depth = idx - pickedBefore.length;
+    nodes.push(toNode(e, role, depth));
+  });
+
+  const focusNode = toNode(focusNodeRaw, "focus", 0);
+  nodes.push(focusNode);
+
+  pickedAfter.forEach((e, idx) => {
+    nodes.push(toNode(e, "effect", idx + 1));
+  });
+
+  // Connect sequential chain cleanly
+  for (let i = 0; i < nodes.length - 1; i++) {
+    edges.push({ from: nodes[i].seq, to: nodes[i + 1].seq });
+  }
+
+  return {
+    root_seq: focusNode.seq,
+    nodes,
+    edges,
+    _fallback: true,
+  };
+}
+
+function closeCausalModal() {
+  state.causalModalOpen = false;
+  $("causal-modal")?.classList.add("hidden");
+}
+
+function drawCausalSvgConnectors(chain) {
+  const svg = $("causal-svg-layer");
+  const canvas = $("causal-dag-canvas");
+  if (!svg || !canvas || !chain) return;
+
+  const cRect = canvas.getBoundingClientRect();
+  const w = Math.max(canvas.scrollWidth, cRect.width, 1);
+  const h = Math.max(canvas.scrollHeight, cRect.height, 1);
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  svg.setAttribute("width", String(w));
+  svg.setAttribute("height", String(h));
+
+  const nodeEls = new Map();
+  for (const el of canvas.querySelectorAll(".causal-node-card[data-seq]")) {
+    nodeEls.set(String(el.dataset.seq), el);
+  }
+  const roleBySeq = new Map((chain.nodes || []).map((n) => [String(n.seq), n.role]));
+
+  const defs = `
+    <defs>
+      <marker id="causal-arr-in" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#6cfaff" />
+      </marker>
+      <marker id="causal-arr-out" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+        <path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#4dd49b" />
+      </marker>
+    </defs>
+  `;
+
+  const paths = [];
+  for (const ed of chain.edges || []) {
+    const fromEl = nodeEls.get(String(ed.from));
+    const toEl = nodeEls.get(String(ed.to));
+    if (!fromEl || !toEl) continue;
+
+    const r1 = fromEl.getBoundingClientRect();
+    const r2 = toEl.getBoundingClientRect();
+    const isEffect = roleBySeq.get(String(ed.to)) === "effect";
+    const stroke = isEffect ? "#4dd49b" : "#6cfaff";
+    const marker = isEffect ? "url(#causal-arr-out)" : "url(#causal-arr-in)";
+    let dAttr = "";
+    if (r2.left > r1.right + 8) {
+      const x1 = r1.right - cRect.left;
+      const y1 = r1.top + r1.height * 0.5 - cRect.top;
+      const x2 = r2.left - cRect.left;
+      const y2 = r2.top + r2.height * 0.5 - cRect.top;
+      const dx = Math.max(26, Math.abs(x2 - x1) * 0.48);
+      dAttr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${(x1 + dx).toFixed(1)} ${y1.toFixed(1)}, ${(x2 - dx).toFixed(1)} ${y2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    } else {
+      const x1 = r1.left + r1.width * 0.5 - cRect.left;
+      const y1 = r1.bottom - cRect.top;
+      const x2 = r2.left + r2.width * 0.5 - cRect.left;
+      const y2 = r2.top - cRect.top;
+      const dy = Math.max(18, Math.abs(y2 - y1) * 0.45);
+      dAttr = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + dy).toFixed(1)}, ${x2.toFixed(1)} ${(y2 - dy).toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+    }
+    paths.push(
+      `<path d="${dAttr}" fill="none" stroke="${stroke}" stroke-width="2" stroke-opacity="0.78" marker-end="${marker}" />`
+    );
+  }
+
+  svg.innerHTML = defs + paths.join("");
+}
+
+function renderCausalModal(chain) {
+  const colsEl = $("causal-columns");
+  const badgeEl = $("causal-meta-badge");
+  const subEl = $("causal-subbar");
+  if (!colsEl || !chain) return;
+
+  const nodes = Array.isArray(chain.nodes) ? chain.nodes : [];
+  const edges = Array.isArray(chain.edges) ? chain.edges : [];
+  if (badgeEl) {
+    badgeEl.textContent = chain._fallback
+      ? `SEQ #${chain.root_seq ?? "—"} · CLIENT SYNTHESIS`
+      : `SEQ #${chain.root_seq ?? "—"} · ${nodes.length} NODES`;
+    badgeEl.classList.toggle("fallback", Boolean(chain._fallback));
+  }
+  if (subEl) {
+    subEl.textContent = chain._fallback
+      ? `Synthesized causal story (${nodes.length} linked events, ${edges.length} edges) from live basin history · Click [📍 Focus 3D] to swoop camera.`
+      : `Provenance graph (${nodes.length} events, ${edges.length} causal links) · Click [📍 Focus 3D] on any node to swoop the 3D camera.`;
+  }
+
+  const buckets = {
+    root_cause: [],
+    ancestor: [],
+    focus: [],
+    effect: [],
+  };
+
+  for (const n of nodes) {
+    const role = buckets[n.role] ? n.role : (Number(n.depth) < -1 ? "root_cause" : Number(n.depth) < 0 ? "ancestor" : Number(n.depth) > 0 ? "effect" : "focus");
+    buckets[role].push(n);
+  }
+  for (const k of Object.keys(buckets)) {
+    buckets[k].sort((a, b) => (a.tick || 0) - (b.tick || 0) || (a.seq || 0) - (b.seq || 0));
+  }
+
+  const laneSpecs = [
+    { key: "root_cause", label: "ROOT CAUSES" },
+    { key: "ancestor", label: "CHAIN" },
+    { key: "focus", label: "FOCUS EVENT" },
+    { key: "effect", label: "DOWNSTREAM EFFECTS" },
+  ];
+
+  colsEl.innerHTML = laneSpecs.map((lane) => {
+    const list = buckets[lane.key];
+    const cards = list.length > 0
+      ? list.map((n) => {
+          const loc = resolveEventCoords(n);
+          const fx = loc.x != null ? loc.x : 128;
+          const fy = loc.y != null ? loc.y : 128;
+          const locLabel = loc.regionName ? `${loc.regionName}` : (loc.x != null ? `(${Math.round(fx)}, ${Math.round(fy)})` : "Basin");
+          const tierStr = String(n.tier || "notable").toLowerCase();
+          const kindPretty = String(n.kind || "event").replace(/_/g, " ");
+          return `
+            <article class="causal-node-card role-${lane.key}" data-seq="${esc(n.seq)}">
+              <div class="causal-node-meta">
+                <span class="causal-tick-pill">T${esc(n.tick ?? "?")}</span>
+                <span class="causal-kind-pill" title="${esc(kindPretty)}">${esc(kindPretty)}</span>
+                <span class="causal-tier-pill ${esc(tierStr)}">${esc(tierStr)}</span>
+              </div>
+              <div class="causal-node-narration">${esc(n.narration || "—")}</div>
+              <div class="causal-node-foot">
+                <span>${esc(locLabel)} · #${esc(n.seq)}</span>
+                <span class="causal-node-actions">
+                  <button type="button" class="causal-focus-btn" data-focus-x="${fx}" data-focus-y="${fy}" data-focus-label="${esc(shortText(n.narration || locLabel, 64))}">📍 Focus 3D</button>
+                </span>
+              </div>
+            </article>
+          `;
+        }).join("")
+      : `<div class="causal-col-empty">None recorded</div>`;
+
+    return `
+      <div class="causal-col">
+        <div class="causal-col-head role-${lane.key}">
+          <span>${lane.label}</span>
+          <span>${list.length}</span>
+        </div>
+        ${cards}
+      </div>
+    `;
+  }).join("");
+
+  // Wire [📍 Focus 3D] buttons on every node
+  for (const btn of colsEl.querySelectorAll(".causal-focus-btn")) {
+    btn.onclick = () => {
+      const tx = Number(btn.dataset.focusX);
+      const ty = Number(btn.dataset.focusY);
+      const lbl = btn.dataset.focusLabel || "Causal Event";
+      closeCausalModal();
+      director.setAuto(false);
+      director._hideAllModeCards();
+      stage.focusTile(tx, ty, 24, 0.56);
+      director._setCaption("CAUSAL FOCUS", "pov", lbl);
+      pushMinimapPing(tx, ty, "#6cfaff");
+    };
+  }
+
+  requestAnimationFrame(() => drawCausalSvgConnectors(chain));
+}
+
+async function openCausalModal(seed) {
+  const modal = $("causal-modal");
+  if (!modal) return;
+  state.causalModalOpen = true;
+  modal.classList.remove("hidden");
+  $("causal-meta-badge").textContent = seed?.seq != null ? `SEQ #${seed.seq}` : "TRACING…";
+  $("causal-subbar").textContent = "Fetching causal provenance graph…";
+  $("causal-columns").innerHTML = "";
+  $("causal-svg-layer").innerHTML = "";
+
+  let chain = null;
+  if (seed?.seq != null && Number.isFinite(Number(seed.seq))) {
+    try {
+      const resp = await apiGet(`/v1/spectator/causal-chain?seq=${encodeURIComponent(seed.seq)}&depth=5`);
+      if (resp && Array.isArray(resp.nodes) && resp.nodes.length > 0) {
+        chain = resp;
+      }
+    } catch {
+      chain = null;
+    }
+  }
+  if (!chain) {
+    chain = synthesizeCausalChainFallback(seed);
+  }
+  if (!state.causalModalOpen) return;
+  state.causalChainData = chain;
+  renderCausalModal(chain);
+}
+
+// ---------------------------------------------------------------------------
 // 10. UI Button Wiring, Hotkeys & Main 60fps Loop
 // ---------------------------------------------------------------------------
 function updateAudioButton() {
@@ -4399,6 +5271,34 @@ $("btn-director")?.addEventListener("click", () => {
 $("btn-mode")?.addEventListener("click", () => {
   director.setAuto(true);
   director.cycleForcedMode();
+});
+
+$("btn-epistemic-lens")?.addEventListener("click", () => {
+  cycleEpistemicLens();
+});
+
+$("btn-epistemic-exit")?.addEventListener("click", () => {
+  setEpistemicLensActor(null, false);
+});
+
+$("btn-breaking-why")?.addEventListener("click", (e) => {
+  e.stopPropagation();
+  const ev = director.activeBreakingEvent;
+  openCausalModal(ev || { title: $("breaking-headline")?.textContent || "Breaking Event" });
+});
+
+$("btn-causal-close")?.addEventListener("click", () => {
+  closeCausalModal();
+});
+
+$("causal-modal")?.addEventListener("mousedown", (e) => {
+  if (e.target === $("causal-modal")) closeCausalModal();
+});
+
+window.addEventListener("resize", () => {
+  if (state.causalModalOpen && state.causalChainData) {
+    requestAnimationFrame(() => drawCausalSvgConnectors(state.causalChainData));
+  }
 });
 
 $("btn-minds")?.addEventListener("click", () => {
@@ -4449,11 +5349,17 @@ window.addEventListener("keydown", async (e) => {
     $("btn-director")?.click();
   } else if (k === "m") {
     $("btn-mode")?.click();
+  } else if (k === "e") {
+    cycleEpistemicLens();
   } else if (k === "t") {
     toggleLiveMindsDrawer();
   } else if (k === "escape") {
-    state.inspectedEntity = null;
-    $("entity-inspector")?.classList.add("hidden");
+    if (state.causalModalOpen) {
+      closeCausalModal();
+    } else {
+      state.inspectedEntity = null;
+      $("entity-inspector")?.classList.add("hidden");
+    }
   } else if (k === "a") {
     await audio.toggle();
     updateAudioButton();
@@ -4482,6 +5388,9 @@ if (AUTO_AUDIO) {
 
 refreshAll(true).then(() => {
   director.tick(performance.now(), true);
+  if (state.epistemicLensActorId != null) {
+    setEpistemicLensActor(state.epistemicLensActorId, true);
+  }
 });
 connectWebSocket();
 
